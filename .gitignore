@@ -1,0 +1,6 @@
+target/
+build/
+*.efi
+.angel-tools/
+*.zip
+*.tar.gz

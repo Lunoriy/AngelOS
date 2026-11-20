@@ -1,0 +1,13 @@
+[package]
+name = "angelos-kernel"
+version = "0.1.0"
+edition = "2021"
+description = "ANGEL OS stage-1 kernel: UEFI-native, no_std, own interrupt and memory core"
+publish = false
+
+[[bin]]
+name = "angelos"
+path = "src/main.rs"
+
+[dependencies]
+angel-bootinfo = { path = "../libs/angel-bootinfo" }

@@ -1,0 +1,579 @@
+#!/usr/bin/env bash
+# Headless end-to-end boot test: OVMF -> loader -> separate KERNEL.ELF ->
+# AngelOS! -> angel shell -> commands.
+#
+#   scripts/test.sh
+#
+# Drives real keyboard input through the emulated UART, then asserts on the
+# serial log. The kernel must actually boot and answer; the Bluetooth controller
+# is a protocol test double on COM2, not a radio.
+set -uo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=scripts/emulator-env.sh
+. "$ROOT/scripts/emulator-env.sh"
+
+LOG="$ROOT/build/serial.log"
+mkdir -p "$ROOT/build"
+
+"$ROOT/scripts/build.sh" >/dev/null || exit 1
+# Boot from the real GPT/FAT image so AHCI and the GPT parser run against the
+# same block device that a USB stick would expose.
+"$ROOT/scripts/make-image.sh" >/dev/null || exit 1
+
+# A separate 8 MiB raw disk for the NVMe path. The first bytes are a known
+# payload, so the test proves that the controller read the namespace rather
+# than a stale buffer.
+NVME_IMG="$ROOT/build/nvme-test.img"
+python3 - "$NVME_IMG" <<'PY'
+import sys
+path = sys.argv[1]
+data = bytearray(8 * 1024 * 1024)
+data[0:16] = b"ANGEL-NVME-TEST!"
+with open(path, "wb") as image:
+    image.write(data)
+PY
+
+# HCI test controller on the second UART. This is a protocol test double, not
+# a Bluetooth radio; the kernel's H4 transport still has to pass real packets.
+BT_SOCK="$ROOT/build/bt-hci.sock"
+BT_LOG="$ROOT/build/bt-hci.log"
+rm -f "$BT_SOCK"
+python3 "$ROOT/scripts/bt-hci-emulator.py" --socket "$BT_SOCK" --log "$BT_LOG" >"$ROOT/build/bt-hci-stdout.log" 2>&1 &
+BT_PID=$!
+cleanup_bt() {
+    if [ -n "${BT_PID:-}" ]; then
+        kill "$BT_PID" 2>/dev/null || true
+        wait "$BT_PID" 2>/dev/null || true
+        BT_PID=""
+    fi
+}
+trap cleanup_bt EXIT INT TERM
+for _ in $(seq 1 50); do
+    [ -S "$BT_SOCK" ] && break
+    sleep 0.1
+done
+if [ ! -S "$BT_SOCK" ]; then
+    echo "[test] HCI test controller did not create $BT_SOCK" >&2
+    exit 1
+fi
+
+VARS="$ROOT/build/OVMF_VARS.fd"
+cp -f "$OVMF_VARS" "$VARS"
+MON="$ROOT/build/qemu-monitor.sock"
+rm -f "$MON"
+
+CPUS="${ANGEL_TEST_CPUS:-2}"
+APS=$((CPUS - 1))
+
+echo "[test] booting AngelOS! (headless, scripted shell input, $CPUS vCPUs)"
+
+(
+    sleep 9
+    printf 'sysinfo\r'
+    sleep 2
+    printf 'hw\r'
+    sleep 2
+    printf 'arch\r'
+    sleep 1
+    printf 'acpi\r'
+    sleep 2
+    printf 'bootinfo\r'
+    sleep 1
+    printf 'bluetooth init\r'
+    sleep 2
+    printf 'manager\r'
+    sleep 1
+    printf 'nvme test\r'
+    sleep 2
+    printf 'block info\r'
+    sleep 2
+    printf 'block test\r'
+    sleep 5
+    printf 'block queue\r'
+    sleep 2
+    printf 'nvme write\r'
+    sleep 5
+    printf 'pci list\r'
+    sleep 2
+    printf 'ahci\r'
+    sleep 2
+    printf 'gpt list\r'
+    sleep 2
+    printf 'apic\r'
+    sleep 1
+    printf 'apic test\r'
+    sleep 2
+    printf 'apic route\r'
+    sleep 2
+    printf 'irq info\r'
+    sleep 2
+    printf 'irq alloc\r'
+    sleep 2
+    printf 'irq test 1\r'
+    sleep 3
+    printf 'apic oneshot\r'
+    sleep 2
+    printf 'smp\r'
+    sleep 2
+    printf 'smp test\r'
+    sleep 3
+    printf 'sched test\r'
+    sleep 3
+    printf 'sched stats\r'
+    sleep 1
+    printf 'sched steal\r'
+    sleep 4
+    printf 'sched bench\r'
+    sleep 4
+    printf 'mem\r'
+    sleep 2
+    printf 'mem test 8\r'
+    sleep 2
+    printf 'mem stress 100000\r'
+    sleep 3
+    printf 'vm test\r'
+    sleep 2
+    printf 'heap test\r'
+    sleep 3
+    printf 'splash test\r'
+    sleep 2
+    printf 'profile latency\r'
+    sleep 2
+    printf 'bench\r'
+    sleep 6
+    printf 'uptime\r'
+    sleep 2
+    printf 'user test\r'
+    sleep 24
+    printf 'user security\r'
+    sleep 8
+    printf 'user cleanup\r'
+    sleep 10
+    printf 'ps\r'
+    sleep 3
+    printf 'user run argspawn\r'
+    sleep 3
+    printf 'user smp\r'
+    sleep 6
+    printf 'user parallel\r'
+    sleep 5
+    printf 'user run ush\r'
+    sleep 2
+    printf 'hello\r'
+    sleep 2
+    printf 'info\r'
+    sleep 2
+    printf 'exit\r'
+    sleep 2
+    printf 'users\r'
+    sleep 1
+    printf 'users test\r'
+    sleep 2
+    printf 'whoami\r'
+    sleep 1
+    printf 'id\r'
+    sleep 1
+    printf 'home\r'
+    sleep 1
+    printf 'vfs test\r'
+    sleep 2
+    printf 'vfs format\r'
+    sleep 1
+    printf 'vfs inodes\r'
+    sleep 1
+    printf 'write /tmp/filecheck hello persistent file\r'
+    sleep 2
+    printf 'cat /tmp/filecheck\r'
+    sleep 2
+    printf 'ls /tmp\r'
+    sleep 1
+    printf 'rm /tmp/filecheck\r'
+    sleep 2
+    printf 'cat /tmp/filecheck\r'
+    sleep 1
+    printf 'ls /home\r'
+    sleep 1
+    printf 'mkdir /tmp/dircheck\r'
+    sleep 1
+    printf 'cd /tmp/dircheck\r'
+    sleep 1
+    printf 'pwd\r'
+    sleep 1
+    printf 'cd /tmp\r'
+    sleep 1
+    printf 'rmdir /tmp/dircheck\r'
+    sleep 1
+    printf 'user run id\r'
+    sleep 2
+    printf 'su angel\r'
+    sleep 2
+    printf 'whoami\r'
+    sleep 1
+    printf 'id\r'
+    sleep 1
+    printf 'home\r'
+    sleep 1
+    printf 'mkdir /root/denied\r'
+    sleep 1
+    printf 'ls /root\r'
+    sleep 1
+    printf 'mkdir /home/angel/work\r'
+    sleep 1
+    printf 'ls /home/angel\r'
+    sleep 1
+    printf 'rmdir /home/angel/work\r'
+    sleep 1
+    printf 'useradd bob\r'
+    sleep 1
+    printf 'sudo id\r'
+    sleep 1
+    printf 'wrong-password\r'
+    sleep 1
+    printf 'fly passwd -s root\r'
+    sleep 1
+    printf 'angel\r'
+    sleep 2
+    printf 'sudo useradd bob\r'
+    sleep 1
+    printf 'angel\r'
+    sleep 2
+    printf 'sudo passwd bob\r'
+    sleep 1
+    printf 'angel\r'
+    sleep 1
+    printf 'secret\r'
+    sleep 1
+    printf 'secret\r'
+    sleep 2
+    printf 'su bob\r'
+    sleep 1
+    printf 'secret\r'
+    sleep 2
+    printf 'whoami\r'
+    sleep 1
+    printf 'user run id\r'
+    sleep 2
+    printf 'su root\r'
+    sleep 1
+    printf 'angelos\r'
+    sleep 2
+    printf 'passwd -s bob\r'
+    sleep 1
+    printf 'userdel bob\r'
+    sleep 2
+    printf 'whoami\r'
+    sleep 1
+    printf 'nonsense\r'
+    sleep 1
+    printf 'echo VECTOR_ALLOC_DONE\r'
+    sleep 1
+    printf 'fault\r'
+    sleep 1
+    # The shell halts after the intentional fault. Stop QEMU only after the
+    # unique marker and the final fatal report have reached the serial log, so
+    # a slow TCG run cannot lose queued shell output. Read the monitor greeting
+    # first: QEMU 7's line editor otherwise drops an immediate command.
+    python3 - "$MON" "$LOG" <<'PY'
+import socket, sys, time
+path, log_path = sys.argv[1], sys.argv[2]
+marker_at = -1
+for _ in range(1200):
+    try:
+        data = open(log_path, "rb").read()
+    except OSError:
+        data = b""
+    if marker_at < 0:
+        marker_at = data.find(b"VECTOR_ALLOC_DONE")
+    if marker_at >= 0 and data.find(b"fatal: stage 2", marker_at) >= 0:
+        break
+    time.sleep(0.1)
+for _ in range(50):
+    try:
+        monitor = socket.socket(socket.AF_UNIX)
+        monitor.settimeout(1)
+        monitor.connect(path)
+        try:
+            monitor.recv(4096)
+        except OSError:
+            pass
+        monitor.sendall(b"quit\r\n")
+        time.sleep(0.5)
+        monitor.close()
+        break
+    except OSError:
+        time.sleep(0.1)
+PY
+) | timeout 600 "$ANGEL_QEMU" \
+    -machine q35 \
+    -m 512M \
+    -cpu max \
+    -smp "$CPUS" \
+    -display none \
+    -chardev stdio,id=con,mux=off \
+    -chardev socket,id=bt,path="$BT_SOCK" \
+    -device isa-serial,iobase=0x3f8,irq=4,chardev=con \
+    -device isa-serial,iobase=0x2f8,irq=3,chardev=bt \
+    -no-reboot \
+    -drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE" \
+    -drive if=pflash,format=raw,file="$VARS" \
+    -drive format=raw,file="$ROOT/build/AngelOS-baremetal.img" \
+    -drive file="$NVME_IMG",if=none,format=raw,id=nvme0 \
+    -device nvme,drive=nvme0,serial=ANGELNVME \
+    -monitor unix:"$MON",server=on,wait=off \
+    >"$LOG" 2>&1
+
+STATUS=$?
+# The shell halts the CPU; QEMU stays alive until the timeout fires.
+if [ "$STATUS" -ne 0 ] && [ "$STATUS" -ne 124 ]; then
+    echo "[test] qemu exited with status $STATUS" >&2
+fi
+
+CLEAN="$ROOT/build/serial-clean.log"
+sed 's/\x1b\[[0-9;]*m//g' "$LOG" >"$CLEAN"
+
+# Independent host-side proof that the guest's NVMe Write/Flush reached the
+# backing image, not just a RAM buffer. LBA 1 carries the documented pattern.
+echo "[test] NVMe host readback"
+if python3 - "$NVME_IMG" <<'PY'
+import sys
+path = sys.argv[1]
+data = open(path, 'rb').read()
+pattern = b'ANGEL-BLOCK-WRITE'
+payload = data[512:1024]
+ok = payload.startswith(pattern) and all(
+    payload[i] == ((i & 0xff) ^ 0xA5) for i in range(len(pattern), 512)
+)
+print('[test] LBA 1 pattern: ' + ('PASS' if ok else 'FAIL'))
+sys.exit(0 if ok else 1)
+PY
+then
+    :
+else
+    echo "  FAIL  host readback: NVMe LBA 1 pattern missing"
+    FAILED_HOST=1
+fi
+
+FAILED=0
+FAILED=$((FAILED + ${FAILED_HOST:-0}))
+expect() {
+    if ! grep -qF -- "$1" "$CLEAN"; then
+        echo "  FAIL  missing: $1"
+        FAILED=$((FAILED + 1))
+    else
+        echo "  ok    $1"
+    fi
+}
+
+expect_absent() {
+    if grep -qF -- "$1" "$CLEAN"; then
+        echo "  FAIL  unexpected: $1"
+        FAILED=$((FAILED + 1))
+    else
+        echo "  ok    absent: $1"
+    fi
+}
+
+echo "[test] assertions"
+expect "AngelOS!"
+expect "Built for Performance. Engineered for Control."
+expect "Kernel initialization successful."
+expect "firmware released"
+expect "own IDT, PIC remapped"
+expect "to shell prompt"
+expect "AngelOS! 0.1.0  (release build"
+expect "own ring-0 code/data descriptors"
+expect "double-fault stack, active"
+expect "triggering breakpoint to verify exception entry"
+expect "exception 3 (breakpoint)"
+expect "fatal: stage 2 has no fault recovery"
+expect "self-test    8 frames written and verified: PASS"
+expect "4-level, own CR3"
+expect "NX/W^X active"
+expect "hardening    CR4.SMEP=yes | CR4.SMAP=yes"
+expect "text RX"
+expect "NX/W^X: 9 checks: PASS"
+expect "alloc/free cycles, 1000 coalescing rounds: PASS"
+expect "map/translate/unmap: PASS"
+expect "GlobalAlloc: Box, Vec"
+expect "[heap] self-test"
+expect "checks: PASS"
+expect "[splash] self-test    21 checks, 0 failures: PASS"
+expect "MADT cpus=$CPUS"
+expect "ISA IRQ overrides"
+expect "[loader] file       KERNEL.ELF"
+expect "[ core ] bootinfo     validated"
+expect "[bootinfo] header"
+expect "[bootinfo] framebuffer"
+expect "[bootinfo] memory"
+expect "[bootinfo] kernel"
+expect "validation: PASS"
+expect "memory map re-parsed from handoff"
+expect "[bt] transport  COM2 115200 8N1"
+expect "[bt] controller  HCI"
+expect "BD_ADDR 01:EE:DD:CC:BB:AA"
+expect "[bt] self-test  controller bring-up: PASS"
+expect "[pm] network    1 controller"
+expect "[pm] bluetooth  HCI COM2 initialized=yes"
+expect "[pm] disk       AHCI read/write"
+expect "[pm] usb        0 controller"
+expect "[pm] display    GOP"
+expect "[pm] hdmi/dp    no connector manager"
+expect "[pm] nvme       read/write"
+expect "[ nvme ] controller"
+expect "[nvme] read        LBA 0"
+expect "first 41 4e 47 45 (ANGEL-NV)"
+expect "[nvme] self-test  read-only LBA-0 path: PASS"
+expect "[block] device    ahci | available yes | sector 512 B | sectors unknown | blocks; capacity not queried"
+expect "[block] device    nvme | available yes | sector 512 B | sectors 16384 | ok"
+expect "[nvme] write      LBA 1 | 512 bytes | write 0x0000 flush 0x0000 read 0x0000 | mismatches 0"
+expect "[nvme] self-test  write/readback LBA 1: PASS (ok)"
+expect "[block] self-test  16 checks, 0 failures: PASS"
+expect "[block] queue      software depth 1 | nvme io depth 4 | async no"
+expect "MCFG ecam=0x"
+expect "[ pci ] ecam       segment 0 buses"
+expect "[pci] 00:1f.2"
+expect "mass-storage/SATA"
+expect "msi=yes"
+expect "pcie=yes"
+expect "[ ahci ] controller"
+expect "[ ahci ] sector 0"
+expect "signature 0xaa55"
+expect "[ahci] controller"
+expect "[ gpt ] header"
+expect "header CRC yes"
+expect "entries CRC yes"
+expect "[ gpt ] partition"
+expect "EFI system"
+expect "[gpt] partition"
+expect "fadt       pm_timer=0x"
+expect "hpet       base=0x"
+expect "MMIO probed=yes"
+expect "LAPIC timer"
+expect "[apic] lapic"
+expect "ioapic     "
+expect "[apic] delivery"
+expect "source      LAPIC timer"
+expect "[apic] irq        ISA IRQ0 -> GSI 2 -> vector 0x50"
+expect "delivered in"
+expect "[irq] vectors     0x60-0xfe"
+expect "[irq] ahci        link 0 PIRQ 0x0a -> GSI 16 -> vector 0x60"
+expect "dest cpu 1 apic 1 -> handler cpu 1 apic 1"
+expect "159 vectors allocated, 159 free after, reuse=yes unique=yes: PASS"
+expect "1 interrupt(s), sector read=yes: PASS"
+expect "[apic] oneshot    vector 0x51"
+expect "HPET"
+expect "PASS"
+expect_absent "FAIL"
+expect "[ smp ] cpus"
+expect "APs online $APS/$APS"
+expect "[smp] parallel"
+expect "[smp] alloc"
+expect "[smp] ipi"
+expect "[sched] threads"
+expect "[sched] steal"
+expect "[sched] bench"
+expect "[smp] cpu 0"
+expect "| online"
+expect "ANGEL ULTRA LOW LATENCY active"
+expect "tick         1000 Hz"
+expect "ANGEL BENCH"
+expect "3 samples per metric, median"
+expect "memcpy"
+expect "alu"
+expect "frame alloc"
+expect "command not found: nonsense"
+expect "[user] summary 15 checks, 0 failures: PASS"
+expect "Hello from C++ on AngelOS!"
+expect "[user] hello_cpp PASS"
+expect "Hello from Rust on AngelOS!"
+expect "[user] hello_rust PASS"
+expect "[user] python PASS"
+expect "python-subset: native Python 3 subset"
+expect "sum = 15"
+expect "arithmetic OK"
+expect "python-subset: self-test PASS"
+expect "ring: cs=51 CPL=3 PASS"
+expect "[user] security summary 0 failures: PASS"
+expect "user        malformed ELF (w+x) rejected: WriteExecute: PASS"
+expect "[user] cleanup"
+expect "args: argc=3 argv[0]=args argv[1]=alpha argv[2]=beta env[0]=ANGEL=1: PASS"
+expect "argspawn PASS"
+expect "[user] smp        Ring-3 process on AP 1: PASS"
+expect "[user] parallel"
+expect "angel-ush:"
+# The init supervisor heartbeat can legally interleave with ush output. Require
+# both observable fragments instead of byte-adjacent output across processes.
+expect "ush> "
+expect "Hello AngelOS! from Ring 3"
+expect "[user] ush PASS"
+expect "[init] angel-init service supervisor"
+expect "[init] start attempt=1"
+expect "[init] child pid=2"
+expect "[svc] start attempt=1"
+expect "[svc] simulated failure"
+expect "[init] child exit=1"
+expect "[init] restart policy: starting next attempt"
+expect "[init] start attempt=2"
+expect "[svc] start attempt=2"
+expect "[svc] heartbeat"
+expect "[svc] clean stop"
+expect "[init] child exit=0"
+expect "[init] start attempt=3"
+expect "[init] long-lived service started"
+expect "[svc] long-lived"
+expect "[init] supervisor alive"
+expect "[ps] pid ppid state uid gid name"
+expect "[ps] pid=1 ppid=0 state=run uid=0 gid=0 name=init"
+expect "[ps] pid=2 ppid=1 state=run uid=0 gid=0 name=service"
+expect "[ps] done"
+expect "ANGEL USER MANAGER"
+expect "[users] account   root uid=0 gid=0 home=/root"
+expect "[users] account   angel uid=1000 gid=1000 home=/home/angel"
+expect "[users] self-test 20 checks, 0 failures: PASS"
+expect "[users] whoami    root"
+expect "[users] id        uid=0(root) gid=0(root)"
+expect "[users] home      /root"
+expect "[users] home-dir  directory owner=0:0 mode=0o700"
+expect "[vfs] self-test 40 checks, 0 failures: PASS"
+expect "[vfs] format    dir v1 | files v1 | accounts v1 | backup superblocks yes | migration no"
+expect "[vfs] inode     ino ppid type  name | live VFS table"
+expect "[vfs] inode     0   0    dir  / | size 0"
+expect "[vfs] write     /tmp/filecheck (21 bytes, mode=0o644)"
+expect "hello persistent file"
+expect "[vfs] entry     filecheck"
+expect "[vfs] rm        /tmp/filecheck"
+expect "[vfs] error     cat /tmp/filecheck: file does not exist"
+expect "[vfs] entry     angel"
+expect "[vfs] mkdir     /tmp/dircheck"
+expect "[vfs] cwd       /tmp/dircheck"
+expect "[vfs] rmdir     /tmp/dircheck"
+expect "angel-id: uid=0 gid=0 ring=3"
+expect "[users] switch    root -> angel"
+expect "[users] whoami    angel"
+expect "[users] id        uid=1000(angel) gid=1000(angel)"
+expect "[users] home      /home/angel"
+expect "[users] home-dir  directory owner=1000:1000 mode=0o755"
+expect "[vfs] error     mkdir /root/denied: permission denied"
+expect "[vfs] error     ls /root: permission denied"
+expect "[vfs] mkdir     /home/angel/work"
+expect "[vfs] rmdir     /home/angel/work"
+expect "permission denied: 'useradd' requires root"
+expect "[users] sudo      authentication failed for angel"
+expect "[users] passwd    root: unlocked, password set"
+expect "[users] passwd    bob: unlocked, password set"
+expect "[users] useradd   bob uid=1001 gid=1001 home=/home/bob"
+expect "[users] passwd    bob updated"
+expect "[users] switch    angel -> bob"
+expect "[users] whoami    bob"
+expect "angel-id: uid=1001 gid=1001 ring=3"
+expect "[users] switch    bob -> root"
+expect "[users] userdel   bob uid=1001 removed"
+expect "[users] whoami    root"
+
+if [ "$FAILED" -ne 0 ]; then
+    echo "[test] $FAILED assertion(s) failed; log: $CLEAN" >&2
+    exit 1
+fi
+
+echo "[test] PASS - kernel booted, took the machine and answered from the shell"

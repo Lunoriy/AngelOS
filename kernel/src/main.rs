@@ -1,0 +1,671 @@
+//! AngelOS! — kernel (stage 1/2).
+//!
+//! A from-scratch, UEFI-native x86-64 kernel in `no_std` Rust. Firmware loads
+//! this image, the image takes the machine over through `ExitBootServices`, and
+//! everything after that — console, memory, interrupts, timing, shell — is
+//! AngelOS-owned code.
+//!
+//! Boot path:
+//!   firmware -> efi_main -> serial console -> CPUID detection -> memory map
+//!   -> ExitBootServices -> frame allocator -> IDT/PIC/PIT -> TSC calibration
+//!   -> ANGEL SHELL on the ANGEL console.
+
+#![no_std]
+#![no_main]
+#![allow(dead_code)]
+
+extern crate alloc;
+
+#[macro_export]
+macro_rules! kprint {
+    ($($arg:tt)*) => {
+        $crate::serial::print_fmt(format_args!($($arg)*))
+    };
+}
+
+#[macro_export]
+macro_rules! kprintln {
+    () => {
+        $crate::serial::print_fmt(format_args!("\n"))
+    };
+    ($($arg:tt)*) => {{
+        $crate::serial::print_fmt(format_args!($($arg)*));
+        $crate::serial::print_fmt(format_args!("\n"));
+    }};
+}
+
+mod acpi;
+mod ahci;
+mod apic;
+mod arch;
+mod bench;
+mod block;
+mod bluetooth;
+mod bootinfo;
+mod cpu;
+mod dma;
+mod elf;
+mod gpt;
+mod heap;
+mod image;
+mod kimage;
+mod input;
+mod interrupts;
+mod irq;
+mod memmap;
+mod nvme;
+mod paging;
+mod pci;
+mod process;
+mod profile;
+mod sched;
+mod serial;
+mod shell;
+mod smp;
+mod splash;
+mod store;
+mod sync;
+mod syscall;
+mod uefi;
+mod user;
+mod users;
+mod vfs;
+
+use core::panic::PanicInfo;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+/// Kernel heap: slab allocator in front of the buddy frame allocator.
+#[global_allocator]
+static ANGEL_ALLOCATOR: heap::AngelAlloc = heap::AngelAlloc;
+
+pub const VERSION: &str = "0.1.0";
+pub const CODENAME: &str = "AngelOS!";
+pub const TARGET: &str = if cfg!(target_os = "uefi") {
+    "x86_64-unknown-uefi"
+} else {
+    "x86_64-unknown-none"
+};
+
+const MIB: u64 = 1024 * 1024;
+
+static BOOT_TSC: AtomicU64 = AtomicU64::new(0);
+static SHELL_TSC: AtomicU64 = AtomicU64::new(0);
+
+/// Milliseconds from firmware entry to the shell prompt, TSC-based.
+pub fn boot_time_ms() -> u64 {
+    let hz = cpu::info().tsc_hz.max(1);
+    let delta = SHELL_TSC
+        .load(Ordering::Relaxed)
+        .saturating_sub(BOOT_TSC.load(Ordering::Relaxed));
+    ((delta as u128 * 1000) / hz as u128) as u64
+}
+
+#[panic_handler]
+fn panic_handler(info: &PanicInfo) -> ! {
+    serial::print_fmt(format_args!("\n\x1b[38;5;203m[kernel] panic\x1b[0m {}\n", info));
+    interrupts::halt()
+}
+
+fn flag(value: bool) -> &'static str {
+    if value {
+        "yes"
+    } else {
+        "no"
+    }
+}
+
+fn print_banner() {
+    kprintln!();
+    kprintln!("\x1b[38;5;51m\x1b[1mAngelOS!\x1b[0m");
+    kprintln!("Built for Performance. Engineered for Control.");
+    kprintln!("Version {} :: UEFI-native bring-up", VERSION);
+    kprintln!();
+}
+
+#[cfg(target_os = "none")]
+#[no_mangle]
+pub unsafe extern "C" fn _start(handoff: *const angel_bootinfo::BootInfo) -> ! {
+    BOOT_TSC.store(unsafe { core::arch::x86_64::_rdtsc() }, Ordering::Relaxed);
+    serial::init();
+    print_banner();
+    // The loader deliberately does not call kernel CPUID setup: this is the
+    // first kernel-owned initialization after firmware release. SMEP/SMAP and
+    // the TSC feature bits must be installed before paging::init runs.
+    cpu::install(cpu::detect());
+    smp::reset_gs_base();
+    if !bootinfo::adopt(handoff) {
+        kprintln!("[fatal]  BootInfo: {}", bootinfo::last_error());
+        interrupts::halt();
+    }
+    kprintln!("[ core ] loader       UEFI loader released firmware; kernel entry reached");
+    kprintln!("[ core ] ownership    firmware released; AngelOS! owns CPU, memory and devices");
+    let _ = kernel_main();
+    interrupts::halt()
+}
+
+#[cfg(target_os = "uefi")]
+#[no_mangle]
+pub extern "efiapi" fn efi_main(image: uefi::Handle, system_table: *mut uefi::SystemTable) -> usize {
+    BOOT_TSC.store(unsafe { core::arch::x86_64::_rdtsc() }, Ordering::Relaxed);
+    serial::init();
+    print_banner();
+
+    if system_table.is_null() {
+        kprintln!("[fatal]  no UEFI system table");
+        return 1;
+    }
+    let table = unsafe { &*system_table };
+    if table.hdr.signature != uefi::SYSTEM_TABLE_SIGNATURE {
+        kprintln!("[fatal]  system table signature mismatch: {:#x}", table.hdr.signature);
+        return 1;
+    }
+    if table.boot_services.is_null() {
+        kprintln!("[fatal]  firmware exposed no boot services");
+        return 1;
+    }
+    let boot_services = unsafe { &*(table.boot_services as *const uefi::BootServices) };
+    if !boot_services.signature_ok() {
+        kprintln!("[fatal]  boot services signature mismatch");
+        return 1;
+    }
+
+    // Paint the inverted banner while firmware services and the GOP mapping are
+    // still valid. The live serial log is mirrored into the black area below it.
+    let splash = splash::init(table, boot_services);
+    if splash.screen.valid {
+        kprintln!(
+            "[ gop  ] framebuffer  {:#x} {}x{} stride {} format {} ({})",
+            splash.screen.base,
+            splash.screen.width,
+            splash.screen.height,
+            splash.screen.stride,
+            splash.screen.format,
+            splash.screen.format_name()
+        );
+        match splash.logo {
+            Some((width, height)) => kprintln!(
+                "[ gop  ] splash       {}x{} white-on-black banner | live boot console",
+                width,
+                height
+            ),
+            None => kprintln!("[ gop  ] splash       black fallback: {}", splash.status),
+        }
+    } else {
+        kprintln!("[ gop  ] splash       unavailable: {}", splash.status);
+    }
+
+    // Capture the ACPI root pointer while the configuration table is still owned
+    // by firmware; parsing happens after the handoff, on ANGEL's own page tables.
+    let rsdp = uefi::acpi_rsdp(table);
+    match rsdp {
+        Some(address) => kprintln!("[ acpi ] rsdp       {:#x} from configuration table", address),
+        None => kprintln!(
+            "[ acpi ] rsdp       none ({} configuration table entries)",
+            table.number_of_table_entries
+        ),
+    }
+    let revision = table.firmware_revision;
+    kprintln!(
+        "[ core ] firmware     {} {}.{}",
+        uefi::firmware_vendor(table),
+        revision >> 16,
+        revision & 0xFFFF
+    );
+    kprintln!("[ core ] kernel       {} {}", CODENAME, VERSION);
+
+    cpu::install(cpu::detect());
+    let cpu = cpu::info();
+    kprintln!(
+        "[ hw   ] cpu          {} | {} | {}C/{}T",
+        cpu.vendor_str(),
+        cpu.brand_str(),
+        cpu.cores,
+        cpu.logical
+    );
+    kprintln!(
+        "[ hw   ] isa          avx2={} avx512f={} aes={} bmi2={} smep={} smap={} invtsc={}",
+        flag(cpu.has(cpu::F_AVX2)),
+        flag(cpu.has(cpu::F_AVX512F)),
+        flag(cpu.has(cpu::F_AES)),
+        flag(cpu.has(cpu::F_BMI2)),
+        flag(cpu.has(cpu::F_SMEP)),
+        flag(cpu.has(cpu::F_SMAP)),
+        flag(cpu.has(cpu::F_INVARIANT_TSC))
+    );
+
+    if let Err(status) = memmap::capture(boot_services) {
+        kprintln!("[fatal]  firmware memory map failed: {:#x}", status);
+        return 1;
+    }
+    let memory = memmap::stats();
+    kprintln!(
+        "[ hw   ] memory       {} MiB described | {} MiB usable | {} regions | {} descriptors",
+        memory.total_bytes / MIB,
+        memory.usable_bytes / MIB,
+        memory.regions,
+        memory.descriptors
+    );
+
+    // Freeze the handoff data while firmware services still exist. The kernel
+    // validates and adopts these bytes only after ExitBootServices.
+    bootinfo::capture(splash.screen, rsdp.unwrap_or(0));
+    kprintln!("[ core ] bootinfo     captured v{} ({} bytes)",
+        bootinfo::VERSION, core::mem::size_of::<bootinfo::BootInfo>());
+
+    kprintln!("[ core ] handoff      ExitBootServices");
+    match unsafe { uefi::exit_boot_services(boot_services, image) } {
+        Ok(()) => kprintln!(
+            "[ core ] ownership    firmware released; AngelOS! owns CPU, memory and devices"
+        ),
+        Err(status) => {
+            kprintln!("[fatal]  ExitBootServices failed: {:#x}", status);
+            return 1;
+        }
+    }
+
+    kernel_main()
+}
+
+/// Common post-handoff kernel path. The loader has already released firmware;
+/// no UEFI service is called here.
+fn kernel_main() -> usize {
+    if !bootinfo::validate() {
+        kprintln!("[fatal]  BootInfo validation failed: {}", bootinfo::last_error());
+        return 1;
+    }
+    let handoff = bootinfo::info();
+    if !memmap::adopt_from_bootinfo(
+        handoff.memory_map_addr,
+        handoff.memory_map_bytes,
+        handoff.descriptor_size,
+    ) {
+        kprintln!("[fatal]  BootInfo memory map could not be re-parsed");
+        return 1;
+    }
+    kprintln!(
+        "[ mem  ] bootinfo     memory map re-parsed from handoff | {} regions / {} descriptors",
+        memmap::stats().regions,
+        memmap::stats().descriptors
+    );
+    if handoff.framebuffer.valid && !splash::restore(handoff.framebuffer) {
+        kprintln!("[fatal]  BootInfo framebuffer rejected");
+        return 1;
+    }
+    bootinfo::adopt_acpi_root();
+    kprintln!(
+        "[ core ] bootinfo     validated | framebuffer {} | rsdp {:#x} | map {} bytes | kernel {} KiB",
+        if handoff.framebuffer.valid { "yes" } else { "none" },
+        handoff.rsdp,
+        handoff.memory_map_bytes,
+        handoff.kernel_size / 1024
+    );
+
+    if !memmap::init_frames() {
+        kprintln!("[fatal]  frame allocator: no conventional region large enough for the bitmap");
+        return 1;
+    }
+    let memory = memmap::stats();
+    kprintln!(
+        "[ mem  ] allocator    {} frames ({} MiB) | {} free | bitmap {} KiB at {:#x}",
+        memory.frame_total,
+        memory.frame_total as u64 * memmap::PAGE_SIZE / MIB,
+        memory.frame_free,
+        memory.bitmap_kib,
+        memory.bitmap_base
+    );
+
+    if !paging::init() {
+        kprintln!("[fatal]  paging: page tables could not be built");
+        return 1;
+    }
+    // The kernel just switched to its own CR3. Map the GOP surface before the
+    // next mirrored log write, or the framebuffer would fault.
+    let framebuffer_mapped = splash::map_framebuffer();
+    if framebuffer_mapped {
+        let _ = splash::paint_after_handoff();
+    }
+    kprintln!(
+        "[ gop  ] runtime      framebuffer mapped for live console: {}",
+        if framebuffer_mapped { "yes" } else { "no (banner only)" }
+    );
+    let paging_info = paging::stats();
+    kprintln!(
+        "[ mem ] paging       4-level, own CR3 {:#x}, {} MiB identity-mapped, {}",
+        paging_info.root,
+        paging_info.mapped_bytes / MIB,
+        if paging_info.wx_active { "NX/W^X active" } else { "NX/W^X not enforced" }
+    );
+    kprintln!(
+        "[ mem ] hardening    CR4.SMEP={} | CR4.SMAP={} | AC cleared outside user copies",
+        flag(paging_info.smep),
+        flag(paging_info.smap)
+    );
+    if paging_info.wx_active {
+        kprintln!(
+            "[ mem ] w^x          text RX {} KiB | rodata {} KiB + data {} KiB NX | image {} KiB at {:#x} | CR0.WP on",
+            paging_info.text_bytes / 1024,
+            paging_info.ro_bytes / 1024,
+            paging_info.rw_bytes / 1024,
+            paging_info.image_bytes / 1024,
+            paging_info.image_base
+        );
+    }
+
+    if !heap::init() {
+        kprintln!("[fatal]  heap: slab allocator could not obtain a page from the buddy");
+        return 1;
+    }
+    let heap_stats = heap::stats();
+    kprintln!(
+        "[ mem ] heap         slab {}..{} B | {} classes | {} KiB in {} slab pages | GlobalAlloc: Box, Vec",
+        heap::CLASS_SIZES[0],
+        heap::CLASS_SIZES[heap::NUM_CLASSES - 1],
+        heap::NUM_CLASSES,
+        heap_stats.slab_bytes / 1024,
+        heap_stats.slab_pages
+    );
+
+    if acpi::init() {
+        let acpi = acpi::info();
+        kprintln!(
+            "[ acpi ] tables       {} | MADT cpus={} | MCFG ecam={:#x} | IOAPIC {:#x}",
+            if acpi.xsdt { "XSDT" } else { "RSDT" },
+            acpi.cpus,
+            acpi.ecam_base,
+            acpi.ioapic_addr
+        );
+    } else {
+        kprintln!("[ acpi ] tables       unavailable: {}", acpi::last_error());
+    }
+    let acpi_info = acpi::info();
+    if acpi_info.fadt {
+        kprintln!(
+            "[ acpi ] fadt       pm_timer={:#x} len={} | {} bit",
+            acpi_info.pm_timer_port,
+            acpi_info.pm_timer_len,
+            if acpi_info.pm_timer_64bit { 32 } else { 24 }
+        );
+    }
+    if acpi_info.hpet {
+        kprintln!(
+            "[ acpi ] hpet       base={:#x} | {} MHz | {} timers | rev {:#x} | MMIO probed={}",
+            acpi_info.hpet_base,
+            acpi_info.hpet_frequency_hz / 1_000_000,
+            acpi_info.hpet_timers,
+            acpi_info.hpet_revision,
+            if acpi_info.hpet_probed { "yes" } else { "no" }
+        );
+    }
+
+    // PCIe discovery is read-only and runs after ACPI and own page tables. It
+    // never writes a BAR or enables interrupts; drivers come in later slices.
+    let pci = pci::init();
+    kprintln!(
+        "[ pci ] ecam       segment {} buses {}-{} | {} devices, {} functions | {} config pages",
+        pci.segment,
+        pci.start_bus,
+        pci.end_bus,
+        pci.devices,
+        pci.functions,
+        pci.mapped_pages
+    );
+    if !pci.error.is_empty() {
+        kprintln!("[ pci ] error      {}", pci.error);
+    }
+    if pci.truncated {
+        kprintln!("[ pci ] warning    device table truncated at {} entries", pci::MAX_DEVICES);
+    }
+
+    // A single-sector path is the prerequisite for the GPT parser and the store. A
+    // missing disk is reported honestly and does not abort the boot.
+    let ahci = ahci::init();
+    if ahci.found {
+        kprintln!(
+            "[ ahci ] controller  BAR5={:#x} | version {:#x} | PI={:#x} | port {}",
+            ahci.bar, ahci.version, ahci.implemented_ports, ahci.port
+        );
+        if ahci.sector_read {
+            kprintln!(
+                "[ ahci ] sector 0    read {} bytes | signature {:#06x} | first {:02x} {:02x} {:02x} {:02x}",
+                512,
+                ahci.signature_word,
+                ahci.first_bytes[0],
+                ahci.first_bytes[1],
+                ahci.first_bytes[2],
+                ahci.first_bytes[3]
+            );
+            kprintln!(
+                "[ ahci ] dma        sector 0 DMA wrote {} bytes | {} | VA={:#x} PA={:#x}",
+                ahci.last_prdbc,
+                if ahci.data_touched { "verified" } else { "untouched" },
+                ahci.data_address,
+                ahci.data_phys
+            );
+        }
+        if !ahci.error.is_empty() {
+            kprintln!(
+                "[ ahci ] error      {} | IS={:#x} TFD={:#x} SERR={:#x} CI={:#x} CMD={:#x} CLB={:#x} FB={:#x} SACT={:#x}",
+                ahci.error,
+                ahci.last_is,
+                ahci.last_tfd,
+                ahci.last_serr,
+                ahci.last_ci,
+                ahci.last_cmd,
+                ahci.last_clb,
+                ahci.last_fb,
+                ahci.last_sact
+            );
+            kprintln!(
+                "[ ahci ] command    DW0={:#x} DW1={:#x} CTBA={:#x}:{:#x} PRDBC={}",
+                ahci.cmd_dw0,
+                ahci.cmd_dw1,
+                ahci.cmd_ctba_high,
+                ahci.cmd_ctba_low,
+                ahci.last_prdbc
+            );
+        }
+    } else {
+        kprintln!("[ ahci ] storage    unavailable: {}", ahci.error);
+    }
+
+    // NVMe is a separate read-only path; absence is reported, never fatal.
+    let nvme = nvme::init();
+    if nvme.found {
+        if nvme.initialized {
+            kprintln!(
+                "[ nvme ] controller  BAR0={:#x} | version {:#x} | maxq {} | dstrd {}",
+                nvme.bar, nvme.version, nvme.max_queue, nvme.dstrd
+            );
+            kprintln!(
+                "[ nvme ] namespace   {} blocks x {} B | {} MiB | LBA 0 read {} bytes | first {:02x} {:02x} {:02x} {:02x}",
+                nvme.namespace_size,
+                nvme.lba_size,
+                nvme.namespace_size.saturating_mul(nvme.lba_size as u64) / (1024 * 1024),
+                nvme.read_bytes,
+                nvme.first_bytes[0],
+                nvme.first_bytes[1],
+                nvme.first_bytes[2],
+                nvme.first_bytes[3]
+            );
+        } else {
+            kprintln!("[ nvme ] error      {}", nvme.error);
+        }
+    } else {
+        kprintln!("[ nvme ] storage    unavailable: {}", nvme.error);
+    }
+
+    let gpt = gpt::init();
+    if gpt.valid {
+        kprintln!(
+            "[ gpt ] header     revision {:#x} | header CRC {} | entries CRC {} | {} partitions",
+            gpt.revision,
+            flag(gpt.header_crc_ok),
+            flag(gpt.entries_crc_ok),
+            gpt.partitions
+        );
+        kprintln!(
+            "[ gpt ] table      LBA {} | entries {:#x} x {} bytes | usable {}-{}",
+            gpt.entries_lba,
+            gpt.entry_count,
+            gpt.entry_size,
+            gpt.first_usable,
+            gpt.last_usable
+        );
+        let mut index = 0;
+        while index < gpt.partitions.min(4) {
+            if let Some(partition) = gpt::partition(index) {
+                let name = core::str::from_utf8(&partition.name[..partition.name_len]).unwrap_or("?");
+                kprintln!(
+                    "[ gpt ] partition {}  {}-{} | {} | name '{}'",
+                    partition.index,
+                    partition.first_lba,
+                    partition.last_lba,
+                    gpt::type_name(&partition.type_guid),
+                    name
+                );
+            }
+            index += 1;
+        }
+    } else {
+        kprintln!("[ gpt ] unavailable  {}", gpt.error);
+    }
+
+    let phase_start = unsafe { core::arch::x86_64::_rdtsc() };
+    // Own GDT + TSS before the own IDT: the double-fault gate runs on IST1.
+    arch::install();
+    syscall::install();
+    let phase_gdt = unsafe { core::arch::x86_64::_rdtsc() };
+    let arch_info = arch::info();
+    kprintln!(
+        "[ arch ] gdt/tss      cs={:#04x} ss={:#04x} tr={:#04x} | gdt {:#x}/{:#x} | ist1 {:#x}",
+        arch_info.cs,
+        arch_info.ss,
+        arch_info.tr,
+        arch_info.gdt_base,
+        arch_info.gdt_limit,
+        arch_info.ist1
+    );
+
+    let tick_hz = profile::current().policy().tick_hz;
+    interrupts::init(tick_hz);
+    irq::init();
+    let phase_irq = unsafe { core::arch::x86_64::_rdtsc() };
+    kprintln!(
+        "[ core ] interrupts   own IDT, PIC remapped to 0x20, PIT bootstrap {} Hz, idle path sti;hlt",
+        interrupts::tick_hz()
+    );
+    kprintln!(
+        "[ irq  ] router       device vectors {:#04x}-{:#04x} | IOAPIC INTx + PIRQ | dispatcher lock-free",
+        irq::VECTOR_BASE,
+        irq::VECTOR_END
+    );
+
+    let tsc_hz = bench::calibrate_tsc();
+    let phase_tsc = unsafe { core::arch::x86_64::_rdtsc() };
+    cpu::set_tsc_hz(tsc_hz);
+    kprintln!("[ bench] tsc          {} MHz | measured against the PIT", tsc_hz / 1_000_000);
+
+    let clock = apic::init(tick_hz);
+    let phase_apic = unsafe { core::arch::x86_64::_rdtsc() };
+    if clock.lapic_ok {
+        kprintln!(
+            "[ core ] clock        LAPIC timer {} Hz (measured {} Hz) | LAPIC {:#x} | IOAPIC {:#x}, {} redirections masked",
+            clock.timer_hz,
+            clock.measured_hz,
+            clock.lapic_base,
+            clock.ioapic_base,
+            clock.ioapic_masked
+        );
+        if clock.lapic_mismatch {
+            kprintln!(
+                "[ core ] clock        MADT LAPIC address differs from IA32_APIC_BASE; using the MSR base"
+            );
+        }
+    } else {
+        kprintln!(
+            "[ core ] clock        PIT fallback {} Hz: {}",
+            interrupts::tick_hz(),
+            clock.error
+        );
+    }
+    if !clock.ioapic_ready {
+        kprintln!("[ core ] ioapic      not initialized: {}", clock.ioapic_error);
+    }
+
+    let smp = smp::init();
+    kprintln!(
+        "[ smp ] cpus       {} discovered | BSP apic {} | APs online {}/{}",
+        smp.discovered,
+        smp.bsp_apic_id,
+        smp.online,
+        smp.aps
+    );
+    if smp.failed != 0 {
+        kprintln!("[ smp ] error      {} AP(s) failed: {}", smp.failed, smp.error);
+    }
+    if smp.online != 0 {
+        let (parallel, count, delta) = smp::parallel_test();
+        kprintln!(
+            "[ smp ] parallel   {} AP(s), {} worker increments: {}",
+            count,
+            delta,
+            if parallel { "PASS" } else { "FAIL" }
+        );
+    }
+
+    let tsc_now = unsafe { core::arch::x86_64::_rdtsc() };
+    let per_ms = tsc_hz / 1000;
+    kprintln!(
+        "[ boot ] phases       gdt {} ms | irq {} ms | tsc-cal {} ms | apic {} ms",
+        phase_gdt.saturating_sub(phase_start) / per_ms.max(1),
+        phase_irq.saturating_sub(phase_gdt) / per_ms.max(1),
+        phase_tsc.saturating_sub(phase_irq) / per_ms.max(1),
+        phase_apic.saturating_sub(phase_tsc) / per_ms.max(1)
+    );
+    SHELL_TSC.store(tsc_now, Ordering::Relaxed);
+    kprintln!(
+        "[ boot ] ready        {} ms to shell prompt | profile {}",
+        boot_time_ms(),
+        profile::current().name()
+    );
+    let store_ready = store::init();
+    let vfs_ready = vfs::init();
+    let (_, store_lba, store_generation, store_error) = store::status();
+    kprintln!(
+        "[ vfs ] tree       {} directories, {} files | root/owner/mode checks{}",
+        vfs::dir_count(),
+        vfs::file_count(),
+        if vfs_ready { ": PASS" } else { ": FAIL" }
+    );
+    if store_ready {
+        kprintln!(
+            "[ vfs ] store      AngelData LBA {} | generation {} | persistent directories: PASS",
+            store_lba, store_generation
+        );
+        let (files_ready, files_generation, files_error) = store::file_status();
+        kprintln!(
+            "[ vfs ] files      {} files | ANGELFILE generation {} | persistent file table: {}",
+            vfs::file_count(),
+            files_generation,
+            if files_ready && files_error == "ok" { "PASS" } else { files_error }
+        );
+    } else {
+        kprintln!("[ vfs ] store      unavailable: {}", store_error);
+    }
+    users::init();
+    kprintln!("[users] accounts   root uid=0 home=/root | angel uid=1000 home=/home/angel (persistent store when AngelData is available, real VFS directories)");
+
+    // M5: the first ring-3 process is the user-space service supervisor. It
+    // sleeps while its child runs, and the scheduler blocks sleepers, so the
+    // interactive shell on the same CPU always gets the console back.
+    match user::spawn_as("init", 0, smp::current_index(), 0, 0, &[], &[]) {
+        Some(pid) => kprintln!("[init] spawn      pid {} | user-space service supervisor", pid),
+        None => kprintln!("[init] spawn      failed (M5 supervisor unavailable)"),
+    }
+    kprintln!("Kernel initialization successful.");
+    kprintln!();
+
+    // Hand the BSP to the scheduler. The shell continues as a real kernel
+    // thread; the boot stack is intentionally retired at this point.
+    sched::start_shell()
+}

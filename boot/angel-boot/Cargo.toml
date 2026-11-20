@@ -1,0 +1,13 @@
+[package]
+name = "angel-boot"
+version = "0.1.0"
+edition = "2021"
+description = "AngelOS! UEFI loader: loads the fixed-address kernel ELF and hands off BootInfo"
+publish = false
+
+[[bin]]
+name = "angel-boot"
+path = "src/main.rs"
+
+[dependencies]
+angel-bootinfo = { path = "../../libs/angel-bootinfo" }

@@ -1,0 +1,350 @@
+//! ANGEL PCI — read-only PCIe configuration-space discovery (M4.1).
+//!
+//! The ACPI MCFG table gives the ECAM window. AngelOS maps exactly one 4 KiB
+//! configuration page per function as uncached MMIO, reads the standard header,
+//! and records BARs and MSI/MSI-X/PCIe capabilities. It never writes a BAR, never
+//! enables a device and never programs an interrupt.
+//!
+//! This is the prerequisite for NVMe, AHCI, Ethernet and GPU work; it is not a
+//! driver and does not claim one.
+
+use core::ptr;
+
+use crate::{acpi, paging};
+
+pub const MAX_DEVICES: usize = 128;
+const CONFIG_BYTES: u64 = 4096;
+const INVALID_VENDOR: u16 = 0xFFFF;
+
+#[derive(Clone, Copy)]
+pub struct Device {
+    pub bus: u8,
+    pub device: u8,
+    pub function: u8,
+    pub vendor: u16,
+    pub device_id: u16,
+    pub class: u8,
+    pub subclass: u8,
+    pub prog_if: u8,
+    pub header: u8,
+    pub subsystem_vendor: u16,
+    pub subsystem_id: u16,
+    pub bars: [u64; 6],
+    pub bar_io: [bool; 6],
+    pub msi: bool,
+    pub msix: bool,
+    pub pcie: bool,
+    pub interrupt_line: u8,
+    pub interrupt_pin: u8,
+}
+
+impl Device {
+    const EMPTY: Device = Device {
+        bus: 0,
+        device: 0,
+        function: 0,
+        vendor: 0,
+        device_id: 0,
+        class: 0,
+        subclass: 0,
+        prog_if: 0,
+        header: 0,
+        subsystem_vendor: 0,
+        subsystem_id: 0,
+        bars: [0; 6],
+        bar_io: [false; 6],
+        msi: false,
+        msix: false,
+        pcie: false,
+        interrupt_line: 0,
+        interrupt_pin: 0,
+    };
+}
+
+#[derive(Clone, Copy)]
+pub struct Report {
+    pub ecam: bool,
+    pub segment: u16,
+    pub start_bus: u8,
+    pub end_bus: u8,
+    pub buses_scanned: u32,
+    pub functions: u32,
+    pub devices: usize,
+    pub mapped_pages: u32,
+    pub config_failures: u32,
+    pub truncated: bool,
+    pub error: &'static str,
+}
+
+impl Report {
+    const EMPTY: Report = Report {
+        ecam: false,
+        segment: 0,
+        start_bus: 0,
+        end_bus: 0,
+        buses_scanned: 0,
+        functions: 0,
+        devices: 0,
+        mapped_pages: 0,
+        config_failures: 0,
+        truncated: false,
+        error: "not initialised",
+    };
+}
+
+static mut DEVICES: [Device; MAX_DEVICES] = [Device::EMPTY; MAX_DEVICES];
+static mut COUNT: usize = 0;
+static mut REPORT: Report = Report::EMPTY;
+
+pub fn info() -> Report {
+    // SAFETY: written once during boot; afterwards copied out for diagnostics.
+    unsafe { REPORT }
+}
+
+pub fn device(index: usize) -> Option<Device> {
+    if index >= unsafe { COUNT } {
+        return None;
+    }
+    Some(unsafe { DEVICES[index] })
+}
+
+/// Read one byte from a function's ECAM page. The page must already be mapped
+/// by `init`; this is used by the IRQ router for chipset interconnect registers.
+pub fn config_read_u8(device: &Device, offset: u16) -> Option<u8> {
+    let acpi = acpi::info();
+    if !acpi.valid || acpi.ecam_base == 0 || offset >= CONFIG_BYTES as u16 {
+        return None;
+    }
+    let address = config_address(acpi.ecam_base, device.bus, device.device, device.function);
+    Some(unsafe { read_u8(address, offset) })
+}
+
+fn config_address(ecam: u64, bus: u8, device: u8, function: u8) -> u64 {
+    ecam
+        + (bus as u64) * 1024 * 1024
+        + (device as u64) * 32 * 1024
+        + (function as u64) * CONFIG_BYTES
+}
+
+fn map_function(ecam: u64, bus: u8, device: u8, function: u8) -> bool {
+    let address = config_address(ecam, bus, device, function);
+    paging::map_mmio(address, CONFIG_BYTES as usize)
+}
+
+unsafe fn read_u8(address: u64, offset: u16) -> u8 {
+    unsafe { ptr::read_volatile((address + offset as u64) as *const u8) }
+}
+
+unsafe fn read_u16(address: u64, offset: u16) -> u16 {
+    let low = unsafe { read_u8(address, offset) } as u16;
+    let high = unsafe { read_u8(address, offset + 1) } as u16;
+    low | high << 8
+}
+
+unsafe fn read_u32(address: u64, offset: u16) -> u32 {
+    let mut value = 0u32;
+    let mut index = 0u16;
+    while index < 4 {
+        value |= (unsafe { read_u8(address, offset + index) } as u32) << (index * 8);
+        index += 1;
+    }
+    value
+}
+
+fn read_bars(address: u64) -> ([u64; 6], [bool; 6]) {
+    let mut bars = [0u64; 6];
+    let mut io = [false; 6];
+    let mut index = 0usize;
+    while index < 6 {
+        let offset = 0x10 + (index as u16) * 4;
+        let raw = unsafe { read_u32(address, offset) };
+        let is_io = raw & 1 != 0;
+        io[index] = is_io;
+        if !is_io && (raw >> 1) & 3 == 2 && index < 5 {
+            let high = unsafe { read_u32(address, offset + 4) };
+            bars[index] = ((raw as u64) & !0xF) | ((high as u64) << 32);
+            index += 1;
+            bars[index] = 0;
+            io[index] = false;
+        } else {
+            bars[index] = if is_io {
+                (raw as u64) & !0x3
+            } else {
+                (raw as u64) & !0xF
+            };
+        }
+        index += 1;
+    }
+    (bars, io)
+}
+
+fn read_capabilities(address: u64) -> (bool, bool, bool) {
+    let status = unsafe { read_u16(address, 0x06) };
+    if status & 0x10 == 0 {
+        return (false, false, false);
+    }
+    let mut pointer = unsafe { read_u8(address, 0x34) } & 0xFC;
+    let mut msi = false;
+    let mut msix = false;
+    let mut pcie = false;
+    for _ in 0..48 {
+        if pointer < 0x40 || pointer > 0xFC {
+            break;
+        }
+        let id = unsafe { read_u8(address, pointer as u16) };
+        let next = unsafe { read_u8(address, pointer as u16 + 1) } & 0xFC;
+        match id {
+            0x05 => msi = true,
+            0x10 => pcie = true,
+            0x11 => msix = true,
+            _ => {}
+        }
+        if next == 0 || next == pointer || next <= pointer {
+            break;
+        }
+        pointer = next;
+    }
+    (msi, msix, pcie)
+}
+
+fn read_function(ecam: u64, bus: u8, device: u8, function: u8) -> Option<Device> {
+    let address = config_address(ecam, bus, device, function);
+    let vendor = unsafe { read_u16(address, 0x00) };
+    if vendor == INVALID_VENDOR {
+        return None;
+    }
+    let header = unsafe { read_u8(address, 0x0E) };
+    let class = unsafe { read_u8(address, 0x0B) };
+    let subclass = unsafe { read_u8(address, 0x0A) };
+    let prog_if = unsafe { read_u8(address, 0x09) };
+    let subsystem_vendor = unsafe { read_u16(address, 0x2C) };
+    let subsystem_id = unsafe { read_u16(address, 0x2E) };
+    let (bars, bar_io) = read_bars(address);
+    let (msi, msix, pcie) = read_capabilities(address);
+    Some(Device {
+        bus,
+        device,
+        function,
+        vendor,
+        device_id: unsafe { read_u16(address, 0x02) },
+        class,
+        subclass,
+        prog_if,
+        header,
+        subsystem_vendor,
+        subsystem_id,
+        bars,
+        bar_io,
+        msi,
+        msix,
+        pcie,
+        interrupt_line: unsafe { read_u8(address, 0x3C) },
+        interrupt_pin: unsafe { read_u8(address, 0x3D) },
+    })
+}
+
+/// Enumerate the MCFG ECAM window. Returns a report for the boot log; failures
+/// are recorded, not fatal.
+pub fn init() -> Report {
+    let acpi = acpi::info();
+    let mut report = Report {
+        ecam: acpi.ecam_base != 0,
+        segment: acpi.ecam_segment,
+        start_bus: acpi.ecam_start_bus,
+        end_bus: acpi.ecam_end_bus,
+        error: "",
+        ..Report::EMPTY
+    };
+    if !acpi.valid || acpi.ecam_base == 0 {
+        report.error = "no ACPI MCFG ECAM window";
+        unsafe { REPORT = report };
+        return report;
+    }
+    if acpi.ecam_end_bus < acpi.ecam_start_bus {
+        report.error = "MCFG bus range is reversed";
+        unsafe { REPORT = report };
+        return report;
+    }
+
+    let ecam = acpi.ecam_base;
+    let mut count = 0usize;
+    for bus in acpi.ecam_start_bus..=acpi.ecam_end_bus {
+        report.buses_scanned += 1;
+        for device in 0..32u8 {
+            if !map_function(ecam, bus, device, 0) {
+                report.config_failures += 1;
+                continue;
+            }
+            report.mapped_pages += 1;
+            let vendor = unsafe { read_u16(config_address(ecam, bus, device, 0), 0x00) };
+            if vendor == INVALID_VENDOR {
+                continue;
+            }
+            let header = unsafe { read_u8(config_address(ecam, bus, device, 0), 0x0E) };
+            let functions = if header & 0x80 != 0 { 8 } else { 1 };
+            for function in 0..functions {
+                if function != 0 {
+                    if !map_function(ecam, bus, device, function) {
+                        report.config_failures += 1;
+                        continue;
+                    }
+                    report.mapped_pages += 1;
+                }
+                report.functions += 1;
+                if let Some(found) = read_function(ecam, bus, device, function) {
+                    if count < MAX_DEVICES {
+                        unsafe { DEVICES[count] = found };
+                        count += 1;
+                    } else {
+                        report.truncated = true;
+                    }
+                }
+            }
+        }
+    }
+    report.devices = count;
+    if count == 0 {
+        report.error = "ECAM window contains no PCI functions";
+    }
+    unsafe {
+        COUNT = count;
+        REPORT = report;
+    }
+    report
+}
+
+pub fn pin_name(pin: u8) -> &'static str {
+    match pin {
+        1 => "A",
+        2 => "B",
+        3 => "C",
+        4 => "D",
+        _ => "none",
+    }
+}
+
+pub fn class_name(class: u8, subclass: u8) -> &'static str {
+    match class {
+        0x01 => match subclass {
+            0x06 => "mass-storage/SATA",
+            0x08 => "mass-storage/NVMe",
+            _ => "mass-storage",
+        },
+        0x02 => "network",
+        0x03 => "display",
+        0x04 => "multimedia",
+        0x06 => "bridge",
+        0x0C => "serial-bus",
+        _ => "other",
+    }
+}
+
+pub fn bar_text(device: &Device, index: usize) -> &'static str {
+    if index >= 6 || device.bars[index] == 0 {
+        "none"
+    } else if device.bar_io[index] {
+        "io"
+    } else {
+        "mmio"
+    }
+}

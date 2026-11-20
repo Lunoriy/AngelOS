@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Build AngelOS! and lay out a UEFI-visible ESP directory.
+#
+#   scripts/build.sh              release build
+#   ANGEL_PROFILE=dev scripts/build.sh
+#
+# Output: build/esp/EFI/BOOT/BOOTX64.EFI and build/esp/EFI/BOOT/KERNEL.ELF
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export PATH="$HOME/.cargo/bin:$PATH"
+
+PROFILE="${ANGEL_PROFILE:-release}"
+case "$PROFILE" in
+    release | dev) ;;
+    *)
+        echo "[build] unknown ANGEL_PROFILE='$PROFILE' (use dev or release)" >&2
+        exit 1
+        ;;
+esac
+
+cd "$ROOT"
+python3 "$ROOT/scripts/build-splash.py"
+bash "$ROOT/scripts/build-user.sh"
+cargo build --target x86_64-unknown-none --profile "$PROFILE" -p angelos-kernel
+cp "$ROOT/target/x86_64-unknown-none/$PROFILE/angelos" "$ROOT/build/kernel.elf"
+cargo build --target x86_64-unknown-uefi --profile "$PROFILE" -p angel-boot
+
+BIN="$ROOT/target/x86_64-unknown-uefi/$PROFILE/angel-boot.efi"
+ESP="$ROOT/build/esp"
+
+if [ ! -f "$BIN" ]; then
+    echo "[build] expected binary missing: $BIN" >&2
+    exit 1
+fi
+
+mkdir -p "$ESP/EFI/BOOT"
+cp "$BIN" "$ESP/EFI/BOOT/BOOTX64.EFI"
+# The loader reads this file through EFI_SIMPLE_FILE_SYSTEM_PROTOCOL. Keeping it
+# as a separate ESP file is what makes the boot split observable at runtime.
+cp "$ROOT/build/kernel.elf" "$ESP/EFI/BOOT/KERNEL.ELF"
+
+# The installer embeds the real loader and kernel above, so it must be built
+# after both files have been copied into build/esp.
+cargo build --target x86_64-unknown-uefi --profile "$PROFILE" -p angel-installer
+INSTALLER="$ROOT/target/x86_64-unknown-uefi/$PROFILE/angel-installer.efi"
+if [ ! -f "$INSTALLER" ]; then
+    echo "[build] expected installer missing: $INSTALLER" >&2
+    exit 1
+fi
+mkdir -p "$ROOT/build/installer"
+cp "$INSTALLER" "$ROOT/build/installer/BOOTX64.EFI"
+
+echo "[build] profile  $PROFILE"
+echo "[build] kernel   $ROOT/build/kernel.elf ($(stat -c%s "$ROOT/build/kernel.elf") bytes)"
+echo "[build] loader   $BIN ($(stat -c%s "$BIN") bytes)"
+echo "[build] installer $INSTALLER ($(stat -c%s "$INSTALLER") bytes)"
+echo "[build] esp      $ESP"

@@ -1,0 +1,263 @@
+//! ANGEL ELF — strict ELF64 executable loader for ring-3 processes.
+//!
+//! Only `ET_EXEC`/`EM_X86_64` images are accepted. Program headers are fully
+//! validated before any page is mapped; no trusted pointer from the image is
+//! ever followed by the kernel. User pages are allocated independently and
+//! mapped with U/S=1; kernel mappings never come from the executable.
+
+use crate::{memmap, paging};
+
+const ELF_MAGIC: [u8; 4] = [0x7F, b'E', b'L', b'F'];
+const ELFCLASS64: u8 = 2;
+const ELFDATA2LSB: u8 = 1;
+const ET_EXEC: u16 = 2;
+const EM_X86_64: u16 = 62;
+const PT_LOAD: u32 = 1;
+const PF_X: u32 = 1;
+const PF_W: u32 = 2;
+const PF_R: u32 = 4;
+const PAGE: u64 = memmap::PAGE_SIZE;
+
+pub const HELLO: &[u8] = include_bytes!("../../build/user/hello.elf");
+pub const HELLO_CPP: &[u8] = include_bytes!("../../build/user/hello_cpp.elf");
+pub const HELLO_RUST: &[u8] = include_bytes!("../../build/user/hello_rust.elf");
+pub const PYTHON: &[u8] = include_bytes!("../../build/user/python.elf");
+pub const INFO: &[u8] = include_bytes!("../../build/user/info.elf");
+pub const ID: &[u8] = include_bytes!("../../build/user/id.elf");
+pub const MEMTEST: &[u8] = include_bytes!("../../build/user/memtest.elf");
+pub const SYSCALL_TEST: &[u8] = include_bytes!("../../build/user/syscall_test.elf");
+pub const SPAWN_TEST: &[u8] = include_bytes!("../../build/user/spawn_test.elf");
+pub const MULTI: &[u8] = include_bytes!("../../build/user/multi.elf");
+pub const USH: &[u8] = include_bytes!("../../build/user/ush.elf");
+pub const INIT: &[u8] = include_bytes!("../../build/user/init.elf");
+pub const SERVICE: &[u8] = include_bytes!("../../build/user/service.elf");
+pub const PS: &[u8] = include_bytes!("../../build/user/ps.elf");
+pub const FAULT: &[u8] = include_bytes!("../../build/user/fault.elf");
+pub const STACKOVERFLOW: &[u8] = include_bytes!("../../build/user/stackoverflow.elf");
+pub const ISOLATION_CHILD: &[u8] = include_bytes!("../../build/user/isolation_child.elf");
+pub const ISOLATION: &[u8] = include_bytes!("../../build/user/isolation.elf");
+pub const SYSBENCH: &[u8] = include_bytes!("../../build/user/sysbench.elf");
+pub const RING: &[u8] = include_bytes!("../../build/user/ring.elf");
+pub const KERNELACCESS: &[u8] = include_bytes!("../../build/user/kernelaccess.elf");
+pub const CODEWRITE: &[u8] = include_bytes!("../../build/user/codewrite.elf");
+pub const SLEEPYIELD: &[u8] = include_bytes!("../../build/user/sleepyield.elf");
+pub const EXITCODE: &[u8] = include_bytes!("../../build/user/exitcode.elf");
+pub const EXITSTATUS: &[u8] = include_bytes!("../../build/user/exitstatus.elf");
+pub const ARGS: &[u8] = include_bytes!("../../build/user/args.elf");
+pub const ARGSPAWN: &[u8] = include_bytes!("../../build/user/argspawn.elf");
+pub const BAD: &[u8] = include_bytes!("../../build/user/bad.elf");
+pub const BAD_MAGIC: &[u8] = include_bytes!("../../build/user/badmagic.elf");
+pub const BAD_WX: &[u8] = include_bytes!("../../build/user/badwx.elf");
+
+#[derive(Clone, Copy, Debug)]
+pub enum Error {
+    TooShort,
+    BadMagic,
+    Not64Bit,
+    NotLittleEndian,
+    WrongType,
+    WrongMachine,
+    BadHeaderSize,
+    BadProgramHeaders,
+    BadSegment,
+    BadAlignment,
+    BadAddress,
+    WriteExecute,
+    Overlap,
+    NoEntry,
+    EntryNotExecutable,
+    OutOfMemory,
+}
+
+pub struct LoadInfo {
+    pub entry: u64,
+    pub pages: u64,
+    pub bytes: u64,
+}
+
+fn read_u16(bytes: &[u8], offset: usize) -> Option<u16> {
+    let slice = bytes.get(offset..offset + 2)?;
+    Some(u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+fn read_u32(bytes: &[u8], offset: usize) -> Option<u32> {
+    let slice = bytes.get(offset..offset + 4)?;
+    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn read_u64(bytes: &[u8], offset: usize) -> Option<u64> {
+    let slice = bytes.get(offset..offset + 8)?;
+    let mut value = [0u8; 8];
+    value.copy_from_slice(slice);
+    Some(u64::from_le_bytes(value))
+}
+
+fn valid_user_range(start: u64, length: u64) -> bool {
+    let Some(end) = start.checked_add(length) else {
+        return false;
+    };
+    start >= paging::USER_BASE && end <= paging::USER_LIMIT && end >= start
+}
+
+/// Validate the ELF header and every PT_LOAD before allocating a single frame.
+pub fn validate(bytes: &[u8]) -> Result<u64, Error> {
+    if bytes.len() < 64 {
+        return Err(Error::TooShort);
+    }
+    if bytes[0..4] != ELF_MAGIC {
+        return Err(Error::BadMagic);
+    }
+    if bytes[4] != ELFCLASS64 {
+        return Err(Error::Not64Bit);
+    }
+    if bytes[5] != ELFDATA2LSB {
+        return Err(Error::NotLittleEndian);
+    }
+    if read_u16(bytes, 16).ok_or(Error::TooShort)? != ET_EXEC {
+        return Err(Error::WrongType);
+    }
+    if read_u16(bytes, 18).ok_or(Error::TooShort)? != EM_X86_64 {
+        return Err(Error::WrongMachine);
+    }
+    if read_u16(bytes, 52).ok_or(Error::TooShort)? as usize != 64 {
+        return Err(Error::BadHeaderSize);
+    }
+    let entry = read_u64(bytes, 24).ok_or(Error::TooShort)?;
+    let phoff = read_u64(bytes, 32).ok_or(Error::TooShort)? as usize;
+    let phentsize = read_u16(bytes, 54).ok_or(Error::TooShort)? as usize;
+    let phnum = read_u16(bytes, 56).ok_or(Error::TooShort)? as usize;
+    if phnum == 0 || phentsize < 56 {
+        return Err(Error::BadProgramHeaders);
+    }
+    let table_end = phoff
+        .checked_add(phentsize.checked_mul(phnum).ok_or(Error::BadProgramHeaders)?)
+        .ok_or(Error::BadProgramHeaders)?;
+    if table_end > bytes.len() {
+        return Err(Error::BadProgramHeaders);
+    }
+
+    let mut saw_load = false;
+    let mut entry_mapped = false;
+    let mut ranges: [(u64, u64); 16] = [(0, 0); 16];
+    let mut range_count = 0usize;
+    for index in 0..phnum {
+        let offset = phoff + index * phentsize;
+        let p_type = read_u32(bytes, offset).ok_or(Error::BadProgramHeaders)?;
+        let p_flags = read_u32(bytes, offset + 4).ok_or(Error::BadProgramHeaders)?;
+        let p_offset = read_u64(bytes, offset + 8).ok_or(Error::BadProgramHeaders)?;
+        let p_vaddr = read_u64(bytes, offset + 16).ok_or(Error::BadProgramHeaders)?;
+        let p_filesz = read_u64(bytes, offset + 32).ok_or(Error::BadProgramHeaders)?;
+        let p_memsz = read_u64(bytes, offset + 40).ok_or(Error::BadProgramHeaders)?;
+        let p_align = read_u64(bytes, offset + 48).ok_or(Error::BadProgramHeaders)?;
+        if p_type != PT_LOAD {
+            continue;
+        }
+        saw_load = true;
+        if p_filesz > p_memsz || p_align == 0 || !p_align.is_power_of_two() {
+            return Err(Error::BadAlignment);
+        }
+        if p_offset % PAGE != p_vaddr % PAGE || p_vaddr % p_align != p_offset % p_align {
+            return Err(Error::BadAlignment);
+        }
+        let file_end = p_offset.checked_add(p_filesz).ok_or(Error::BadSegment)?;
+        if file_end > bytes.len() as u64 {
+            return Err(Error::BadSegment);
+        }
+        if !valid_user_range(p_vaddr, p_memsz) || p_memsz == 0 {
+            return Err(Error::BadAddress);
+        }
+        if p_flags & PF_W != 0 && p_flags & PF_X != 0 {
+            return Err(Error::WriteExecute);
+        }
+        if p_flags & (PF_R | PF_W | PF_X) == 0 {
+            return Err(Error::BadSegment);
+        }
+        let end = p_vaddr + p_memsz;
+        for previous in 0..range_count {
+            let (start, previous_end) = ranges[previous];
+            if p_vaddr < previous_end && start < end {
+                return Err(Error::Overlap);
+            }
+        }
+        if range_count >= ranges.len() {
+            return Err(Error::BadSegment);
+        }
+        ranges[range_count] = (p_vaddr, end);
+        range_count += 1;
+        if entry >= p_vaddr && entry < end && p_flags & PF_X != 0 {
+            entry_mapped = true;
+        }
+    }
+    if !saw_load {
+        return Err(Error::BadProgramHeaders);
+    }
+    if !entry_mapped || !valid_user_range(entry, 1) {
+        return Err(Error::EntryNotExecutable);
+    }
+    Ok(entry)
+}
+
+/// Map a validated image into `root`. On error every page mapped so far is
+/// reclaimed by `destroy_user_root` (the caller owns the root).
+pub fn load(root: u64, bytes: &[u8]) -> Result<LoadInfo, Error> {
+    let entry = validate(bytes)?;
+    let phoff = read_u64(bytes, 32).ok_or(Error::TooShort)? as usize;
+    let phentsize = read_u16(bytes, 54).ok_or(Error::TooShort)? as usize;
+    let phnum = read_u16(bytes, 56).ok_or(Error::TooShort)? as usize;
+    let mut pages = 0u64;
+    let mut copied = 0u64;
+
+    for index in 0..phnum {
+        let offset = phoff + index * phentsize;
+        let p_type = read_u32(bytes, offset).ok_or(Error::BadProgramHeaders)?;
+        if p_type != PT_LOAD {
+            continue;
+        }
+        let p_flags = read_u32(bytes, offset + 4).ok_or(Error::BadProgramHeaders)?;
+        let p_offset = read_u64(bytes, offset + 8).ok_or(Error::BadProgramHeaders)? as usize;
+        let p_vaddr = read_u64(bytes, offset + 16).ok_or(Error::BadProgramHeaders)?;
+        let p_filesz = read_u64(bytes, offset + 32).ok_or(Error::BadProgramHeaders)?;
+        let p_memsz = read_u64(bytes, offset + 40).ok_or(Error::BadProgramHeaders)?;
+        let writable = p_flags & PF_W != 0;
+        let executable = p_flags & PF_X != 0;
+
+        let first = p_vaddr & !(PAGE - 1);
+        let last = (p_vaddr + p_memsz + PAGE - 1) & !(PAGE - 1);
+        let mut page = first;
+        while page < last {
+            let frame = memmap::alloc_zeroed_frame().ok_or(Error::OutOfMemory)?;
+            if !paging::map_user_page(root, page, frame, writable, executable) {
+                memmap::free_frames(frame, 1);
+                return Err(Error::Overlap);
+            }
+            pages += 1;
+            page += PAGE;
+        }
+
+        // Copy only the file-backed part; zeroed frames already provide BSS.
+        let mut copied_in_segment = 0u64;
+        while copied_in_segment < p_filesz {
+            let source = p_offset + copied_in_segment as usize;
+            let destination = p_vaddr + copied_in_segment;
+            let page_offset = destination & (PAGE - 1);
+            let count = (PAGE - page_offset).min(p_filesz - copied_in_segment) as usize;
+            let physical = paging::translate_in(root, destination).ok_or(Error::BadAddress)?;
+            // SAFETY: `physical` is a live frame mapped in the kernel identity
+            // map; the source range was validated against the embedded image.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    bytes.as_ptr().add(source),
+                    physical as *mut u8,
+                    count,
+                );
+            }
+            copied_in_segment += count as u64;
+            copied += count as u64;
+        }
+    }
+
+    if !paging::user_range_ok(root, entry, 1, false, true) {
+        return Err(Error::EntryNotExecutable);
+    }
+    Ok(LoadInfo { entry, pages, bytes: copied })
+}
