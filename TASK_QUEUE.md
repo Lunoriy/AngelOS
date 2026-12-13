@@ -1,81 +1,382 @@
 # AngelOS! — TASK QUEUE
 
-Status values: `TODO`, `IN_PROGRESS`, `DONE`, `BLOCKED`.
+**Basis:** audit of `main` at `efc8cce29304b2e0f6332aeb73197a84d94bb82f`, see [AUDIT.md](docs/AUDIT.md).
+**Written:** 2026-12-13. Replaces the previous queue, which was dated 2026-11-20 and listed completed work in German.
 
-## Prioritäten-Abgleich (20. November 2026)
+**Packages:** WP-01 … WP-38, grouped in phases. Lower numbers must not depend on higher numbers.
 
-| Priorität | Aufgabe | Status | Evidenz / Grund |
-| --- | --- | --- | --- |
-| P0 | Repository-, Status-, Build-/Test- und TODO-Audit | DONE | `STATUS.md`, `NIGHT_RUN.md`, `scripts/test.sh`; Ist-Zustand geprüft |
-| P1 | Boot-Splashscreen (GOP, Banner, Boot-Konsole, UART) | DONE | `splash test` 21/21; `BOOT_SPLASH.md`; QEMU/OVMF |
-| P2 | M1 BootInfo und Loader-Trennung | DONE | Eigenes UEFI-Loader-Binary `boot/angel-boot`, `BootInfo` v2 in `libs/angel-bootinfo`, Kernel als separates `x86_64-unknown-none`-ELF bei `0x0400_0000`, das der Loader aus `\EFI\BOOT\KERNEL.ELF` liest; QEMU/OVMF bootet über den Loader, `bootinfo` PASS |
-| P3 | M1 Heap-Härtung (Redzones, Audit, Negative Tests) | DONE | 50 Checks inklusive absichtlicher Slab-/Large-Korruption; 106 Assertions grün |
-| P4 | M1 IOAPIC-/GSI-Routing | DONE | MADT-Overrides; `apic route`: ISA IRQ0 -> GSI 2 -> Vektor 0x50, 8 echte PIT-Zustellungen |
-| P5 | M1 One-Shot-Clockevent / HPET-Zeitbasis | DONE | `apic oneshot`: ~10 ms, Vektor 0x51, HPET 9992 us; periodischer Tick wiederhergestellt; kein Tickless |
-| P6 | M2 Thread-Grundlagen | DONE | Kernel-Threads, Kontextwechsel, Start/Ende; `sched test` |
-| P7 | M2 Scheduler | DONE | Run-Queues, Prioritäten, Präemption; `sched test`/`bench` |
-| P8 | M2 SMP/IPIs/TLB-Shootdown | DONE | 2/4 vCPUs; `smp test`, `ipi`, `alloc`; QEMU/OVMF |
-| P9 | Dokumentation und Qualität | DONE | STATUS/ROADMAP/ADRs/Limits; damalige Suite 144/144 mit 2 und 4 vCPUs, aktueller Stand 193 Assertions auf 2 vCPUs |
-| P10 | Bootfähiger UEFI-Installer mit GPT/FAT32, `AngelData` und Readback | DONE | `boot/angel-installer`, `scripts/make-installer.sh`, `scripts/test-installer.sh` 16/16 PASS: Boot-Medium abgelehnt, 128-MiB-Ziel installiert, GPT/FAT32/Loader/`KERNEL.ELF` und `AngelData` verifiziert, Zielplatte ohne Installer bis zur Shell und über einen zweiten Boot mit persistentem `mkdir` und `useradd` gebootet; QEMU/OVMF, keine Hardware |
+Rules for every package below:
 
-## Bestehende Task-Historie
+- One package = one agent, one turn. If a package does not fit, split it; do not widen it.
+- A package is done when its acceptance criteria are met by a test that exists in the repository and that a stranger can run.
+- Never mark a package done from a QEMU pass alone when the criterion is about hardware.
+- Keep the existing self-test string format (`[module] self-test  N checks, 0 failures: PASS`) so `scripts/test.sh` keeps working.
+- No external crates in the kernel (ADR-0010). No new dependency without an ADR addendum.
+- Every package that changes a documented interface updates the matching document in the same commit: syscalls → `docs/SYSCALL_ABI.md`, store layout → `docs/STORAGE.md`, scheduler → `docs/SCHEDULER_DESIGN.md`.
 
-| ID | Task | Gate / evidence | Status |
-| --- | --- | --- | --- |
-| T1 | Repository, status, roadmap, limitations and ADR audit | Source and docs inspected; no unverified claim added | DONE |
-| T2 | M4.1 PCIe/ECAM enumeration, BAR summary, MSI/MSI-X capability discovery, `pci` shell command | Builds warning-free; QEMU/OVMF shows 6 devices/11 functions; `00:1f.2` SATA with MSI; 2 and 4 vCPU tests PASS | DONE |
-| T3 | M4.2 storage prerequisite: initial AHCI sector path | Real QEMU AHCI device; `READ DMA EXT` LBA 0 returns 512 bytes, `PRDBC=512`, signature `0xAA55`; the later T17 slice added `WRITE DMA EXT`/`FLUSH CACHE EXT` | DONE — historische Lesestufe, durch T17 erweitert |
-| T4 | M4.3 GPT parser and partition listing over the T3 block path | Real 96-MiB GPT image; protective MBR, header CRC and entry CRC valid; `ESP` listed as EFI system; shell + boot log tested | DONE |
-| T5 | M1.1 heap redzone/leak tracking | 8-byte slot header + guard bytes, 16-byte large guard, corruption counter; 50-check self-test detects deliberate slab/large corruption; live-block view; 106 assertions PASS on 2/4 vCPUs | DONE |
-| T6 | M1.2 BootInfo / loader split | Eigenes UEFI-Loader-Binary (`boot/angel-boot`) liest `\EFI\BOOT\KERNEL.ELF` über das UEFI-Dateisystem, lädt das separat gebaute `x86_64-unknown-none`-Kernel-ELF nach `0x0400_0000`, kopiert PT_LOAD/BSS, übergibt `BootInfo` v2 inkl. `kernel_entry` in RDI, ruft `ExitBootServices` und springt auf den ELF-Entry; Boot-Test prüft die separate Datei, Framebuffer/RSDP/Map-Reparse und `bootinfo` PASS | DONE — QEMU/OVMF, keine physische Hardware |
-| T7a | M3 hardening: SMEP/SMAP on BSP/AP, `stac/clac` around validated user copies | CPUID-gated; boot log `CR4.SMEP=yes CR4.SMAP=yes`; `user test/security/ush` PASS; 106 assertions on 2/4 vCPUs | DONE |
-| T7b | M3 hardening rest: per-CPU TSS/RSP0, user args/env | Args/env v1 plus per-CPU GDT/TSS/RSP0/IST; `user smp` on AP 1; `user parallel` peak 2/2 and 4/4; `fly` + `passwd` manager (lock/unlock/status); damals 140/140 on 2/4 vCPUs (T7d: 144/144) | DONE — per-CPU architecture; kernel-pool work stealing added, user migration still open |
-| T8 | M5/M6/M7/M8 milestones | Storage/filesystem first; network, full terminal and hardware benchmark matrix remain out of scope for a single run | BLOCKED (dependency: T4+ and hardware) |
-| T9 | Priority 4: IOAPIC/GSI routing | MADT type-2 overrides parsed; ISA IRQ0 -> GSI 2 -> vector 0x50; 8 real PIT deliveries observed in QEMU/q35; redirection re-masked | DONE |
-| T10 | Priority 5: one-shot clockevent with HPET timebase | LAPIC one-shot ~10 ms on vector 0x51; TSC and HPET counter observed; periodic scheduler timer restored; no tickless claim | DONE |
-| T11 | Bluetooth: HCI over UART (H4), controller bring-up, shell command | COM2 0x2F8, H4, Reset/Local Version/BD_ADDR/Buffer Size/Event Mask; test controller via QEMU COM2; 106/106 assertions on 2/4 vCPUs; **no radio/pairing/host stack** | BLOCKED — transport slice tested; radio and host stack need hardware |
-| T12 | Port-/Geräte-Manager für Network, Bluetooth, Disk, USB, Display, HDMI/DP | `manager` plus Unterbefehle; PCI/AHCI/HCI/GOP-Inventar, Treibergrenzen; 6 neue Assertions, 106/106 auf 2/4 vCPUs | BLOCKED — Inventar DONE; Network/USB/HDMI/DP-Treiber fehlen |
-| T13 | NVMe LBA/Block path | PCI 01/08/02, BAR0-MMIO, Reset, Admin-Queue, Identify Controller/Namespace, Set Features, I/O CQ/SQ, Read LBA 0; QEMU-NVMe-Testplatte; 512-Byte-Write/Flush/Readback über `nvme write`, `block test`/`block queue` | DONE — synchroner Block-Layer, eine Queue, 512-Byte-LBAs |
-| T14 | Linux-like User-Manager: root, Homes, UID/GID, `su`/`sudo` | Persistente Konten (`AngelUSR`) mit root/angel, `useradd`/`userdel`/`passwd`, maskierter Eingabe, UID/GID in Prozess + Syscalls 12/13, Ring-3 `id`; echte persistente VFS-Homes; Reboot-Test grün | DONE — Passwort-Tag ist Prototyp, keine Dateiinhalte |
-| T7c | Geräte-IRQ-Routing über PCI-INTx/IOAPIC | Root-Bus-INTx-Swizzle, ICH9-PIRQ A–D -> GSI 16–19, initial 32 Vektoren 0x60–0x7F, Handler-Registry; `irq info`, `irq test` mit echtem AHCI-IOC-Interrupt; damals 143/143 auf 2/4 vCPUs (T7d: 144/144) | DONE — MSI/MSI-X, Shared-IRQs und Affinität offen |
-| T7d | Vektor-Allocator | Bitmap für 159 Gerätevektoren 0x60–0xFE, niedrigster freier Vektor, Free/Reuse, Exhaustion-, Duplikat-, Invalid- und Double-Free-Test (`irq alloc`); 144/144 auf 2/4 vCPUs | DONE — ein Vektor pro Route, keine Shared-IRQs/MSI |
-| T15 | Native Sprach-Runtimes: C++17, Rust `no_std`, Python-3-Subset | C++ ohne libstdc++, Rust mit eigenem `_start`, nativer Python-Subset-Interpreter (print/if/while/for); 27 User-Images, 9 neue Assertions; Sprach-Slice 138/138, damalige Gesamtsuite 140/140 (T7d: 144/144) | DONE — kein CPython, keine stdlib/dynamischen Libraries |
-| T21 | Bootfähiger UEFI-Installer | Eigene `x86_64-unknown-uefi`-App, Block-I/O-Enumeration, Schutz-MBR + primärer/Backup-GPT, 64-MiB-FAT32-ESP + `AngelData`, eingebetteter Loader und separates `KERNEL.ELF`, Readback von GPT/FAT-Verzeichnissen und jedem Payload-Byte; `install 0` wird als Boot-Medium abgelehnt; 16/16 PASS inklusive zweier Boots der Zielplatte, persistentem `mkdir` und persistentem `useradd` | DONE — QEMU/OVMF, nur 512-Byte-Blöcke, mindestens 128 MiB, kein Platten-Wipe/4K |
+Packages are ordered so that each one can start when the ones it depends on are merged.
 
-## Roadmap nach M3.5 (noch nicht implementiert)
+---
 
-| ID | Meilenstein | Status | Nächster Prüfstein |
-| --- | --- | --- | --- |
-| T16 | M3.5 Work-Stealing/Migration, Parallel-User-Stresstest | **PARTIAL / TESTED IN QEMU** | `sched steal` 8/8 done, 1 stolen, 73 attempts; offen: User-Thread-Migration, periodisches Load-Balancing und Dauerlast-Stresstest auf BSP/AP |
-| T17 | M4 Storage Engine: AHCI/NVMe-Block-Layer, persistenter VFS-Verzeichnis-/Datei- und Account-Store | **PARTIAL / TESTED IN QEMU** | `mkdir`/`rmdir`, `write`/`cat`/`rm` (16 Dateien à 4096 Byte), `useradd`/`userdel`/`passwd` und Homes überleben Reboots; typisierte Blockfehler, DMA-Pool, 16-Sektor-Cache, `block test` 16/16, NVMe-Write/Flush, Backup-Superblock-Recovery; offen: prozessweite FDs, Mount/Unmount, AngelFS und Journaling/COW |
-| T18 | M6 Networking: PCIe-NIC, Ethernet, ARP/IPv4/IPv6, UDP/TCP, Sockets | TODO | e1000 oder virtio-net mit nachweisbarem RX/TX und ARP |
-| T22 | M5.1 User-Environment-Grundlage: `angel-init` (PID 1), Test-Service mit Restart/Clean-Exit, User-Space-`ps`, Syscall 14, blockierendes `SYS_SLEEP` | **PARTIAL / TESTED IN QEMU** | `scripts/test.sh` 193 Assertions (2 vCPUs PASS): Init-Sequenz, `ps` mit `init`/`service`; Shell bleibt trotz Supervisor bedienbar | Offen: User-Space-Datei-Coreutils, Pipes/Redirection, Scripting/History, Login/PAM, persistente Root-FS (M4) |
-| T19 | M7 Advanced Runtime: Threads/Prozess, dynamischer ELF-Loader, Shared Libraries, IPC | TODO | Zwei Threads in einem Prozess, dann `ET_DYN`/PLT |
-| T20 | M8 Production: Hardware-Matrix, SMP-Stress, Security-Härtung, Profiling, Reproducible Builds | TODO | Physische Hardware und reproduzierbarer Bit-Ident-Vergleich |
+## Phase 0 — ground truth
+
+### WP-01 Clean clone builds with the pinned toolchain
+**Goal.** A fresh clone with only `rust-toolchain.toml` honoured must build the kernel, loader and installer. Today the file lists only `x86_64-unknown-uefi`, so a clean build stops with `can't find crate for 'core'` for the kernel target. Add the missing target, and fail fast with a readable message if a generated input is missing instead of a raw linker error.
+**May touch:** `rust-toolchain.toml`, `scripts/build.sh`, `scripts/build-splash.py`, `scripts/build-user.sh`, `README.md` (build section only).
+**Do not touch:** `kernel/src/**`, `boot/**`, `docs/**` other than the README section.
+**Interfaces to keep:** artefact paths `build/esp/EFI/BOOT/BOOTX64.EFI`, `build/kernel.elf`, `build/installer/BOOTX64.EFI`; `ANGEL_PROFILE` values.
+**Tests to add:** a `scripts/check-clean-build.sh` that removes `build/` and `target/`, runs `scripts/build.sh`, and asserts the three artefacts exist.
+**Acceptance:** on a machine with no Rust installed, `rustup` installs the pinned channel automatically and the script exits 0; the new check script fails on the pre-fix tree and passes after.
+
+### WP-02 Make the build hash-stable, or say it is not
+**Goal.** Resolve the contradiction between `docs/COMPLIANCE.md` (bit-reproducible) and `docs/BUILD_GUIDE.md` / `docs/STATUS.md` (not reproducible). Pin the exact `rustc` version, record the build environment, build twice in a row and compare. If the hashes differ, document why and remove the reproducibility claim from the compliance document.
+**May touch:** `rust-toolchain.toml`, `docs/COMPLIANCE.md`, `docs/BUILD_GUIDE.md`, `scripts/build.sh` (hash printout only).
+**Do not touch:** kernel sources.
+**Interfaces to keep:** the `[build] kernel … bytes` output lines that the test harness reads.
+**Tests to add:** `scripts/check-reproducible.sh` building twice and diffing `sha256sum`.
+**Acceptance:** two consecutive builds on the same host produce either identical hashes with the environment recorded, or a documented, measured difference. The claim in `docs/COMPLIANCE.md` matches the measured result.
+
+### WP-03 CI that runs the real suite
+**Goal.** Run `scripts/build.sh` and `scripts/test.sh` on every push, with a cached QEMU/OVMF pair, and publish the assertion count. Keep the 2-vCPU run as the gate; add 4 vCPUs as a non-blocking job until it is stable.
+**May touch:** `.github/workflows/**`, `scripts/**` if a headless helper is needed.
+**Do not touch:** `kernel/src/**`, `boot/**`.
+**Interfaces to keep:** `scripts/test.sh` exit code semantics (0 = all assertions passed).
+**Tests to add:** the workflow itself, plus a job summary that prints `ok`/`FAIL` counts.
+**Acceptance:** a deliberately broken assertion (temporary local edit, not committed) turns the job red; a green run reports 193/193.
+*Owner note:* `.github/workflows/` is claimed by another work stream — coordinate before landing.
+
+### WP-04 Regenerate or remove the committed AP trampoline binary
+**Goal.** `kernel/src/ap_tramp.bin` (246 B) sits beside `ap_tramp.S` and nothing proves they agree. Either build it in `scripts/build.sh` from the `.S` file with a defined toolchain step and a hash check, or delete it and assemble at build time.
+**May touch:** `scripts/build.sh`, `kernel/src/ap_tramp.S`, `kernel/build.rs` if needed, `docs/adr/0013`.
+**Do not touch:** `kernel/src/smp.rs` logic.
+**Interfaces to keep:** the trampoline load address `0x8000` and the patch offsets 0x8010/0x8018/0x8020/0x8060.
+**Tests to add:** a check that the generated bytes match a committed hash, or a boot assertion that `APs online n/n` still holds.
+**Acceptance:** deleting `target/` and `build/` and rebuilding reproduces the trampoline; the SMP test still passes; `ap_tramp.bin` is either generated or gone.
+
+### WP-05 Correct the status documents to the measured truth
+**Goal.** One pass over `docs/STATUS.md`, `docs/BLOCKERS.md`, `docs/KNOWN_LIMITATIONS.md`, `docs/INSTALLER.md`, `docs/ELF_LOADER.md`, `docs/STORAGE.md` that removes every contradiction listed in `docs/AUDIT.md` §7.19 and §7.20: one assertion count, one syscall count, one NVMe write status, one file-persistence status, one PCI inventory, one reproducibility statement. Translate the syscall ABI, store layout and scheduler sections to English or add an English summary at the top of each.
+**May touch:** `docs/*.md` except this file and `docs/AUDIT.md`, plus `TASK_QUEUE.md`.
+**Do not touch:** code, scripts, ADR decisions (only their status lines).
+**Interfaces to keep:** ADR numbers and decisions; document filenames linked from the README.
+**Tests to add:** none (documentation); add a `docs/README.md` index that marks each document's date.
+**Acceptance:** `grep` for the eight conflicting numbers returns one value each; every document states its own date and whether it describes code or intent.
+
+---
+
+## Phase 1 — correctness of what exists
+
+### WP-06 Fix the AHCI command-header PRDTL field
+**Goal.** `kernel/src/ahci.rs:249` and `:340` write `512` into DW1, whose low 16 bits are PRDTL — the number of PRDT entries, not the byte count. Build exactly one PRDT entry, so DW1 must carry `1`. Add the byte count in the correct field if the code intended a transfer length. This is a latent DMA-overrun on real controllers.
+**May touch:** `kernel/src/ahci.rs`, `kernel/src/block.rs` (only if the transfer length lives there).
+**Do not touch:** `kernel/src/nvme.rs`, `kernel/src/store.rs`, the store format.
+**Interfaces to keep:** `block::read_sector`/`write_sector` signatures, `[ahci]` log lines asserted by `scripts/test.sh`.
+**Tests to add:** a unit-style check on the command builder asserting `DW1 & 0xFFFF == 1`, reachable from the kernel self-test and printed in the `ahci` shell command; a QEMU run proving reads and writes still work.
+**Acceptance:** the new assertion fails on the old value and passes on the new one; the full suite stays at 193/193; `nvme write`/`block test` unchanged.
+
+### WP-07 Read AHCI capacity with IDENTIFY DEVICE
+**Goal.** The block layer reports `sectors: 0` for AHCI, so `contains()` accepts every LBA and the out-of-range error is NVMe-only. Issue IDENTIFY DEVICE at init, store the capacity, and make `contains()` reject out-of-range sectors for both device types.
+**May touch:** `kernel/src/ahci.rs`, `kernel/src/block.rs`, `docs/STORAGE.md`.
+**Do not touch:** `kernel/src/store.rs` layout, `kernel/src/gpt.rs`.
+**Interfaces to keep:** `block::Info` fields and the `[block] device ahci | … sectors …` log line format asserted by `scripts/test.sh`.
+**Tests to add:** extend `block test` with an out-of-range read on AHCI; assert the reported sector count matches the QEMU image size.
+**Acceptance:** `block info` prints a non-zero AHCI capacity equal to the image size divided by 512; out-of-range reads fail with the typed error on both AHCI and NVMe.
+
+### WP-08 Per-CPU exception stacks
+**Goal.** Exception entry uses one global `EXC_STACK` and one global saved-RSP slot (`kernel/src/interrupts.rs:161-162`), so two CPUs handling user faults at once corrupt each other. Give every CPU its own exception stack and its own saved-RSP slot, and give device IRQ gates an IST entry.
+**May touch:** `kernel/src/interrupts.rs`, `kernel/src/arch.rs`, `kernel/src/smp.rs`, `kernel/src/apic.rs` (IDT install only).
+**Do not touch:** the syscall path, scheduler tick semantics, the fault policy (ADR-0003 keeps faults fatal).
+**Interfaces to keep:** vector numbers (0x20 PIT, 0x40/0x41/0x42/0x43, 0x50, 0x51, 0x60..0xFE, 0xFF), the `angel_exception` signature, the `[user] fault vector …` log fields.
+**Tests to add:** a `user secfault` case that faults on both CPUs at the same time through `user parallel`, asserting two complete, distinct fault reports.
+**Acceptance:** the new two-CPU fault test passes; `user security` stays at 0 failures; a deliberate kernel fault still prints a full frame and halts.
+
+### WP-09 Remove the shared `static mut` in the store, console and input paths
+**Goal.** `store.rs:75` `static mut SUPER` is used under two different locks, and `splash.rs` / `input.rs` keep console and modifier state in `static mut` with a comment instead of a lock. Replace each with a `SpinLock` (or per-CPU state) so that the safety argument is a type, not a comment.
+**May touch:** `kernel/src/store.rs`, `kernel/src/splash.rs`, `kernel/src/input.rs`, `kernel/src/sync.rs`.
+**Do not touch:** the on-disk layout, the console output format, the key map.
+**Interfaces to keep:** `store::save*` signatures, `splash::console_byte`, `input::poll`, every log line the suite greps.
+**Tests to add:** a store self-test that runs a directory commit and a file commit concurrently from two threads and verifies both CRCs and both tables afterwards.
+**Acceptance:** the concurrency test passes 100 iterations; the suite stays at 193/193; `docs/UNSAFE_AUDIT.md` lists the removed items.
+
+### WP-10 Fix the scheduler leaks (zombies, `on_cpu`, queue overflow)
+**Goal.** Three silent failures: the zombie list drops entries and leaks stacks/PML4s (`sched.rs:933`), a single retired slot can leave `on_cpu` set forever (`sched.rs:707`), and a full run queue drops the thread (`sched.rs:34`). Make each one either impossible or reported: return errors, count the drops, and expose the counters in `sched stats`.
+**May touch:** `kernel/src/sched.rs`, `kernel/src/process.rs` (only the free path), `kernel/src/shell.rs` (`sched stats` output).
+**Do not touch:** the queue data structure's fixed size (that is WP-23), priority values, `scripts/test.sh` expectations other than adding new ones.
+**Interfaces to keep:** `sched::spawn*` signatures, `Queue` semantics, the `[sched]` log lines.
+**Tests to add:** a `sched stress` case that spawns and exits more than 32 threads inside one tick window, then asserts zero leaked stacks and an accurate zombie counter.
+**Acceptance:** no stack or PML4 leak in the stress case (frame delta 0), counters in `sched stats` match the test's own accounting, suite green.
+
+### WP-11 Do not free a process slot under a live thread
+**Goal.** `SYS_WAIT` frees the slot (`process.rs:201-222`) while the zombie thread still holds the index, so a new process can occupy it. Free the slot only after the reaper has destroyed the thread and address space, and add an orphan path so 16 unwaited children no longer exhaust the table.
+**May touch:** `kernel/src/process.rs`, `kernel/src/sched.rs` (reaper only), `kernel/src/syscall.rs` (`SYS_WAIT` branch).
+**Do not touch:** the syscall numbers, the 5 s wait timeout contract, uid/gid inheritance.
+**Interfaces to keep:** `process::Info` layout read by `user/ps.c` and `SYS_PROC_LIST`, pid = slot + 1.
+**Tests to add:** a user test that exits a parent before its child, then checks that the table recovers (spawn 20 children in sequence, all reaped).
+**Acceptance:** 20 sequential unwaited children leave the table usable; no use-after-free of the slot index is possible by construction; suite green.
+
+### WP-12 Support more than 1 GiB of RAM (user window)
+**Goal.** User mappings start at 1 GiB while the identity map covers all RAM, so with more than 1 GiB installed no user segment can be mapped and `destroy_user_root` frees a shared PD. Split the user window out of the identity range (or move the identity map to the higher half) and prove it with a larger machine.
+**May touch:** `kernel/src/paging.rs`, `kernel/src/memmap.rs`, `docs/MEMORY_MANAGEMENT.md`, `docs/adr/0015`.
+**Do not touch:** the syscall ABI, the ELF validation rules, the guard-page layout.
+**Interfaces to keep:** `USER_BASE`, `USER_LIMIT`, `USER_STACK_TOP` values described in ADR-0015, `paging::user_range_ok`.
+**Tests to add:** a suite variant booting `-m 2G` that runs `user test`, `vm test` and `user cleanup` with a frame delta of 0.
+**Acceptance:** the 2 GiB configuration passes the existing suite; `destroy_user_root` no longer touches a shared table; 512 MiB behaviour unchanged.
+
+---
+
+## Phase 2 — files
+
+### WP-13 File descriptor table in the process
+**Goal.** No component in the tree has file descriptors: fds 0..2 are a 3-bit mask and the VFS is path-based from ring 0. Add a per-process fd table mapping a small integer to a node handle with an offset and flags, plus `open`/`close`/`read`/`write`/`seek`/`dup` semantics on top of the VFS. Standard streams stay 0..2 and become real entries.
+**May touch:** `kernel/src/process.rs`, `kernel/src/syscall.rs`, `kernel/src/vfs.rs`, `docs/SYSCALL_ABI.md`, `docs/PROCESS_ARCHITECTURE.md`, `kernel/src/shell.rs` (only the migration of existing commands).
+**Do not touch:** the store on-disk layout, the ELF loader, the scheduler.
+**Interfaces to keep:** existing syscall numbers 0..14 and their semantics; `SYS_CLOSE` must stay valid for 0..2; `user/ps.c` layout.
+**Tests to add:** a user program that opens two files, interleaves writes with independent offsets, seeks, duplicates a descriptor, and asserts the contents; assertions added to `scripts/test.sh`.
+**Acceptance:** the new user test passes on QEMU; `close` on an already closed fd returns an error; the existing suite stays green.
+
+### WP-14 Files larger than one sector page
+**Goal.** Files are capped at 4096 B with 16 slots. Move the file content path to a block range per file (extent list, still one allocation unit per file) and raise the limits so that a file can span at least 64 KiB and a directory can hold more than 16 entries. Keep the on-disk format versioned and migrate the old layout.
+**May touch:** `kernel/src/store.rs`, `kernel/src/vfs.rs`, `docs/STORAGE.md`, `docs/FILESYSTEM_DESIGN.md` (status only).
+**Do not touch:** `kernel/src/ahci.rs`, `kernel/src/nvme.rs`, the block layer API.
+**Interfaces to keep:** the v1→v2 migration must read a v1 store and keep its content; `[vfs] self-test` and `[vfs] format` output format.
+**Tests to add:** write and read back a 64 KiB file, assert its sha256 from the shell; a v1-image migration test using a checked-in store image.
+**Acceptance:** the 64 KiB round trip passes after a reboot in `test-persistence.sh`; a v1 store is migrated without data loss; `vfs test` extended and green.
+
+### WP-15 Crash consistency for the record area
+**Goal.** Only the superblock has a backup; a torn record write loses the whole tree and silently resets to defaults. Add A/B record banks with a generation counter and CRC per bank, choose the newest valid bank at mount, and report the recovery in the boot log instead of silently defaulting.
+**May touch:** `kernel/src/store.rs`, `kernel/src/vfs.rs` (mount path only), `docs/STORAGE.md`, `scripts/test-recovery.sh`.
+**Do not touch:** the block layer, GPT parsing, account semantics.
+**Interfaces to keep:** superblock sector numbers and CRCs, `[vfs] format` output, the account record layout.
+**Tests to add:** extend `test-recovery.sh` to damage the record area (not just the superblock) and require the previous generation to be restored; a test that a CRC failure is logged, not hidden.
+**Acceptance:** damaging either record bank leaves the tree readable from the other; the recovery test fails on the pre-fix tree; suite green.
+
+### WP-16 Make persistence work without SATA
+**Goal.** The store and GPT paths hard-code `block::Device::Ahci`, so an NVMe-only machine silently runs a RAM-only VFS. Select the store device from what actually exists, prefer the `AngelData` partition wherever it is found, and print an explicit degraded-mode line when there is no persistent device.
+**May touch:** `kernel/src/store.rs`, `kernel/src/gpt.rs`, `kernel/src/block.rs` (device selection helper), `kernel/src/shell.rs` (`block info` line).
+**Do not touch:** the AHCI/NVMe drivers themselves, the store format.
+**Interfaces to keep:** `[block] device …` line format, `gpt::find_partition` semantics.
+**Tests to add:** a QEMU run with NVMe only (no SATA disk) that creates a file, reboots, and reads it back; an assertion for the degraded-mode message when neither device is present.
+**Acceptance:** the NVMe-only persistence test passes; the existing AHCI path is unchanged; the degraded mode is visible in the log.
+
+---
+
+## Phase 3 — userland
+
+### WP-17 Run executables from storage
+**Goal.** `spawn` resolves a name against a compiled-in table, so nothing can be installed. Add a resolution order (storage path first, embedded image as fallback), load the ELF from the VFS through the new fd layer, and keep the embedded images as the recovery set.
+**May touch:** `kernel/src/user.rs`, `kernel/src/elf.rs` (load-from-buffer path), `kernel/src/syscall.rs` (`SYS_SPAWN*` only), `docs/ELF_LOADER.md`.
+**Do not touch:** the ELF validation rules, the syscall numbers, the address-space layout.
+**Interfaces to keep:** `SYS_SPAWN` by-name semantics, all 15 existing syscalls, the `[user]` log format.
+**Tests to add:** copy an image into the store, spawn it by path, assert its output; a negative test that a missing path falls back or fails cleanly.
+**Acceptance:** a program not embedded in the kernel runs from the filesystem after a reboot; embedded fallback still works; suite green.
+
+### WP-18 User-space file coreutils
+**Goal.** The kernel shell owns `ls`, `mkdir`, `write`, `cat`, `rm`. Provide `ls`, `cat`, `cp`, `mv`, `rm`, `mkdir`, `rmdir`, `wc` as ring-3 programs using the fd syscalls, with the kernel shell commands kept as a fallback during migration.
+**May touch:** `user/*.c`, `scripts/build-user.sh`, `kernel/src/user.rs` (image table), `scripts/test.sh` (new assertions).
+**Do not touch:** kernel storage code, the shell's own command implementations until a later cleanup package.
+**Interfaces to keep:** exit status convention (0 success, -1/255 error), the `angel-id`-style output prefixes used by assertions.
+**Tests to add:** a scripted case that creates a directory tree with `mkdir`, copies a file with `cp`, verifies content with `cat`/`wc`, removes it, and asserts each step.
+**Acceptance:** the new coreutils pass the scripted case on QEMU and after a reboot; binary size stays inside the ESP budget.
+
+### WP-19 A user-space shell with pipes and redirection
+**Goal.** The interactive shell is a ring-0 kernel thread with `split_whitespace` parsing: no quotes, no `|`, no `>`. Build a ring-3 shell that tokenises with quoting, supports `|`, `>`, `>>`, `<`, runs external programs from storage, keeps history in a file and completes command and path names.
+**May touch:** `user/ush.c` (or a new `user/sh.c`), `user/runtime.c`, `kernel/src/user.rs` (image table), `kernel/src/syscall.rs` only if a syscall is genuinely missing (with an ABI document update).
+**Do not touch:** the kernel shell's command set while the new shell is unproven; the store format.
+**Interfaces to keep:** existing syscall numbers, the `angel-ush:` prompt convention until replaced, `scripts/test.sh` assertions that still apply.
+**Tests to add:** scripted cases for `echo hi | wc`, `cat a > b`, `cat < a`, quoting with spaces, and history persistence across a reboot.
+**Acceptance:** the four pipeline/redirection cases pass in the suite; history survives a reboot; a failing command returns a non-zero status the shell reports.
+
+### WP-20 Login and a persistent root
+**Goal.** The shell starts as root with no login. Add a login program that reads the persisted accounts, prompts with masked input, starts a session with the right uid/gid and home, and supports `logout`. Keep `su`/`sudo` behaviour.
+**May touch:** `user/*.c`, `kernel/src/users.rs` (verification API only), `kernel/src/shell.rs` (boot handoff), `docs/USERS.md`.
+**Do not touch:** the account record layout, the password tag algorithm (that is a separate security package).
+**Interfaces to keep:** account record format on `AngelData`, `whoami`/`id` output, `[users]` log format.
+**Tests to add:** a boot test that logs in as `angel` with the correct password, asserts uid 1000 throughout, fails a wrong password three times and stays at the prompt, then `logout` returns to it.
+**Acceptance:** the login sequence passes on QEMU with the persisted accounts; boot without accounts still reaches a usable shell in a documented recovery mode.
+
+---
+
+## Phase 4 — scheduler and blocking
+
+### WP-21 Wait queues as a blocking primitive
+**Goal.** Blocking exists only as `sleep_ms` on one global list. Introduce a real wait queue (block on a condition, wake one or all) and move `sleep` onto it. This is the prerequisite for blocking `read`, `wait` and pipes.
+**May touch:** `kernel/src/sched.rs`, `kernel/src/sync.rs`, `docs/SCHEDULER_DESIGN.md`, `docs/adr/0006`.
+**Do not touch:** the run-queue data structure, priority values, the tick handler's contract.
+**Interfaces to keep:** `SYS_SLEEP` semantics (0..60 000 ms), `sched::sleep_ms`, the `[sched]` log lines.
+**Tests to add:** a kernel self-test that blocks N threads on a queue and wakes them in a defined order; a user test where a blocked process does not consume CPU (measured by tick counters).
+**Acceptance:** the wake-order test is deterministic over 100 runs; `sched test`/`steal`/`bench` unchanged; suite green.
+
+### WP-22 Blocking read and blocking wait on top of WP-21
+**Goal.** `SYS_READ` returns an error when the UART is empty and `SYS_WAIT` busy-idles with a 5 s timeout. Make both block on a wait queue with a wake on input or child exit, keeping the timeout as a bound, not as the mechanism.
+**May touch:** `kernel/src/syscall.rs`, `kernel/src/sched.rs`, `kernel/src/serial.rs`, `kernel/src/process.rs`, `docs/SYSCALL_ABI.md`.
+**Do not touch:** the ABI numbers, the error value `u64::MAX`, uid/gid inheritance.
+**Interfaces to keep:** `SYS_READ` returns the number of bytes; `SYS_WAIT` returns the child status; existing `ush` behaviour.
+**Tests to add:** a user program that reads from the console and receives a scripted line; a parent that waits on a child which sleeps 6 s (proving the wait no longer depends on a 5 s poll timeout); CPU-time assertions via tick counters.
+**Acceptance:** both blocking tests pass; a blocked process shows no scheduler ticks consumed; suite green.
+
+### WP-23 Unpin user threads and balance load
+**Goal.** Every user process is spawned pinned, so one CPU can idle while another runs everything. Allow user threads to migrate, add a bounded periodic balance step, and prove it with two processes at equal priority.
+**May touch:** `kernel/src/sched.rs`, `kernel/src/user.rs` (spawn flags), `docs/SCHEDULER_DESIGN.md`, `docs/ROADMAP.md` (T16 status).
+**Do not touch:** priority numbering, the syscall ABI, the context-switch mechanism.
+**Interfaces to keep:** `spawn_as*` signatures, `user parallel` and `user smp` behaviour, `[sched] steal` output format.
+**Tests to add:** `user balance`: two CPU-bound ring-3 processes at the same priority on 2 vCPUs, asserting both make progress within a bound and that both CPUs report user time.
+**Acceptance:** the balance test passes on 2 and 4 vCPUs; work stealing for kernel threads unchanged; suite green.
+
+### WP-24 Threads per process
+**Goal.** One thread per process is hard-coded. Add `clone`-style thread creation sharing the address space, thread exit/join, and the per-thread kernel stack that already exists.
+**May touch:** `kernel/src/process.rs`, `kernel/src/sched.rs`, `kernel/src/syscall.rs`, `docs/PROCESS_ARCHITECTURE.md`, `docs/SYSCALL_ABI.md`.
+**Do not touch:** the 16-process limit (separate sizing package), uid/gid model.
+**Interfaces to keep:** `pid` semantics, `process::Info` layout, `SYS_PROC_LIST`.
+**Tests to add:** a user program with two threads incrementing a shared counter under a userspace-visible atomic, joined by the main thread, asserting the total; a test that a thread exit does not free the process.
+**Acceptance:** the two-thread test passes; killing the process with live threads frees all stacks (frame delta 0); suite green.
+
+---
+
+## Phase 5 — runtime
+
+### WP-25 Dynamic ELF and one shared library
+**Goal.** Only `ET_EXEC` is accepted. Add `ET_DYN` support with relative relocations, a minimal dynamic linker in userland, and one shared library used by two programs.
+**May touch:** `kernel/src/elf.rs`, `user/*.c`, `user/user.ld`, `scripts/build-user.sh`, `docs/ELF_LOADER.md`, `docs/adr/0015`.
+**Do not touch:** the `ET_EXEC` path, the W^X and overlap rules, ASLR (still absent).
+**Interfaces to keep:** the loader's rejection list (malformed / w+x / overlap must stay rejected), `SYS_MMAP` semantics.
+**Tests to add:** a PIE program that runs and prints through the shared library; a negative test that a bad relocation is rejected rather than executed.
+**Acceptance:** the PIE + shared-library test passes; all existing ELF rejection tests still fail closed; suite green.
+
+### WP-26 IPC on the fd layer
+**Goal.** With file descriptors in place, add pipes as the first IPC primitive (anonymous pipe, blocking read/write, EOF on writer close), then evaluate shared memory as a second step. Pipes are the dependency of the shell package; if WP-19 lands first, this package supplies the real implementation behind it.
+**May touch:** `kernel/src/vfs.rs`, `kernel/src/syscall.rs`, `kernel/src/process.rs` (fd table), `docs/SYSCALL_ABI.md`.
+**Do not touch:** the storage format, the scheduler beyond using the WP-21 wait queues.
+**Interfaces to keep:** fd numbering, `SYS_READ`/`SYS_WRITE` semantics, the error value.
+**Tests to add:** a kernel-driven test where a writer and a reader exchange 64 KiB in both directions, plus EOF and broken-pipe cases.
+**Acceptance:** both directions and EOF pass; closing the read end makes a write fail with the documented error; suite green.
+
+---
+
+## Phase 6 — storage v2
+
+### WP-27 AngelFS format v1: superblock, extents, bitmap, checksums
+**Goal.** Implement the design in `docs/FILESYSTEM_DESIGN.md`: A/B superblock with generation, extent-based files, an allocation bitmap, per-block checksums, and atomic commit by root switch. It may use the fd layer (WP-13) and the record work (WP-15) but must not require them to be re-done.
+**May touch:** new `kernel/src/angelfs.rs`, `kernel/src/vfs.rs` (backend selection), `docs/STORAGE.md`, `docs/FILESYSTEM_DESIGN.md`.
+**Do not touch:** the existing store format until the migration path exists; AHCI/NVMe drivers.
+**Interfaces to keep:** the VFS API used by the shell and syscalls; the `AngelData` partition discovery; a readable v2 store must keep working until migration is tested.
+**Tests to add:** a format/mount/unmount cycle, a 1 MiB file round trip, checksum corruption rejected per block, and a crash test that aborts a commit and mounts the previous generation.
+**Acceptance:** all four tests pass on QEMU; the old store still mounts read-only for migration; suite green.
+
+### WP-28 Offline fsck and migration
+**Goal.** Add a host-side or in-kernel `fsck` that verifies the AngelFS structures without mounting read-write, reports and optionally repairs bitmap/checksum inconsistencies, and migrates the v2 record store into AngelFS.
+**May touch:** new `kernel/src/angelfs_fsck.rs` or a `tools/` host program, `docs/STORAGE.md`.
+**Do not touch:** the on-disk format defined by WP-27.
+**Interfaces to keep:** the format version field and its compatibility rules.
+**Tests to add:** corrupt one bitmap bit and one block checksum in an image, run fsck, assert the report and the repair; migrate a populated v2 store and verify every file byte.
+**Acceptance:** fsck detects and repairs both injected faults; migration is byte-exact; documented as the supported upgrade path.
+
+---
+
+## Phase 7 — networking
+
+### WP-29 IRQ-driven device I/O
+**Goal.** Every driver path in the tree polls. Before a NIC, make one device path interrupt-driven end to end (AHCI already has a test-only IRQ path) and define the driver-side contract: submit, completion callback, error callback, all callable from IRQ context.
+**May touch:** `kernel/src/irq.rs`, `kernel/src/ahci.rs`, `kernel/src/block.rs`, `docs/DRIVER_ARCHITECTURE.md`.
+**Do not touch:** the polling API used by the store; the NVMe submit path.
+**Interfaces to keep:** `block::read_sector`/`write_sector` behaviour, the AHCI IRQ test assertions.
+**Tests to add:** a block read whose completion is only observed through the interrupt, with a counter proving no polling loop ran.
+**Acceptance:** the interrupt-only read completes; the polling path still works as a fallback; suite green.
+
+### WP-30 NIC driver for one emulated card
+**Goal.** Bring up exactly one card (virtio-net preferred, e1000 as the fallback) with MAC discovery, RX and TX rings, the IRQ contract from WP-29, and a shell command that prints the link state and ring counters.
+**May touch:** new `kernel/src/net/` directory, `kernel/src/pci.rs` (only the class table), `kernel/src/irq.rs` (registration), `docs/NETWORK_ARCHITECTURE.md`.
+**Do not touch:** storage, scheduler, syscall ABI.
+**Interfaces to keep:** the device-manager output lines in `scripts/test.sh`, the PCI enumeration contract.
+**Tests to add:** a QEMU run with the card attached that sends a frame and receives its own loopback from a host-side helper; ring counters asserted.
+**Acceptance:** TX and RX both observed on QEMU with counters that match the traffic; no polling in the steady state; suite green.
+
+### WP-31 Ethernet, ARP and IPv4/ICMP
+**Goal.** Build the first protocol layers on WP-30: Ethernet framing, ARP request/reply, IPv4 with checksum, ICMP echo. Ping a QEMU user-mode gateway.
+**May touch:** `kernel/src/net/**`, `docs/NETWORK_ARCHITECTURE.md`.
+**Do not touch:** the NIC driver internals beyond its transmit/receive API.
+**Interfaces to keep:** the driver contract from WP-29 and WP-30.
+**Tests to add:** `ping` from the kernel shell to the QEMU gateway with reply and RTT printed; an ARP cache test with a forced expiry.
+**Acceptance:** three consecutive ICMP replies to the gateway; ARP resolution cached and aged; suite green.
+
+### WP-32 UDP and TCP, then sockets
+**Goal.** UDP with ports and checksums; TCP with a minimal state machine (handshake, in-order data, ACK, FIN, retransmit timer); then a socket API mapped onto file descriptors so userland can use it. Split into three packages if it does not fit one turn.
+**May touch:** `kernel/src/net/**`, `kernel/src/syscall.rs` (new socket calls with ABI doc), `docs/SYSCALL_ABI.md`.
+**Do not touch:** the fd semantics for files, the storage format.
+**Interfaces to keep:** fd numbering and blocking semantics from WP-13 and WP-21.
+**Tests to add:** UDP echo against a host helper; TCP handshake + 1 KiB transfer + orderly close against a host helper; a negative test for a refused connection.
+**Acceptance:** all three tests pass against a deterministic host helper; a dropped packet is retransmitted; suite green.
+
+---
+
+## Phase 8 — graphics and terminal
+
+### WP-33 Modesetting and a framebuffer abstraction
+**Goal.** The kernel writes the GOP surface directly. Introduce a framebuffer abstraction (size, stride, format, blit, scroll) behind which GOP and one real modesetting path can live, without changing what is drawn.
+**May touch:** `kernel/src/splash.rs`, new `kernel/src/fb.rs`, `docs/GRAPHICS_ARCHITECTURE.md`.
+**Do not touch:** the banner asset, the font file, the console's ANSI subset.
+**Interfaces to keep:** the `[splash] self-test 21 checks` result and the console output format.
+**Tests to add:** a renderer self-test that draws a known pattern into an in-memory framebuffer and compares a checksum; the existing 21 checks stay.
+**Acceptance:** the in-memory render matches the checksum on two formats (32-bit and 24-bit); the visible output is unchanged.
+
+### WP-34 Compositor and user-space terminal
+**Goal.** Turn the single text console into a compositor with at least one window surface and one terminal application in ring 3 that talks to the compositor through the fd layer. Tabs, themes and a mouse come later; first make one terminal that runs a real program.
+**May touch:** `kernel/src/fb.rs`, new `kernel/src/compositor.rs`, `user/terminal.c`, `kernel/src/input.rs` (event queue only).
+**Do not touch:** the boot console path (it must survive a compositor failure), the font, the builder.
+**Interfaces to keep:** the serial console as the fallback for every failure; the `[splash]` self-test.
+**Tests to add:** a scripted case that starts the terminal, runs `ls`, and asserts the text reached both the compositor surface and the serial log.
+**Acceptance:** the terminal runs a real program and the serial log shows the same output; if the compositor fails, the boot console still works.
+
+---
+
+## Phase 9 — production quality
+
+### WP-35 Hardware matrix, one machine at a time
+**Goal.** Boot the raw image and the installer on real machines and record exactly what worked: firmware version, CPU, chipset, disk controller, display path, input path, and every deviation from QEMU. Start with the AHCI PRDTL fix (WP-06) as the first hypothesis to confirm or refute.
+**May touch:** `docs/HARDWARE_SUPPORT.md`, `docs/BAREMETAL.md`, `docs/KNOWN_LIMITATIONS.md`.
+**Do not touch:** code, unless a defect is found — then open a package, do not fix inside this one.
+**Interfaces to keep:** the documented image layout and installer rules.
+**Tests to add:** a per-machine checklist with the exact log lines to capture, stored under `docs/hardware/`.
+**Acceptance:** at least two machines booted with recorded logs and an explicit list of failures; no claim beyond what the logs show.
+
+### WP-36 Security review against the model
+**Goal.** Walk `docs/SECURITY_MODEL.md` item by item and prove or refute each claim: W^X, SMEP/SMAP around copies, per-process page tables, user-pointer validation, credential inheritance, the account tag. Produce a gap list with a test per gap.
+**May touch:** `docs/SECURITY_MODEL.md`, `docs/UNSAFE_AUDIT.md`, `docs/adr/0009`, `docs/adr/0019`; tests only elsewhere.
+**Do not touch:** the fault policy (ADR-0003).
+**Interfaces to keep:** the syscall ABI and its validation rules.
+**Tests to add:** deliberate-violation cases for each enforcement point that the policy says is fatal (process kill and kernel halt are acceptable outcomes; silent success is not).
+**Acceptance:** every claim in the model maps to either a passing test or an explicit "not enforced" line.
+
+### WP-37 Fuzz the parsers
+**Goal.** ELF, GPT, BootInfo and the store CRC paths parse attacker-controlled bytes. Add host-side fuzz targets so a malformed input cannot reach the validated path untested.
+**May touch:** new `fuzz/` directory, `Cargo.toml` (workspace member), parser modules only where a seam is needed.
+**Do not touch:** the validation rules themselves.
+**Interfaces to keep:** the existing rejection behaviour and messages.
+**Tests to add:** fuzz targets with a seed corpus of the current valid ELF/GPT/store images, plus a regression file for every crash found.
+**Acceptance:** 10 minutes of fuzzing per parser finds no panic; every fix has a regression case.
+
+### WP-38 Benchmark gate
+**Goal.** Turn `sched bench`, `sysbench` and `apic drift` into a stored baseline with a documented environment, failing the build on more than 10 % regression.
+**May touch:** `scripts/test.sh` (reporting only), new `scripts/bench-report.py`, `docs/PERFORMANCE_STRATEGY.md`, `docs/adr/0008`.
+**Do not touch:** the benchmark implementations.
+**Interfaces to keep:** the benchmark output format.
+**Tests to add:** the report generator and a CI job that compares against the stored baseline.
+**Acceptance:** a synthetic 20 % regression fails the gate; the baseline records QEMU version, vCPU count, RAM and profile.
+
+---
 
 ## Ordering rules
 
-- T2 first; it is a read-only discovery layer and cannot corrupt storage.
-- T3 only proceeds when the device can be identified from T2 and a real read is
-  possible in QEMU. A fake/RAM block device is not acceptable evidence.
-- Every parser gets malformed-input rejection tests before it is called usable.
-- Bare-metal claims require physical hardware and are not made from QEMU.
-- External crates remain forbidden in the kernel (ADR-0010).
-- Do not claim tickless operation while the scheduler still needs periodic ticks.
-- HCI transport tests are protocol tests against a test controller, not proof of
-  Bluetooth radio, pairing, L2CAP/SDP/GATT or physical hardware.
-- The `manager` output is an inventory and driver-boundary report, not proof of
-  network, USB, HDMI or DisplayPort functionality.
-- M5.1 (T22) is a user-environment foundation, not M5 acceptance: file
-  coreutils, pipes/redirection and a persistent root filesystem remain M4/M5
-  work. Do not mark M5 complete from the init/service/`ps` evidence alone.
+1. Phase 0 first. A green suite in CI on a clean machine is the precondition for every claim later.
+2. WP-06 (AHCI) before WP-35 (hardware). Otherwise the first real machine may corrupt memory and nobody will know why.
+3. WP-12 (RAM window) before any hardware matrix that includes a machine with more than 1 GiB.
+4. WP-13 (fds) before any user-space file work. There is no shortcut: the VFS is path-based today.
+5. WP-21 (wait queues) before WP-22 (blocking) and before WP-26 (pipes).
+6. WP-23 (unpinned threads) before WP-24 (threads per process). Threads that cannot migrate make a thread test meaningless on SMP.
+7. WP-29 (IRQ-driven I/O) before WP-30 (NIC). A polling NIC would pass QEMU and fail on hardware.
+8. Nothing in Phase 9 is a substitute for Phases 1–8; it measures them.
 
-## T5 acceptance notes
+## Not in this queue on purpose
 
-- Redzones must be checked on free/reallocation, with an explicit negative test
-  that corrupts a guard and observes the failure.
-- Leak accounting must report live allocations without hiding them.
-- Existing 144 assertions must stay green on 2 and 4 vCPUs.
-- M3.5 per-CPU architecture and kernel-pool work stealing are done; do not call
-  user-thread migration, full load balancing or the M4–M8 roadmap items
-  implemented without a dedicated test.
+- A second architecture (ARM64, RISC-V) — no design exists, and the current x86-64 path is not hardware-proven.
+- Secure Boot and disk encryption — both need a crypto layer that does not exist; they belong behind the security review (WP-36).
+- A package manager or a porting layer — meaningless until executables can come from storage (WP-17).
+- Tickless scheduling — it would make every timing assertion in the current suite non-deterministic before the suite has a hardware baseline.
