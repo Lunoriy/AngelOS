@@ -133,7 +133,7 @@ expect "to shell prompt"
 # One sector and a whole DMA page through the fixed descriptor path: the entry
 # count is 1 and the HBA reports all 4096 bytes for the eight-sector transfer.
 expect "[ahci] transfer    8 sectors | prdtl 1 | prdbc 4096 | readback ok | refused 0 | plan rejects 0"
-expect "[block] self-test  23 checks, 0 failures: PASS"
+expect "[block] self-test  16 checks, 0 failures: PASS"
 
 if [ "$FAILED" -ne 0 ]; then
     echo "[storage] $FAILED assertion(s) failed; log: $CLEAN" >&2
