@@ -1,1 +1,116 @@
-$(cat viastage)
+name: verify
+
+# One gate for every push and pull request: the workspace must check, build and
+# boot. A pull request is only merged when this job is green.
+#
+# No secret is used here. Every step has a timeout, so no runner can be held.
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  verify:
+    name: cargo check, build, boot smoke test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 5
+        with:
+          fetch-depth: 1
+
+      # The toolchain comes from rust-toolchain.toml. Its target list is
+      # combined with the two targets the tree needs: the kernel is built for
+      # x86_64-unknown-none, the loader and the installer for
+      # x86_64-unknown-uefi.
+      - name: rust toolchain and pinned targets
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          rustup show active-toolchain || rustup toolchain install
+          targeted="x86_64-unknown-none x86_64-unknown-uefi"
+          if [ -f rust-toolchain.toml ]; then
+            pinned="$(python3 -c 'import tomllib;print(" ".join(tomllib.load(open("rust-toolchain.toml","rb"))["toolchain"].get("targets",[])))' 2>/dev/null || true)"
+            targeted="$targeted $pinned"
+          fi
+          # shellcheck disable=SC2086
+          rustup target add $targeted
+          rustc --version
+          cargo --version
+
+      - name: cache cargo registry, git checkout and target dir
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        timeout-minutes: 5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml', 'Cargo.toml', 'kernel/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      # Pillow decodes the boot image at build time. gcc/g++ build the C and C++
+      # ring-3 images. QEMU and OVMF run the boot test.
+      - name: host build and emulator dependencies
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            python3-pil gcc g++ qemu-system-x86 ovmf \
+            parted dosfstools mtools
+
+      # The kernel embeds the generated ring-3 images, the splash asset and the
+      # ESP kernel ELF with include_bytes!, so the build runs before
+      # `cargo check` can resolve those paths on a clean checkout.
+      - name: build (scripts/build.sh)
+        timeout-minutes: 20
+        run: bash scripts/build.sh
+
+      - name: cargo check --workspace
+        timeout-minutes: 15
+        run: cargo check --workspace
+
+      - name: boot test
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          if ! command -v qemu-system-x86_64 >/dev/null 2>&1; then
+            echo "::warning::qemu-system-x86_64 is not installed in this runner; boot test skipped"
+            echo "boot test: skipped, no QEMU" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [ -f scripts/smoke.sh ]; then
+            bash scripts/smoke.sh
+          else
+            bash scripts/test.sh
+          fi
+
+      - name: upload the serial log
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        timeout-minutes: 5
+        with:
+          name: serial-log
+          path: |
+            build/serial.log
+            build/serial-clean.log
+            build/smoke-serial.log
+            build/smoke-clean.log
+          if-no-files-found: warn
+          retention-days: 7
