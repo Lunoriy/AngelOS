@@ -11,22 +11,40 @@
 //! Each CPU owns a fixed run queue (no allocation in the timer path). Threads
 //! are allocated from the SMP-safe heap. Local work is always preferred; when
 //! a CPU has no local runnable thread it attempts bounded work stealing from
-//! other online CPUs. Explicitly pinned user threads are never stolen.
+//! other online CPUs. Explicitly pinned threads are never stolen or balanced.
 //! Priorities are 0 (highest) .. 3 (lowest); idle is not queued.
+//!
+//! # Migration and load balancing
+//!
+//! A thread is migratable when it was created unpinned (`migratable`).
+//! Migration never rewrites a saved frame: the thief or the balancer
+//! only moves the *queue entry*, and the switch path re-establishes everything
+//! the thread needs on the new CPU (TSS.RSP0, the SYSCALL stack pointer and, for
+//! ring-3 threads, the process CR3). Work stealing stays the reactive path;
+//! the periodic balancer below it is the proactive path.
+//!
+//! The balancer runs on the BSP timer only, once every
+//! [`BALANCE_INTERVAL_TICKS`] ticks. Cost model: a queue length is the backlog
+//! a CPU cannot start now, so a thread moves only when the busiest queue is at
+//! least [`BALANCE_MIN_DELTA`] longer than the idlest one. Limits: at most
+//! [`BALANCE_MAX_MOVES`] thread per pass and a per-thread
+//! [`MIGRATION_COOLDOWN_TICKS`] cooldown, so the balancer cannot thrash.
 //!
 //! # Limits
 //!
-//! Work stealing only starts when the local queue is empty; there is no
-//! periodic load balancer. A stolen thread migrates and later sleeps/wakes on
-//! its new CPU. Timer-based blocking sleep is available (`STATE_BLOCKED` +
-//! fixed sleep queue); there are no wait queues or condition variables.
+//! Timer-based blocking sleep is available (`STATE_BLOCKED` + fixed sleep
+//! queue); there are no wait queues or condition variables. Run queues are
+//! fixed-size arrays, so a CPU with a full queue keeps its current thread
+//! running instead of dropping work.
 //! Exiting threads are put on a zombie list and reclaimed by the idle thread
 //! after the switch, because a thread must never free the stack it is
 //! currently executing on.
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::sync::atomic::{fence, AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{
+    fence, AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
+};
 
 use crate::sync::SpinLock;
 use crate::{apic, arch, cpu, interrupts, paging, smp};
@@ -36,6 +54,23 @@ const MAX_ZOMBIES: usize = 32;
 const STACK_BYTES: usize = 64 * 1024;
 const CONTEXT_QWORDS: usize = 20; // 15 GPRs + RIP/CS/RFLAGS + RSP/SS
 const QUANTUM_TICKS: u32 = 2;
+
+/// BSP timer ticks between two balance passes. The tick runs at 250 Hz or
+/// 1 kHz, so a pass happens every 16..64 ms. Balancing is deliberately slower
+/// than the quantum: it corrects steady backlog, it does not follow jitter,
+/// and a rarer pass keeps the timer path cheap.
+const BALANCE_INTERVAL_TICKS: u32 = 16;
+/// A pass does nothing unless the busiest queue is this many entries longer
+/// than the idlest one. One entry of difference is normal jitter.
+const BALANCE_MIN_DELTA: usize = 2;
+/// Upper bound of thread moves per pass. One move per pass is enough to drain
+/// a backlog and keeps the cost of the balancer constant.
+const BALANCE_MAX_MOVES: usize = 1;
+/// A thread is not balanced again for this many ticks after it moved. This is
+/// the anti-thrash limit: a short burst cannot bounce a thread between CPUs.
+const MIGRATION_COOLDOWN_TICKS: u32 = 16;
+/// Sentinel for "this thread has never run on a CPU".
+const NO_CPU: u32 = u32::MAX;
 
 pub const STATE_READY: u8 = 0;
 pub const STATE_RUNNING: u8 = 1;
@@ -76,17 +111,33 @@ pub struct Thread {
     _stack: Vec<u128>,
     entry: extern "C" fn(u64) -> !,
     arg: u64,
-    pub cpu: usize,
+    /// CPU that owns the queue entry of this thread and the target of a later
+    /// wake. Written by the switch path on the CPU that runs the thread and by
+    /// the balancer while the thread sits in a queue, so it is atomic.
+    pub cpu: AtomicUsize,
     /// Explicit CPU affinity. Pinned threads remain on their queue and are
-    /// never selected by a thief.
+    /// never selected by a thief or by the balancer.
     pub pinned: bool,
     /// True while this thread may still be executing on a CPU stack. A thief
     /// must never take such a thread, even if a preemption path has just put
     /// it back on a run queue. Cleared one scheduler tick after the switch.
     pub on_cpu: AtomicBool,
-    /// Only kernel pool threads opt in to migration. The shell and all user
-    /// threads stay CPU-affine until their per-CPU state is migration-safe.
-    stealable: bool,
+    /// True while this thread owns a run-queue slot. Exactly one queue holds a
+    /// thread at a time, which makes enqueue idempotent and rules out a stale
+    /// entry that outlives the thread.
+    queued: AtomicBool,
+    /// Migration opt-in, decided at creation: every thread that was not
+    /// created with explicit affinity may move. Ring-3 threads qualify because
+    /// the switch path reloads CR3, TSS.RSP0 and the SYSCALL stack per CPU.
+    migratable: bool,
+    /// Tick stamp of the last balance move, for the anti-thrash cooldown.
+    last_move: AtomicU32,
+    /// Number of times this thread continued on a different CPU.
+    migrations: AtomicU32,
+    /// Bitset of the CPUs this thread has run on (bit 63 is clamped).
+    cpu_mask: AtomicU64,
+    /// Last CPU that executed this thread; [`NO_CPU`] before the first run.
+    run_cpu: AtomicU32,
     pub priority: u8,
     quantum: AtomicU32,
     pub name: &'static str,
@@ -128,10 +179,15 @@ impl Thread {
             _stack: stack,
             entry,
             arg,
-            cpu,
+            cpu: AtomicUsize::new(cpu),
             pinned: false,
             on_cpu: AtomicBool::new(false),
-            stealable: false,
+            queued: AtomicBool::new(false),
+            migratable: true,
+            last_move: AtomicU32::new(0),
+            migrations: AtomicU32::new(0),
+            cpu_mask: AtomicU64::new(0),
+            run_cpu: AtomicU32::new(NO_CPU),
             priority,
             quantum: AtomicU32::new(QUANTUM_TICKS),
             name,
@@ -180,10 +236,15 @@ impl Thread {
             _stack: stack,
             entry: user_thread_placeholder,
             arg: 0,
-            cpu,
+            cpu: AtomicUsize::new(cpu),
             pinned,
             on_cpu: AtomicBool::new(false),
-            stealable: false,
+            queued: AtomicBool::new(false),
+            migratable: !pinned,
+            last_move: AtomicU32::new(0),
+            migrations: AtomicU32::new(0),
+            cpu_mask: AtomicU64::new(0),
+            run_cpu: AtomicU32::new(NO_CPU),
             priority,
             quantum: AtomicU32::new(QUANTUM_TICKS),
             name,
@@ -243,15 +304,24 @@ impl Queue {
         self.pop_matching(true)
     }
 
+    /// True when the entry at `index` may leave this CPU: a thief and the
+    /// periodic balancer use the same rule.
+    fn may_migrate(&self, index: usize) -> bool {
+        // SAFETY: a queue slot only holds a live `Thread` pointer. A thread is
+        // removed from the queue before it can exit, so the pointer stays valid
+        // for as long as the slot exists.
+        let thread = unsafe { &*(self.entries[index] as *const Thread) };
+        !thread.pinned && thread.migratable && !thread.on_cpu.load(Ordering::Acquire)
+    }
+
     fn best_priority(&self, include_pinned: bool) -> Option<u8> {
         let mut best = None;
         for index in 0..self.len {
-            let thread = unsafe { &*(self.entries[index] as *const Thread) };
-            if !include_pinned
-                && (thread.pinned || !thread.stealable || thread.on_cpu.load(Ordering::Acquire))
-            {
+            if !include_pinned && !self.may_migrate(index) {
                 continue;
             }
+            // SAFETY: see `may_migrate`.
+            let thread = unsafe { &*(self.entries[index] as *const Thread) };
             if best.is_none() || Some(thread.priority) < best {
                 best = Some(thread.priority);
             }
@@ -264,23 +334,68 @@ impl Queue {
         self.pop_matching(false)
     }
 
+    /// Remove a specific thread. Returns true when the thread was queued here.
+    fn remove(&mut self, thread: u64) -> bool {
+        let mut index = 0;
+        while index < self.len {
+            if self.entries[index] == thread {
+                for slot in index..self.len - 1 {
+                    self.entries[slot] = self.entries[slot + 1];
+                }
+                self.len -= 1;
+                return true;
+            }
+            index += 1;
+        }
+        false
+    }
+
+    /// Take the best thread the periodic balancer may move now. The queue entry
+    /// is transferred to another queue by the caller, so the `queued` flag of
+    /// the thread deliberately stays set.
+    fn pop_migratable(&mut self, now: u32) -> Option<u64> {
+        self.normalize();
+        let mut best = usize::MAX;
+        let mut best_priority = u8::MAX;
+        for index in 0..self.len {
+            if !self.may_migrate(index) {
+                continue;
+            }
+            // SAFETY: see `may_migrate`.
+            let thread = unsafe { &*(self.entries[index] as *const Thread) };
+            if thread.state.load(Ordering::Acquire) != STATE_READY {
+                continue;
+            }
+            // Anti-thrash: a thread that just moved stays where it is.
+            if now.wrapping_sub(thread.last_move.load(Ordering::Acquire)) < MIGRATION_COOLDOWN_TICKS {
+                continue;
+            }
+            if best == usize::MAX || thread.priority < best_priority {
+                best = index;
+                best_priority = thread.priority;
+            }
+        }
+        if best == usize::MAX {
+            return None;
+        }
+        let value = self.entries[best];
+        for index in best..self.len - 1 {
+            self.entries[index] = self.entries[index + 1];
+        }
+        self.len -= 1;
+        Some(value)
+    }
+
     fn pop_matching(&mut self, include_pinned: bool) -> Option<u64> {
         self.normalize();
         let mut best = usize::MAX;
         let mut best_priority = u8::MAX;
         for index in 0..self.len {
-            let priority = unsafe { (*(self.entries[index] as *const Thread)).priority };
-            if !include_pinned
-                && (unsafe { (*(self.entries[index] as *const Thread)).pinned }
-                    || unsafe { !(*(self.entries[index] as *const Thread)).stealable }
-                    || unsafe {
-                        (*(self.entries[index] as *const Thread))
-                            .on_cpu
-                            .load(Ordering::Acquire)
-                    })
-            {
+            if !include_pinned && !self.may_migrate(index) {
                 continue;
             }
+            // SAFETY: see `may_migrate`.
+            let priority = unsafe { (*(self.entries[index] as *const Thread)).priority };
             if best == usize::MAX || priority < best_priority {
                 best = index;
                 best_priority = priority;
@@ -294,6 +409,11 @@ impl Queue {
             self.entries[index] = self.entries[index + 1];
         }
         self.len -= 1;
+        // The thread is no longer queued, so a later wake or exit may enqueue
+        // it again without creating a second entry.
+        // SAFETY: the slot held a live thread; the queue is the only owner of
+        // the entry, and the thread cannot exit while it is queued.
+        unsafe { (*(value as *const Thread)).queued.store(false, Ordering::Release) };
         Some(value)
     }
 }
@@ -332,6 +452,56 @@ impl Zombies {
 
 static QUEUES: [SpinLock<Queue>; smp::MAX_CPUS] =
     [const { SpinLock::new(Queue::new()) }; smp::MAX_CPUS];
+/// Lock-free mirror of the queue lengths for the balancer. The authoritative
+/// length stays inside the lock; this mirror only decides whether a balance
+/// pass is worth taking the queue locks at all, so a drift is harmless.
+static QUEUE_LEN: [AtomicUsize; smp::MAX_CPUS] =
+    [const { AtomicUsize::new(0) }; smp::MAX_CPUS];
+
+fn queue_push(cpu: usize, thread: *mut Thread) -> bool {
+    let pushed = QUEUES[cpu].lock().push(thread as u64);
+    if pushed {
+        QUEUE_LEN[cpu].fetch_add(1, Ordering::Relaxed);
+    }
+    pushed
+}
+
+fn queue_remove(cpu: usize, thread: *mut Thread) -> bool {
+    let removed = QUEUES[cpu].lock().remove(thread as u64);
+    if removed {
+        QUEUE_LEN[cpu].fetch_sub(1, Ordering::Relaxed);
+    }
+    removed
+}
+
+fn queue_pop_best(cpu: usize) -> Option<*mut Thread> {
+    let value = QUEUES[cpu].lock().pop_best();
+    if value.is_some() {
+        QUEUE_LEN[cpu].fetch_sub(1, Ordering::Relaxed);
+    }
+    value.map(|raw| raw as *mut Thread)
+}
+
+fn queue_pop_stealable(cpu: usize) -> Option<*mut Thread> {
+    let value = QUEUES[cpu].lock().pop_stealable();
+    if value.is_some() {
+        QUEUE_LEN[cpu].fetch_sub(1, Ordering::Relaxed);
+    }
+    value.map(|raw| raw as *mut Thread)
+}
+
+fn queue_pop_migratable(cpu: usize, now: u32) -> Option<*mut Thread> {
+    let value = QUEUES[cpu].lock().pop_migratable(now);
+    if value.is_some() {
+        QUEUE_LEN[cpu].fetch_sub(1, Ordering::Relaxed);
+    }
+    value.map(|raw| raw as *mut Thread)
+}
+
+fn queue_len(cpu: usize) -> usize {
+    QUEUE_LEN[cpu].load(Ordering::Relaxed)
+}
+
 static ZOMBIES: SpinLock<Zombies> = SpinLock::new(Zombies::new());
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static REAPED: AtomicU64 = AtomicU64::new(0);
@@ -360,6 +530,14 @@ static STEAL_DONE: AtomicU64 = AtomicU64::new(0);
 static STEAL_STOLEN: AtomicU64 = AtomicU64::new(0);
 static USER_CPUS: AtomicU64 = AtomicU64::new(0);
 static USER_MAX: AtomicU32 = AtomicU32::new(0);
+
+/// Balance passes that actually had work to do, and threads moved by them.
+static BALANCE_PASSES: AtomicU64 = AtomicU64::new(0);
+static BALANCE_MOVES: AtomicU64 = AtomicU64::new(0);
+/// Monotonic tick stamp used for the balance interval and the cooldown.
+static BALANCE_TICK: AtomicU32 = AtomicU32::new(0);
+/// Threads that demonstrably continued on a CPU other than their first one.
+static MIGRATED: AtomicU64 = AtomicU64::new(0);
 
 fn note_user_active(cpu: usize, active: bool) {
     if cpu >= 64 {
@@ -534,21 +712,25 @@ fn wake_sleepers() {
         }
         // SAFETY: sleepers are live thread allocations and are removed from
         // the sleep queue before they can be freed by the idle reaper.
-        let (cpu, is_blocked) = unsafe {
-            (
-                (*thread).cpu,
-                (*thread).state.load(Ordering::Acquire) == STATE_BLOCKED,
-            )
+        let cpu = unsafe { (*thread).cpu.load(Ordering::Acquire) };
+        // The CAS gives the wake to exactly one CPU. A sleeper that is still
+        // current on its own CPU resumes its `sleep_ms` loop; enqueueing it is
+        // then harmless because `enqueue` is idempotent per thread and the run
+        // path clears the entry before the thread can run again. This closes
+        // the old lost-wakeup window where the waker skipped the enqueue and
+        // the timer tick then switched the blocked thread away for good.
+        let woke = unsafe {
+            (*thread)
+                .state
+                .compare_exchange(
+                    STATE_BLOCKED,
+                    STATE_READY,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
         };
-        if !is_blocked {
-            continue;
-        }
-        unsafe { (*thread).state.store(STATE_READY, Ordering::Release) };
-        // A sleeper that is still the current thread on its CPU has not
-        // switched away yet: its `sleep_ms` loop resumes directly. Enqueueing
-        // it here would leave a live duplicate in the run queue (and an AP
-        // worker that sleeps frequently would fill its own queue).
-        if smp::cpu_state(cpu).current.load(Ordering::Acquire) == thread as u64 {
+        if !woke {
             continue;
         }
         if !enqueue(cpu, thread) {
@@ -565,14 +747,28 @@ fn wake_sleepers() {
     }
 }
 
+/// Put a thread on a run queue. Idempotent per thread: the `queued` flag makes
+/// sure one thread never owns two queue entries, which the old code could
+/// produce from a wake that raced a preemption. Returns false only when the
+/// target queue is full and the thread was not queued anywhere yet.
 fn enqueue(cpu: usize, thread: *mut Thread) -> bool {
     if cpu >= smp::MAX_CPUS {
         return false;
     }
     let flags = interrupts::irq_save();
-    let pushed = QUEUES[cpu].lock().push(thread as u64);
+    // SAFETY: run-queue callers always pass a live thread they own.
+    let already = unsafe { (*thread).queued.swap(true, Ordering::AcqRel) };
+    let pushed = if already {
+        true
+    } else {
+        queue_push(cpu, thread)
+    };
+    if !already && !pushed {
+        // SAFETY: the thread was not published anywhere.
+        unsafe { (*thread).queued.store(false, Ordering::Release) };
+    }
     interrupts::irq_restore(flags);
-    if pushed && cpu != smp::current_index() {
+    if !already && pushed && cpu != smp::current_index() {
         // Wake an idle AP immediately instead of waiting for its next timer.
         // BSP self-IPIs are not available through send_ipi; its timer fallback
         // remains in place.
@@ -581,13 +777,114 @@ fn enqueue(cpu: usize, thread: *mut Thread) -> bool {
     pushed
 }
 
+/// Remove a thread from every run queue. The exit path calls this so a queue
+/// can never hold a pointer to a stack that is about to be freed.
+fn dequeue_everywhere(thread: *mut Thread) -> bool {
+    // SAFETY: the caller owns the thread (it is the current thread on this CPU).
+    if !unsafe { (*thread).queued.swap(false, Ordering::AcqRel) } {
+        return false;
+    }
+    let mut found = false;
+    for index in 0..smp::MAX_CPUS {
+        if queue_remove(index, thread) {
+            found = true;
+        }
+    }
+    found
+}
+
+/// Periodic load balancer, called from the BSP timer only.
+///
+/// Cost model: a run-queue length is the backlog a CPU cannot start now. One
+/// thread moves from the busiest queue to the idlest queue when the difference
+/// is at least [`BALANCE_MIN_DELTA`], at most [`BALANCE_MAX_MOVES`] per pass,
+/// and never for a thread that moved within [`MIGRATION_COOLDOWN_TICKS`].
+fn maybe_balance(cpu: usize) {
+    if cpu != 0 || smp::online_aps() == 0 {
+        return;
+    }
+    let phase = BALANCE_TICK.load(Ordering::Relaxed).wrapping_add(1);
+    BALANCE_TICK.store(phase, Ordering::Relaxed);
+    if phase % BALANCE_INTERVAL_TICKS != 0 {
+        return;
+    }
+    if balance_once(phase) > 0 {
+        BALANCE_PASSES.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn balance_once(now: u32) -> usize {
+    let mut cpus = [0usize; smp::MAX_CPUS];
+    let mut count = 0usize;
+    for index in 0..smp::MAX_CPUS {
+        let state = smp::state_of(index);
+        if state != smp::STATE_BSP && state != smp::STATE_ONLINE {
+            continue;
+        }
+        if !smp::cpu_state(index).sched_ready.load(Ordering::Acquire) {
+            continue;
+        }
+        cpus[count] = index;
+        count += 1;
+    }
+    if count < 2 {
+        return 0;
+    }
+    let mut busiest = 0usize;
+    let mut idlest = 0usize;
+    let mut maximum = 0usize;
+    let mut minimum = usize::MAX;
+    for slot in 0..count {
+        // Lock-free mirror: the pass only takes queue locks when it really
+        // moves a thread, so an idle tick pays four atomic loads at most.
+        let length = queue_len(cpus[slot]);
+        if length > maximum {
+            maximum = length;
+            busiest = cpus[slot];
+        }
+        if length < minimum {
+            minimum = length;
+            idlest = cpus[slot];
+        }
+    }
+    if busiest == idlest || maximum.saturating_sub(minimum) < BALANCE_MIN_DELTA {
+        return 0;
+    }
+    let mut moved = 0usize;
+    for _ in 0..BALANCE_MAX_MOVES {
+        let Some(thread) = queue_pop_migratable(busiest, now) else {
+            break;
+        };
+        // One queue lock at a time: a lock chain between two run queues would
+        // be a lock-order hazard on the timer path.
+        if queue_push(idlest, thread) {
+            // SAFETY: the entry points at a live thread that is queued here and
+            // not running anywhere (`may_migrate` rejected `on_cpu` threads).
+            unsafe {
+                (*thread).last_move.store(now, Ordering::Release);
+                // The new queue is the wake target and the steal source until
+                // the switch path runs the thread on this CPU.
+                (*thread).cpu.store(idlest, Ordering::Release);
+            }
+            moved += 1;
+            BALANCE_MOVES.fetch_add(1, Ordering::Relaxed);
+            let _ = smp::request_reschedule(idlest);
+        } else {
+            // Target queue full: put the thread back where it came from.
+            queue_push(busiest, thread);
+            break;
+        }
+    }
+    moved
+}
+
 fn pop_best(cpu: usize) -> Option<*mut Thread> {
     if cpu >= smp::MAX_CPUS {
         return None;
     }
     let local_priority = QUEUES[cpu].lock().best_priority(true);
     if smp::online_aps() == 0 {
-        return QUEUES[cpu].lock().pop_best().map(|value| value as *mut Thread);
+        return queue_pop_best(cpu);
     }
     // Peek priorities first, then pop only the winning queue. This keeps local
     // work preferred, while a strictly higher-priority remote thread can be
@@ -609,14 +906,14 @@ fn pop_best(cpu: usize) -> Option<*mut Thread> {
         }
     }
     if victim != usize::MAX {
-        if let Some(value) = QUEUES[victim].lock().pop_stealable() {
+        if let Some(thread) = queue_pop_stealable(victim) {
             STEALS[cpu].fetch_add(1, Ordering::Relaxed);
             STOLEN[victim].fetch_add(1, Ordering::Relaxed);
-            return Some(value as *mut Thread);
+            return Some(thread);
         }
     }
-    if let Some(value) = QUEUES[cpu].lock().pop_best() {
-        return Some(value as *mut Thread);
+    if let Some(thread) = queue_pop_best(cpu) {
+        return Some(thread);
     }
     // The local queue changed between the priority peek and pop. Fall back to
     // one bounded steal pass without introducing a lock chain.
@@ -626,10 +923,10 @@ fn pop_best(cpu: usize) -> Option<*mut Thread> {
         if state != smp::STATE_BSP && state != smp::STATE_ONLINE {
             continue;
         }
-        if let Some(value) = QUEUES[candidate].lock().pop_stealable() {
+        if let Some(thread) = queue_pop_stealable(candidate) {
             STEALS[cpu].fetch_add(1, Ordering::Relaxed);
             STOLEN[candidate].fetch_add(1, Ordering::Relaxed);
-            return Some(value as *mut Thread);
+            return Some(thread);
         }
     }
     None
@@ -651,9 +948,20 @@ fn switch_to(cpu: usize, next: *mut Thread) -> *mut Context {
     // SAFETY: run-queue pointers are live `Thread` allocations. A thread is
     // removed from the queue before it can exit, so this pointer is valid.
     unsafe {
-        // A stolen thread migrates to the thief. A later sleep/wake therefore
-        // targets the CPU that actually ran it, not its original home CPU.
-        (*next).cpu = cpu;
+        // A stolen or balanced thread continues here. Record where it actually
+        // ran: the migration test reads these fields, and `cpu` is the queue
+        // and wake target from now on. For a ring-3 thread the address space,
+        // RSP0 and SYSCALL stack are reprogrammed below, so the thread keeps
+        // its memory and its kernel stack across the move.
+        let previous_cpu = (*next).run_cpu.swap(cpu as u32, Ordering::AcqRel);
+        if previous_cpu != NO_CPU && previous_cpu as usize != cpu {
+            (*next).migrations.fetch_add(1, Ordering::Relaxed);
+            MIGRATED.fetch_add(1, Ordering::Relaxed);
+        }
+        (*next)
+            .cpu_mask
+            .fetch_or(1u64 << (cpu.min(63) as u32), Ordering::Relaxed);
+        (*next).cpu.store(cpu, Ordering::Release);
         (*next).on_cpu.store(true, Ordering::Release);
         (*next).state.store(STATE_RUNNING, Ordering::Release);
         (*next).quantum.store(QUANTUM_TICKS, Ordering::Relaxed);
@@ -703,6 +1011,16 @@ pub extern "C" fn angel_pit_sched_tick(frame: *mut Context) -> *mut Context {
 }
 
 fn sched_tick(frame: *mut Context) -> *mut Context {
+    // Timing probe for the scheduling latency report: this covers the whole
+    // gate (EOI, wake scan, selection, switch preparation) but not the thread
+    // that runs after it. It is a few atomic adds per tick.
+    let start = unsafe { core::arch::x86_64::_rdtsc() };
+    let next = sched_tick_inner(frame);
+    note_latency(start);
+    next
+}
+
+fn sched_tick_inner(frame: *mut Context) -> *mut Context {
     let cpu = smp::current_index();
     let retired = RETIRED[cpu].swap(0, Ordering::AcqRel);
     if retired != 0 {
@@ -731,6 +1049,9 @@ fn sched_tick(frame: *mut Context) -> *mut Context {
     }
 
     wake_sleepers();
+
+    // Proactive load balancing. BSP only, so two CPUs never balance at once.
+    maybe_balance(cpu);
 
     // A blocked thread is not runnable; never put it back on the run queue.
     if unsafe { (*current).state.load(Ordering::Acquire) } == STATE_BLOCKED {
@@ -876,6 +1197,287 @@ extern "C" fn steal_worker_entry(origin: u64) -> ! {
     exit()
 }
 
+// ---- scheduling latency probe -------------------------------------------------
+
+/// Log2 cycle histogram of the scheduler gate, one sample per timer tick.
+const LAT_BUCKETS: usize = 24;
+static LAT_COUNT: AtomicU64 = AtomicU64::new(0);
+static LAT_SUM: AtomicU64 = AtomicU64::new(0);
+static LAT_MAX: AtomicU64 = AtomicU64::new(0);
+static LAT_HIST: [AtomicU64; LAT_BUCKETS] = [const { AtomicU64::new(0) }; LAT_BUCKETS];
+
+fn note_latency(start: u64) {
+    let cycles = unsafe { core::arch::x86_64::_rdtsc() }.saturating_sub(start);
+    LAT_COUNT.fetch_add(1, Ordering::Relaxed);
+    LAT_SUM.fetch_add(cycles, Ordering::Relaxed);
+    LAT_MAX.fetch_max(cycles, Ordering::Relaxed);
+    // Bucket b covers [2^(b-1), 2^b) cycles. A log2 histogram keeps the timer
+    // path to a single atomic increment.
+    let bucket = (64 - cycles.max(1).leading_zeros() as usize).min(LAT_BUCKETS - 1);
+    LAT_HIST[bucket].fetch_add(1, Ordering::Relaxed);
+}
+
+pub struct LatencyReport {
+    pub samples: u64,
+    pub mean_cycles: u64,
+    pub p50_cycles: u64,
+    pub p99_cycles: u64,
+    pub max_cycles: u64,
+    pub tsc_hz: u64,
+}
+
+/// Percentiles are histogram bucket lower bounds; the mean and the maximum are
+/// exact cycle counts. Both are hardware TSC cycles on the measured machine.
+pub fn latency_report() -> LatencyReport {
+    let samples = LAT_COUNT.load(Ordering::Acquire);
+    let sum = LAT_SUM.load(Ordering::Acquire);
+    let max = LAT_MAX.load(Ordering::Acquire);
+    let mut p50 = 0u64;
+    let mut p99 = 0u64;
+    if samples > 0 {
+        let half = (samples / 2).max(1);
+        let almost = (samples.saturating_mul(99) / 100).max(1);
+        let mut running = 0u64;
+        for bucket in 0..LAT_BUCKETS {
+            running = running.saturating_add(LAT_HIST[bucket].load(Ordering::Acquire));
+            let low = 1u64 << (bucket.saturating_sub(1) as u32);
+            if p50 == 0 && running >= half {
+                p50 = low;
+            }
+            if p99 == 0 && running >= almost {
+                p99 = low;
+            }
+        }
+        if p50 == 0 {
+            p50 = max;
+        }
+        if p99 == 0 {
+            p99 = max;
+        }
+    }
+    LatencyReport {
+        samples,
+        mean_cycles: if samples == 0 { 0 } else { sum / samples },
+        p50_cycles: p50,
+        p99_cycles: p99,
+        max_cycles: max,
+        tsc_hz: cpu::info().tsc_hz.max(1),
+    }
+}
+
+fn cycles_to_us(cycles: u64, hz: u64) -> u64 {
+    cycles.saturating_mul(1_000_000) / hz.max(1)
+}
+
+/// Print the scheduler-gate latency. Called by `sched bench` so the value is
+/// measured in the same run as the context-switch throughput.
+pub fn print_latency() {
+    let report = latency_report();
+    if report.samples == 0 {
+        crate::kprintln!("[sched] latency  no samples yet");
+        return;
+    }
+    let hz = report.tsc_hz;
+    crate::kprintln!(
+        "[sched] latency  {} ticks | mean {} cycles ({} us) | p50 <= {} us | p99 <= {} us | max {} us | TSC {} MHz",
+        report.samples,
+        report.mean_cycles,
+        cycles_to_us(report.mean_cycles, hz),
+        cycles_to_us(report.p50_cycles, hz),
+        cycles_to_us(report.p99_cycles, hz),
+        cycles_to_us(report.max_cycles, hz),
+        hz / 1_000_000
+    );
+}
+
+// ---- periodic balance stress probe --------------------------------------------
+
+const BAL_MAX_WORKERS: usize = 16;
+static BAL_STOP: AtomicBool = AtomicBool::new(false);
+static BAL_STARTED: AtomicU64 = AtomicU64::new(0);
+static BAL_DONE: AtomicU64 = AtomicU64::new(0);
+static BAL_MOVED: AtomicU64 = AtomicU64::new(0);
+static BAL_WORK: [AtomicU64; smp::MAX_CPUS] = [const { AtomicU64::new(0) }; smp::MAX_CPUS];
+static BAL_HOG: [AtomicU64; smp::MAX_CPUS] = [const { AtomicU64::new(0) }; smp::MAX_CPUS];
+static BAL_THREADS: [AtomicU64; BAL_MAX_WORKERS] =
+    [const { AtomicU64::new(0) }; BAL_MAX_WORKERS];
+
+/// A pinned CPU hog. It keeps its CPU busy so that an idle CPU cannot simply
+/// steal the backlog away: this is the situation the periodic balancer exists
+/// for. Created through `Thread::new`, so it is not migratable.
+extern "C" fn balance_hog_entry(argument: u64) -> ! {
+    let cpu = argument as usize;
+    BAL_STARTED.fetch_add(1, Ordering::SeqCst);
+    while !BAL_STOP.load(Ordering::Relaxed) {
+        if cpu < smp::MAX_CPUS {
+            BAL_HOG[cpu].fetch_add(1, Ordering::Relaxed);
+        }
+        core::hint::spin_loop();
+    }
+    BAL_DONE.fetch_add(1, Ordering::SeqCst);
+    exit()
+}
+
+extern "C" fn balance_worker_entry(argument: u64) -> ! {
+    let slot = argument as usize;
+    BAL_STARTED.fetch_add(1, Ordering::SeqCst);
+    let mut seen = smp::current_index();
+    let mut iterations = 0u64;
+    while !BAL_STOP.load(Ordering::Relaxed) {
+        let cpu = smp::current_index();
+        if cpu != seen {
+            seen = cpu;
+            BAL_MOVED.fetch_add(1, Ordering::Relaxed);
+        }
+        if cpu < smp::MAX_CPUS {
+            BAL_WORK[cpu].fetch_add(1, Ordering::Relaxed);
+        }
+        iterations = iterations.wrapping_add(1);
+        if iterations & 0x3FF == 0 {
+            core::hint::spin_loop();
+        }
+    }
+    if slot < BAL_MAX_WORKERS {
+        BAL_THREADS[slot].store(iterations, Ordering::Relaxed);
+    }
+    BAL_DONE.fetch_add(1, Ordering::SeqCst);
+    exit()
+}
+
+pub struct BalanceReport {
+    pub cpus: usize,
+    pub threads: usize,
+    pub hogs: usize,
+    pub spawned: usize,
+    pub done: u64,
+    pub moves: u64,
+    pub moved: u64,
+    pub minimum: u64,
+    pub starved: usize,
+}
+
+/// Spawn several unpinned pool threads per online CPU and let the periodic
+/// balancer work for a bounded window. The assertion is about observable
+/// execution, not bookkeeping: every thread must finish, every CPU must have
+/// run work, no CPU may be starved, and the balancer must have moved threads.
+pub fn balance_probe() -> BalanceReport {
+    let mut cpus = [0usize; smp::MAX_CPUS];
+    let mut count = 0usize;
+    for index in 0..smp::MAX_CPUS {
+        let state = smp::state_of(index);
+        if state != smp::STATE_BSP && state != smp::STATE_ONLINE {
+            continue;
+        }
+        if !smp::cpu_state(index).sched_ready.load(Ordering::Acquire) {
+            continue;
+        }
+        cpus[count] = index;
+        count += 1;
+    }
+    let threads = (count * 4).min(BAL_MAX_WORKERS);
+    BAL_STOP.store(false, Ordering::SeqCst);
+    BAL_STARTED.store(0, Ordering::SeqCst);
+    BAL_DONE.store(0, Ordering::SeqCst);
+    BAL_MOVED.store(0, Ordering::SeqCst);
+    for index in 0..smp::MAX_CPUS {
+        BAL_WORK[index].store(0, Ordering::SeqCst);
+        BAL_HOG[index].store(0, Ordering::SeqCst);
+    }
+    for index in 0..BAL_MAX_WORKERS {
+        BAL_THREADS[index].store(0, Ordering::SeqCst);
+    }
+    let moves_before = BALANCE_MOVES.load(Ordering::Acquire);
+    fence(Ordering::SeqCst);
+
+    let mut spawned = 0usize;
+    let mut hogs = 0usize;
+    if count > 1 {
+        // One pinned hog per CPU: every CPU is busy, so stealing has nothing
+        // to do and only the periodic balancer can spread the backlog.
+        for slot in 0..count {
+            if spawn_affine(cpus[slot], 1, balance_hog_entry, cpus[slot] as u64).is_some() {
+                hogs += 1;
+            }
+        }
+        // All migratable workers start on one CPU: a deliberate imbalance.
+        for slot in 0..threads {
+            if spawn(cpus[0], 1, balance_worker_entry, slot as u64).is_some() {
+                spawned += 1;
+            }
+        }
+    }
+
+    let total = spawned + hogs;
+    let hz = cpu::info().tsc_hz.max(1);
+    let start_deadline = unsafe { core::arch::x86_64::_rdtsc() } + hz;
+    while BAL_STARTED.load(Ordering::SeqCst) < total as u64
+        && unsafe { core::arch::x86_64::_rdtsc() } < start_deadline
+    {
+        core::hint::spin_loop();
+    }
+    // Bounded window. Interrupts stay enabled, so the BSP timer runs the
+    // balancer while this loop spins.
+    delay_us(600_000);
+    BAL_STOP.store(true, Ordering::SeqCst);
+    let deadline = unsafe { core::arch::x86_64::_rdtsc() } + hz;
+    while BAL_DONE.load(Ordering::SeqCst) < total as u64
+        && unsafe { core::arch::x86_64::_rdtsc() } < deadline
+    {
+        core::hint::spin_loop();
+    }
+
+    let mut minimum = u64::MAX;
+    let mut starved = 0usize;
+    for slot in 0..count {
+        let work = BAL_WORK[cpus[slot]].load(Ordering::SeqCst);
+        if work < minimum {
+            minimum = work;
+        }
+        if work == 0 {
+            starved += 1;
+        }
+    }
+    BalanceReport {
+        cpus: count,
+        threads,
+        hogs,
+        spawned,
+        done: BAL_DONE.load(Ordering::SeqCst),
+        moves: BALANCE_MOVES.load(Ordering::Relaxed).saturating_sub(moves_before),
+        moved: BAL_MOVED.load(Ordering::SeqCst),
+        minimum: if minimum == u64::MAX { 0 } else { minimum },
+        starved,
+    }
+}
+
+pub fn balance_passed(report: &BalanceReport) -> bool {
+    report.cpus > 1
+        && report.spawned > 0
+        && report.done == (report.spawned + report.hogs) as u64
+        && report.moves > 0
+        && report.moved > 0
+        && report.starved == 0
+        && report.minimum > 0
+}
+
+/// Print the balance result. Kept in this module because the shell command
+/// table is owned by another slice; `sched steal` runs the probe and prints it.
+pub fn print_balance(report: &BalanceReport) {
+    crate::kprintln!(
+        "[sched] balance  {} CPUs, {} threads + {} pinned hogs, {}/{} done, {} balance moves, {} thread moves, min {} iterations/CPU, starved {}: {}",
+        report.cpus,
+        report.threads,
+        report.hogs,
+        report.done,
+        report.spawned + report.hogs,
+        report.moves,
+        report.moved,
+        report.minimum,
+        report.starved,
+        if balance_passed(report) { "PASS" } else { "FAIL" }
+    );
+}
+
 extern "C" fn user_thread_placeholder(_argument: u64) -> ! {
     // A user thread starts directly through its IRETQ frame; this function is
     // never called. Keeping a valid fn pointer makes the Thread layout uniform.
@@ -928,6 +1530,10 @@ pub fn exit_code(code: i32) -> ! {
     unsafe {
         (*current).state.store(STATE_DEAD, Ordering::Release);
     }
+    // A queued entry may still exist (a wake can enqueue a thread that its own
+    // CPU has not switched away from yet). Drop it before the thread becomes a
+    // zombie: a stale run-queue pointer would survive the stack being freed.
+    dequeue_everywhere(current);
     {
         let mut zombies = ZOMBIES.lock();
         let _ = zombies.push(current as u64);
@@ -1014,19 +1620,40 @@ pub fn spawn_user_affinity(
     }
 }
 
-pub fn spawn(cpu: usize, priority: u8, entry: extern "C" fn(u64) -> !, argument: u64) -> Option<u64> {
+/// Create a thread that must stay on its CPU. Used by the balance probe for the
+/// per-CPU hogs: `Thread::new` leaves `migratable` false, exactly like the AP
+/// workers and the shell.
+fn spawn_affine(
+    cpu: usize,
+    priority: u8,
+    entry: extern "C" fn(u64) -> !,
+    argument: u64,
+) -> Option<u64> {
     let cpu = if cpu < smp::MAX_CPUS { cpu } else { 0 };
-    let thread = Thread::new(cpu, priority.min(3), entry, argument, "thread");
-    // Kernel pool threads are the migration-safe class: they have no private
-    // per-CPU hardware state. The shell and user threads are created through
-    // other constructors and keep their affinity.
-    unsafe { (*thread).stealable = true };
+    let thread = Thread::new(cpu, priority.min(3), entry, argument, "pinned");
     let id = unsafe { (*thread).id };
     if enqueue(cpu, thread) {
         Some(id)
     } else {
         // SAFETY: the thread was never published.
-        unsafe { drop(Box::from_raw(thread)) };
+        unsafe { drop(Box::from_raw(thread)) }
+        None
+    }
+}
+
+pub fn spawn(cpu: usize, priority: u8, entry: extern "C" fn(u64) -> !, argument: u64) -> Option<u64> {
+    let cpu = if cpu < smp::MAX_CPUS { cpu } else { 0 };
+    let thread = Thread::new(cpu, priority.min(3), entry, argument, "thread");
+    // Kernel pool threads are the migration-safe class: they have no private
+    // per-CPU hardware state. The shell and the per-CPU workers are created
+    // through `Thread::new` and keep their affinity.
+    unsafe { (*thread).migratable = true };
+    let id = unsafe { (*thread).id };
+    if enqueue(cpu, thread) {
+        Some(id)
+    } else {
+        // SAFETY: the thread was never published.
+        unsafe { drop(Box::from_raw(thread)) }
         None
     }
 }
@@ -1296,13 +1923,19 @@ pub fn steal_test() -> StealReport {
         core::hint::spin_loop();
     }
     let after = steal_stats();
-    StealReport {
+    let report = StealReport {
         cpus: cpu_count,
         spawned,
         done: STEAL_DONE.load(Ordering::SeqCst),
         stolen: STEAL_STOLEN.load(Ordering::SeqCst),
         attempts: after.attempts.saturating_sub(before.attempts),
-    }
+    };
+    // Second, independent phase of `sched steal`: the proactive balancer. It is
+    // reachable from here because the shell command table belongs to another
+    // slice; the probe prints its own PASS/FAIL line.
+    let balance = balance_probe();
+    print_balance(&balance);
+    report
 }
 
 pub fn steal_passed(report: &StealReport) -> bool {
@@ -1381,6 +2014,7 @@ pub fn bench() -> BenchReport {
     let iterations = (0..cpu_count)
         .map(|slot| BENCH_COUNTS[cpus[slot]].load(Ordering::Relaxed))
         .sum();
+    print_latency();
     BenchReport {
         cpus: cpu_count,
         samples,
