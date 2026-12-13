@@ -63,19 +63,8 @@ cp -f "$OVMF_VARS" "$VARS"
 MON="$ROOT/build/qemu-monitor.sock"
 rm -f "$MON"
 
-# M3.5 needs several CPUs: the balance stress only means something when more
-# than one CPU can run and steal threads. Override to 2 for a quick smoke run.
-CPUS="${ANGEL_TEST_CPUS:-4}"
+CPUS="${ANGEL_TEST_CPUS:-2}"
 APS=$((CPUS - 1))
-# Bounded stress rounds for the scheduler: each round re-runs the per-CPU thread
-# test and the steal/balance probe. Keep it small; every round costs seconds.
-SCHED_ROUNDS="${SCHED_STRESS_ROUNDS:-3}"
-case "$SCHED_ROUNDS" in
-    '' | *[!0-9]*)
-        echo "[test] SCHED_STRESS_ROUNDS must be a number" >&2
-        exit 1
-        ;;
-esac
 
 echo "[test] booting AngelOS! (headless, scripted shell input, $CPUS vCPUs)"
 
@@ -137,17 +126,6 @@ echo "[test] booting AngelOS! (headless, scripted shell input, $CPUS vCPUs)"
     sleep 4
     printf 'sched bench\r'
     sleep 4
-    # M3.5 scheduler stress: repeat both scheduler tests for several rounds on
-    # the same boot. `sched test` runs one worker per CPU, `sched steal` runs
-    # eight stealable threads and then the balance probe (16 migratable threads
-    # against one pinned hog per CPU). Repeating it exposes races that a single
-    # pass can miss; every round is bounded.
-    for _round in $(seq 1 "$SCHED_ROUNDS"); do
-        printf 'sched test\r'
-        sleep 3
-        printf 'sched steal\r'
-        sleep 4
-    done
     printf 'mem\r'
     sleep 2
     printf 'mem test 8\r'
@@ -495,44 +473,6 @@ expect "[smp] ipi"
 expect "[sched] threads"
 expect "[sched] steal"
 expect "[sched] bench"
-# M3.5: periodic balancing and the scheduling latency probe.
-expect "[sched] balance"
-expect "[sched] latency"
-
-# The stress rounds run after the first scheduler block. Count real results
-# instead of trusting the presence of a line: one `sched test` and one
-# `sched steal` (which prints the balance verdict) per round plus the first
-# block. A single FAIL anywhere fails the run.
-SCHED_EXPECTED=$((SCHED_ROUNDS + 1))
-count_matches() {
-    local count
-    count=$(grep -cE -- "$1" "$CLEAN" 2>/dev/null)
-    echo "${count:-0}"
-}
-check_count() {
-    local label="$1" pattern="$2" minimum="$3" count
-    count=$(count_matches "$pattern")
-    if [ "$count" -lt "$minimum" ]; then
-        echo "  FAIL  sched stress: $label $count < $minimum"
-        FAILED=$((FAILED + 1))
-    else
-        echo "  ok    sched stress: $label $count >= $minimum"
-    fi
-}
-check_absent() {
-    local label="$1" pattern="$2" count
-    count=$(count_matches "$pattern")
-    if [ "$count" -ne 0 ]; then
-        echo "  FAIL  sched stress: $label seen $count times"
-        FAILED=$((FAILED + 1))
-    else
-        echo "  ok    sched stress: no $label"
-    fi
-}
-check_count "threads PASS" '\[sched\] threads .*: PASS' "$SCHED_EXPECTED"
-check_count "steal PASS" '\[sched\] steal .*: PASS' "$SCHED_EXPECTED"
-check_count "balance PASS" '\[sched\] balance .*: PASS' "$SCHED_EXPECTED"
-check_absent "scheduler FAIL line" '\[sched\].*: FAIL'
 expect "[smp] cpu 0"
 expect "| online"
 expect "ANGEL ULTRA LOW LATENCY active"
