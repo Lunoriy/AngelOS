@@ -6,7 +6,7 @@
 //! lists, MSI-X, NCQ-like queue management or a request queue.
 
 use core::ptr;
-use core::sync::atomic::{fence, Ordering};
+use core::sync::atomic::{fence, AtomicU64, Ordering};
 
 use crate::{dma, paging, pci};
 
@@ -36,6 +36,16 @@ const IO_WRITE: u8 = 0x01;
 const IO_READ: u8 = 0x02;
 const FEATURE_NUM_QUEUES: u32 = 0x07;
 const QUEUE_DEPTH: usize = 4;
+
+// Every queue entry and every one-block payload has to fit the DMA page this
+// driver owns; both limits are compile-time facts, so a future change to the
+// queue depth or the sector size fails the build instead of the device.
+const _: () = assert!(QUEUE_DEPTH * 64 <= dma::PAGE_BYTES);
+const _: () = assert!(QUEUE_DEPTH * 16 <= dma::PAGE_BYTES);
+const _: () = assert!(512 <= dma::PAGE_BYTES);
+
+/// Commands refused because a queue offset or a length did not fit the DMA page.
+static REFUSED: AtomicU64 = AtomicU64::new(0);
 
 #[repr(align(4096))]
 struct DmaPage([u8; 4096]);
@@ -395,6 +405,20 @@ fn io_command(report: &mut Info, opcode: u8, lba: u64, data: u64) -> Option<u16>
     let sq = page_address(ptr::addr_of!(IO_SQ));
     let cq = page_address(ptr::addr_of!(IO_CQ));
     let index = unsafe { IO_TAIL } % QUEUE_DEPTH;
+    // A submission or completion entry must stay inside its page, and one NVM
+    // command moves exactly `lba_size` bytes, which must fit the leased page.
+    // A request above either bound is counted and refused, never programmed.
+    if (index + 1) * 64 > dma::PAGE_BYTES
+        || (index + 1) * 16 > dma::PAGE_BYTES
+        || report.lba_size as usize > dma::PAGE_BYTES
+    {
+        let refused = REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
+        crate::kprintln!(
+            "[nvme] refused     queue entry or LBA size exceeds one DMA page | refused {}",
+            refused
+        );
+        return None;
+    }
     let cid = (unsafe { IO_TAIL } as u16).wrapping_add(1);
     let entry = sq + (index * 64) as u64;
     unsafe { ptr::write_bytes(entry as *mut u8, 0, 64) };
@@ -403,7 +427,7 @@ fn io_command(report: &mut Info, opcode: u8, lba: u64, data: u64) -> Option<u16>
     write64(entry, 24, data);
     write32(entry, 40, lba as u32); // LBA low
     write32(entry, 44, (lba >> 32) as u32); // LBA high
-    write32(entry, 48, 0); // NLB = 1 block, 0-based
+    write32(entry, 48, 0); // NLB is zero-based: 0 means one block (lba_size bytes)
     fence(Ordering::SeqCst);
     let tail = (unsafe { IO_TAIL } + 1) % QUEUE_DEPTH;
     unsafe { IO_TAIL = tail };
@@ -509,6 +533,11 @@ pub fn write_sector(lba: u64, input: &[u8; 512]) -> bool {
         return false;
     };
     status == 0
+}
+
+/// Commands refused because a queue offset or a length did not fit the DMA page.
+pub fn rejected() -> u64 {
+    REFUSED.load(Ordering::Relaxed)
 }
 
 /// Flush the NVMe volatile write cache (NVM Flush command).
