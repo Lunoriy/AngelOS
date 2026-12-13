@@ -1,0 +1,74 @@
+name: auto-merge
+
+# Runs after `verify` finishes. When the pull request comes from the owner and
+# verify passed, auto-merge (squash) is enabled and the branch is deleted.
+# When verify failed, the `needs-work` label and one short comment are added.
+# A red check never merges anything.
+
+on:
+  workflow_run:
+    workflows: [verify]
+    types: [completed]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: auto-merge-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: true
+
+jobs:
+  merge:
+    name: merge the owner's green pull request
+    if: github.event.workflow_run.event == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      OWNER_LOGIN: Lunoriy
+    steps:
+      - name: enable auto-merge, or label the pull request
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          sha="${{ github.event.workflow_run.head_sha }}"
+          conclusion="${{ github.event.workflow_run.conclusion }}"
+          run_id="${{ github.event.workflow_run.id }}"
+          repo="${{ github.repository }}"
+
+          pr="$(gh api "repos/$repo/commits/$sha/pulls" --jq 'if length == 0 then "" else (.[0].number | tostring) end')"
+          if [ -z "$pr" ]; then
+            echo "no pull request is open for $sha; nothing to do"
+            exit 0
+          fi
+
+          author="$(gh api "repos/$repo/pulls/$pr" --jq .user.login)"
+          if [ "$author" != "$OWNER_LOGIN" ]; then
+            echo "pull request #$pr comes from $author, not $OWNER_LOGIN; nothing to do"
+            exit 0
+          fi
+
+          if [ "$conclusion" = "success" ]; then
+            # --auto waits for the required checks; a red check is never merged.
+            if gh pr merge "$pr" --repo "$repo" --auto --squash --delete-branch; then
+              echo "auto-merge (squash) enabled on #$pr; the branch is deleted on merge" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "auto-merge is not enabled for this repository; merging the green pull request now" >> "$GITHUB_STEP_SUMMARY"
+              gh pr merge "$pr" --repo "$repo" --squash --delete-branch
+            fi
+            exit 0
+          fi
+
+          gh label create needs-work \
+            --repo "$repo" \
+            --description "verify failed; the change needs another commit" \
+            --color B60205 \
+            --force >/dev/null
+          gh pr edit "$pr" --repo "$repo" --add-label needs-work
+
+          failed="$(gh run view "$run_id" --repo "$repo" --json jobs \
+            --jq '[.jobs[] | select(.conclusion != "success" and .conclusion != "skipped") | .name] | join(", ")')"
+          gh pr comment "$pr" --repo "$repo" --body \
+            "verify did not pass: ${failed:-unknown step}. See run $run_id. Nothing is merged until the check is green."
+          echo "verify failed on #$pr (${failed:-unknown step}); labelled needs-work" >> "$GITHUB_STEP_SUMMARY"
