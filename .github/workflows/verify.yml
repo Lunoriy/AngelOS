@@ -1,7 +1,12 @@
 name: verify
 
-# One gate for every push and pull request: the workspace must check, build and
-# boot. A pull request is only merged when this job is green.
+# One gate for every push and pull request: the workspace must check, build and boot.
+# A pull request is only merged when this job is green.
+#
+# Pushes are never cancelled by a newer push. Cancelling them made every commit but
+# the last one show a red cross, which says nothing about the code. Pull requests
+# still cancel their own older runs, because only the newest commit of a branch
+# matters there.
 #
 # No secret is used here. Every step has a timeout, so no runner can be held.
 
@@ -15,7 +20,7 @@ permissions:
 
 concurrency:
   group: verify-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -33,10 +38,6 @@ jobs:
         with:
           fetch-depth: 1
 
-      # The toolchain comes from rust-toolchain.toml. Its target list is
-      # combined with the two targets the tree needs: the kernel is built for
-      # x86_64-unknown-none, the loader and the installer for
-      # x86_64-unknown-uefi.
       - name: rust toolchain and pinned targets
         timeout-minutes: 15
         run: |
@@ -64,8 +65,6 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-
 
-      # Pillow decodes the boot image at build time. gcc/g++ build the C and C++
-      # ring-3 images. QEMU and OVMF run the boot test.
       - name: host build and emulator dependencies
         timeout-minutes: 15
         run: |
@@ -73,13 +72,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             python3-pil gcc g++ qemu-system-x86 ovmf \
-            parted dosfstools mtools
+            parted dosfstools mtools xorriso
 
-      # The kernel embeds the generated ring-3 images, the splash asset and the
-      # ESP kernel ELF with include_bytes!, so the build runs before
-      # `cargo check` can resolve those paths on a clean checkout.
       - name: build (scripts/build.sh)
-        timeout-minutes: 20
+        timeout-minutes: 25
         run: bash scripts/build.sh
 
       - name: cargo check --workspace
