@@ -6,7 +6,11 @@
 
 use core::fmt;
 
-const COM1: u16 = 0x3F8;
+pub const COM1: u16 = 0x3F8;
+const SCRATCH: u16 = 7;
+
+static mut PORT: u16 = COM1;
+static mut PRESENT: bool = false;
 
 /// Write one byte to an I/O port.
 ///
@@ -28,42 +32,143 @@ pub unsafe fn inb(port: u16) -> u8 {
     value
 }
 
-/// Program COM1: no interrupts, 115200 baud, 8 data bits, no parity, 1 stop bit,
-/// FIFO enabled, DTR+RTS raised.
-pub fn init() {
+/// Read one 16-bit word.
+///
+/// # Safety
+/// CPL0 only; the caller must know the port is safe to read.
+#[inline]
+pub unsafe fn inw(port: u16) -> u16 {
+    let value: u16;
+    core::arch::asm!("in ax, dx", out("ax") value, in("dx") port, options(nostack, preserves_flags));
+    value
+}
+
+/// Read one 32-bit dword.
+///
+/// # Safety
+/// CPL0 only; the caller must know the port is safe to read.
+#[inline]
+pub unsafe fn inl(port: u16) -> u32 {
+    let value: u32;
+    core::arch::asm!("in eax, dx", out("eax") value, in("dx") port, options(nostack, preserves_flags));
+    value
+}
+
+/// Write one 16-bit word.
+///
+/// # Safety
+/// CPL0 only; the caller must know the port is safe to write.
+#[inline]
+pub unsafe fn outw(port: u16, value: u16) {
+    core::arch::asm!("out dx, ax", in("dx") port, in("ax") value, options(nostack, preserves_flags));
+}
+
+/// Write one 32-bit dword.
+///
+/// # Safety
+/// CPL0 only; the caller must know the port is safe to write.
+#[inline]
+pub unsafe fn outl(port: u16, value: u32) {
+    core::arch::asm!("out dx, eax", in("dx") port, in("eax") value, options(nostack, preserves_flags));
+}
+
+/// Probe for a 16550-compatible UART with the scratch register (offset 7).
+/// Firmware may leave any value there, so two complementary patterns are used.
+pub fn detect(port: u16) -> bool {
     unsafe {
-        outb(COM1 + 1, 0x00); // disable UART interrupts
-        outb(COM1 + 3, 0x80); // divisor latch access
-        outb(COM1 + 0, 0x01); // 1 -> 115200 baud
-        outb(COM1 + 1, 0x00);
-        outb(COM1 + 3, 0x03); // 8N1
-        outb(COM1 + 2, 0xC7); // FIFO: enable, clear, 14-byte threshold
-        outb(COM1 + 4, 0x03); // DTR | RTS
+        outb(port + SCRATCH, 0x5A);
+        if inb(port + SCRATCH) != 0x5A {
+            return false;
+        }
+        outb(port + SCRATCH, 0xA5);
+        inb(port + SCRATCH) == 0xA5
     }
+}
+
+/// Program the first serial port as the diagnostic console: no interrupts,
+/// 115200 baud, 8 data bits, no parity, 1 stop bit, FIFO enabled, DTR+RTS
+/// raised. A missing UART is recorded, not treated as fatal: the screen remains
+/// a usable sink and every later write skips the dead port.
+pub fn init() {
+    init_port(COM1);
+}
+
+/// Program an explicit UART base. Used by `init`; a different base helps on
+/// boards that boot their debug console on COM2.
+pub fn init_port(base: u16) {
+    let present = detect(base);
+    unsafe {
+        PORT = base;
+        PRESENT = present;
+        outb(base + 1, 0x00); // disable UART interrupts
+        outb(base + 3, 0x80); // divisor latch access
+        outb(base + 0, 0x01); // 1 -> 115200 baud
+        outb(base + 1, 0x00);
+        outb(base + 3, 0x03); // 8N1
+        outb(base + 2, 0xC7); // FIFO: enable, clear, 14-byte threshold
+        outb(base + 4, 0x03); // DTR | RTS
+        outb(base + 7, 0x00); // leave the scratch register clean
+    }
+}
+
+/// True when the scratch-register probe found a UART at the configured base.
+pub fn present() -> bool {
+    unsafe { PRESENT }
+}
+
+/// Configured UART base port.
+pub fn port() -> u16 {
+    unsafe { PORT }
 }
 
 /// Block until the transmitter is empty, then send one raw byte. Every byte is
 /// mirrored to the GOP boot console as well; the UART remains the diagnostic
 /// transport and the framebuffer is the local display.
 pub fn write_byte(byte: u8) {
-    crate::splash::console_byte(byte);
+    emit_byte(byte, true, true);
+}
+
+/// Send one byte to the selected sinks. A dead UART is skipped so a machine
+/// without COM1 still boots with the screen log only.
+pub fn emit_byte(byte: u8, uart: bool, screen: bool) {
+    if screen {
+        crate::splash::console_byte(byte);
+    }
+    if !uart || unsafe { !PRESENT } {
+        return;
+    }
+    let port = unsafe { PORT };
     unsafe {
         // Bounded wait: a missing UART must not hang the kernel.
         for _ in 0..1_000_000 {
-            if inb(COM1 + 5) & 0x20 != 0 {
+            if inb(port + 5) & 0x20 != 0 {
                 break;
             }
             core::hint::spin_loop();
         }
-        outb(COM1, byte);
+        outb(port, byte);
+    }
+}
+
+/// Send a string to the selected sinks, translating `\n` into CRLF.
+pub fn emit(text: &str, uart: bool, screen: bool) {
+    for byte in text.bytes() {
+        if byte == b'\n' {
+            emit_byte(b'\r', uart, screen);
+        }
+        emit_byte(byte, uart, screen);
     }
 }
 
 /// Non-blocking read of one byte from the UART receive buffer.
 pub fn try_read() -> Option<u8> {
     unsafe {
-        if inb(COM1 + 5) & 0x01 != 0 {
-            Some(inb(COM1))
+        if !PRESENT {
+            return None;
+        }
+        let port = PORT;
+        if inb(port + 5) & 0x01 != 0 {
+            Some(inb(port))
         } else {
             None
         }
@@ -91,12 +196,7 @@ pub struct SerialWriter;
 
 impl fmt::Write for SerialWriter {
     fn write_str(&mut self, text: &str) -> fmt::Result {
-        for byte in text.bytes() {
-            if byte == b'\n' {
-                write_byte(b'\r');
-            }
-            write_byte(byte);
-        }
+        emit(text, true, true);
         Ok(())
     }
 }

@@ -1,12 +1,15 @@
-//! ANGEL PCI — read-only PCIe configuration-space discovery (M4.1).
+//! ANGEL PCI — PCI/PCIe configuration-space discovery.
 //!
 //! The ACPI MCFG table gives the ECAM window. AngelOS maps exactly one 4 KiB
 //! configuration page per function as uncached MMIO, reads the standard header,
-//! and records BARs and MSI/MSI-X/PCIe capabilities. It never writes a BAR, never
-//! enables a device and never programs an interrupt.
+//! and records BARs and MSI/MSI-X/PCIe capabilities. Without MCFG (or without
+//! ACPI at all) the same enumeration runs through the legacy 0xCF8/0xCFC
+//! mechanism, so an older board still gets a device list.
 //!
-//! This is the prerequisite for NVMe, AHCI, Ethernet and GPU work; it is not a
-//! driver and does not claim one.
+//! Enumeration is read-only: it never writes a BAR, never enables a device and
+//! never programs an interrupt. That makes it safe on firmware that is still
+//! the only owner of the bus, and it is the prerequisite for NVMe, AHCI,
+//! Ethernet and GPU work.
 
 use core::ptr;
 
@@ -15,6 +18,8 @@ use crate::{acpi, paging};
 pub const MAX_DEVICES: usize = 128;
 const CONFIG_BYTES: u64 = 4096;
 const INVALID_VENDOR: u16 = 0xFFFF;
+const CONFIG_ADDRESS: u16 = 0xCF8;
+const CONFIG_DATA: u16 = 0xCFC;
 
 #[derive(Clone, Copy)]
 pub struct Device {
@@ -64,6 +69,7 @@ impl Device {
 #[derive(Clone, Copy)]
 pub struct Report {
     pub ecam: bool,
+    pub legacy: bool,
     pub segment: u16,
     pub start_bus: u8,
     pub end_bus: u8,
@@ -79,6 +85,7 @@ pub struct Report {
 impl Report {
     const EMPTY: Report = Report {
         ecam: false,
+        legacy: false,
         segment: 0,
         start_bus: 0,
         end_bus: 0,
@@ -108,15 +115,74 @@ pub fn device(index: usize) -> Option<Device> {
     Some(unsafe { DEVICES[index] })
 }
 
-/// Read one byte from a function's ECAM page. The page must already be mapped
-/// by `init`; this is used by the IRQ router for chipset interconnect registers.
+/// One function's configuration access: either the mapped ECAM page or the
+/// legacy configuration ports. `ecam == 0` selects the legacy path.
+#[derive(Clone, Copy)]
+struct Access {
+    ecam: u64,
+    bus: u8,
+    device: u8,
+    function: u8,
+}
+
+impl Access {
+    const fn ecam(ecam: u64, bus: u8, device: u8, function: u8) -> Self {
+        Access { ecam, bus, device, function }
+    }
+
+    const fn legacy(bus: u8, device: u8, function: u8) -> Self {
+        Access { ecam: 0, bus, device, function }
+    }
+
+    fn address(self) -> u64 {
+        config_address(self.ecam, self.bus, self.device, self.function)
+    }
+
+    fn read_u8(self, offset: u16) -> u8 {
+        if self.ecam != 0 {
+            return unsafe { read_u8(self.address(), offset) };
+        }
+        let aligned = offset & !3;
+        let shift = (offset & 3) * 8;
+        (legacy_read_u32(self.bus, self.device, self.function, aligned) >> shift) as u8
+    }
+
+    fn read_u16(self, offset: u16) -> u16 {
+        if self.ecam != 0 {
+            return unsafe { read_u16(self.address(), offset) };
+        }
+        if offset & 1 == 0 {
+            let aligned = offset & !3;
+            let value = legacy_read_u32(self.bus, self.device, self.function, aligned);
+            return if offset & 3 == 0 {
+                value as u16
+            } else {
+                (value >> 16) as u16
+            };
+        }
+        (self.read_u8(offset) as u16) | ((self.read_u8(offset + 1) as u16) << 8)
+    }
+
+    fn read_u32(self, offset: u16) -> u32 {
+        if self.ecam != 0 {
+            return unsafe { read_u32(self.address(), offset) };
+        }
+        legacy_read_u32(self.bus, self.device, self.function, offset & !3)
+    }
+}
+
+/// Read one byte from a function's configuration space. Uses ECAM when MCFG is
+/// present and the page was mapped by `init`, legacy ports otherwise.
 pub fn config_read_u8(device: &Device, offset: u16) -> Option<u8> {
-    let acpi = acpi::info();
-    if !acpi.valid || acpi.ecam_base == 0 || offset >= CONFIG_BYTES as u16 {
+    if offset >= CONFIG_BYTES as u16 {
         return None;
     }
-    let address = config_address(acpi.ecam_base, device.bus, device.device, device.function);
-    Some(unsafe { read_u8(address, offset) })
+    let acpi = acpi::info();
+    if acpi.valid && acpi.ecam_base != 0 {
+        let address = config_address(acpi.ecam_base, device.bus, device.device, device.function);
+        return Some(unsafe { read_u8(address, offset) });
+    }
+    Some(Access::legacy(device.bus, device.device, device.function).read_u8(offset))
 }
 
 fn config_address(ecam: u64, bus: u8, device: u8, function: u8) -> u64 {
@@ -129,6 +195,21 @@ fn config_address(ecam: u64, bus: u8, device: u8, function: u8) -> u64 {
 fn map_function(ecam: u64, bus: u8, device: u8, function: u8) -> bool {
     let address = config_address(ecam, bus, device, function);
     paging::map_mmio(address, CONFIG_BYTES as usize)
+}
+
+/// Legacy configuration cycle: bit 31 enables the cycle, bits 16-23 select the
+/// bus, 11-15 the device, 8-10 the function and 2-7 the dword offset.
+fn legacy_read_u32(bus: u8, device: u8, function: u8, offset: u16) -> u32 {
+    let address = 0x8000_0000u32
+        | ((bus as u32) << 16)
+        | ((device as u32) << 11)
+        | ((function as u32) << 8)
+        | (offset as u32 & 0xFC);
+    // SAFETY: CPL0 port I/O to the architectural PCI configuration ports.
+    unsafe {
+        crate::serial::outl(CONFIG_ADDRESS, address);
+        crate::serial::inl(CONFIG_DATA)
+    }
 }
 
 unsafe fn read_u8(address: u64, offset: u16) -> u8 {
@@ -151,17 +232,18 @@ unsafe fn read_u32(address: u64, offset: u16) -> u32 {
     value
 }
 
-fn read_bars(address: u64) -> ([u64; 6], [bool; 6]) {
+fn read_bars(access: &Access) -> ([u64; 6], [bool; 6]) {
     let mut bars = [0u64; 6];
     let mut io = [false; 6];
     let mut index = 0usize;
     while index < 6 {
         let offset = 0x10 + (index as u16) * 4;
-        let raw = unsafe { read_u32(address, offset) };
+        let raw = access.read_u32(offset);
         let is_io = raw & 1 != 0;
         io[index] = is_io;
         if !is_io && (raw >> 1) & 3 == 2 && index < 5 {
-            let high = unsafe { read_u32(address, offset + 4) };
+            // 64-bit MMIO BAR: the next slot holds the upper half.
+            let high = access.read_u32(offset + 4);
             bars[index] = ((raw as u64) & !0xF) | ((high as u64) << 32);
             index += 1;
             bars[index] = 0;
@@ -178,12 +260,12 @@ fn read_bars(address: u64) -> ([u64; 6], [bool; 6]) {
     (bars, io)
 }
 
-fn read_capabilities(address: u64) -> (bool, bool, bool) {
-    let status = unsafe { read_u16(address, 0x06) };
+fn read_capabilities(access: &Access) -> (bool, bool, bool) {
+    let status = access.read_u16(0x06);
     if status & 0x10 == 0 {
         return (false, false, false);
     }
-    let mut pointer = unsafe { read_u8(address, 0x34) } & 0xFC;
+    let mut pointer = access.read_u8(0x34) & 0xFC;
     let mut msi = false;
     let mut msix = false;
     let mut pcie = false;
@@ -191,8 +273,8 @@ fn read_capabilities(address: u64) -> (bool, bool, bool) {
         if pointer < 0x40 || pointer > 0xFC {
             break;
         }
-        let id = unsafe { read_u8(address, pointer as u16) };
-        let next = unsafe { read_u8(address, pointer as u16 + 1) } & 0xFC;
+        let id = access.read_u8(pointer as u16);
+        let next = access.read_u8(pointer as u16 + 1) & 0xFC;
         match id {
             0x05 => msi = true,
             0x10 => pcie = true,
@@ -207,26 +289,25 @@ fn read_capabilities(address: u64) -> (bool, bool, bool) {
     (msi, msix, pcie)
 }
 
-fn read_function(ecam: u64, bus: u8, device: u8, function: u8) -> Option<Device> {
-    let address = config_address(ecam, bus, device, function);
-    let vendor = unsafe { read_u16(address, 0x00) };
+fn read_function(access: &Access) -> Option<Device> {
+    let vendor = access.read_u16(0x00);
     if vendor == INVALID_VENDOR {
         return None;
     }
-    let header = unsafe { read_u8(address, 0x0E) };
-    let class = unsafe { read_u8(address, 0x0B) };
-    let subclass = unsafe { read_u8(address, 0x0A) };
-    let prog_if = unsafe { read_u8(address, 0x09) };
-    let subsystem_vendor = unsafe { read_u16(address, 0x2C) };
-    let subsystem_id = unsafe { read_u16(address, 0x2E) };
-    let (bars, bar_io) = read_bars(address);
-    let (msi, msix, pcie) = read_capabilities(address);
+    let header = access.read_u8(0x0E);
+    let class = access.read_u8(0x0B);
+    let subclass = access.read_u8(0x0A);
+    let prog_if = access.read_u8(0x09);
+    let subsystem_vendor = access.read_u16(0x2C);
+    let subsystem_id = access.read_u16(0x2E);
+    let (bars, bar_io) = read_bars(access);
+    let (msi, msix, pcie) = read_capabilities(access);
     Some(Device {
-        bus,
-        device,
-        function,
+        bus: access.bus,
+        device: access.device,
+        function: access.function,
         vendor,
-        device_id: unsafe { read_u16(address, 0x02) },
+        device_id: access.read_u16(0x02),
         class,
         subclass,
         prog_if,
@@ -238,37 +319,28 @@ fn read_function(ecam: u64, bus: u8, device: u8, function: u8) -> Option<Device>
         msi,
         msix,
         pcie,
-        interrupt_line: unsafe { read_u8(address, 0x3C) },
-        interrupt_pin: unsafe { read_u8(address, 0x3D) },
+        interrupt_line: access.read_u8(0x3C),
+        interrupt_pin: access.read_u8(0x3D),
     })
 }
 
-/// Enumerate the MCFG ECAM window. Returns a report for the boot log; failures
-/// are recorded, not fatal.
-pub fn init() -> Report {
-    let acpi = acpi::info();
-    let mut report = Report {
-        ecam: acpi.ecam_base != 0,
-        segment: acpi.ecam_segment,
-        start_bus: acpi.ecam_start_bus,
-        end_bus: acpi.ecam_end_bus,
-        error: "",
-        ..Report::EMPTY
-    };
-    if !acpi.valid || acpi.ecam_base == 0 {
-        report.error = "no ACPI MCFG ECAM window";
-        unsafe { REPORT = report };
-        return report;
+fn record_function(access: &Access, count: &mut usize, truncated: &mut bool) {
+    if let Some(found) = read_function(access) {
+        if *count < MAX_DEVICES {
+            // SAFETY: single-threaded boot path; `count` stays in bounds.
+            unsafe { DEVICES[*count] = found };
+            *count += 1;
+        } else {
+            *truncated = true;
+        }
     }
-    if acpi.ecam_end_bus < acpi.ecam_start_bus {
-        report.error = "MCFG bus range is reversed";
-        unsafe { REPORT = report };
-        return report;
-    }
+}
 
-    let ecam = acpi.ecam_base;
+/// Enumerate through the MCFG ECAM window: map one page per function, then read
+/// the standard header.
+fn init_ecam(ecam: u64, start_bus: u8, end_bus: u8, report: &mut Report) -> usize {
     let mut count = 0usize;
-    for bus in acpi.ecam_start_bus..=acpi.ecam_end_bus {
+    for bus in start_bus..=end_bus {
         report.buses_scanned += 1;
         for device in 0..32u8 {
             if !map_function(ecam, bus, device, 0) {
@@ -276,11 +348,11 @@ pub fn init() -> Report {
                 continue;
             }
             report.mapped_pages += 1;
-            let vendor = unsafe { read_u16(config_address(ecam, bus, device, 0), 0x00) };
-            if vendor == INVALID_VENDOR {
+            let first = Access::ecam(ecam, bus, device, 0);
+            if first.read_u16(0x00) == INVALID_VENDOR {
                 continue;
             }
-            let header = unsafe { read_u8(config_address(ecam, bus, device, 0), 0x0E) };
+            let header = first.read_u8(0x0E);
             let functions = if header & 0x80 != 0 { 8 } else { 1 };
             for function in 0..functions {
                 if function != 0 {
@@ -291,20 +363,69 @@ pub fn init() -> Report {
                     report.mapped_pages += 1;
                 }
                 report.functions += 1;
-                if let Some(found) = read_function(ecam, bus, device, function) {
-                    if count < MAX_DEVICES {
-                        unsafe { DEVICES[count] = found };
-                        count += 1;
-                    } else {
-                        report.truncated = true;
-                    }
-                }
+                let access = Access::ecam(ecam, bus, device, function);
+                record_function(&access, &mut count, &mut report.truncated);
             }
         }
     }
+    count
+}
+
+/// Enumerate through 0xCF8/0xCFC. Bus 0 is always scanned; higher buses are
+/// scanned too because a bridge can hide the only interesting device there.
+fn init_legacy(report: &mut Report) -> usize {
+    let mut count = 0usize;
+    for bus in 0..=255u8 {
+        report.buses_scanned += 1;
+        for device in 0..32u8 {
+            let first = Access::legacy(bus, device, 0);
+            if first.read_u16(0x00) == INVALID_VENDOR {
+                continue;
+            }
+            let header = first.read_u8(0x0E);
+            let functions = if header & 0x80 != 0 { 8 } else { 1 };
+            for function in 0..functions {
+                report.functions += 1;
+                let access = Access::legacy(bus, device, function);
+                record_function(&access, &mut count, &mut report.truncated);
+            }
+        }
+    }
+    count
+}
+
+/// Enumerate PCI/PCIe functions. ECAM is preferred; without MCFG the legacy
+/// configuration ports are used. Returns a report for the boot log; failures
+/// are recorded, not fatal.
+pub fn init() -> Report {
+    let acpi = acpi::info();
+    let mut report = Report {
+        ecam: acpi.valid && acpi.ecam_base != 0,
+        segment: acpi.ecam_segment,
+        start_bus: acpi.ecam_start_bus,
+        end_bus: acpi.ecam_end_bus,
+        error: "",
+        ..Report::EMPTY
+    };
+
+    let count = if report.ecam && acpi.ecam_end_bus >= acpi.ecam_start_bus {
+        init_ecam(acpi.ecam_base, acpi.ecam_start_bus, acpi.ecam_end_bus, &mut report)
+    } else {
+        report.ecam = false;
+        report.legacy = true;
+        report.segment = 0;
+        report.start_bus = 0;
+        report.end_bus = 255;
+        init_legacy(&mut report)
+    };
+
     report.devices = count;
     if count == 0 {
-        report.error = "ECAM window contains no PCI functions";
+        report.error = if report.legacy {
+            "no PCI functions on the legacy configuration ports"
+        } else {
+            "ECAM window contains no PCI functions"
+        };
     }
     unsafe {
         COUNT = count;

@@ -242,6 +242,35 @@ angel_exc_table:
 "#
 );
 
+/// NMI-safe entry. Vector 2 is not an exception with a normal recovery path:
+/// firmware, a chipset watchdog or a RAS source can raise it at any time, even
+/// while the kernel holds a lock. The handler therefore does exactly one thing:
+/// bump a lock-free counter and return with `iretq`. It allocates nothing, logs
+/// nothing and writes no EOI (an NMI is not delivered through the LAPIC).
+/// The counter is the only state and is read with `nmi_count`.
+pub static NMI_COUNT: AtomicU64 = AtomicU64::new(0);
+
+core::arch::global_asm!(
+    r#"
+    .section .text
+    .globl angel_nmi_stub
+angel_nmi_stub:
+    lock inc qword ptr [rip + {count}]
+    iretq
+"#,
+    count = sym NMI_COUNT,
+);
+
+unsafe extern "C" {
+    fn angel_nmi_stub();
+}
+
+/// Number of NMIs taken since boot. A non-zero value on a quiet machine points
+/// at firmware (SMI/NMI watchdog) and is worth reporting, not hiding.
+pub fn nmi_count() -> u64 {
+    NMI_COUNT.load(Ordering::Relaxed)
+}
+
 /// Dedicated stack for the timer ISR (32 KiB).
 static mut TIMER_STACK: Stack<32768> = Stack([0; 32768]);
 static mut TIMER_RSP_SAVE: u64 = 0;
@@ -714,6 +743,12 @@ pub fn install_idt() {
                 IdtEntry::new(handler, selector, arch::DOUBLE_FAULT_IST),
             );
         }
+        // The generic exception stub for vector 2 would halt the machine. An
+        // NMI must be survivable, so the gate points at the counter stub.
+        core::ptr::write(
+            base.add(2),
+            IdtEntry::new(angel_nmi_stub as *const () as usize, selector, 0),
+        );
         let timer = angel_timer_stub as *const () as usize;
         core::ptr::write(base.add(TIMER_VECTOR as usize), IdtEntry::new(timer, selector, 0));
         let lapic_timer = angel_lapic_measure_stub as *const () as usize;
@@ -979,10 +1014,25 @@ pub fn halt() -> ! {
     }
 }
 
-/// Cold-reset the machine through the keyboard controller.
+/// Reset the machine: ACPI reset register first, then the chipset reset port,
+/// then the keyboard controller pulse. Each step only runs if the one before it
+/// returned, and a working step never returns.
 pub fn reboot() -> ! {
     disable();
+    let method = crate::acpi::reset();
+    // The ACPI request returned, so the platform ignored it.
+    crate::kprintln!("[angel] ACPI reset unavailable: {}", method);
     unsafe {
+        // 0xCF9: bit 1 = system reset, bit 2 = full reset.
+        crate::serial::outb(0xCF9, 0x02);
+        for _ in 0..10_000 {
+            core::hint::spin_loop();
+        }
+        crate::serial::outb(0xCF9, 0x06);
+        for _ in 0..100_000 {
+            core::hint::spin_loop();
+        }
+        // Last resort: keyboard controller pulse reset.
         for _ in 0..100 {
             if crate::serial::inb(0x64) & 0x02 == 0 {
                 break;

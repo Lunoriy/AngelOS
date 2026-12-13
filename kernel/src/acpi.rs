@@ -7,6 +7,10 @@
 //!
 //! Discovery is separate from use: MADT also carries ISA interrupt-source
 //! overrides, which `apic` maps to GSI lines before programming a redirection.
+//!
+//! The RSDP itself is looked for in three places: the pointer the loader passed,
+//! the EBDA and the firmware area below 1 MiB. The FADT additionally supplies
+//! the PM1 blocks, the SCI interrupt and the ACPI 2.0 reset register.
 
 use core::arch::x86_64::__cpuid;
 
@@ -24,6 +28,15 @@ pub const MAX_CPUS: usize = 64;
 const SDT_HEADER_BYTES: usize = 36;
 const MAX_TABLE_BYTES: usize = 1024 * 1024;
 const MAX_TABLES: usize = 8;
+/// ACPI 6.x, 5.2.5.1: the RSDP is 16-byte aligned inside the first KiB of the
+/// EBDA or inside the 0xE0000-0xFFFFF firmware area. Both ranges are inside the
+/// kernel identity map, so scanning needs no temporary mapping.
+const EBDA_POINTER: u64 = 0x40E;
+const EBDA_MIN: u64 = 0x8_0000;
+const EBDA_MAX: u64 = 0xA_0000;
+const EBDA_SCAN_BYTES: u64 = 1024;
+const BIOS_SCAN_START: u64 = 0xE_0000;
+const BIOS_SCAN_END: u64 = 0x10_0000;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -41,6 +54,7 @@ struct SdtHeader {
 
 pub struct Info {
     pub valid: bool,
+    pub rsdp: u64,
     pub xsdt: bool,
     pub tables: usize,
     pub cpus: u32,
@@ -57,6 +71,15 @@ pub struct Info {
     pub pm_timer_port: u32,
     pub pm_timer_len: u8,
     pub pm_timer_64bit: bool,
+    pub sci_irq: u16,
+    pub pm1a_event_port: u32,
+    pub pm1a_control_port: u32,
+    pub pm1b_control_port: u32,
+    pub pm1_control_len: u8,
+    pub reset_register: u64,
+    pub reset_space: u8,
+    pub reset_width: u8,
+    pub reset_value: u8,
     pub hpet: bool,
     pub hpet_base: u64,
     pub hpet_period_fs: u32,
@@ -96,6 +119,17 @@ static mut FADT_PRESENT: bool = false;
 static mut PM_TIMER_PORT: u32 = 0;
 static mut PM_TIMER_LEN: u8 = 0;
 static mut PM_TIMER_64BIT: bool = false;
+static mut SCI_IRQ: u16 = 0;
+static mut PM1A_EVENT_PORT: u32 = 0;
+static mut PM1A_CONTROL_PORT: u32 = 0;
+static mut PM1B_CONTROL_PORT: u32 = 0;
+static mut PM1_CONTROL_LEN: u8 = 0;
+static mut RESET_REG_ADDRESS: u64 = 0;
+static mut RESET_REG_SPACE: u8 = 0;
+static mut RESET_REG_WIDTH: u8 = 0;
+static mut RESET_REG_OFFSET: u8 = 0;
+static mut RESET_VALUE: u8 = 0;
+static mut RSDP_SOURCE: &'static str = "not searched";
 static mut HPET_PRESENT: bool = false;
 static mut HPET_BASE: u64 = 0;
 static mut HPET_PERIOD_FS: u32 = 0;
@@ -115,7 +149,77 @@ static mut TABLE_SIGS: [u32; MAX_TABLES] = [0; MAX_TABLES];
 static mut TABLE_ADDRS: [u64; MAX_TABLES] = [0; MAX_TABLES];
 
 pub fn capture(rsdp: Option<u64>) {
-    unsafe { RSDP = rsdp.unwrap_or(0) };
+    unsafe {
+        RSDP = rsdp.unwrap_or(0);
+        RSDP_SOURCE = if RSDP == 0 { "no boot handoff pointer" } else { "boot handoff" };
+    }
+}
+
+/// Where the RSDP came from: `boot handoff`, `EBDA scan`, `BIOS-area scan` or
+/// `not found`.
+pub fn rsdp_source() -> &'static str {
+    unsafe { RSDP_SOURCE }
+}
+
+/// 16-byte alignment, signature and the 20-byte checksum, in that order.
+unsafe fn valid_rsdp(addr: u64) -> bool {
+    if addr == 0 || addr & 0xF != 0 {
+        return false;
+    }
+    for index in 0..RSDP_SIGNATURE.len() {
+        if unsafe { read_u8(addr + index as u64) } != RSDP_SIGNATURE[index] {
+            return false;
+        }
+    }
+    unsafe { checksum_ok(addr, 20) }
+}
+
+/// Scan a range in 16-byte steps for a checksum-valid RSDP.
+unsafe fn scan_range(start: u64, end: u64) -> Option<u64> {
+    let mut addr = start & !0xF;
+    while addr + 20 <= end {
+        if unsafe { valid_rsdp(addr) } {
+            return Some(addr);
+        }
+        addr += 16;
+    }
+    None
+}
+
+/// Locate the RSDP and remember where it came from.
+///
+/// Order: the pointer the loader passed, the EBDA, then the firmware area. A
+/// candidate that fails signature or checksum is skipped, never trusted. The
+/// whole search stays below 1 MiB and therefore needs no mapping.
+pub fn discover(handoff: Option<u64>) -> Option<u64> {
+    if let Some(addr) = handoff {
+        if unsafe { valid_rsdp(addr) } {
+            unsafe {
+                RSDP = addr;
+                RSDP_SOURCE = "boot handoff";
+            }
+            return Some(addr);
+        }
+    }
+    let ebda = (unsafe { read_u16(EBDA_POINTER) } as u64) << 4;
+    if (EBDA_MIN..EBDA_MAX).contains(&ebda) {
+        if let Some(addr) = unsafe { scan_range(ebda, ebda + EBDA_SCAN_BYTES) } {
+            unsafe {
+                RSDP = addr;
+                RSDP_SOURCE = "EBDA scan";
+            }
+            return Some(addr);
+        }
+    }
+    if let Some(addr) = unsafe { scan_range(BIOS_SCAN_START, BIOS_SCAN_END) } {
+        unsafe {
+            RSDP = addr;
+            RSDP_SOURCE = "BIOS-area scan";
+        }
+        return Some(addr);
+    }
+    unsafe { RSDP_SOURCE = "not found" };
+    None
 }
 
 pub fn last_error() -> &'static str {
@@ -126,6 +230,7 @@ pub fn info() -> Info {
     unsafe {
         Info {
             valid: VALID,
+            rsdp: RSDP,
             xsdt: XSDT,
             tables: TABLE_COUNT,
             cpus: CPUS,
@@ -142,6 +247,15 @@ pub fn info() -> Info {
             pm_timer_port: PM_TIMER_PORT,
             pm_timer_len: PM_TIMER_LEN,
             pm_timer_64bit: PM_TIMER_64BIT,
+            sci_irq: SCI_IRQ,
+            pm1a_event_port: PM1A_EVENT_PORT,
+            pm1a_control_port: PM1A_CONTROL_PORT,
+            pm1b_control_port: PM1B_CONTROL_PORT,
+            pm1_control_len: PM1_CONTROL_LEN,
+            reset_register: RESET_REG_ADDRESS,
+            reset_space: RESET_REG_SPACE,
+            reset_width: RESET_REG_WIDTH,
+            reset_value: RESET_VALUE,
             hpet: HPET_PRESENT,
             hpet_base: HPET_BASE,
             hpet_period_fs: HPET_PERIOD_FS,
@@ -223,9 +337,12 @@ fn record(signature: u32, addr: u64) {
 
 /// Walk the root table and parse the tables ANGEL currently understands.
 pub fn init() -> bool {
+    if unsafe { RSDP } == 0 {
+        let _ = discover(None);
+    }
     let rsdp = unsafe { RSDP };
     if rsdp == 0 {
-        unsafe { ERROR = "no RSDP captured" };
+        unsafe { ERROR = "no RSDP in the handoff, the EBDA or the firmware area" };
         return false;
     }
     if !unsafe { checksum_ok(rsdp, 20) } {
@@ -288,6 +405,16 @@ pub fn init() -> bool {
         PM_TIMER_PORT = 0;
         PM_TIMER_LEN = 0;
         PM_TIMER_64BIT = false;
+        SCI_IRQ = 0;
+        PM1A_EVENT_PORT = 0;
+        PM1A_CONTROL_PORT = 0;
+        PM1B_CONTROL_PORT = 0;
+        PM1_CONTROL_LEN = 0;
+        RESET_REG_ADDRESS = 0;
+        RESET_REG_SPACE = 0;
+        RESET_REG_WIDTH = 0;
+        RESET_REG_OFFSET = 0;
+        RESET_VALUE = 0;
         HPET_PRESENT = false;
         HPET_BASE = 0;
         HPET_PERIOD_FS = 0;
@@ -475,13 +602,16 @@ unsafe fn parse_mcfg(addr: u64, length: usize) {
     }
 }
 
-/// FADT: PM timer port, length and the 32/64-bit flag. Everything is bounds
-/// checked against the table length before it is read.
+/// FADT: PM timer, PM1 event/control blocks, SCI interrupt and the ACPI 2.0
+/// reset register. Every field is bounds checked against the table length
+/// before it is read; a short table yields fewer fields, never a wild read.
 unsafe fn parse_fadt(addr: u64, length: usize) {
     if length < 116 {
         return;
     }
-    // ACPI 6.x FADT: PM_TMR_BLK at 76, PM_TMR_LEN at 91, FLAGS at 112.
+    // ACPI 6.x FADT: SCI_INT 46, PM1a_EVT_BLK 56, PM1a_CNT_BLK 64,
+    // PM1b_CNT_BLK 68, PM_TMR_BLK 76, PM1_CNT_LEN 89, PM_TMR_LEN 91,
+    // FLAGS 112.
     let port = unsafe { read_u32(addr + 76) };
     let timer_len = unsafe { read_u8(addr + 91) };
     let flags = unsafe { read_u32(addr + 112) };
@@ -490,7 +620,132 @@ unsafe fn parse_fadt(addr: u64, length: usize) {
         PM_TIMER_PORT = port;
         PM_TIMER_LEN = timer_len;
         PM_TIMER_64BIT = flags & (1 << 8) != 0;
+        SCI_IRQ = read_u16(addr + 46);
+        PM1A_EVENT_PORT = read_u32(addr + 56);
+        PM1A_CONTROL_PORT = read_u32(addr + 64);
+        PM1B_CONTROL_PORT = read_u32(addr + 68);
+        PM1_CONTROL_LEN = read_u8(addr + 89);
     }
+    // RESET_REG (12-byte GAS) sits at 116, RESET_VALUE at 128 (ACPI 2.0+).
+    if length >= 129 {
+        let space = unsafe { read_u8(addr + 116) };
+        let width = unsafe { read_u8(addr + 117) };
+        let bit_offset = unsafe { read_u8(addr + 118) };
+        let reset_address = unsafe { read_u64(addr + 120) };
+        let value = unsafe { read_u8(addr + 128) };
+        unsafe {
+            RESET_REG_SPACE = space;
+            RESET_REG_WIDTH = width;
+            RESET_REG_OFFSET = bit_offset;
+            RESET_REG_ADDRESS = reset_address;
+            RESET_VALUE = value;
+        }
+    }
+}
+
+/// Write the FADT reset value at the requested width.
+unsafe fn write_reset_value(port: u16, value: u8, width: u8) {
+    unsafe {
+        match width {
+            0..=8 => crate::serial::outb(port, value),
+            9..=16 => crate::serial::outw(port, value as u16),
+            _ => crate::serial::outl(port, value as u32),
+        }
+    }
+}
+
+/// Ask the platform to reset through the FADT reset register.
+///
+/// Returns a short status only when the request could not be issued or the
+/// machine did not reset. A working reset register never returns. The caller
+/// must have a fallback (chipset reset, keyboard controller) because firmware
+/// that advertises a reset register may still ignore it.
+pub fn reset() -> &'static str {
+    let address = unsafe { RESET_REG_ADDRESS };
+    if address == 0 {
+        return "no FADT reset register";
+    }
+    let value = unsafe { RESET_VALUE };
+    let width = unsafe { RESET_REG_WIDTH };
+    if unsafe { RESET_REG_OFFSET } != 0 {
+        return "reset register uses a bit offset other than 0";
+    }
+    match unsafe { RESET_REG_SPACE } {
+        // 0 = memory space, 1 = I/O space (ACPI 6.x, 5.2.3.1).
+        1 => {
+            if address > u16::MAX as u64 {
+                return "reset register I/O port out of range";
+            }
+            unsafe { write_reset_value(address as u16, value, width) };
+            "ACPI reset register (I/O) did not reset the machine"
+        }
+        0 => {
+            if !paging::map_mmio(address & !0xFFF, 4096) {
+                return "reset register MMIO page could not be mapped";
+            }
+            unsafe { core::ptr::write_volatile(address as *mut u8, value) };
+            "ACPI reset register (MMIO) did not reset the machine"
+        }
+        _ => "reset register uses an unsupported address space",
+    }
+}
+
+/// Request S5 (soft off) through the PM1 control registers.
+///
+/// The SLP_TYP value belongs in the DSDT `_S5` object, which this kernel does
+/// not parse yet, so two standard candidates are tried in order: 5 (ACPI's usual
+/// S5 encoding) and 0 (QEMU and some older chipsets). The request is a best
+/// effort: a platform that returns from here has ignored both, and a platform
+/// that maps an unknown SLP_TYP to suspend may suspend instead of powering off.
+pub fn power_off() -> &'static str {
+    let control = unsafe { PM1A_CONTROL_PORT };
+    if control == 0 || control > u16::MAX as u32 {
+        return "no FADT PM1a control register";
+    }
+    if unsafe { PM1_CONTROL_LEN } < 2 {
+        return "FADT PM1 control block is shorter than 2 bytes";
+    }
+    let backup = unsafe { PM1B_CONTROL_PORT };
+    let backup = if backup != 0 && backup <= u16::MAX as u32 {
+        Some(backup as u16)
+    } else {
+        None
+    };
+    // First the conventional ACPI S5 encoding. Every other bit of PM1_CNT is
+    // preserved, so SCI_EN and the other control bits keep their state.
+    write_sleep_type(control as u16, backup, 5);
+    // QEMU and several older chipsets encode soft off as type 0. This second
+    // write only runs when the first one did not take the machine down.
+    write_sleep_type(control as u16, backup, 0);
+    "S5 was not honoured by the platform"
+}
+
+/// Program SLP_TYP and SLP_EN in PM1a/PM1b control, then wait a bounded time.
+/// A machine that powers off never returns from the wait.
+fn write_sleep_type(control: u16, backup: Option<u16>, sleep_type: u16) {
+    unsafe {
+        let current = crate::serial::inw(control);
+        let value = (current & !(0b111 << 10)) | ((sleep_type & 0b111) << 10) | (1 << 13);
+        crate::serial::outw(control, value);
+        if let Some(port) = backup {
+            crate::serial::outw(port, value);
+        }
+    }
+    for _ in 0..500_000 {
+        core::hint::spin_loop();
+    }
+}
+
+/// Read the PM1a status register and report the power-button latch.
+///
+/// PWRBTN_STS is bit 8. Reading has no side effect; the bit stays set until it
+/// is written back as 1, which a driver must only do after handling the event.
+pub fn power_button_pending() -> Option<bool> {
+    let port = unsafe { PM1A_EVENT_PORT };
+    if port == 0 || port > u16::MAX as u32 {
+        return None;
+    }
+    Some(unsafe { crate::serial::inw(port as u16) } & (1 << 8) != 0)
 }
 
 /// HPET: base address from the table's GAS, then read the general-capabilities
