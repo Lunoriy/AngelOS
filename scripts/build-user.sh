@@ -8,15 +8,18 @@ OUT="$ROOT/build/user"
 export PATH="$HOME/.cargo/bin:$PATH"
 mkdir -p "$OUT"
 
+# -mcmodel=large: user images are linked at USER_BASE (512 GiB) so that they
+# cannot overlap the kernel identity map. Absolute addresses then need 64-bit
+# immediates, which is what the large code model emits.
 CFLAGS=(
     -std=c11 -O2 -g0 -ffreestanding -fno-builtin -fno-stack-protector
-    -fno-pic -fno-pie -fno-asynchronous-unwind-tables -mno-red-zone
+    -fno-pic -fno-pie -fno-asynchronous-unwind-tables -mno-red-zone -mcmodel=large
     -Wall -Wextra -Werror
 )
 CXXFLAGS=(
     -std=c++17 -O2 -g0 -ffreestanding -fno-builtin -fno-stack-protector
     -fno-pic -fno-pie -fno-asynchronous-unwind-tables -fno-exceptions -fno-rtti
-    -fno-threadsafe-statics -mno-red-zone -Wall -Wextra -Werror
+    -fno-threadsafe-statics -mno-red-zone -mcmodel=large -Wall -Wextra -Werror
 )
 LDFLAGS=(
     -nostdlib -static -no-pie -Wl,-T,"$ROOT/user/user.ld"
@@ -46,7 +49,8 @@ if ! command -v rustc >/dev/null 2>&1; then
     exit 1
 fi
 rustc --edition 2021 --target x86_64-unknown-linux-gnu -O -C panic=abort \
-    -C relocation-model=static --emit=obj -o "$OUT/hello_rust.o" "$ROOT/user/hello_rust.rs"
+    -C relocation-model=static -C code-model=large --emit=obj \
+    -o "$OUT/hello_rust.o" "$ROOT/user/hello_rust.rs"
 gcc "${LDFLAGS[@]}" "$OUT/hello_rust.o" -o "$OUT/hello_rust.elf"
 
 # A deliberately malformed ELF for loader validation tests: valid header magic,
