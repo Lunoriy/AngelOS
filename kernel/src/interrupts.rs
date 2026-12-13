@@ -157,18 +157,17 @@ exc_stub_plain!(31);
 #[repr(align(16))]
 struct Stack<const N: usize>([u8; N]);
 
-/// Dedicated stack for exception entry (16 KiB).
-static mut EXC_STACK: Stack<16384> = Stack([0; 16384]);
-static mut EXC_RSP_SAVE: u64 = 0;
-
+// Exception entry does not switch stacks in software. Every exception gate
+// names an IST slot, and each CPU installs its own stack top for that slot in
+// its TSS (arch::install_cpu). The CPU therefore lands on a private, valid
+// stack even when the interrupted stack is the broken one.
 core::arch::global_asm!(
     r#"
     .section .text
     .globl angel_exc_common
 angel_exc_common:
-    mov qword ptr [rip + {save}], rsp
-    lea rsp, [rip + {stack}]
-    add rsp, {stack_size}
+    # Stack at entry: [vector] [error] [rip] [cs] [rflags] [rsp] [ss].
+    # 15 saved registers make the frame pointer rsp + 120.
     push rax
     push rcx
     push rdx
@@ -184,20 +183,19 @@ angel_exc_common:
     push r13
     push r14
     push r15
+    mov rdi, rsp
+    add rdi, 120
     sub rsp, 40
-    mov rdi, qword ptr [rip + {save}]
+    and rsp, -16
     call angel_exception
 
     # Stage 2 has no fault recovery: the handler reports and the CPU stops
-    # here. Registers stay saved on the exception stack for inspection.
+    # here. Registers stay saved on this CPU's IST stack for inspection.
 .Langel_exception_halt:
     cli
     hlt
     jmp .Langel_exception_halt
-"#,
-    save = sym EXC_RSP_SAVE,
-    stack = sym EXC_STACK,
-    stack_size = const 16384,
+"#
 );
 
 // Address table of the 32 exception stubs, used to build IDT gates.
@@ -241,35 +239,6 @@ angel_exc_table:
     .quad angel_exc_31
 "#
 );
-
-/// NMI-safe entry. Vector 2 is not an exception with a normal recovery path:
-/// firmware, a chipset watchdog or a RAS source can raise it at any time, even
-/// while the kernel holds a lock. The handler therefore does exactly one thing:
-/// bump a lock-free counter and return with `iretq`. It allocates nothing, logs
-/// nothing and writes no EOI (an NMI is not delivered through the LAPIC).
-/// The counter is the only state and is read with `nmi_count`.
-pub static NMI_COUNT: AtomicU64 = AtomicU64::new(0);
-
-core::arch::global_asm!(
-    r#"
-    .section .text
-    .globl angel_nmi_stub
-angel_nmi_stub:
-    lock inc qword ptr [rip + {count}]
-    iretq
-"#,
-    count = sym NMI_COUNT,
-);
-
-unsafe extern "C" {
-    fn angel_nmi_stub();
-}
-
-/// Number of NMIs taken since boot. A non-zero value on a quiet machine points
-/// at firmware (SMI/NMI watchdog) and is worth reporting, not hiding.
-pub fn nmi_count() -> u64 {
-    NMI_COUNT.load(Ordering::Relaxed)
-}
 
 /// Dedicated stack for the timer ISR (32 KiB).
 static mut TIMER_STACK: Stack<32768> = Stack([0; 32768]);
@@ -596,21 +565,42 @@ extern "C" {
 pub struct StackLayout {
     pub exception_stack_top: usize,
     pub timer_stack_top: usize,
+    pub cpu: usize,
+    pub current_rsp: u64,
+    /// Address of this CPU's saved-RSP slot and the value last stored there.
     pub rsp_save: usize,
     pub rsp_save_value: u64,
-    pub current_rsp: u64,
 }
+
+/// Last interrupted stack pointer per CPU. This replaces the single global
+/// `EXC_RSP_SAVE` of the old design: a diagnostic slot per CPU cannot be
+/// overwritten by a fault on another CPU.
+static EXC_RSP_SAVE: [AtomicU64; crate::smp::MAX_CPUS] =
+    [const { AtomicU64::new(0) }; crate::smp::MAX_CPUS];
 
 pub fn stack_layout() -> StackLayout {
     let rsp: u64;
+    let info = crate::arch::info();
+    // SAFETY: reads the stack pointer and the current CPU's TSS-backed IST
+    // tops; both are kernel-owned and valid on every CPU that calls this.
     unsafe {
         core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack, preserves_flags));
+        let cpu = info.cpu;
+        let (slot, saved) = if cpu < crate::smp::MAX_CPUS {
+            (
+                core::ptr::addr_of!(EXC_RSP_SAVE[cpu]) as usize,
+                EXC_RSP_SAVE[cpu].load(Ordering::Acquire),
+            )
+        } else {
+            (0, 0)
+        };
         StackLayout {
-            exception_stack_top: core::ptr::addr_of!(EXC_STACK) as usize + 16384,
+            exception_stack_top: info.ist_exception as usize,
             timer_stack_top: core::ptr::addr_of!(TIMER_STACK) as usize + 32768,
-            rsp_save: core::ptr::addr_of!(EXC_RSP_SAVE) as usize,
-            rsp_save_value: core::ptr::read_volatile(core::ptr::addr_of!(EXC_RSP_SAVE)),
+            cpu,
             current_rsp: rsp,
+            rsp_save: slot,
+            rsp_save_value: saved,
         }
     }
 }
@@ -662,6 +652,11 @@ fn read_cr2() -> u64 {
 /// Common exception entry point. Stage 2 reports the frame and halts: a
 /// corrupt context is never resumed. Fault recovery (page-in, user signals)
 /// lands with the virtual memory subsystem, which can validate the frame.
+///
+/// The report always names the CPU (its index in the MADT order), the vector,
+/// the error code, RIP and the interrupted RSP. A page fault also reports CR2,
+/// the faulting linear address. A fault on one CPU therefore names the CPU it
+/// happened on and never mixes its frame with another CPU's stack.
 #[no_mangle]
 pub extern "C" fn angel_exception(frame: *const u64) -> ! {
     let vector = unsafe { core::ptr::read_volatile(frame) } & 0xFF;
@@ -669,11 +664,18 @@ pub extern "C" fn angel_exception(frame: *const u64) -> ! {
     let rip = unsafe { core::ptr::read_volatile(frame.add(2)) };
     let cs = unsafe { core::ptr::read_volatile(frame.add(3)) };
     let rflags = unsafe { core::ptr::read_volatile(frame.add(4)) };
+    let rsp = unsafe { core::ptr::read_volatile(frame.add(5)) };
+    let cr2 = if vector == 14 { read_cr2() } else { 0 };
+    let cpu = crate::smp::current_index();
+    // SAFETY: cpu comes from the per-CPU recall area and is bounds-checked
+    // against the array length; the slot is only ever written by this CPU.
+    if cpu < EXC_RSP_SAVE.len() {
+        EXC_RSP_SAVE[cpu].store(rsp, Ordering::Release);
+    }
 
     // A ring-3 fault belongs to one process, not to the kernel. Terminate only
     // that process and let the scheduler continue with the shell/other work.
     if cs & 3 == 3 {
-        let cr2 = if vector == 14 { read_cr2() } else { 0 };
         crate::user::handle_user_fault(vector, error, rip, cr2);
     }
 
@@ -685,14 +687,39 @@ pub extern "C" fn angel_exception(frame: *const u64) -> ! {
         error
     );
     crate::kprintln!(
-        "[fault] frame={:#018x} interrupted_rsp={:#018x}",
-        frame as u64,
-        unsafe { core::ptr::read_volatile(frame.add(5)) }
+        "[fault] cpu={} vector={} error={:#x} ist={}",
+        cpu,
+        vector,
+        error,
+        arch::ist_for_vector(vector as u8)
     );
-    crate::kprintln!("[fault] rip={:#018x}  cs={:#06x}  rflags={:#018x}", rip, cs, rflags);
+    crate::kprintln!(
+        "[fault] rip={:#018x}  rsp={:#018x}  cs={:#06x}  rflags={:#018x}",
+        rip,
+        rsp,
+        cs,
+        rflags
+    );
     if vector == 14 {
-        crate::kprintln!("[fault] cr2={:#018x}", read_cr2());
+        crate::kprintln!("[fault] cr2={:#018x}  (page fault linear address)", cr2);
     }
+    // Name the stack the CPU actually used: IST1..4 have their own tops, all
+    // other vectors run on IST5.
+    let info = arch::info();
+    let stack_top = match vector {
+        8 => info.ist1,
+        2 => info.ist_nmi,
+        18 => info.ist_machine_check,
+        14 => info.ist_page_fault,
+        _ => info.ist_exception,
+    };
+    crate::kprintln!(
+        "[fault] stack={:#018x} frame={:#018x}  (cpu {} IST{} stack)",
+        stack_top,
+        frame as u64,
+        cpu,
+        arch::ist_for_vector(vector as u8)
+    );
 
     crate::kprintln!("[fault] fatal: stage 2 has no fault recovery - halting, context preserved on the IST stack");
     halt()
@@ -736,19 +763,14 @@ pub fn install_idt() {
     unsafe {
         for vector in 0..32usize {
             let handler = core::ptr::read(exceptions.add(vector));
-            // All exceptions enter on IST1: a deterministic 5-word CPU frame and
-            // a valid stack even when the interrupted stack is unusable.
+            // Each vector names its own IST slot: double fault, NMI, machine
+            // check and page fault get dedicated per-CPU stacks, the rest use
+            // the per-CPU exception stack. No gate runs on an unknown stack.
             core::ptr::write(
                 base.add(vector),
-                IdtEntry::new(handler, selector, arch::DOUBLE_FAULT_IST),
+                IdtEntry::new(handler, selector, arch::ist_for_vector(vector as u8)),
             );
         }
-        // The generic exception stub for vector 2 would halt the machine. An
-        // NMI must be survivable, so the gate points at the counter stub.
-        core::ptr::write(
-            base.add(2),
-            IdtEntry::new(angel_nmi_stub as *const () as usize, selector, 0),
-        );
         let timer = angel_timer_stub as *const () as usize;
         core::ptr::write(base.add(TIMER_VECTOR as usize), IdtEntry::new(timer, selector, 0));
         let lapic_timer = angel_lapic_measure_stub as *const () as usize;
@@ -775,8 +797,7 @@ pub fn install_idt() {
         }
         let spurious = angel_spurious_stub as *const () as usize;
         core::ptr::write(base.add(0xFF), IdtEntry::new(spurious, selector, 0));
-
-            }
+    }
     load_idt();
 }
 
@@ -1014,25 +1035,10 @@ pub fn halt() -> ! {
     }
 }
 
-/// Reset the machine: ACPI reset register first, then the chipset reset port,
-/// then the keyboard controller pulse. Each step only runs if the one before it
-/// returned, and a working step never returns.
+/// Cold-reset the machine through the keyboard controller.
 pub fn reboot() -> ! {
     disable();
-    let method = crate::acpi::reset();
-    // The ACPI request returned, so the platform ignored it.
-    crate::kprintln!("[angel] ACPI reset unavailable: {}", method);
     unsafe {
-        // 0xCF9: bit 1 = system reset, bit 2 = full reset.
-        crate::serial::outb(0xCF9, 0x02);
-        for _ in 0..10_000 {
-            core::hint::spin_loop();
-        }
-        crate::serial::outb(0xCF9, 0x06);
-        for _ in 0..100_000 {
-            core::hint::spin_loop();
-        }
-        // Last resort: keyboard controller pulse reset.
         for _ in 0..100 {
             if crate::serial::inb(0x64) & 0x02 == 0 {
                 break;
