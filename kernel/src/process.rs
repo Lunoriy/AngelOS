@@ -41,7 +41,7 @@ impl Process {
             uid: AtomicU32::new(0),
             gid: AtomicU32::new(0),
             thread_id: AtomicU64::new(0),
-            next_mmap: AtomicU64::new(0x6000_0000),
+            next_mmap: AtomicU64::new(MMAP_BASE),
             fds: AtomicU32::new(0b111),
             name: [0; 16],
         }
@@ -74,7 +74,7 @@ pub fn allocate(parent: u32, root: u64, name: &str, uid: u32, gid: u32) -> Optio
                 (*slot).uid.store(uid, Ordering::Release);
                 (*slot).gid.store(gid, Ordering::Release);
                 (*slot).thread_id.store(0, Ordering::Release);
-                (*slot).next_mmap.store(0x6000_0000, Ordering::Release);
+                (*slot).next_mmap.store(MMAP_BASE, Ordering::Release);
                 (*slot).fds.store(0b111, Ordering::Release);
                 (*slot).name = [0; 16];
                 let bytes = name.as_bytes();
@@ -221,6 +221,12 @@ pub fn wait(parent_pid: u32, child_pid: u32) -> i32 {
     PROCESSES[index].state.store(FREE, Ordering::Release);
     code
 }
+
+/// First address the per-process mmap cursor hands out. It must sit inside the
+/// user window and above the user stack (paging::USER_STACK_TOP). The old fixed
+/// value 0x6000_0000 was inside the previous 1 GiB window; it is now derived
+/// from the window constants so the two cannot drift apart again.
+const MMAP_BASE: u64 = paging::USER_STACK_TOP + 0x0100_0000;
 
 /// Anonymous private mapping. The process's bump cursor starts above the ELF
 /// image and user stack; mappings are page-aligned, zero-filled and never W+X.

@@ -1,14 +1,15 @@
 //! ANGEL USER — process creation and the ring-3 boundary.
 //!
-//! Each process gets a private PML4, an ELF image below 0x50000000, a guarded
-//! user stack and a kernel stack for syscalls/interrupts. The kernel never
+//! Each process gets a private PML4, an ELF image inside the user window
+//! (paging::USER_BASE..USER_LIMIT), a guarded user stack and a kernel stack for
+//! syscalls/interrupts. The kernel never
 //! executes user code in ring 0: the initial and subsequent entries use an
 //! IRETQ frame with CS=0x33 / SS=0x2B.
 
 use crate::{elf, memmap, paging, process, sched, smp};
 
 /// User stack top. The 16 pages below it are guard + 15 mapped stack pages.
-pub const STACK_TOP: u64 = 0x5000_0000;
+pub const STACK_TOP: u64 = paging::USER_STACK_TOP;
 const STACK_PAGES: u64 = 15;
 
 fn image(name: &str) -> Option<&'static [u8]> {
@@ -398,7 +399,8 @@ pub fn run_bad_elf() -> bool {
 /// the fatal stage-2 policy in `interrupts`.
 pub fn handle_user_fault(vector: u64, error: u64, rip: u64, cr2: u64) -> ! {
     crate::kprintln!(
-        "[user] fault     vector {} error={:#x} rip={:#x} cr2={:#x} pid={}",
+        "[user] fault     cpu={} vector {} error={:#x} rip={:#x} cr2={:#x} pid={}",
+        smp::current_index(),
         vector,
         error,
         rip,
@@ -407,4 +409,3 @@ pub fn handle_user_fault(vector: u64, error: u64, rip: u64, cr2: u64) -> ! {
     );
     sched::exit_code(-1)
 }
-
