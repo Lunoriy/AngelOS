@@ -1,0 +1,110 @@
+name: release
+
+# On a v* tag: build the disk image, write SHA256SUMS, create a DRAFT release
+# with the image attached. The release is never published automatically; a human
+# reads it and publishes it.
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  draft-release:
+    name: build the image and draft the release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 5
+        with:
+          fetch-depth: 1
+
+      - name: rust toolchain and pinned targets
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          rustup show active-toolchain || rustup toolchain install
+          targeted="x86_64-unknown-none x86_64-unknown-uefi"
+          if [ -f rust-toolchain.toml ]; then
+            pinned="$(python3 -c 'import tomllib;print(" ".join(tomllib.load(open("rust-toolchain.toml","rb"))["toolchain"].get("targets",[])))' 2>/dev/null || true)"
+            targeted="$targeted $pinned"
+          fi
+          # shellcheck disable=SC2086
+          rustup target add $targeted
+          rustc --version
+
+      - name: host build dependencies
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            python3-pil gcc g++ parted dosfstools mtools
+
+      - name: build the disk image and the checksum
+        id: image
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' kernel/Cargo.toml | head -n 1)"
+          if [ -z "$version" ]; then
+            echo "kernel/Cargo.toml has no version" >&2
+            exit 1
+          fi
+          bash scripts/build.sh
+          bash scripts/make-image.sh
+          mkdir -p dist
+          image="dist/AngelOS-${version}-x86_64.img"
+          cp build/AngelOS-baremetal.img "$image"
+          cd dist
+          sha256sum "$(basename "$image")" > SHA256SUMS
+          cat SHA256SUMS
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: verify the checksum
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum -c SHA256SUMS
+
+      - name: create the draft release
+        timeout-minutes: 10
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="${{ steps.image.outputs.version }}"
+          notes="$(mktemp)"
+          # Take the matching section from CHANGELOG.md when it exists.
+          awk -v want="## [$version]" '
+            index($0, want) == 1 { inside = 1; next }
+            inside && /^## / { exit }
+            inside { print }
+          ' CHANGELOG.md > "$notes" 2>/dev/null || true
+          if [ ! -s "$notes" ]; then
+            echo "See CHANGELOG.md for the changes in $version." > "$notes"
+          fi
+          # DRAFT only: this workflow must never publish a release.
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/*.img dist/SHA256SUMS --clobber
+          else
+            gh release create "$TAG" dist/*.img dist/SHA256SUMS \
+              --draft \
+              --title "AngelOS! $version" \
+              --notes-file "$notes"
+          fi
+          gh release view "$TAG" --json isDraft,url --jq '"draft=\(.isDraft) \(.url)"' | tee -a "$GITHUB_STEP_SUMMARY"
