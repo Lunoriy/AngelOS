@@ -10,6 +10,30 @@ a new `## [<version>] - <date>` section.
 
 ## [Unreleased]
 
+### Added
+
+- CI gates as GitHub Actions: `verify` (pinned toolchain, `cargo check
+  --workspace`, `scripts/build.sh`, boot smoke test, serial log as an artifact),
+  `docs` (relative links and a changelog section for the current version),
+  `auto-merge` (squash merge only when the owner's pull request is green),
+  `release` (draft release on a `v*` tag with a `SHA256SUMS` file) and
+  `nightly` (full `scripts/test.sh` run with an artifact and a job summary).
+- `scripts/check-docs.py`: checks every relative link in `README.md` and
+  `docs/**`, and fails when the changelog has no section for the version in
+  `Cargo.toml`.
+- The README front page, the community files, the UEFI and hardware notes and
+  the project audit are merged into `main`.
+
+### Fixed
+
+- `scripts/check-docs.py` accepts wiki-style links without a file extension, so
+  the pages under `docs/wiki/` resolve.
+
+### Removed
+
+- `feat/smp-balance` is out of `main` again: `sched test` faults with a general
+  protection fault, so the branch waits for a fix on its own branch.
+
 ## [0.1.0] - 2026-12-13
 
 First public snapshot of the kernel. Everything listed here was run on a booted
