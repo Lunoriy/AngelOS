@@ -1,0 +1,169 @@
+name: CI
+
+# Format, lint, build and boot-test every push and pull request.
+# Every step has a timeout; no job can run away with a runner.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fmt:
+    name: rustfmt
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+        timeout-minutes: 5
+        with:
+          fetch-depth: 0
+
+      - name: rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        timeout-minutes: 10
+        with:
+          components: rustfmt
+
+      - name: find changed Rust files
+        id: changed
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            base="${{ github.event.pull_request.base.sha }}"
+          else
+            base="${{ github.event.before }}"
+          fi
+          files=""
+          if [ -n "$base" ] && git cat-file -e "$base^{commit}" 2>/dev/null; then
+            files="$(git diff --name-only --diff-filter=ACMR "$base" HEAD -- '*.rs' | tr '\n' ' ')"
+          fi
+          echo "files=$files" >> "$GITHUB_OUTPUT"
+          echo "changed Rust files: ${files:-none}"
+
+      - name: rustfmt check
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          files="${{ steps.changed.outputs.files }}"
+          if [ -z "$files" ]; then
+            echo "no Rust files changed; nothing to check"
+            exit 0
+          fi
+          make fmt-check FILES="$files"
+
+      # The imported tree is not formatted end to end yet, so a whole-tree check
+      # is reported but does not fail the job. Remove `continue-on-error` once
+      # `cargo fmt --all -- --check` passes.
+      - name: rustfmt check (whole tree, advisory)
+        continue-on-error: true
+        timeout-minutes: 5
+        run: cargo fmt --all -- --check
+
+  clippy:
+    name: clippy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+        timeout-minutes: 5
+
+      - name: rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        timeout-minutes: 10
+        with:
+          components: clippy
+          targets: x86_64-unknown-none,x86_64-unknown-uefi
+
+      - name: cargo clippy
+        timeout-minutes: 15
+        run: make clippy
+
+  build:
+    name: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+        timeout-minutes: 5
+
+      - name: rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        timeout-minutes: 10
+        with:
+          targets: x86_64-unknown-none,x86_64-unknown-uefi
+
+      - name: build dependencies
+        timeout-minutes: 10
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-pil
+
+      - name: make build
+        timeout-minutes: 15
+        run: make build
+
+      - name: upload images
+        uses: actions/upload-artifact@v4
+        timeout-minutes: 5
+        with:
+          name: angelos-efi
+          path: |
+            build/esp/EFI/BOOT/BOOTX64.EFI
+            build/esp/EFI/BOOT/KERNEL.ELF
+            build/installer/BOOTX64.EFI
+          if-no-files-found: error
+          retention-days: 7
+
+  test:
+    name: boot test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+        timeout-minutes: 5
+
+      - name: rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        timeout-minutes: 10
+        with:
+          targets: x86_64-unknown-none,x86_64-unknown-uefi
+
+      - name: emulator and image dependencies
+        timeout-minutes: 10
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-x86 ovmf python3-pil \
+            parted dosfstools mtools gcc g++
+
+      - name: make test
+        timeout-minutes: 25
+        run: make test
+
+      - name: upload serial log
+        if: always()
+        uses: actions/upload-artifact@v4
+        timeout-minutes: 5
+        with:
+          name: serial-log
+          path: |
+            build/serial.log
+            build/serial-clean.log
+          if-no-files-found: warn
+          retention-days: 7
