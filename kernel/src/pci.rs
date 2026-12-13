@@ -119,6 +119,36 @@ pub fn config_read_u8(device: &Device, offset: u16) -> Option<u8> {
     Some(unsafe { read_u8(address, offset) })
 }
 
+/// Read one 16-bit word from a function's standard header. `offset` must be
+/// 2-byte aligned and inside the 4 KiB configuration space.
+pub fn config_read_u16(device: &Device, offset: u16) -> Option<u16> {
+    let acpi = acpi::info();
+    if !acpi.valid || acpi.ecam_base == 0 || offset % 2 != 0 || offset >= CONFIG_BYTES as u16 - 1 {
+        return None;
+    }
+    let address = config_address(acpi.ecam_base, device.bus, device.device, device.function);
+    Some(unsafe { read_u16(address, offset) })
+}
+
+/// Write one 16-bit word to a function's standard header.
+///
+/// Enumeration stays read-only. The only writer is the e1000 driver, which sets
+/// the command register (memory space + bus master) after `init` mapped the
+/// function's ECAM page. Returns `false` when ECAM is unavailable or the offset
+/// is not 2-byte aligned.
+pub fn config_write_u16(device: &Device, offset: u16, value: u16) -> bool {
+    let acpi = acpi::info();
+    if !acpi.valid || acpi.ecam_base == 0 || offset % 2 != 0 || offset >= CONFIG_BYTES as u16 - 1 {
+        return false;
+    }
+    let address = config_address(acpi.ecam_base, device.bus, device.device, device.function);
+    // SAFETY: `init` mapped this function's 4 KiB ECAM page writable and
+    // uncached, so the write lands in that device's configuration space; the
+    // offset check keeps the two bytes inside the page.
+    unsafe { ptr::write_volatile((address + offset as u64) as *mut u16, value) };
+    true
+}
+
 fn config_address(ecam: u64, bus: u8, device: u8, function: u8) -> u64 {
     ecam
         + (bus as u64) * 1024 * 1024
