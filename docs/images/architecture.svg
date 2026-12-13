@@ -1,0 +1,95 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 430" width="1160" height="430" role="img" aria-labelledby="title desc">
+  <title id="title">AngelOS! architecture</title>
+  <desc id="desc">The boot chain and the kernel layers of AngelOS!, from UEFI firmware to the ring-3 shell ush.</desc>
+
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#5b6472"/>
+    </marker>
+    <style>
+      .bg      { fill: #0b0d10; }
+      .box     { fill: #14171c; stroke: #2b313a; stroke-width: 1.5; rx: 10; }
+      .box-key { fill: #17202b; stroke: #3c7fb8; stroke-width: 1.8; }
+      .box-user{ fill: #1a1620; stroke: #7a5aa8; stroke-width: 1.5; }
+      .box-fw  { fill: #101418; stroke: #3a424e; stroke-width: 1.5; stroke-dasharray: 5 4; }
+      .t       { font-family: "DejaVu Sans", Helvetica, Arial, sans-serif; }
+      .title   { font-size: 19px; font-weight: 700; fill: #f2f4f7; }
+      .head    { font-size: 14px; font-weight: 700; fill: #e8ebef; }
+      .body    { font-size: 12px; fill: #98a2b0; }
+      .tag     { font-size: 11px; font-weight: 700; fill: #6ea8dc; letter-spacing: 0.08em; }
+      .tag-u   { font-size: 11px; font-weight: 700; fill: #a98bd6; letter-spacing: 0.08em; }
+      .lane    { font-size: 12px; font-weight: 700; fill: #6b7482; letter-spacing: 0.16em; }
+      .arrow   { stroke: #5b6472; stroke-width: 1.8; fill: none; marker-end: url(#arrow); }
+    </style>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="1160" height="430"/>
+
+  <text class="t title" x="40" y="46">AngelOS!</text>
+  <text class="t body" x="40" y="68">boot chain and kernel layers · v0.1.0 · x86_64 UEFI</text>
+
+  <!-- firmware -->
+  <rect class="box box-fw" x="40" y="96" width="232" height="72"/>
+  <text class="t tag" x="58" y="122">FIRMWARE</text>
+  <text class="t head" x="58" y="142">UEFI · OVMF</text>
+  <text class="t body" x="58" y="160">GOP, memory map, RSDP, file system</text>
+
+  <path class="arrow" d="M 276 132 L 316 132"/>
+
+  <!-- loader -->
+  <rect class="box" x="320" y="96" width="232" height="72"/>
+  <text class="t tag" x="338" y="122">BOOT</text>
+  <text class="t head" x="338" y="142">angel-boot.efi</text>
+  <text class="t body" x="338" y="160">splash, KERNEL.ELF, BootInfo</text>
+
+  <path class="arrow" d="M 556 132 L 596 132"/>
+
+  <!-- kernel core -->
+  <rect class="box box-key" x="600" y="96" width="232" height="72"/>
+  <text class="t tag" x="618" y="122">KERNEL · RING 0</text>
+  <text class="t head" x="618" y="142">kernel core</text>
+  <text class="t body" x="618" y="160">descriptors, IDT, paging, panic</text>
+
+  <path class="arrow" d="M 836 132 L 876 132"/>
+
+  <!-- scheduler -->
+  <rect class="box" x="880" y="96" width="232" height="72"/>
+  <text class="t tag" x="898" y="122">EXECUTION</text>
+  <text class="t head" x="898" y="142">SMP · scheduler · memory</text>
+  <text class="t body" x="898" y="160">AP trampoline, IPIs, slab heap</text>
+
+  <!-- second row, right to left -->
+  <path class="arrow" d="M 996 172 L 996 208"/>
+
+  <rect class="box" x="880" y="212" width="232" height="72"/>
+  <text class="t tag" x="898" y="238">STORAGE</text>
+  <text class="t head" x="898" y="258">AHCI · NVMe · GPT · block</text>
+  <text class="t body" x="898" y="276">synchronous sector layer, DMA</text>
+
+  <path class="arrow" d="M 876 248 L 836 248"/>
+
+  <rect class="box box-key" x="600" y="212" width="232" height="72"/>
+  <text class="t tag" x="618" y="238">FILES</text>
+  <text class="t head" x="618" y="258">VFS + AngelFS</text>
+  <text class="t body" x="618" y="276">paths, permissions, inodes, store</text>
+
+  <path class="arrow" d="M 596 248 L 556 248"/>
+
+  <rect class="box" x="320" y="212" width="232" height="72"/>
+  <text class="t tag" x="338" y="238">BOUNDARY</text>
+  <text class="t head" x="338" y="258">syscalls · ELF64 loader</text>
+  <text class="t body" x="338" y="276">W^X check, per-process CR3</text>
+
+  <path class="arrow" d="M 316 248 L 276 248"/>
+
+  <!-- user -->
+  <rect class="box box-user" x="40" y="212" width="232" height="72"/>
+  <text class="t tag-u" x="58" y="238">RING 3</text>
+  <text class="t head" x="58" y="258">user runtime · init · ush</text>
+  <text class="t body" x="58" y="276">freestanding C, C++, Rust · no libc</text>
+
+  <!-- footer note -->
+  <rect x="40" y="320" width="1072" height="70" rx="10" fill="#101317" stroke="#232932" stroke-width="1.2"/>
+  <text class="t head" x="60" y="348">One source of truth per layer</text>
+  <text class="t body" x="60" y="370">The loader only describes the machine. The kernel owns CPU, memory, devices and files. User programs reach it through system calls only.</text>
+</svg>

@@ -1,45 +1,169 @@
 # AngelOS!
 
-[![Rust](https://img.shields.io/badge/Rust-000000?logo=rust&logoColor=white)](https://www.rust-lang.org/)
-[![C](https://img.shields.io/badge/C-A8B9CC?logo=c&logoColor=white)](https://en.wikipedia.org/wiki/C_(programming_language))
-[![C++](https://img.shields.io/badge/C%2B%2B-00599C?logo=cplusplus&logoColor=white)](https://isocpp.org/)
-[![Python](https://img.shields.io/badge/Python-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+A small x86_64 operating system kernel in Rust, with its own on-disk filesystem
+(AngelFS), its own VFS, a ring-3 user runtime and its own shell.
 
-A bare-metal x86-64 operating system in `no_std` Rust: its own UEFI loader, kernel, installer and shell. No Linux, no desktop.
+AngelOS! boots as a UEFI application, takes the machine away from the firmware
+and gives you a shell within a second. Paging, interrupts, the scheduler, block
+drivers, the file store and the system calls are all code in this repository.
+No Linux, no libc.
 
-## Features
+![AngelOS! boot banner](docs/images/banner.png)
 
-- Own UEFI loader (`angel-boot`) loads a separate `x86_64-unknown-none` kernel ELF and hands over `BootInfo`
-- SMP, preemptive scheduler, private address spaces, ring-3 processes, own ELF64 loader and syscalls
-- VFS with directories, files and accounts persisted on an `AngelData` partition across reboots
-- GOP framebuffer console, ACPI/APIC/PCI, AHCI and NVMe, 4-level paging with NX/W^X
-- Bootable UEFI installer writes GPT, a FAT32 ESP and the payload, then verifies it by readback
-- User programs in C11, C++17, `no_std` Rust and a native Python subset
-- 193 assertions in `scripts/test.sh`
+[![build](https://img.shields.io/badge/build-cargo%20build%20%2B%20UEFI%20image-brightgreen)](Makefile)
+[![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+[![rust](https://img.shields.io/badge/rust-stable%201.100-orange)](rust-toolchain.toml)
+[![release](https://img.shields.io/badge/release-v0.1.0-informational)](CHANGELOG.md)
+[![boot test](https://img.shields.io/badge/boot%20smoke%20test-PASS-brightgreen)](scripts/smoke.sh)
 
-## Build
+## What works today
 
-Requires a Rust toolchain (stable, with `x86_64-unknown-none` and `x86_64-unknown-uefi`), `python3`, QEMU and OVMF.
+Everything below was observed on a booted machine. `make smoke` boots the
+kernel and checks that the shell answers; the screenshots come from the same
+headless QEMU session.
+
+- **Boot** — UEFI loader hands a validated `BootInfo` to a separate kernel ELF.
+- **CPU** — own GDT/TSS/IDT, 4-level paging, NX/W^X, SMEP/SMAP, 1000 Hz tick.
+- **SMP** — application processors through a trampoline, per-CPU state, IPIs.
+- **Interrupts** — APIC/IOAPIC routing, 159 vectors allocated and reused.
+- **Memory** — frame allocator, slab heap with `Box`/`Vec`, map/unmap self-tests.
+- **Scheduler** — kernel threads, per-CPU queues, work stealing, benchmarks.
+- **Storage** — AHCI and NVMe drivers, GPT parsing, synchronous block layer.
+- **Filesystem** — AngelFS: directories, files, permissions, inodes, backup
+  superblocks, behind a real kernel VFS.
+- **Users** — persistent accounts, passwords, `su`, `sudo`, home directories.
+- **Ring 3** — ELF64 loader with W^X checks, per-process address spaces, syscalls.
+- **Shells** — the kernel shell `angel` and the ring-3 shell `ush`.
+
+## Quick start
+
+Prerequisites: Rust stable with the `x86_64-unknown-none` and
+`x86_64-unknown-uefi` targets, `gcc`/`g++`, `python3` with Pillow, and QEMU +
+OVMF. Without root: `python3 scripts/fetch-emulator.py` installs both emulator
+parts into `~/.angel-tools`.
 
 ```bash
-rustup target add x86_64-unknown-none x86_64-unknown-uefi
-scripts/build.sh      # build/esp/EFI/BOOT/{BOOTX64.EFI,KERNEL.ELF}
-scripts/run.sh        # boot in QEMU/OVMF
-scripts/test.sh       # assertion suite
+make check     # cargo check --workspace
+make build     # kernel ELF, UEFI loader, installer, ring-3 images
+make run       # boot in QEMU + OVMF, console on the terminal
+make smoke     # 30 second boot test, scripted input, assertions
+make test      # full end-to-end run (needs parted, mtools, dosfstools)
+make release   # dist/AngelOS-0.1.0-x86_64.img + sha256
 ```
 
-`ANGEL_PROFILE=dev scripts/build.sh` builds without optimisations; `ANGEL_CPUS` and `ANGEL_MEM` configure the QEMU run.
+At the prompt type `help`. `vfs test` runs forty filesystem checks, `heap test`
+fifty allocator checks, `user run ush` starts the ring-3 shell. Write the
+release image to a USB stick with `dd`; Secure Boot must be off.
 
-## Usage
+## Try it
 
-The kernel boots into the `angelos` shell. `help` lists the built-in commands; `user test`, `users test`, `user security`, `sched`, `smp` and `apic drift` run the self-tests.
+`ush`, the ring-3 shell, after `user run ush`:
 
-## Documentation
+![ush in ring 3](docs/images/screenshot-ush.png)
 
-- [Kernel design](docs/KERNEL_DESIGN.md) · [Scheduler](docs/SCHEDULER_DESIGN.md) · [Syscall ABI](docs/SYSCALL_ABI.md)
-- [Boot protocol](docs/BOOTINFO.md) · [Installer](docs/INSTALLER.md) · [Filesystem](docs/FILESYSTEM_DESIGN.md)
-- [Build guide](docs/BUILD_GUIDE.md) · [Testing](docs/TESTING_GUIDE.md) · [Known limitations](docs/KNOWN_LIMITATIONS.md)
+AngelFS through the VFS — format, write, read, list:
 
-## Status
+![AngelFS through the VFS](docs/images/screenshot-angelfs.png)
 
-Verified in QEMU/OVMF only; no physical hardware tested. See [docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md).
+Kernel self-tests passing at the prompt:
+
+![kernel self-tests](docs/images/screenshot-tests.png)
+
+All three are captured from a live run by `scripts/screenshot.sh`, which boots
+the kernel, types the commands and dumps the GOP framebuffer.
+
+## Project layout
+
+```
+kernel/          the kernel: arch, apic, smp, sched, memmap, heap, paging,
+                 ahci, nvme, block, gpt, vfs, store, process, syscall, user,
+                 shell, users, splash
+boot/            angel-boot (UEFI loader) and angel-installer
+libs/            angel-bootinfo: the BootInfo structure both sides share
+user/            ring-3 programs in C, C++ and Rust; runtime.c, ush.c
+scripts/         build, run, test, smoke, screenshot, release, emulator helpers
+docs/images/     README images and the architecture diagram
+```
+
+## Architecture
+
+![AngelOS! architecture](docs/images/architecture.svg)
+
+**Boot.** The firmware starts `BOOTX64.EFI` (the `angel-boot` crate). It finds
+the graphics output protocol, paints the splash, reads `KERNEL.ELF` from the
+EFI System Partition and fills a versioned `BootInfo` block: memory map,
+framebuffer geometry, RSDP, ACPI tables, kernel range. Then it calls
+`ExitBootServices` and jumps to the kernel, which validates the block and
+disables what the firmware left behind.
+
+**Kernel core.** `main.rs` brings the machine up in stages and prints one line
+per stage: descriptors, CPU features, interrupts and timers first. The panic
+handler and the double-fault handler share one fatal path, so a crash always
+prints a stage and halts instead of triple-faulting.
+
+**Scheduler and memory.** Frames come from the firmware memory map; the kernel
+builds its own 4-level tables, switches to its own `CR3`, marks text RX and the
+rest NX/W^X, and enables SMEP and SMAP. The heap is a slab allocator behind
+`GlobalAlloc`, so `Box` and `Vec` work inside the kernel. `sched.rs` runs kernel
+threads with per-CPU queues, a 1000 Hz tick and work stealing; `smp.rs` starts
+APs through a trampoline at physical `0x8000` and reports one online only after
+its Rust entry point ran.
+
+**Storage.** `pci.rs` walks PCIe configuration space through ECAM. `ahci.rs`
+and `nvme.rs` implement port reset, command lists, DMA buffers, read, write and
+flush; `block.rs` turns both into one synchronous sector interface, and `gpt.rs`
+checks the header and entry CRCs.
+
+**VFS and AngelFS.** `vfs.rs` owns paths, the working directory, permissions and
+inode numbers. `store.rs` is AngelFS: directory and file records, account
+records, a superblock with a backup copy, and a write path that survives a
+reboot on the `AngelData` partition. `vfs test` covers forty cases, including
+permission denial.
+
+**System calls and ring 3.** `syscall.rs` is the only door between privilege
+levels. `user.rs` loads an ELF64 image into a fresh address space, rejects
+writable+executable segments, builds the user stack and enters ring 3. `init`
+supervises services with a restart policy; `ush` is a normal ring-3 program that
+uses the same system calls as everything else.
+
+**ush.** `user/ush.c` links against `user/runtime.c` and nothing else, which
+shows the boundary is usable from plain freestanding C: no libc, no firmware
+services, no kernel-private shortcuts.
+
+## Limitations
+
+- **SMP is tested from the boot CPU.** The shell drives SMP bring-up, IPIs and
+the per-CPU scheduler, but with `-smp 1` the SMP self-test reports `FAIL` on
+purpose: there is no AP.
+- **AngelFS is young.** Files are limited to 4096 bytes, there is no journal
+and no `fsck`; recovery relies on the backup superblock.
+- **No network stack.** `manager` lists network, Bluetooth, USB and display
+boundaries, but only AHCI, NVMe, GOP and a serial HCI test double exist.
+- **Bluetooth is a test double** speaking H4 over COM2 to a host emulator.
+- **A ring-3 fault ends the session.** There is no per-process fault recovery.
+- **x86_64 UEFI only**, Secure Boot off, no CI pipeline yet.
+
+## Roadmap
+
+- Kill a faulty user process instead of halting the kernel.
+- Journal or copy-on-write for AngelFS, plus an `fsck`.
+- Preemptive multi-process shells and pipelines on the `ush` side.
+- A network stack (e1000 first) behind the existing `manager` boundaries.
+- CI that builds the kernel and runs `make smoke` on every pull request.
+
+## Contributing
+
+Issues and patches are welcome. Everything in English. The kernel stays
+`no_std`, new dependencies need a reason, and every new subsystem needs a
+`PASS`/`FAIL` self-test plus a line in `scripts/smoke.sh` or `scripts/test.sh`.
+Run `make check` and `make smoke` before a pull request.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
+
+## Credits
+
+Built and maintained by [Lunoriy](https://github.com/Lunoriy). The boot image,
+the font and the name are his. The design leans on the public documentation of
+the platform: Intel and AMD manuals, the UEFI, ACPI and NVMe specifications.

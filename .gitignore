@@ -1,6 +1,25 @@
+# Rust build output
 target/
+
+# Build output: kernel ELF, UEFI loader, ring-3 images, ESP tree, logs
 build/
+dist/
+
+# Binaries and disk images are built, never committed
 *.efi
+*.img
+*.iso
+*.o
+*.elf
+
+# Emulator, firmware and test artefacts
 .angel-tools/
+*.log
+*.ppm
+*.fd
+*qemu-monitor.sock
+*smoke-monitor.sock
+
+# Archives
 *.zip
 *.tar.gz
