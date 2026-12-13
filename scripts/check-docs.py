@@ -5,6 +5,10 @@ Checks every Markdown file that ships with the project: README.md and
 docs/**/*.md. A relative link that points at a missing path fails the check.
 Absolute links (http, https, mailto) are not followed.
 
+A link without a file extension is a wiki-style page link: `[Architecture](Architecture)`
+resolves to `Architecture.md` next to the page. That is how docs/wiki/ is written,
+and it is the only case where an extension is added.
+
 The second check reads the version from kernel/Cargo.toml and fails when
 CHANGELOG.md has no section for it.
 
@@ -30,6 +34,15 @@ def markdown_files() -> list[Path]:
     return [path for path in files if path.is_file()]
 
 
+def resolves(resolved: Path) -> bool:
+    if resolved.exists():
+        return True
+    # Wiki-style page link: no extension in the link, the page is a `.md` file.
+    if not resolved.suffix:
+        return resolved.with_name(resolved.name + ".md").exists()
+    return False
+
+
 def check_links(path: Path) -> list[str]:
     errors: list[str] = []
     text = path.read_text(encoding="utf-8", errors="replace")
@@ -48,7 +61,7 @@ def check_links(path: Path) -> list[str]:
         except ValueError:
             errors.append(f"{path.relative_to(ROOT)}: link leaves the repository: {target}")
             continue
-        if not resolved.exists():
+        if not resolves(resolved):
             errors.append(f"{path.relative_to(ROOT)}: missing path: {shown}")
     return errors
 
