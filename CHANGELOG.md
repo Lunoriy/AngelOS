@@ -2,57 +2,67 @@
 
 All notable changes to AngelOS! are documented in this file.
 
-The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
-and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
+the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+Every change adds one line under `Unreleased`. A release moves those lines into
+a new `## [<version>] - <date>` section.
 
 ## [Unreleased]
 
-## [0.1.0] - 2026-12-12
+## [0.1.0] - 2026-12-13
 
-First tagged state of the tree. Built from the repository history between
-2026-11-19 and 2026-12-12.
+First public snapshot of the kernel. Everything listed here was run on a booted
+machine before the release.
 
 ### Added
 
-- UEFI loader (`boot/angel-boot`) that reads a separate `KERNEL.ELF` from the
-  ESP, loads it at its fixed address and hands over `BootInfo` v2.
-- Freestanding `x86_64-unknown-none` kernel with its own GDT, IDT, TSS and
-  double-fault stack, plus a fatal fault path with register report.
-- ACPI discovery (RSDP, MADT, MCFG, FADT, HPET), LAPIC/IOAPIC setup, LAPIC
-  timer at 1000 Hz, one-shot clock events and an interrupt vector allocator.
-- SMP bring-up of application processors, preemptive scheduler with per-CPU
-  run queues, kernel thread work stealing and a scheduler benchmark.
-- 4-level paging with NX/W^X, CR4.SMEP/SMAP hardening, frame allocator,
-  kernel heap with `GlobalAlloc`, and a returning-frames self-test.
-- PCI/PCIe ECAM probing, AHCI and NVMe drivers behind one block layer with a
-  software queue, DMA leases, cache and host-side write readback.
-- GPT parser and a raw GPT/FAT32 image builder for USB media.
-- VFS with directories, files and access checks, backed by AngelFS on the
-  `AngelData` partition with backup superblocks and an on-disk format version.
-- Ring-3 user mode: private address spaces, ELF64 loader with W^X validation,
-  syscall ABI, `argc`/`argv`/`envp` startup, user faults and process reaping.
-- User manager with accounts, `su`, password-checked `fly`/`sudo`, `passwd -s/-l/-u`,
-  `useradd` and `userdel`, persisted across reboots.
-- `init` service supervisor with restart policy, heartbeats and `ps`.
-- User programs in C11, C++17, `no_std` Rust and a native Python subset, plus
-  the `ush` user shell.
-- USB/bare-metal UEFI installer (`boot/angel-installer`) that writes GPT, a
-  FAT32 ESP and the payload, then verifies the result by readback.
-- GOP framebuffer console, boot splash renderer and 13x15 bitmap font.
-- Bluetooth HCI transport over COM2 with a protocol test double.
-- Build and test tooling in `scripts/`: `build.sh`, `build-user.sh`,
-  `make-image.sh`, `make-installer.sh`, `run.sh`, `debug.sh`, `test.sh`,
-  `test-installer.sh`, `test-persistence.sh`, `test-recovery.sh`, the font and
-  splash generators, the HCI emulator and the root-less emulator bootstrap.
-- Headless end-to-end test with 193 assertions over the real UEFI loader,
-  kernel, user space, user manager, language runtimes and VFS.
-- Documentation: architecture, design notes, ADRs 0001–0023, build guide,
-  testing guide, hardware support, known limitations and status reports.
+- UEFI-native boot: `angel-boot` loader, versioned `BootInfo` handoff and a
+  separate kernel ELF loaded from the EFI System Partition.
+- Kernel core with its own GDT, TSS, IDT, exception policy and panic path.
+- 4-level paging with its own `CR3`, NX/W^X enforcement and SMEP/SMAP.
+- Frame allocator, slab heap behind `GlobalAlloc`, and a map/unmap path with
+  self-tests.
+- ACPI discovery (RSDP, MADT, MCFG, FADT, HPET) and LAPIC/IOAPIC routing with
+  vector allocation and reuse.
+- SMP bring-up through a real-mode trampoline, per-CPU state and IPIs for
+  reschedule, wake and TLB shootdown.
+- Kernel thread scheduler with per-CPU queues, work stealing and benchmarks.
+- Storage stack: PCIe ECAM enumeration, AHCI and NVMe drivers, GPT parsing and
+  a synchronous block layer.
+- AngelFS: directories, files, permissions, inode numbers, account records and
+  a backup superblock, behind a real kernel VFS.
+- Ring 3: ELF64 loader with W^X validation, per-process address spaces, a system
+  call boundary and a freestanding C runtime.
+- `init` service supervisor with a restart policy, and a persistent account
+  database with `su`, `sudo`/`fly` and home directories.
+- Two shells: the kernel shell `angel` and the ring-3 shell `ush`.
+- GOP splash, framebuffer console and the `ANGEL ULTRA LOW LATENCY` profile.
+- Test tooling: `scripts/test.sh`, `scripts/smoke.sh`, `scripts/screenshot.sh`
+  and `scripts/fetch-emulator.py` (QEMU + OVMF without root).
+- Packaging: a `Makefile` with `build`, `check`, `run`, `smoke`, `test`,
+  `release`, `screenshot` and `clean`, and `scripts/release.sh` producing a
+  versioned GPT disk image with a checksum.
 
 ### Changed
 
-- README rewritten as a minimal English version.
-- Language and project badges added to the README.
+- The project documentation is one front page: the README covers what works, how
+  to build and run it, the architecture and the limitations.
+- Version metadata is `0.1.0` in every crate and in the kernel banner.
+- `scripts/emulator-env.sh` also exports the merged-usr library directory, so
+  QEMU installed by `scripts/fetch-emulator.py` starts on Debian-style hosts.
+
+### Removed
+
+- The separate status, blocker, queue and architecture documents that had drifted
+  apart. Their content lives in the README now.
+
+### Known limitations
+
+- AngelFS files are limited to 4096 bytes; no journal, no `fsck`.
+- A ring-3 fault ends the session; no per-process fault recovery yet.
+- No network stack. Bluetooth is a protocol test double over COM2.
+- x86_64 UEFI only, Secure Boot off.
 
 [Unreleased]: https://github.com/Lunoriy/AngelOS/compare/v0.1.0...HEAD
 [0.1.0]: https://github.com/Lunoriy/AngelOS/releases/tag/v0.1.0
