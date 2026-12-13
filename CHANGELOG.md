@@ -5,6 +5,11 @@ All notable changes to AngelOS! are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+Every change adds one line under `Unreleased`. A release moves those lines
+into a new `## [<version>] - <date>` section.
+
+## [Unreleased]
+
 ## [0.1.0] - 2026-12-13
 
 First public snapshot of the kernel. Everything listed here was run on a booted
@@ -57,6 +62,7 @@ machine before the release.
 - AngelFS files are limited to 4096 bytes; no journal, no `fsck`.
 - A ring-3 fault ends the session; no per-process fault recovery yet.
 - No network stack. Bluetooth is a protocol test double over COM2.
-- x86_64 UEFI only, Secure Boot off, no CI pipeline yet.
+- x86_64 UEFI only, Secure Boot off.
 
+[Unreleased]: https://github.com/Lunoriy/AngelOS/compare/v0.1.0...HEAD
 [0.1.0]: https://github.com/Lunoriy/AngelOS/releases/tag/v0.1.0
