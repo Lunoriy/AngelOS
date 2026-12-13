@@ -1,0 +1,62 @@
+# Changelog
+
+All notable changes to AngelOS! are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
+the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.1.0] - 2026-12-13
+
+First public snapshot of the kernel. Everything listed here was run on a booted
+machine before the release.
+
+### Added
+
+- UEFI-native boot: `angel-boot` loader, versioned `BootInfo` handoff and a
+  separate kernel ELF loaded from the EFI System Partition.
+- Kernel core with its own GDT, TSS, IDT, exception policy and panic path.
+- 4-level paging with its own `CR3`, NX/W^X enforcement and SMEP/SMAP.
+- Frame allocator, slab heap behind `GlobalAlloc`, and a map/unmap path with
+  self-tests.
+- ACPI discovery (RSDP, MADT, MCFG, FADT, HPET) and LAPIC/IOAPIC routing with
+  vector allocation and reuse.
+- SMP bring-up through a real-mode trampoline, per-CPU state and IPIs for
+  reschedule, wake and TLB shootdown.
+- Kernel thread scheduler with per-CPU queues, work stealing and benchmarks.
+- Storage stack: PCIe ECAM enumeration, AHCI and NVMe drivers, GPT parsing and
+  a synchronous block layer.
+- AngelFS: directories, files, permissions, inode numbers, account records and
+  a backup superblock, behind a real kernel VFS.
+- Ring 3: ELF64 loader with W^X validation, per-process address spaces, a system
+  call boundary and a freestanding C runtime.
+- `init` service supervisor with a restart policy, and a persistent account
+  database with `su`, `sudo`/`fly` and home directories.
+- Two shells: the kernel shell `angel` and the ring-3 shell `ush`.
+- GOP splash, framebuffer console and the `ANGEL ULTRA LOW LATENCY` profile.
+- Test tooling: `scripts/test.sh`, `scripts/smoke.sh`, `scripts/screenshot.sh`
+  and `scripts/fetch-emulator.py` (QEMU + OVMF without root).
+- Packaging: a `Makefile` with `build`, `check`, `run`, `smoke`, `test`,
+  `release`, `screenshot` and `clean`, and `scripts/release.sh` producing a
+  versioned GPT disk image with a checksum.
+
+### Changed
+
+- The project documentation is one front page: the README covers what works, how
+  to build and run it, the architecture and the limitations.
+- Version metadata is `0.1.0` in every crate and in the kernel banner.
+- `scripts/emulator-env.sh` also exports the merged-usr library directory, so
+  QEMU installed by `scripts/fetch-emulator.py` starts on Debian-style hosts.
+
+### Removed
+
+- The separate status, blocker, queue and architecture documents that had drifted
+  apart. Their content lives in the README now.
+
+### Known limitations
+
+- AngelFS files are limited to 4096 bytes; no journal, no `fsck`.
+- A ring-3 fault ends the session; no per-process fault recovery yet.
+- No network stack. Bluetooth is a protocol test double over COM2.
+- x86_64 UEFI only, Secure Boot off, no CI pipeline yet.
+
+[0.1.0]: https://github.com/Lunoriy/AngelOS/releases/tag/v0.1.0
