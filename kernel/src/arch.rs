@@ -1,6 +1,8 @@
 //! ANGEL ARCH — x86-64 architecture support (M3.5).
 //!
-//! Every CPU owns its GDT, 64-bit TSS and double-fault IST stack. The GDT
+//! Every CPU owns its GDT, 64-bit TSS and five IST stacks: double fault (IST1),
+//! NMI (IST2), machine check (IST3), page fault (IST4) and the shared
+//! exception stack (IST5). No exception stack is shared between CPUs. The GDT
 //! selectors are stable across CPUs:
 //!
 //!   selector 0x08  ring-0 64-bit code
@@ -26,19 +28,45 @@ pub const TSS_SELECTOR: u16 = 0x18;
 pub const USER_DATA: u16 = 0x2B;
 pub const USER_CODE: u16 = 0x33;
 
-/// IST index used by the double-fault gate (IST1).
-pub const DOUBLE_FAULT_IST: u8 = 1;
+// IST indices. x86-64 gives the TSS seven IST slots; each gate that must run
+// on a known-good stack names one of them. Every slot has its own stack on
+// every CPU, so a fault on one CPU never touches another CPU's frames.
+pub const IST_DOUBLE_FAULT: u8 = 1;
+pub const IST_NMI: u8 = 2;
+pub const IST_MACHINE_CHECK: u8 = 3;
+pub const IST_PAGE_FAULT: u8 = 4;
+pub const IST_EXCEPTION: u8 = 5;
+
+/// IST index used by the double-fault gate (IST1). Kept as a named alias.
+pub const DOUBLE_FAULT_IST: u8 = IST_DOUBLE_FAULT;
 
 const KERNEL_STACK_BYTES: usize = 32 * 1024;
 const DOUBLE_FAULT_STACK_BYTES: usize = 16 * 1024;
+const EXCEPTION_STACK_BYTES: usize = 16 * 1024;
+const NMI_STACK_BYTES: usize = 4 * 1024;
+const MACHINE_CHECK_STACK_BYTES: usize = 4 * 1024;
+const PAGE_FAULT_STACK_BYTES: usize = 16 * 1024;
 
 #[repr(align(16))]
 struct AlignedStack<const N: usize>([u8; N]);
 
 static mut KERNEL_STACKS: [AlignedStack<KERNEL_STACK_BYTES>; MAX_CPUS] =
     [const { AlignedStack([0; KERNEL_STACK_BYTES]) }; MAX_CPUS];
+/// IST1: double fault. Must stay usable when the interrupted stack is broken.
 static mut DOUBLE_FAULT_STACKS: [AlignedStack<DOUBLE_FAULT_STACK_BYTES>; MAX_CPUS] =
     [const { AlignedStack([0; DOUBLE_FAULT_STACK_BYTES]) }; MAX_CPUS];
+/// IST2: non-maskable interrupt.
+static mut NMI_STACKS: [AlignedStack<NMI_STACK_BYTES>; MAX_CPUS] =
+    [const { AlignedStack([0; NMI_STACK_BYTES]) }; MAX_CPUS];
+/// IST3: machine check.
+static mut MACHINE_CHECK_STACKS: [AlignedStack<MACHINE_CHECK_STACK_BYTES>; MAX_CPUS] =
+    [const { AlignedStack([0; MACHINE_CHECK_STACK_BYTES]) }; MAX_CPUS];
+/// IST4: page fault. A fault while a kernel stack is unusable still lands here.
+static mut PAGE_FAULT_STACKS: [AlignedStack<PAGE_FAULT_STACK_BYTES>; MAX_CPUS] =
+    [const { AlignedStack([0; PAGE_FAULT_STACK_BYTES]) }; MAX_CPUS];
+/// IST5: every other exception vector.
+static mut EXCEPTION_STACKS: [AlignedStack<EXCEPTION_STACK_BYTES>; MAX_CPUS] =
+    [const { AlignedStack([0; EXCEPTION_STACK_BYTES]) }; MAX_CPUS];
 
 /// 64-bit TSS, 104 bytes. `iomap_base` set past the structure means "no bitmap".
 #[repr(C, packed)]
@@ -96,7 +124,23 @@ pub struct ArchInfo {
     pub gdt_limit: u16,
     pub rsp0: u64,
     pub ist1: u64,
+    pub ist_nmi: u64,
+    pub ist_machine_check: u64,
+    pub ist_page_fault: u64,
+    pub ist_exception: u64,
     pub cpu: usize,
+}
+
+/// IST slot a vector must run on. Double fault, NMI, machine check and page
+/// fault each get a dedicated stack; everything else shares IST5.
+pub fn ist_for_vector(vector: u8) -> u8 {
+    match vector {
+        8 => IST_DOUBLE_FAULT,
+        2 => IST_NMI,
+        18 => IST_MACHINE_CHECK,
+        14 => IST_PAGE_FAULT,
+        _ => IST_EXCEPTION,
+    }
 }
 
 fn stack_top(base: *mut u8, len: usize) -> u64 {
@@ -120,10 +164,33 @@ pub fn install_cpu(index: usize) {
             DOUBLE_FAULT_STACK_BYTES,
         );
 
+        let nmi_stack = stack_top(
+            core::ptr::addr_of_mut!(NMI_STACKS[index]) as *mut u8,
+            NMI_STACK_BYTES,
+        );
+        let machine_check_stack = stack_top(
+            core::ptr::addr_of_mut!(MACHINE_CHECK_STACKS[index]) as *mut u8,
+            MACHINE_CHECK_STACK_BYTES,
+        );
+        let page_fault_stack = stack_top(
+            core::ptr::addr_of_mut!(PAGE_FAULT_STACKS[index]) as *mut u8,
+            PAGE_FAULT_STACK_BYTES,
+        );
+        let exception_stack = stack_top(
+            core::ptr::addr_of_mut!(EXCEPTION_STACKS[index]) as *mut u8,
+            EXCEPTION_STACK_BYTES,
+        );
+
         let tss = core::ptr::addr_of_mut!(TSSES[index]) as *mut Tss;
         core::ptr::write(tss, Tss::EMPTY);
         (*tss).rsp[0] = kernel_stack;
-        (*tss).ist[0] = double_fault_stack;
+        // IST index i is stored at TSS offset ist[i]; the hardware uses ISTn+1
+        // for a gate whose IST field is n+1.
+        (*tss).ist[IST_DOUBLE_FAULT as usize - 1] = double_fault_stack;
+        (*tss).ist[IST_NMI as usize - 1] = nmi_stack;
+        (*tss).ist[IST_MACHINE_CHECK as usize - 1] = machine_check_stack;
+        (*tss).ist[IST_PAGE_FAULT as usize - 1] = page_fault_stack;
+        (*tss).ist[IST_EXCEPTION as usize - 1] = exception_stack;
         (*tss).iomap_base = core::mem::size_of::<Tss>() as u16;
 
         let tss_base = tss as u64;
@@ -191,6 +258,27 @@ pub fn set_rsp0(value: u64) {
     }
 }
 
+/// IST stack tops of one CPU in IST1..IST5 order, or `None` for a bad index.
+/// A CPU that has not run `install_cpu` yet reports zeros. Two CPUs must never
+/// return the same address for the same slot.
+pub fn ist_tops(index: usize) -> Option<[u64; 5]> {
+    if index >= MAX_CPUS {
+        return None;
+    }
+    // SAFETY: only reading the TSS of a CPU index below MAX_CPUS.
+    let tss = unsafe { core::ptr::addr_of!(TSSES[index]) } as *const Tss;
+    let mut tops = [0u64; 5];
+    let mut slot = 0usize;
+    while slot < tops.len() {
+        // SAFETY: index is bounds-checked and the TSS is a kernel-owned static.
+        // read_unaligned is required because Tss is a packed struct.
+        let field = unsafe { core::ptr::addr_of!((*tss).ist[slot]) };
+        tops[slot] = unsafe { core::ptr::read_unaligned(field) };
+        slot += 1;
+    }
+    Some(tops)
+}
+
 pub fn info() -> ArchInfo {
     let mut pointer = DescriptorPointer { limit: 0, base: 0 };
     let cs: u16;
@@ -210,7 +298,11 @@ pub fn info() -> ArchInfo {
             gdt_base: pointer.base,
             gdt_limit: pointer.limit,
             rsp0: (*tss).rsp[0],
-            ist1: (*tss).ist[0],
+            ist1: (*tss).ist[IST_DOUBLE_FAULT as usize - 1],
+            ist_nmi: (*tss).ist[IST_NMI as usize - 1],
+            ist_machine_check: (*tss).ist[IST_MACHINE_CHECK as usize - 1],
+            ist_page_fault: (*tss).ist[IST_PAGE_FAULT as usize - 1],
+            ist_exception: (*tss).ist[IST_EXCEPTION as usize - 1],
             cpu: index,
         }
     }
