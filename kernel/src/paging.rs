@@ -23,7 +23,7 @@
 
 use core::arch::asm;
 
-use crate::{cpu, kimage, memmap};
+use crate::{arch, cpu, kimage, memmap};
 
 const PRESENT: u64 = 1 << 0;
 const WRITE: u64 = 1 << 1;
@@ -42,13 +42,20 @@ const EFER_NXE: u64 = 1 << 11;
 const CR4_SMEP: u64 = 1 << 20;
 const CR4_SMAP: u64 = 1 << 21;
 
-/// Low-half user window. The kernel identity map occupies only the first
-/// 512 MiB; user address spaces start at 1 GiB and are isolated in their own
-/// PDPT/PD/PT subtree. The 32-bit-friendly base keeps the freestanding user
-/// programs in the small code model.
-pub const USER_BASE: u64 = 0x4000_0000;
-pub const USER_LIMIT: u64 = 0x8000_0000;
-pub const USER_STACK_TOP: u64 = 0x5000_0000;
+/// User window, in PML4 slot 1.
+///
+/// The kernel identity-maps physical RAM at its own address inside PML4[0]
+/// (0..512 GiB of VA). A user window placed inside that slot is therefore only
+/// free while RAM stays below it: the old base of 1 GiB worked on a 512 MiB
+/// machine and collided with the identity map on every machine with 1 GiB or
+/// more, because PDPT[1] was already a 2 MiB-leaf identity entry shared with
+/// the kernel. Starting at 512 GiB puts the user window in PML4[1], a slot the
+/// identity map can never reach, so the size of RAM no longer matters.
+pub const USER_BASE: u64 = 0x0000_0080_0000_0000;
+pub const USER_LIMIT: u64 = USER_BASE + GIB;
+pub const USER_STACK_TOP: u64 = USER_BASE + 0x1000_0000;
+/// First byte of virtual address space the identity map can occupy.
+pub const IDENTITY_LIMIT: u64 = GIB * 512;
 const CR0_WP: u64 = 1 << 16;
 const MSR_EFER: u32 = 0xC000_0080;
 
@@ -98,6 +105,12 @@ pub fn init() -> bool {
     // Round up to whole 2 MiB pages, then cover the range with 1 GiB tables.
     let mapped = (ram_bytes + MIB2 - 1) / MIB2 * MIB2;
     let tables = ((mapped + GIB - 1) / GIB).max(1) as usize;
+    // The identity map must stay inside PML4[0]; PML4[1] is the user window.
+    // A machine with more than 512 GiB of RAM is outside this design and is
+    // refused instead of silently overwriting a page-table slot.
+    if tables > ENTRIES {
+        return false;
+    }
 
     let root = match memmap::alloc_zeroed_frame() {
         Some(frame) => frame,
@@ -302,7 +315,7 @@ unsafe fn enable_smep_smap() {
 
 /// Set the hardening bits on an AP after its trampoline has entered long mode.
 pub fn enable_smep_smap_this_cpu() {
-    unsafe { enable_smep_smap() };
+    unsafe { enable_smep_smap() }
 }
 
 pub fn smep_enabled() -> bool {
@@ -580,12 +593,10 @@ pub fn unmap_page(va: u64) -> bool {
     true
 }
 
-/// Flush this CPU's entire non-global TLB by reloading CR3. Used by local
-/// mapping changes and by the TLB-shootdown IPI handler.
 /// Create a new process address space. The kernel's PML4[0] subtree is copied
-/// so kernel text/data/stacks remain mapped supervisor-only; user mappings live
-/// in a private PDPT entry above the identity-mapped RAM, never in a shared
-/// kernel page table.
+/// so kernel text/data/stacks remain mapped supervisor-only. PML4[1] stays
+/// empty: the user window lives there and its PDPT/PD/PT tables are allocated
+/// on demand, so no user page table is ever shared with the kernel.
 pub fn create_user_root() -> Option<u64> {
     let kernel_root = unsafe { ROOT };
     if kernel_root == 0 {
@@ -597,16 +608,20 @@ pub fn create_user_root() -> Option<u64> {
     }
     let root = memmap::alloc_zeroed_frame()?;
     let pdpt = memmap::alloc_zeroed_frame()?;
+    // SAFETY: both frames come from the buddy allocator and are zeroed; the
+    // kernel PDPT is a live page-table frame owned by the kernel.
     unsafe {
         // Keep the kernel's lower-half mappings. Their leaves are supervisor
-        // only; setting U/S on the PML4/PDPT levels is required so ring 3 can
-        // traverse the same low-half tree to reach its own private entries.
+        // only, so setting U/S here does not expose kernel memory to ring 3.
         for index in 0..ENTRIES {
             let value = core::ptr::read_volatile((kernel_pdpt as *const u64).add(index));
             core::ptr::write_volatile((pdpt as *mut u64).add(index), value);
         }
         core::ptr::write_volatile(root as *mut u64, pdpt | PRESENT | WRITE | USER);
     }
+    // PML4[1] (= USER_BASE, 512 GiB) is deliberately left empty, and
+    // walk_in() allocates its tables. The identity map never populates it,
+    // whatever the size of RAM.
     Some(root)
 }
 
@@ -771,45 +786,66 @@ pub fn user_range_ok(root: u64, address: u64, length: u64, writable: bool, execu
 }
 
 /// Free every user page and user page-table frame in a process root. The
-/// kernel's shared low-half subtree (PDPT entry 0) is explicitly skipped.
+/// kernel's shared low-half subtree (PML4[0]) is copied by value, so only the
+/// copied PDPT frame belongs to the process; every table below it is shared
+/// with the kernel and must never be freed here.
 pub fn destroy_user_root(root: u64) -> bool {
     if root == 0 || root == unsafe { ROOT } {
         return false;
     }
-    let pml4 = unsafe { core::ptr::read_volatile(root as *const u64) } & ADDR_MASK;
-    if pml4 == 0 {
+    let copied_pdpt = unsafe { core::ptr::read_volatile(root as *const u64) } & ADDR_MASK;
+    if copied_pdpt == 0 {
         return false;
     }
+    // SAFETY: root is a live PML4 owned by this process, and every frame
+    // reached here was allocated by walk_in() for that process only.
     unsafe {
-        // User mappings live exclusively in PDPT index 1 (1 GiB region).
-        // PDPT entries copied from the kernel (identity map, LAPIC MMIO) are
-        // shared and must never be freed here.
-        for pdpt_index in 1..2 {
-            let pdpt_slot = (pml4 as *mut u64).add(pdpt_index);
-            let pdpt_value = core::ptr::read_volatile(pdpt_slot);
-            if pdpt_value & PRESENT == 0 {
+        // PML4[0] is the shared kernel identity map: free only its copied PDPT.
+        // PML4[1] and above exist only for this process and are freed whole.
+        for pml4_index in 1..ENTRIES {
+            let pml4_slot = (root as *mut u64).add(pml4_index);
+            let pml4_value = core::ptr::read_volatile(pml4_slot);
+            if pml4_value & PRESENT == 0 {
                 continue;
             }
-            let pd = pdpt_value & ADDR_MASK;
-            for pd_index in 0..ENTRIES {
-                let pd_slot = (pd as *mut u64).add(pd_index);
-                let pd_value = core::ptr::read_volatile(pd_slot);
-                if pd_value & PRESENT == 0 || pd_value & HUGE != 0 {
+            let pdpt = pml4_value & ADDR_MASK;
+            for pdpt_index in 0..ENTRIES {
+                let pdpt_slot = (pdpt as *mut u64).add(pdpt_index);
+                let pdpt_value = core::ptr::read_volatile(pdpt_slot);
+                if pdpt_value & PRESENT == 0 {
                     continue;
                 }
-                let pt = pd_value & ADDR_MASK;
-                for pt_index in 0..ENTRIES {
-                    let pt_slot = (pt as *mut u64).add(pt_index);
-                    let leaf = core::ptr::read_volatile(pt_slot);
-                    if leaf & PRESENT != 0 {
-                        memmap::free_frames(leaf & ADDR_MASK, 1);
-                    }
+                if pdpt_value & HUGE != 0 {
+                    core::ptr::write_volatile(pdpt_slot, 0);
+                    continue;
                 }
-                memmap::free_frames(pt, 1);
+                let pd = pdpt_value & ADDR_MASK;
+                for pd_index in 0..ENTRIES {
+                    let pd_slot = (pd as *mut u64).add(pd_index);
+                    let pd_value = core::ptr::read_volatile(pd_slot);
+                    if pd_value & PRESENT == 0 {
+                        continue;
+                    }
+                    if pd_value & HUGE != 0 {
+                        core::ptr::write_volatile(pd_slot, 0);
+                        continue;
+                    }
+                    let pt = pd_value & ADDR_MASK;
+                    for pt_index in 0..ENTRIES {
+                        let pt_slot = (pt as *mut u64).add(pt_index);
+                        let leaf = core::ptr::read_volatile(pt_slot);
+                        if leaf & PRESENT != 0 {
+                            memmap::free_frames(leaf & ADDR_MASK, 1);
+                        }
+                    }
+                    memmap::free_frames(pt, 1);
+                }
+                memmap::free_frames(pd, 1);
             }
-            memmap::free_frames(pd, 1);
+            memmap::free_frames(pdpt, 1);
+            core::ptr::write_volatile(pml4_slot, 0);
         }
-        memmap::free_frames(pml4, 1);
+        memmap::free_frames(copied_pdpt, 1);
         memmap::free_frames(root, 1);
     }
     true
@@ -880,6 +916,156 @@ pub fn self_test() -> bool {
         memmap::free_frames(frame, 1);
     }
     mapped && readback && unmapped && gone
+}
+
+/// Result of the address-space checks that need RAM above 1 GiB.
+pub struct HighMemoryTest {
+    pub checks: usize,
+    pub failures: usize,
+    /// Bytes the kernel identity-maps (rounded up to 2 MiB).
+    pub mapped_bytes: u64,
+    /// RAM described by the frame allocator.
+    pub ram_bytes: u64,
+    /// Physical frame above 1 GiB that was written and read back, 0 if none.
+    pub high_frame: u64,
+    /// A process root built while that RAM existed, 0 if it could not be built.
+    pub user_root: u64,
+    /// User virtual address mapped in that root, 0 if the mapping failed.
+    pub user_page: u64,
+}
+
+impl HighMemoryTest {
+    fn check(&mut self, condition: bool, label: &str) {
+        self.checks += 1;
+        if !condition {
+            self.failures += 1;
+            crate::kprintln!("[vm ] FAIL       {}", label);
+        }
+    }
+}
+
+/// Find one free frame at or above `limit` and reserve it. The highest
+/// conventional region wins, so the test really ends up above 1 GiB on a
+/// machine that has that much RAM.
+fn reserve_frame_above(limit: u64) -> Option<u64> {
+    let regions = memmap::region_count();
+    for index in (0..regions).rev() {
+        let region = memmap::region(index)?;
+        if region.ty != memmap::EFI_CONVENTIONAL_MEMORY {
+            continue;
+        }
+        let end = region.start.saturating_add(region.pages * PAGE);
+        if end <= limit {
+            continue;
+        }
+        let floor = region.start.max(limit);
+        let mut page = (end - PAGE) & !(PAGE - 1);
+        loop {
+            if page >= floor && memmap::reserve_frame(page) {
+                return Some(page);
+            }
+            if page < floor + PAGE {
+                break;
+            }
+            page -= PAGE;
+        }
+    }
+    None
+}
+
+/// Address-space self-test for machines with more than 1 GiB of RAM.
+///
+/// 1. Reserve a physical frame above 1 GiB, write a pattern through the
+///    identity mapping and read it back. This is the access pattern that the
+///    old user window collided with.
+/// 2. Build a process address space while that RAM exists and map one user
+///    page at `USER_BASE`, then verify the translation.
+///
+/// Nothing here depends on how much RAM the machine has: with 1 GiB or less
+/// step 1 reports that it was skipped instead of failing.
+pub fn high_memory_test() -> HighMemoryTest {
+    let mut test = HighMemoryTest {
+        checks: 0,
+        failures: 0,
+        mapped_bytes: mapped_bytes(),
+        ram_bytes: memmap::stats().frame_total as u64 * PAGE,
+        high_frame: 0,
+        user_root: 0,
+        user_page: 0,
+    };
+
+    match reserve_frame_above(GIB) {
+        Some(frame) => {
+            test.high_frame = frame;
+            let marker = 0x414E_4745_4C31_4742_u64; // "ANGEL1GB"
+            // SAFETY: the frame is reserved, identity-mapped, writable and not
+            // used by any other owner; the write and the read are the same 8
+            // bytes and no other CPU may allocate this frame.
+            unsafe {
+                core::ptr::write_volatile(frame as *mut u64, marker);
+            }
+            let readback = unsafe { core::ptr::read_volatile(frame as *const u64) };
+            test.check(readback == marker, "frame above 1 GiB written and read back");
+            memmap::free_frames(frame, 1);
+        }
+        None => {
+            crate::kprintln!("[vm ] high frame    no free frame above 1 GiB (machine has {} MiB)", test.ram_bytes / (1024 * 1024));
+        }
+    }
+
+    match create_user_root() {
+        Some(root) => {
+            test.user_root = root;
+            test.check(true, "user root created with RAM above 1 GiB present");
+            match memmap::alloc_zeroed_frame() {
+                Some(frame) => {
+                    if map_user_page(root, USER_BASE, frame, true, false) {
+                        test.user_page = USER_BASE;
+                        test.check(
+                            translate_in(root, USER_BASE) == Some(frame),
+                            "user page at USER_BASE translates to its frame",
+                        );
+                    } else {
+                        memmap::free_frames(frame, 1);
+                        test.check(false, "user page at USER_BASE mapped");
+                    }
+                }
+                None => test.check(false, "frame for the user page allocated"),
+            }
+            // Frees the user page and every page-table frame of the process.
+            test.check(destroy_user_root(root), "user root destroyed");
+        }
+        None => test.check(false, "user root created"),
+    }
+
+    // Per-CPU exception stacks: a second online CPU must own its own IST
+    // stacks, never the ones of CPU 0.
+    if let (Some(a), Some(b)) = (arch::ist_tops(0), arch::ist_tops(1)) {
+        crate::kprintln!(
+            "[vm ] ist stacks  cpu 0 df {:#x} pf {:#x} | cpu 1 df {:#x} pf {:#x}",
+            a[0], a[3], b[0], b[3]
+        );
+    }
+    test.check(
+        arch::ist_tops(0).map(|tops| tops.iter().all(|top| *top != 0)).unwrap_or(false),
+        "cpu 0 has five IST stacks installed",
+    );
+    if crate::smp::state_of(1) == crate::smp::STATE_ONLINE {
+        let cpu0 = arch::ist_tops(0);
+        let cpu1 = arch::ist_tops(1);
+        test.check(
+            cpu1.map(|tops| tops.iter().all(|top| *top != 0)).unwrap_or(false),
+            "cpu 1 has five IST stacks installed",
+        );
+        test.check(
+            match (cpu0, cpu1) {
+                (Some(a), Some(b)) => a.iter().zip(b.iter()).all(|(x, y)| x != y),
+                _ => false,
+            },
+            "no IST stack is shared between cpu 0 and cpu 1",
+        );
+    }
+    test
 }
 
 static READ_ONLY_SENTINEL: [u8; 32] = *b"AngelOS! read-only sentinel data";
