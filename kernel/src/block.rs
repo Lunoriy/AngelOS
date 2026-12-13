@@ -379,22 +379,32 @@ pub fn queue_info() -> QueueInfo {
     }
 }
 
-/// Read-only checks for the cache/error path. This never writes to a device.
+/// Checks for the cache, error and AHCI DMA path. The cache part never writes to
+/// a device; the AHCI part rewrites the sectors it just read with identical
+/// bytes, so the medium keeps its content while the write path is exercised.
 pub fn self_test() -> (usize, usize) {
     let mut checks = 0usize;
     let mut failures = 0usize;
+
+    let ahci = info(Device::Ahci);
+    if !ahci.available {
+        return (1, 1);
+    }
+
+    // Descriptor and length checks that only the real controller can prove: one
+    // sector, then a whole DMA page through the fixed PRDT path, then the same
+    // page written back and read again. No byte on the medium changes. This runs
+    // before the closure below because that closure borrows the two counters.
+    let transfer = ahci::transfer_test();
+    checks += transfer.checks;
+    failures += transfer.failures;
+
     let mut check = |condition: bool| {
         checks += 1;
         if !condition {
             failures += 1;
         }
     };
-
-    let ahci = info(Device::Ahci);
-    if !ahci.available {
-        check(false);
-        return (checks, failures);
-    }
 
     invalidate(Device::Ahci);
     let mut first = [0u8; SECTOR_BYTES];
