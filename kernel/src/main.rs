@@ -53,6 +53,7 @@ mod input;
 mod interrupts;
 mod irq;
 mod memmap;
+mod net;
 mod nvme;
 mod paging;
 mod pci;
@@ -654,6 +655,80 @@ fn kernel_main() -> usize {
     }
     users::init();
     kprintln!("[users] accounts   root uid=0 home=/root | angel uid=1000 home=/home/angel (persistent store when AngelData is available, real VFS directories)");
+
+    // M6a: the first network slice. PCI discovery already ran; this brings one
+    // supported NIC up, loads the static address from the store and leaves the
+    // rings ready. It sends nothing: the boot path has no peer and no timeout to
+    // spend on one.
+    let net = net::init();
+    if net.found {
+        kprintln!(
+            "[ net ] adapter    Intel 8086:{:04x} at {:02x}:{:02x}.{} | BAR0 {:#x} | rx {} tx {} descriptors",
+            net.device_id,
+            net.bus,
+            net.device,
+            net.function,
+            net.bar,
+            net::e1000::RX_COUNT,
+            net::e1000::TX_COUNT
+        );
+    } else {
+        kprintln!("[ net ] adapter    none | {}", net.error);
+    }
+    if net.ready {
+        kprintln!(
+            "[ net ] link       mac {} | link {} | interrupts masked, receive polled",
+            net::mac_text(net.mac),
+            flag(net.link)
+        );
+    }
+    let net_config = net.config;
+    kprintln!(
+        "[ net ] config     {}/{} gw {} ({})",
+        net::ip_text(net_config.address),
+        net_config.prefix,
+        net::ip_text(net_config.gateway),
+        net_config.source
+    );
+    if net.ready {
+        kprintln!("[ net ] stack      ethernet + arp + ipv4 + icmp echo | ready");
+    } else {
+        kprintln!("[ net ] stack      unavailable: {}", net.error);
+    }
+    // Device-independent parser and buffer suite. It runs on every boot, like
+    // the other subsystem self-tests, and prints one stable line.
+    let (net_checks, net_failures) = net::self_test();
+    kprintln!(
+        "[net] self-test  {} checks, {} failures: {}",
+        net_checks,
+        net_failures,
+        if net_failures == 0 { "PASS" } else { "FAIL" }
+    );
+    // Bounded live probe: resolve the gateway and send three echo requests. The
+    // whole probe is capped at 1.2 s and a link without a peer only costs the
+    // 300 ms resolution wait. The line carries counts, not a verdict, so an
+    // isolated machine still boots cleanly.
+    if net.ready {
+        let probe = net::boot_probe();
+        if probe.resolved {
+            kprintln!(
+                "[net] live       gateway {} | arp resolved yes | {}/{} replies | rtt {} us | {} timeouts | {} ms",
+                net::ip_text(probe.gateway),
+                probe.replies,
+                probe.sent,
+                if probe.rtt_us == u64::MAX { 0 } else { probe.rtt_us },
+                probe.timeouts,
+                probe.waited_ms
+            );
+        } else {
+            kprintln!(
+                "[net] live       gateway {} | arp unresolved after {} ms | 0/{} replies",
+                net::ip_text(probe.gateway),
+                probe.waited_ms,
+                net::BOOT_PING_COUNT
+            );
+        }
+    }
 
     // M5: the first ring-3 process is the user-space service supervisor. It
     // sleeps while its child runs, and the scheduler blocks sleepers, so the
