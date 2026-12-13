@@ -43,7 +43,6 @@ mod block;
 mod bluetooth;
 mod bootinfo;
 mod cpu;
-mod dlog;
 mod dma;
 mod elf;
 mod gpt;
@@ -129,13 +128,6 @@ pub unsafe extern "C" fn _start(handoff: *const angel_bootinfo::BootInfo) -> ! {
     BOOT_TSC.store(unsafe { core::arch::x86_64::_rdtsc() }, Ordering::Relaxed);
     serial::init();
     print_banner();
-    dlog_info!(
-        "uart",
-        "COM1 {:#x} present={} | 115200 8N1 | debug log level {}",
-        serial::port(),
-        flag(serial::present()),
-        dlog::level().name()
-    );
     // The loader deliberately does not call kernel CPUID setup: this is the
     // first kernel-owned initialization after firmware release. SMEP/SMAP and
     // the TSC feature bits must be installed before paging::init runs.
@@ -157,13 +149,6 @@ pub extern "efiapi" fn efi_main(image: uefi::Handle, system_table: *mut uefi::Sy
     BOOT_TSC.store(unsafe { core::arch::x86_64::_rdtsc() }, Ordering::Relaxed);
     serial::init();
     print_banner();
-    dlog_info!(
-        "uart",
-        "COM1 {:#x} present={} | 115200 8N1 | debug log level {}",
-        serial::port(),
-        flag(serial::present()),
-        dlog::level().name()
-    );
 
     if system_table.is_null() {
         kprintln!("[fatal]  no UEFI system table");
@@ -412,48 +397,18 @@ fn kernel_main() -> usize {
         );
     }
 
-    if acpi_info.valid {
-        let pending = acpi::power_button_pending();
-        dlog_info!(
-            "acpi",
-            "rsdp {:#x} via {} | reset reg {:#x} (space {}, width {}) | PM1a ctrl {:#x} | power button {}",
-            acpi_info.rsdp,
-            acpi::rsdp_source(),
-            acpi_info.reset_register,
-            acpi_info.reset_space,
-            acpi_info.reset_width,
-            acpi_info.pm1a_control_port,
-            match pending {
-                Some(true) => "pressed (latched)",
-                Some(false) => "idle",
-                None => "no PM1 status register",
-            }
-        );
-    }
-
     // PCIe discovery is read-only and runs after ACPI and own page tables. It
     // never writes a BAR or enables interrupts; drivers come in later slices.
     let pci = pci::init();
-    if pci.legacy {
-        kprintln!(
-            "[ pci ] legacy     segment {} buses {}-{} | {} devices, {} functions | 0xCF8/0xCFC",
-            pci.segment,
-            pci.start_bus,
-            pci.end_bus,
-            pci.devices,
-            pci.functions
-        );
-    } else {
-        kprintln!(
-            "[ pci ] ecam       segment {} buses {}-{} | {} devices, {} functions | {} config pages",
-            pci.segment,
-            pci.start_bus,
-            pci.end_bus,
-            pci.devices,
-            pci.functions,
-            pci.mapped_pages
-        );
-    }
+    kprintln!(
+        "[ pci ] ecam       segment {} buses {}-{} | {} devices, {} functions | {} config pages",
+        pci.segment,
+        pci.start_bus,
+        pci.end_bus,
+        pci.devices,
+        pci.functions,
+        pci.mapped_pages
+    );
     if !pci.error.is_empty() {
         kprintln!("[ pci ] error      {}", pci.error);
     }
@@ -604,56 +559,37 @@ fn kernel_main() -> usize {
         irq::VECTOR_BASE,
         irq::VECTOR_END
     );
-    dlog_info!(
-        "irq",
-        "NMI gate armed (count stub, no locks) | NMIs since boot {}",
-        interrupts::nmi_count()
-    );
 
     let tsc_hz = bench::calibrate_tsc();
     let phase_tsc = unsafe { core::arch::x86_64::_rdtsc() };
     cpu::set_tsc_hz(tsc_hz);
     kprintln!("[ bench] tsc          {} MHz | measured against the PIT", tsc_hz / 1_000_000);
 
-    // Build-time escape hatch: `--features legacy-pic` keeps the 8259 PIC and
-    // the 8254 PIT as the clock source and leaves the LAPIC timer and the
-    // IOAPIC untouched. The LAPIC path is the default; see docs/HARDWARE.md.
-    let clock = if cfg!(feature = "legacy-pic") {
-        interrupts::fallback_to_pit(tick_hz);
-        kprintln!(
-            "[ core ] clock        legacy-pic feature: PIT {} Hz kept, LAPIC timer not started",
-            interrupts::tick_hz()
-        );
-        None
-    } else {
-        Some(apic::init(tick_hz))
-    };
+    let clock = apic::init(tick_hz);
     let phase_apic = unsafe { core::arch::x86_64::_rdtsc() };
-    if let Some(clock) = clock {
-        if clock.lapic_ok {
+    if clock.lapic_ok {
+        kprintln!(
+            "[ core ] clock        LAPIC timer {} Hz (measured {} Hz) | LAPIC {:#x} | IOAPIC {:#x}, {} redirections masked",
+            clock.timer_hz,
+            clock.measured_hz,
+            clock.lapic_base,
+            clock.ioapic_base,
+            clock.ioapic_masked
+        );
+        if clock.lapic_mismatch {
             kprintln!(
-                "[ core ] clock        LAPIC timer {} Hz (measured {} Hz) | LAPIC {:#x} | IOAPIC {:#x}, {} redirections masked",
-                clock.timer_hz,
-                clock.measured_hz,
-                clock.lapic_base,
-                clock.ioapic_base,
-                clock.ioapic_masked
-            );
-            if clock.lapic_mismatch {
-                kprintln!(
-                    "[ core ] clock        MADT LAPIC address differs from IA32_APIC_BASE; using the MSR base"
-                );
-            }
-        } else {
-            kprintln!(
-                "[ core ] clock        PIT fallback {} Hz: {}",
-                interrupts::tick_hz(),
-                clock.error
+                "[ core ] clock        MADT LAPIC address differs from IA32_APIC_BASE; using the MSR base"
             );
         }
-        if !clock.ioapic_ready {
-            kprintln!("[ core ] ioapic      not initialized: {}", clock.ioapic_error);
-        }
+    } else {
+        kprintln!(
+            "[ core ] clock        PIT fallback {} Hz: {}",
+            interrupts::tick_hz(),
+            clock.error
+        );
+    }
+    if !clock.ioapic_ready {
+        kprintln!("[ core ] ioapic      not initialized: {}", clock.ioapic_error);
     }
 
     let smp = smp::init();
@@ -676,6 +612,34 @@ fn kernel_main() -> usize {
             if parallel { "PASS" } else { "FAIL" }
         );
     }
+
+    // Address-space self-test: RAM above 1 GiB, the user window and the per-CPU
+    // exception stacks. It runs on every boot, so a regression also shows up in
+    // the normal smoke test. The high-RAM steps report "skipped" instead of
+    // failing on machines with 1 GiB or less.
+    let vm = paging::high_memory_test();
+    kprintln!(
+        "[vm ] self test   RAM {} MiB | identity-mapped {} MiB",
+        vm.ram_bytes / (1024 * 1024),
+        vm.mapped_bytes / (1024 * 1024)
+    );
+    if vm.high_frame != 0 {
+        kprintln!(
+            "[vm ] high frame   {:#x} above 1 GiB: write/read PASS",
+            vm.high_frame
+        );
+    }
+    if vm.user_root != 0 {
+        kprintln!(
+            "[vm ] user space   root {:#x} | page {:#x} mapped in the user window",
+            vm.user_root, vm.user_page
+        );
+    }
+    kprintln!(
+        "[vm ] high memory test {} checks: {}",
+        vm.checks,
+        if vm.failures == 0 { "PASS" } else { "FAIL" }
+    );
 
     let tsc_now = unsafe { core::arch::x86_64::_rdtsc() };
     let per_ms = tsc_hz / 1000;
@@ -730,6 +694,6 @@ fn kernel_main() -> usize {
     kprintln!();
 
     // Hand the BSP to the scheduler. The shell continues as a real kernel
-    // thread; the boot stack is intentionally retired at this point.
+    // thread; the shell thread is created here so the console is never idle.
     sched::start_shell()
 }
