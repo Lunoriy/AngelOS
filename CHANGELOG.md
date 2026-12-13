@@ -5,8 +5,8 @@ All notable changes to AngelOS! are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-Every change adds one line under `Unreleased`. A release moves those lines
-into a new `## [<version>] - <date>` section.
+Every change adds one line under `Unreleased`. A release moves those lines into
+a new `## [<version>] - <date>` section.
 
 ## [Unreleased]
 
