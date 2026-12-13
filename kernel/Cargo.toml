@@ -9,5 +9,14 @@ publish = false
 name = "angelos"
 path = "src/main.rs"
 
+[features]
+default = []
+
+# Keep the legacy 8259 PIC + 8254 PIT as the clock source and do not start the
+# LAPIC timer. The new LAPIC/IOAPIC path is the default; this flag exists to
+# compare both paths on hardware that misbehaves, and is documented in
+# docs/HARDWARE.md.
+legacy-pic = []
+
 [dependencies]
 angel-bootinfo = { path = "../libs/angel-bootinfo" }
