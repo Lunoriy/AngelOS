@@ -1,21 +1,59 @@
-# AngelOS! — one entry point for builders.
+# AngelOS! — one entry point for build, run, test and release.
 #
-#   make build      release kernel, UEFI loader, installer, ring-3 images
-#   make check      cargo check for the whole workspace
-#   make run        boot the kernel in QEMU (console on the terminal)
-#   make smoke      fast headless boot test, ~30 s
+#   make build      kernel, UEFI loader, installer, ring-3 images and ESP
+#   make check      cargo check --workspace (after the generated assets exist)
+#   make run        boot the kernel in QEMU + OVMF
+#   make smoke      fast headless boot test, about 30 seconds
 #   make test       full end-to-end test (needs parted, dosfstools, mtools)
-#   make release    dist/AngelOS-<version>-x86_64.img + checksum
+#   make release    dist/AngelOS-<version>-x86_64.img + SHA-256
 #   make screenshot regenerate docs/images/*.png from a live run
-#   make clean      remove build output and cargo target directory
+#   make fmt        format the Rust sources
+#   make fmt-check  fail if the Rust sources are not formatted
+#   make clippy     lint the kernel and the UEFI binaries
+#   make image      raw GPT/UEFI image under build/
+#   make clean      remove build output and the cargo target directory
 
 SHELL := /bin/bash
-VERSION := $(shell sed -n 's/^version = "\(.*\)"/\1/p' kernel/Cargo.toml | head -1)
-DIST := dist
+.DEFAULT_GOAL := help
+
+# Single source for the version: the kernel package in kernel/Cargo.toml.
+VERSION := $(shell sed -n 's/^version = "\([^"]*\)"/\1/p' kernel/Cargo.toml | head -n 1)
+ARCH    := x86_64
+IMAGE   := AngelOS-$(VERSION)-$(ARCH).img
+DIST    := dist
 
 export PATH := $(HOME)/.cargo/bin:$(PATH)
 
-.PHONY: build check run smoke test release screenshot clean help
+.PHONY: help all build check run smoke test test-installer test-persistence \
+        test-recovery fmt fmt-check clippy image installer-image release \
+        screenshot print-version clean
+
+help:
+	@echo "AngelOS! $(VERSION) — $(ARCH)"
+	@echo
+	@echo "  make build              kernel, loader, installer, ring-3 images, ESP (scripts/build.sh)"
+	@echo "  make check              cargo check --workspace for the whole tree"
+	@echo "  make run                boot in QEMU + OVMF (scripts/run.sh)"
+	@echo "  make smoke              fast headless boot test, about 30 seconds (scripts/smoke.sh)"
+	@echo "  make test               full end-to-end suite, 193 assertions (scripts/test.sh)"
+	@echo "  make test-installer     installer image, install and two reboots"
+	@echo "  make test-persistence   file and account persistence over 4 boots"
+	@echo "  make test-recovery      superblock recovery over 2 boots"
+	@echo "  make fmt                format the Rust sources"
+	@echo "  make fmt-check          fail if the Rust sources are not formatted"
+	@echo "  make clippy             lint kernel and UEFI binaries"
+	@echo "  make image              raw GPT/UEFI image (scripts/make-image.sh)"
+	@echo "  make installer-image    bootable installer image (scripts/make-installer.sh)"
+	@echo "  make release            image + SHA-256 in $(DIST)/$(IMAGE)[.sha256]"
+	@echo "  make screenshot         regenerate docs/images/*.png from a live run"
+	@echo "  make print-version      print $(VERSION)"
+	@echo "  make clean              remove target/, build/ and $(DIST)/"
+	@echo
+	@echo "Requirements: rustup with targets x86_64-unknown-none and x86_64-unknown-uefi,"
+	@echo "python3 + Pillow, gcc/g++, QEMU + OVMF and, for images, parted, dosfstools"
+	@echo "and mtools. Without root: python3 scripts/fetch-emulator.py."
+
+all: build
 
 build:
 	@bash scripts/build.sh
@@ -32,23 +70,52 @@ smoke:
 test:
 	@bash scripts/test.sh
 
+test-installer:
+	@bash scripts/test-installer.sh
+
+test-persistence:
+	@bash scripts/test-persistence.sh
+
+test-recovery:
+	@bash scripts/test-recovery.sh
+
+fmt:
+	@cargo fmt --all
+
+# Whole tree by default. `make fmt-check FILES="a.rs b.rs"` checks only those
+# files, which is what a narrow pull request wants.
+fmt-check:
+	@if [ -n "$(FILES)" ]; then \
+		echo "[make] rustfmt check: $(words $(FILES)) file(s)"; \
+		rustfmt --edition 2021 --check $(FILES); \
+	else \
+		cargo fmt --all -- --check; \
+	fi
+
+# clippy needs the user images and the ESP: the kernel embeds the first and the
+# installer embeds the second.
+clippy:
+	@echo "[make] clippy: building user images and ESP first"
+	@bash scripts/build.sh
+	cargo clippy -p angel-bootinfo --target x86_64-unknown-uefi
+	cargo clippy -p angelos-kernel --target x86_64-unknown-none
+	cargo clippy -p angel-boot -p angel-installer --target x86_64-unknown-uefi -- --cap-lints warn
+
+image:
+	@bash scripts/make-image.sh
+
+installer-image:
+	@bash scripts/make-installer.sh
+
 release:
 	@VERSION="$(VERSION)" bash scripts/release.sh
 
 screenshot:
 	@bash scripts/screenshot.sh
 
-clean:
-	@rm -rf build
-	@cargo clean 2>/dev/null || true
+print-version:
+	@echo "$(VERSION)"
 
-help:
-	@echo "AngelOS! $(VERSION)"
-	@echo "  make build       release kernel, loader, installer, ring-3 images"
-	@echo "  make check       cargo check --workspace"
-	@echo "  make run         boot in QEMU + OVMF"
-	@echo "  make smoke       fast boot test, about 30 seconds"
-	@echo "  make test        full end-to-end test with a GPT disk image"
-	@echo "  make release     build $(DIST)/AngelOS-$(VERSION)-x86_64.img"
-	@echo "  make screenshot  regenerate docs/images/*.png"
-	@echo "  make clean       remove build output"
+clean:
+	@echo "[make] removing target/, build/ and $(DIST)/"
+	rm -rf target build "$(DIST)"
