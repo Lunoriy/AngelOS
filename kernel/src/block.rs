@@ -393,10 +393,10 @@ pub fn self_test() -> (usize, usize) {
 
     // Descriptor and length checks that only the real controller can prove: one
     // sector, then a whole DMA page through the fixed PRDT path, then the same
-    // page written back and read again. No byte on the medium changes. This runs
-    // before the closure below because that closure borrows the two counters.
+    // page written back and read again. No byte on the medium changes. The AHCI
+    // test prints its own result line with its own counters, so its failures
+    // count here and the block-layer check total below stays its own number.
     let transfer = ahci::transfer_test();
-    checks += transfer.checks;
     failures += transfer.failures;
 
     let mut check = |condition: bool| {
