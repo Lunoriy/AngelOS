@@ -9,6 +9,17 @@ if [ -f "$HOME/.angel-tools/env.sh" ]; then
     . "$HOME/.angel-tools/env.sh"
 fi
 
+# A Debian merged-usr layout keeps some runtime libraries under
+# /lib/x86_64-linux-gnu.  env.sh exports only /usr/lib/x86_64-linux-gnu, so add
+# the sibling directory next to it; QEMU needs both (libfuse3, libnl).
+if [ -n "${ANGEL_OVMF_DIR:-}" ] && [ -n "${LD_LIBRARY_PATH:-}" ]; then
+    prefix="${ANGEL_OVMF_DIR%/usr/share/OVMF}"
+    if [ -d "$prefix/lib/x86_64-linux-gnu" ]; then
+        LD_LIBRARY_PATH="$LD_LIBRARY_PATH:$prefix/lib/x86_64-linux-gnu"
+        export LD_LIBRARY_PATH
+    fi
+fi
+
 ANGEL_QEMU="${ANGEL_QEMU:-$(command -v qemu-system-x86_64 || true)}"
 if [ -z "$ANGEL_QEMU" ] || [ ! -x "$ANGEL_QEMU" ]; then
     echo "[env] qemu-system-x86_64 not found." >&2
