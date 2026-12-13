@@ -11,3 +11,4 @@ path = "src/main.rs"
 
 [dependencies]
 angel-bootinfo = { path = "../libs/angel-bootinfo" }
+angelfs = { path = "../libs/angelfs" }

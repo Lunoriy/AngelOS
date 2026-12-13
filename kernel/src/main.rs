@@ -44,6 +44,7 @@ mod bluetooth;
 mod bootinfo;
 mod cpu;
 mod dma;
+mod fs_mount;
 mod elf;
 mod gpt;
 mod heap;
@@ -637,6 +638,7 @@ fn kernel_main() -> usize {
         vfs::file_count(),
         if vfs_ready { ": PASS" } else { ": FAIL" }
     );
+    kprintln!("[ vfs ] angelfs    {}", fs_mount::probe());
     if store_ready {
         kprintln!(
             "[ vfs ] store      AngelData LBA {} | generation {} | persistent directories: PASS",

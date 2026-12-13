@@ -4,7 +4,9 @@
 //! completion, a themed prompt and the system command set. It runs entirely on
 //! the kernel's own console transport and never calls firmware.
 
-use crate::{acpi, ahci, apic, bench, bluetooth, bootinfo, cpu, gpt, heap, input, interrupts, irq, memmap, nvme, paging, pci, process, profile, sched, serial, smp, splash, user, users, vfs, CODENAME, VERSION};
+use alloc::string::String;
+
+use crate::{acpi, ahci, apic, bench, bluetooth, bootinfo, cpu, fs_mount, gpt, heap, input, interrupts, irq, memmap, nvme, paging, pci, process, profile, sched, serial, smp, splash, user, users, vfs, CODENAME, VERSION};
 
 pub const LINE_MAX: usize = 256;
 const HISTORY_MAX: usize = 16;
@@ -326,7 +328,8 @@ const COMMANDS: &[CommandHelp] = &[
     CommandHelp { name: "user", argument: Some("[run <name>|test|badelf]"), description: "Ring-3 ELF processes and syscalls" },
     CommandHelp { name: "users", argument: Some("[list|test]"), description: "persistent accounts, UIDs and real home directories" },
     CommandHelp { name: "ps", argument: None, description: "user-space process listing (M5 coreutil)" },
-    CommandHelp { name: "vfs", argument: Some("[info|test]"), description: "real persistent directory tree, permissions and self-test" },
+    CommandHelp { name: "vfs", argument: Some("[info|test|mount|unmount|fsck]"), description: "real persistent directory tree, permissions and self-test" },
+    CommandHelp { name: "angelfs", argument: Some("[info|format|mount|unmount|fsck|test]"), description: "AngelFS volume: mount, unmount, offline checker, RAM self-test" },
     CommandHelp { name: "ls", argument: Some("[path]"), description: "list a directory in the VFS" },
     CommandHelp { name: "mkdir", argument: Some("<path>"), description: "create a directory with the current identity" },
     CommandHelp { name: "rmdir", argument: Some("<path>"), description: "remove an empty directory" },
@@ -1144,6 +1147,9 @@ fn command_vfs(args: &[&str]) {
                 );
             }
         }
+        "mount" => command_angelfs_mount(&args[1..]),
+        "unmount" | "umount" => command_angelfs_unmount(&args[1..]),
+        "fsck" => print_angelfs_check(),
         "ls" | "list" => vfs_list(&args[1..]),
         "mkdir" => command_mkdir(&args[1..]),
         "rmdir" => command_rmdir(&args[1..]),
@@ -1153,7 +1159,173 @@ fn command_vfs(args: &[&str]) {
         "cd" => command_cd(&args[1..]),
         "pwd" => command_pwd(),
         other => crate::kprintln!(
-            "[vfs] usage     vfs [info|test|format|inodes|ls|mkdir|rmdir|write|cat|rm|cd|pwd]  (got '{}')",
+            "[vfs] usage     vfs [info|test|format|inodes|mount|unmount|fsck|ls|mkdir|rmdir|write|cat|rm|cd|pwd]  (got '{}')",
+            other
+        ),
+    }
+}
+
+fn angelfs_require_root(operation: &str) -> bool {
+    if users::shell_is_root() {
+        return true;
+    }
+    crate::kprintln!(
+        "\x1b[38;5;203mangel: permission denied\x1b[0m: 'angelfs {}' requires root (try fly angelfs {})",
+        operation,
+        operation
+    );
+    false
+}
+
+/// A slot that never carried the magic was never written (a fresh format
+/// clears the spare slot); only a slot with the magic and a bad checksum is
+/// reported as damaged.
+fn slot_state(report: &angelfs::CheckReport, slot: char, valid: bool) -> &'static str {
+    if valid {
+        return "ok";
+    }
+    let prefix = alloc::format!("superblock slot {}", slot);
+    if report.issues.iter().any(|issue| issue.kind.starts_with(&prefix)) {
+        "damaged"
+    } else {
+        "empty"
+    }
+}
+
+fn print_angelfs_check() {
+    let report = match fs_mount::fsck() {
+        Ok(report) => report,
+        Err(error) => {
+            crate::kprintln!("[angelfs] error     fsck: {}", error);
+            return;
+        }
+    };
+    crate::kprintln!(
+        "[angelfs] fsck      superblock A {} | B {} | active slot {} generation {}{}",
+        slot_state(&report, 'A', report.slot_a.is_some()),
+        slot_state(&report, 'B', report.slot_b.is_some()),
+        report.active_slot,
+        report.generation,
+        if report.recovered_from_previous {
+            " | mounted from the previous generation"
+        } else {
+            ""
+        }
+    );
+    crate::kprintln!(
+        "[angelfs] fsck      blocks {} | metadata {} | data {} | free {} (declared {})",
+        report.total_blocks,
+        report.blocks_used_by_metadata,
+        report.blocks_used_by_data,
+        report.blocks_free_in_bitmap,
+        report.blocks_free_declared
+    );
+    crate::kprintln!(
+        "[angelfs] fsck      inodes {} | reachable {} | {} files | {} directories | max depth {}",
+        report.inodes_used,
+        report.reachable_inodes,
+        report.files,
+        report.dirs,
+        report.max_depth
+    );
+    for issue in report.issues.iter().take(16) {
+        crate::kprintln!("[angelfs] issue     {}: {}", issue.kind, issue.detail);
+    }
+    let result = if report.clean() {
+        "PASS"
+    } else if report.consistent() {
+        "PASS (mounted state consistent, stale superblock slot)"
+    } else {
+        "FAIL"
+    };
+    crate::kprintln!("[angelfs] fsck      result: {} ({} issues)", result, report.issues.len());
+}
+
+fn command_angelfs_mount(args: &[&str]) {
+    if !angelfs_require_root("mount") {
+        return;
+    }
+    let point = args.first().copied().unwrap_or("/mnt");
+    match vfs::mount_angelfs(point, 0, 0) {
+        Ok(()) => match fs_mount::info() {
+            Some((info, base, blocks)) => crate::kprintln!(
+                "[angelfs] mount     {} | volume LBA {} | {} blocks of 4096 B | generation {} slot {} | {} files, {} directories",
+                point, base, blocks, info.generation, info.slot, info.files, info.dirs
+            ),
+            None => crate::kprintln!("[angelfs] mount     {} | volume state unavailable", point),
+        },
+        Err(error) => crate::kprintln!("[angelfs] error     mount {}: {}", point, error),
+    }
+}
+
+fn command_angelfs_unmount(args: &[&str]) {
+    if !angelfs_require_root("unmount") {
+        return;
+    }
+    let point = match args.first().copied() {
+        Some(point) => String::from(point),
+        None => match vfs::mount_point() {
+            Some(point) => point,
+            None => {
+                crate::kprintln!("[angelfs] error     unmount: no AngelFS volume is mounted");
+                return;
+            }
+        },
+    };
+    match vfs::unmount_angelfs(&point) {
+        Ok(()) => crate::kprintln!("[angelfs] unmount   {} | volume flushed and detached", point),
+        Err(error) => crate::kprintln!("[angelfs] error     unmount {}: {}", point, error),
+    }
+}
+
+fn command_angelfs(args: &[&str]) {
+    match args.first().copied().unwrap_or("info") {
+        "info" => {
+            match fs_mount::info() {
+                Some((info, base, blocks)) => {
+                    crate::kprintln!(
+                        "[angelfs] volume    LBA {} | {} blocks of 4096 B | generation {} slot {}",
+                        base, blocks, info.generation, info.slot
+                    );
+                    crate::kprintln!(
+                        "[angelfs] usage     inodes {} | {} files | {} directories | free blocks {}",
+                        info.used_inodes, info.files, info.dirs, info.free_blocks
+                    );
+                }
+                None => crate::kprintln!("[angelfs] info      not mounted: {}", fs_mount::last_error()),
+            }
+            match vfs::mount_point() {
+                Some(point) => crate::kprintln!("[angelfs] mount     {} | mirrored into the VFS", point),
+                None => crate::kprintln!("[angelfs] mount     not mounted (use 'angelfs mount /mnt')"),
+            }
+            crate::kprintln!("[angelfs] probe     {}", fs_mount::probe());
+        }
+        "format" => {
+            if !angelfs_require_root("format") {
+                return;
+            }
+            match fs_mount::format() {
+                Ok((info, _, _)) => crate::kprintln!(
+                    "[angelfs] format    generation {} slot {} | {} blocks | {} free blocks | volume unmounted (mount with 'vfs mount /mnt')",
+                    info.generation, info.slot, info.total_blocks, info.free_blocks
+                ),
+                Err(error) => crate::kprintln!("[angelfs] error     format: {}", error),
+            }
+        }
+        "mount" => command_angelfs_mount(&args[1..]),
+        "unmount" | "umount" => command_angelfs_unmount(&args[1..]),
+        "fsck" => print_angelfs_check(),
+        "test" => {
+            let (checks, failures) = fs_mount::self_test();
+            crate::kprintln!(
+                "[angelfs] test      {} checks, {} failures: {}",
+                checks,
+                failures,
+                if failures == 0 { "PASS" } else { "FAIL" }
+            );
+        }
+        other => crate::kprintln!(
+            "[angelfs] usage     angelfs [info|format|mount [path]|unmount|fsck|test]  (got '{}')",
             other
         ),
     }
@@ -2581,6 +2753,7 @@ fn execute(text: &str) {
         "users" => command_users(args),
         "ps" => command_ps(),
         "vfs" => command_vfs(args),
+        "angelfs" => command_angelfs(args),
         "ls" => command_ls(args),
         "mkdir" => command_mkdir(args),
         "rmdir" => command_rmdir(args),
