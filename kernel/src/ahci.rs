@@ -1,19 +1,30 @@
-//! ANGEL STORAGE — minimal single-sector AHCI path (M4.2/M4.4).
+//! ANGEL STORAGE — minimal AHCI path (M4.2/M4.4).
 //!
 //! Finds the AHCI controller through the PCIe ECAM scan, maps its ABAR, selects
-//! one SATA disk port and issues single-sector `READ DMA EXT` (0x25),
-//! `WRITE DMA EXT` (0x35) and `FLUSH CACHE EXT` (0xEA) commands. DMA uses
-//! identity-mapped, page-aligned kernel BSS buffers; the command list, FIS and
-//! command table are zeroed before each use.
+//! one SATA disk port and issues `READ DMA EXT` (0x25), `WRITE DMA EXT` (0x35)
+//! and `FLUSH CACHE EXT` (0xEA) commands of one to eight 512-byte sectors. DMA
+//! uses identity-mapped, page-aligned kernel BSS buffers; the command list, FIS
+//! and command table are zeroed before each use.
+//!
+//! Every programmed length comes from [`prdt`]: the sector count of the H2D
+//! Register FIS, the PRDTL entry count of the command header and the zero-based
+//! DBC of each descriptor. A length is refused before it reaches the controller
+//! when it is larger than the buffer the driver owns, and every refusal is
+//! counted and logged, so a bad length can never fail silently.
 //!
 //! This is a verified sector source for the GPT parser and the persistent
 //! metadata store, not a general block layer and not a filesystem. There is no
-//! hot-plug, NCQ, error recovery or interrupt completion path.
+//! hot-plug, NCQ, error recovery or asynchronous completion path.
 
 use core::ptr;
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::{apic, dma, interrupts, irq, paging, pci, smp};
+
+// The PRDT plan is pure arithmetic and is also compiled by the host unit test
+// in tests/ahci_prdt.rs, so the test checks the code the driver really uses.
+#[path = "ahci_prdt.rs"]
+mod prdt;
 
 const HBA_CAP: u64 = 0x00;
 const HBA_GHC: u64 = 0x04;
@@ -38,7 +49,13 @@ const PX_CI: u64 = 0x38;
 const CMD_ST: u32 = 1 << 0;
 const CMD_FRE: u32 = 1 << 4;
 const GHC_IE: u32 = 1 << 1;
-const CMD_IOC: u32 = 1 << 15;
+// Command header DW0: CFL is bits 4:0 (DWORDs of FIS), W is bit 6, C is bit 10.
+// Bits 15:12 are PMP and stay zero: this port has no port multiplier. There is
+// no per-command interrupt bit in the header; completion interrupts come from
+// PxIE plus the I bit of the last PRD entry.
+const CMD_CFL_DWORDS: u32 = 5;
+const CMD_WRITE: u32 = 1 << 6;
+const CMD_CLEAR_BUSY: u32 = 1 << 10;
 const PORT_IE_DHRS: u32 = 1 << 0;
 const PORT_IE_DPS: u32 = 1 << 5;
 const PORT_IE_TFES: u32 = 1 << 30;
@@ -52,6 +69,26 @@ const IS_TFES: u32 = 1 << 30;
 const SATA_SIG_ATA: u32 = 0x0000_0101;
 
 const WAIT_SPINS: usize = 2_000_000;
+
+/// Command slot 0 is the only slot this driver uses.
+const COMMAND_SLOT: u32 = 1;
+/// The 48-bit LBA field of the H2D Register FIS.
+const MAX_LBA: u64 = 0x0000_FFFF_FFFF_FFFF;
+/// A sector count of one DMA page never needs more than one PRD; two entries
+/// leave room for a plan that is split at a 4 MiB boundary.
+const PRD_ENTRIES_PER_TRANSFER: usize = 2;
+/// Written into the first word of a read buffer before DMA, so a controller
+/// that never touched memory is visible in the capture below.
+const DMA_SENTINEL: u32 = 0xA5A5_A5A5;
+
+/// DMA path counters. `refused` counts every command the driver rejected before
+/// submission, `failed` counts commands that started and did not complete.
+static TRANSFERS: AtomicU64 = AtomicU64::new(0);
+static REFUSED: AtomicU64 = AtomicU64::new(0);
+static FAILED: AtomicU64 = AtomicU64::new(0);
+static LAST_PRDTL: AtomicU32 = AtomicU32::new(0);
+static LAST_PRDBC: AtomicU32 = AtomicU32::new(0);
+static LAST_TFD: AtomicU32 = AtomicU32::new(0);
 
 #[repr(align(4096))]
 struct DmaPage([u8; 4096]);
@@ -215,169 +252,411 @@ fn clear_page(address: u64) {
     unsafe { ptr::write_bytes(address as *mut u8, 0, 4096) };
 }
 
-/// Issue one non-NCQ READ DMA EXT for one 512-byte sector.
-fn read_sector_raw(base: u64, port: u8, lba: u64, out: &mut [u8; 512], interrupt: bool) -> bool {
-    if lba > 0x0000_FFFF_FFFF_FFFF {
-        return false;
-    }
-    if !wait_port_ready(base, port) {
-        return false;
-    }
-    let pbase = port_offset(port);
-    let cmd = page_address(ptr::addr_of!(CMD_LIST));
-    let fis = page_address(ptr::addr_of!(FIS));
-    let table = page_address(ptr::addr_of!(TABLE));
-    let Some(mut buffer) = dma::Buffer::acquire() else {
-        return false;
-    };
-    buffer.zero();
-    let data = buffer.address();
-    clear_page(cmd);
-    clear_page(fis);
-    clear_page(table);
-    // Sentinel: unchanged after completion means the HBA did not perform DMA.
-    unsafe { ptr::write_volatile(data as *mut u32, 0xA5A5_A5A5) };
-    mmio_write32(base, pbase + PX_IS, 0xFFFF_FFFF);
-    mmio_write32(base, pbase + PX_SERR, 0xFFFF_FFFF);
-
-    // Command header: CFIS length 5 DWORDs, one PRDT entry, no write bit.
-    // IOC (bit 15) is set only when the caller wants one real completion IRQ.
-    let header = cmd;
-    let command_flags = 5 | (1 << 16) | if interrupt { CMD_IOC } else { 0 };
-    unsafe {
-        ptr::write_volatile((header + 0) as *mut u32, command_flags);
-        ptr::write_volatile((header + 4) as *mut u32, 512);
-        // Command-header DW2/DW3 (offsets 0x08/0x0C) hold the command-table
-        // physical address; DW4..DW7 at 0x10 are reserved.
-        ptr::write_volatile((header + 8) as *mut u32, table as u32);
-        ptr::write_volatile((header + 12) as *mut u32, (table >> 32) as u32);
-    }
-
-    // H2D Register FIS for READ DMA EXT (0x25), one sector. The FIS lives in
-    // the command table at offset 0x00; the command-list header is separate.
-    unsafe {
-        let f = table;
-        ptr::write_volatile((f + 0) as *mut u8, 0x27);
-        ptr::write_volatile((f + 1) as *mut u8, 0x80);
-        ptr::write_volatile((f + 2) as *mut u8, 0x25);
-        ptr::write_volatile((f + 3) as *mut u8, 0);
-        ptr::write_volatile((f + 4) as *mut u8, lba as u8);
-        ptr::write_volatile((f + 5) as *mut u8, (lba >> 8) as u8);
-        ptr::write_volatile((f + 6) as *mut u8, (lba >> 16) as u8);
-        ptr::write_volatile((f + 7) as *mut u8, 0x40);
-        ptr::write_volatile((f + 8) as *mut u8, (lba >> 24) as u8);
-        ptr::write_volatile((f + 9) as *mut u8, (lba >> 32) as u8);
-        ptr::write_volatile((f + 10) as *mut u8, (lba >> 40) as u8);
-        ptr::write_volatile((f + 11) as *mut u8, 0);
-        ptr::write_volatile((f + 12) as *mut u8, 1);
-        ptr::write_volatile((f + 13) as *mut u8, 0);
-        ptr::write_volatile((f + 14) as *mut u8, 0);
-        ptr::write_volatile((f + 15) as *mut u8, 0);
-    }
-
-    // Command table: CFIS at 0x00, PRDT at 0x80 (AHCI 1.3 layout).
-    unsafe {
-        ptr::write_volatile((table + 0x80) as *mut u64, data);
-        // PRDT entry: DBA (8 bytes), reserved (4 bytes), then DBC/flags.
-        // DBC is zero-based, so 512 bytes is 511.
-        ptr::write_volatile((table + 0x88) as *mut u32, 0);
-        ptr::write_volatile(
-            (table + 0x8C) as *mut u32,
-            511 | if interrupt { PRD_INTERRUPT } else { 0 },
-        );
-    }
-
-    mmio_write32(base, pbase + PX_CI, 1);
-    for _ in 0..WAIT_SPINS {
-        if mmio_read32(base, pbase + PX_CI) & 1 == 0 {
-            let status = mmio_read32(base, pbase + PX_IS);
-            let tfd = mmio_read32(base, pbase + PX_TFD);
-            if status & IS_TFES != 0 || tfd & TFD_ERR != 0 {
-                return false;
-            }
-            unsafe {
-                ptr::copy_nonoverlapping(data as *const u8, out.as_mut_ptr(), 512);
-            }
-            let data_word = unsafe { ptr::read_volatile(data as *const u32) };
-            unsafe { INFO_DEBUG = (data, data as u64, tfd, data_word) };
-            return true;
-        }
-        core::hint::spin_loop();
-    }
-    false
+/// Why a DMA command did not run or did not complete.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TransferError {
+    /// The LBA does not fit the 48-bit FIS field.
+    BadLba,
+    /// A length, an address or a descriptor count failed the plan checks.
+    Plan(prdt::PlanError),
+    /// The port was busy, or the task file reported an error before submission.
+    NotReady,
+    /// All DMA pages are leased.
+    DmaUnavailable,
+    /// The port reported TFES or the task-file ERR bit.
+    Port,
+    /// PxCI never cleared.
+    Timeout,
+    /// PRDBC reports more bytes than the driver programmed.
+    Overrun(u32),
 }
 
-/// Issue one non-NCQ WRITE DMA EXT for one 512-byte sector. The same
-/// page-aligned DMA page used by the read path is filled before the command is
-/// submitted; the HBA owns it until PX_CI clears.
-fn write_sector_raw(base: u64, port: u8, lba: u64, input: &[u8; 512]) -> bool {
-    if lba > 0x0000_FFFF_FFFF_FFFF {
-        return false;
+impl TransferError {
+    /// Short English text for the serial log.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::BadLba => "LBA does not fit the 48-bit FIS field",
+            Self::Plan(error) => error.as_str(),
+            Self::NotReady => "port busy or task file error",
+            Self::DmaUnavailable => "no free DMA page",
+            Self::Port => "port reported TFES or task-file error",
+            Self::Timeout => "command never completed",
+            Self::Overrun(_) => "PRDBC exceeds the programmed length",
+        }
     }
+}
+
+/// Snapshot of the DMA path counters.
+#[derive(Clone, Copy)]
+pub struct TransferStats {
+    /// Commands the controller completed.
+    pub transfers: u64,
+    /// Commands refused before submission, whatever the reason.
+    pub refused: u64,
+    /// Commands that started and did not complete.
+    pub failed: u64,
+    /// Refusals that came from the PRDT plan itself.
+    pub plan_refused: u64,
+    /// PRDTL of the last completed command.
+    pub last_prdtl: u32,
+    /// PRDBC of the last completed command.
+    pub last_prdbc: u32,
+    /// Task-file data of the last completed command.
+    pub last_tfd: u32,
+}
+
+/// Read the DMA path counters without clearing them.
+pub fn transfer_stats() -> TransferStats {
+    TransferStats {
+        transfers: TRANSFERS.load(Ordering::Relaxed),
+        refused: REFUSED.load(Ordering::Relaxed),
+        failed: FAILED.load(Ordering::Relaxed),
+        plan_refused: prdt::rejected(),
+        last_prdtl: LAST_PRDTL.load(Ordering::Relaxed),
+        last_prdbc: LAST_PRDBC.load(Ordering::Relaxed),
+        last_tfd: LAST_TFD.load(Ordering::Relaxed),
+    }
+}
+
+/// Count a refused command and write one serial line, so no bad length or bad
+/// address is dropped without a trace.
+fn refuse(error: TransferError) -> TransferError {
+    let refused = REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
+    crate::kprintln!(
+        "[ahci] refused     {} | refused {} | plan rejects {}",
+        error.as_str(),
+        refused,
+        prdt::rejected()
+    );
+    error
+}
+
+/// Program one DMA command and poll for completion: command header, H2D
+/// Register FIS and PRDT are all filled from one validated plan.
+///
+/// `bytes` is the length the caller wants and `buffer` is the memory the driver
+/// really owns, so every programmed length is bounded by that buffer before it
+/// reaches the controller.
+fn transfer(
+    base: u64,
+    port: u8,
+    lba: u64,
+    buffer: &mut dma::Buffer,
+    bytes: usize,
+    write: bool,
+    interrupt: bool,
+) -> Result<u32, TransferError> {
+    if lba > MAX_LBA {
+        return Err(refuse(TransferError::BadLba));
+    }
+    if bytes == 0 || bytes > dma::PAGE_BYTES {
+        return Err(refuse(TransferError::Plan(prdt::PlanError::Overlong)));
+    }
+    let mut entries = [prdt::Entry::ZERO; PRD_ENTRIES_PER_TRANSFER];
+    let plan = match prdt::build(buffer.address(), bytes, dma::PAGE_BYTES, &mut entries) {
+        Ok(plan) => plan,
+        Err(error) => return Err(refuse(TransferError::Plan(error))),
+    };
+    let prdtl = plan.prdtl();
+    if let Err(error) = prdt::check_prdtl(plan, prdtl) {
+        return Err(refuse(TransferError::Plan(error)));
+    }
+    // The plan above is the only source of programmed lengths.
+    debug_assert_eq!(plan.bytes, bytes);
+    debug_assert!(bytes <= dma::PAGE_BYTES);
+    debug_assert!(plan.count <= PRD_ENTRIES_PER_TRANSFER);
+    debug_assert!(prdt::PRDT_OFFSET + plan.count * prdt::PRD_ENTRY_BYTES <= prdt::CMD_TABLE_BYTES);
+
     if !wait_port_ready(base, port) {
-        return false;
+        LAST_TFD.store(mmio_read32(base, port_offset(port) + PX_TFD), Ordering::Relaxed);
+        return Err(refuse(TransferError::NotReady));
     }
     let pbase = port_offset(port);
     let cmd = page_address(ptr::addr_of!(CMD_LIST));
-    let fis = page_address(ptr::addr_of!(FIS));
     let table = page_address(ptr::addr_of!(TABLE));
-    let Some(mut buffer) = dma::Buffer::acquire() else {
-        return false;
-    };
-    buffer.zero();
-    let data = buffer.address();
     clear_page(cmd);
-    clear_page(fis);
+    clear_page(page_address(ptr::addr_of!(FIS)));
     clear_page(table);
-    // Copy the payload before submitting the command. The write flag lives in
-    // command-header DW0 bit 6; PRDTL remains one entry.
-    buffer.as_mut_slice()[0..512].copy_from_slice(input);
     mmio_write32(base, pbase + PX_IS, 0xFFFF_FFFF);
     mmio_write32(base, pbase + PX_SERR, 0xFFFF_FFFF);
 
+    // Command header DW0: CFL 5 DWORDs for the 20-byte H2D Register FIS, C set
+    // so BSY clears on R_OK, W for a device write, PMP zero.
+    // DW1 bits 15:0: PRDTL, the number of entries, never a byte count.
+    // DW1 bits 31:16 are PRDBC and belong to the HBA.
+    let flags = CMD_CFL_DWORDS | CMD_CLEAR_BUSY | if write { CMD_WRITE } else { 0 };
+    // SAFETY: `cmd` is the page-aligned command list in BSS; its first 32 bytes
+    // are the slot-0 command header, and only 16 bytes are written here.
     unsafe {
-        ptr::write_volatile((cmd + 0) as *mut u32, 5 | (1 << 16) | (1 << 6));
-        ptr::write_volatile((cmd + 4) as *mut u32, 512);
+        ptr::write_volatile(cmd as *mut u32, flags);
+        ptr::write_volatile((cmd + 4) as *mut u32, prdtl as u32);
         ptr::write_volatile((cmd + 8) as *mut u32, table as u32);
         ptr::write_volatile((cmd + 12) as *mut u32, (table >> 32) as u32);
     }
 
+    // H2D Register FIS for READ (0x25) or WRITE (0x35) DMA EXT, 48-bit LBA.
+    // The transfer length lives in both Features and Count, 16 bits each.
+    let sector_count = plan.sector_count();
+    let count_low = sector_count as u8;
+    let count_high = (sector_count >> 8) as u8;
+    // SAFETY: `table` is a page-aligned 4096-byte BSS page that was zeroed
+    // above; the FIS occupies bytes 0..20 of it.
     unsafe {
-        let f = table;
-        ptr::write_volatile((f + 0) as *mut u8, 0x27);
-        ptr::write_volatile((f + 1) as *mut u8, 0x80);
-        ptr::write_volatile((f + 2) as *mut u8, 0x35);
-        ptr::write_volatile((f + 3) as *mut u8, 0);
-        ptr::write_volatile((f + 4) as *mut u8, lba as u8);
-        ptr::write_volatile((f + 5) as *mut u8, (lba >> 8) as u8);
-        ptr::write_volatile((f + 6) as *mut u8, (lba >> 16) as u8);
-        ptr::write_volatile((f + 7) as *mut u8, 0x40);
-        ptr::write_volatile((f + 8) as *mut u8, (lba >> 24) as u8);
-        ptr::write_volatile((f + 9) as *mut u8, (lba >> 32) as u8);
-        ptr::write_volatile((f + 10) as *mut u8, (lba >> 40) as u8);
-        ptr::write_volatile((f + 11) as *mut u8, 0);
-        ptr::write_volatile((f + 12) as *mut u8, 1);
-        ptr::write_volatile((f + 13) as *mut u8, 0);
-        ptr::write_volatile((f + 14) as *mut u8, 0);
-        ptr::write_volatile((f + 15) as *mut u8, 0);
+        ptr::write_volatile((table + 0) as *mut u8, 0x27);
+        ptr::write_volatile((table + 1) as *mut u8, 0x80);
+        ptr::write_volatile((table + 2) as *mut u8, if write { 0x35 } else { 0x25 });
+        ptr::write_volatile((table + 3) as *mut u8, count_low);
+        ptr::write_volatile((table + 4) as *mut u8, lba as u8);
+        ptr::write_volatile((table + 5) as *mut u8, (lba >> 8) as u8);
+        ptr::write_volatile((table + 6) as *mut u8, (lba >> 16) as u8);
+        ptr::write_volatile((table + 7) as *mut u8, 0x40);
+        ptr::write_volatile((table + 8) as *mut u8, (lba >> 24) as u8);
+        ptr::write_volatile((table + 9) as *mut u8, (lba >> 32) as u8);
+        ptr::write_volatile((table + 10) as *mut u8, (lba >> 40) as u8);
+        ptr::write_volatile((table + 11) as *mut u8, count_high);
+        ptr::write_volatile((table + 12) as *mut u8, count_low);
+        ptr::write_volatile((table + 13) as *mut u8, count_high);
+        ptr::write_volatile((table + 14) as *mut u8, 0);
+        ptr::write_volatile((table + 15) as *mut u8, 0);
     }
 
-    unsafe {
-        ptr::write_volatile((table + 0x80) as *mut u64, data);
-        ptr::write_volatile((table + 0x88) as *mut u32, 0);
-        ptr::write_volatile((table + 0x8C) as *mut u32, 511);
+    // Command table PRDT at 0x80: DBA (64-bit), reserved, then DBC plus the
+    // interrupt bit. DBC is zero-based, so the entry count and the byte count
+    // both come from the plan.
+    let mut index = 0;
+    while index < plan.count {
+        let entry = entries[index];
+        let at = table + prdt::PRDT_OFFSET as u64 + index as u64 * prdt::PRD_ENTRY_BYTES as u64;
+        // SAFETY: the entry offset is bounded by PRDT_OFFSET plus the plan
+        // count, which stays inside the 4096-byte page (checked above); the page
+        // holds the command table for slot 0 and nothing else writes it.
+        unsafe {
+            ptr::write_volatile(at as *mut u64, entry.address);
+            ptr::write_volatile((at + 8) as *mut u32, 0);
+            ptr::write_volatile(
+                (at + 12) as *mut u32,
+                entry.dbc() | if interrupt { PRD_INTERRUPT } else { 0 },
+            );
+        }
+        index += 1;
     }
 
-    mmio_write32(base, pbase + PX_CI, 1);
+    mmio_write32(base, pbase + PX_CI, COMMAND_SLOT);
     for _ in 0..WAIT_SPINS {
-        if mmio_read32(base, pbase + PX_CI) & 1 == 0 {
+        if mmio_read32(base, pbase + PX_CI) & COMMAND_SLOT == 0 {
             let status = mmio_read32(base, pbase + PX_IS);
             let tfd = mmio_read32(base, pbase + PX_TFD);
-            return status & IS_TFES == 0 && tfd & TFD_ERR == 0;
+            // SAFETY: the slot-0 command header is still mapped and the HBA has
+            // finished with command slot 0 (PxCI cleared).
+            let word = unsafe { ptr::read_volatile((cmd + 4) as *const u32) };
+            let prdbc = word >> 16;
+            LAST_PRDTL.store(word & 0xFFFF, Ordering::Relaxed);
+            LAST_PRDBC.store(prdbc, Ordering::Relaxed);
+            LAST_TFD.store(tfd, Ordering::Relaxed);
+            if status & IS_TFES != 0 || tfd & TFD_ERR != 0 {
+                FAILED.fetch_add(1, Ordering::Relaxed);
+                return Err(TransferError::Port);
+            }
+            // PRDBC above the programmed length means the HBA moved more bytes
+            // than this driver described: treat it as a failure, never as data.
+            if prdbc as usize > bytes {
+                FAILED.fetch_add(1, Ordering::Relaxed);
+                return Err(refuse(TransferError::Overrun(prdbc)));
+            }
+            TRANSFERS.fetch_add(1, Ordering::Relaxed);
+            return Ok(prdbc);
         }
         core::hint::spin_loop();
     }
-    false
+    FAILED.fetch_add(1, Ordering::Relaxed);
+    Err(TransferError::Timeout)
+}
+
+/// Issue one non-NCQ READ DMA EXT for one 512-byte sector.
+fn read_sector_raw(base: u64, port: u8, lba: u64, out: &mut [u8; 512], interrupt: bool) -> bool {
+    let Some(mut buffer) = dma::Buffer::acquire() else {
+        refuse(TransferError::DmaUnavailable);
+        return false;
+    };
+    buffer.zero();
+    // Sentinel: unchanged after completion means the HBA did not perform DMA.
+    // SAFETY: the lease is exclusive and these four bytes lie inside the page.
+    unsafe { ptr::write_volatile(buffer.address() as *mut u32, DMA_SENTINEL) };
+    if transfer(base, port, lba, &mut buffer, out.len(), false, interrupt).is_err() {
+        return false;
+    }
+    // SAFETY: the transfer wrote at most `out.len()` bytes into the leased page,
+    // and the destination is a 512-byte array owned by the caller.
+    unsafe {
+        ptr::copy_nonoverlapping(buffer.as_slice().as_ptr(), out.as_mut_ptr(), out.len());
+    }
+    // SAFETY: the lease is still alive, so reading back the first word is valid.
+    let data_word = unsafe { ptr::read_volatile(buffer.address() as *const u32) };
+    let stats = transfer_stats();
+    unsafe { INFO_DEBUG = (buffer.address(), buffer.address(), stats.last_tfd, data_word) };
+    true
+}
+
+/// Issue one non-NCQ WRITE DMA EXT for one 512-byte sector.
+fn write_sector_raw(base: u64, port: u8, lba: u64, input: &[u8; 512]) -> bool {
+    let Some(mut buffer) = dma::Buffer::acquire() else {
+        refuse(TransferError::DmaUnavailable);
+        return false;
+    };
+    buffer.zero();
+    // Copy the payload before submitting the command; the HBA owns the page
+    // until PxCI clears.
+    buffer.as_mut_slice()[0..input.len()].copy_from_slice(input);
+    transfer(base, port, lba, &mut buffer, input.len(), true, false).is_ok()
+}
+
+/// Read `out.len()` whole sectors in one DMA command.
+///
+/// The length is bounded by one DMA page, so a caller can never ask the driver
+/// for a transfer larger than the buffer it owns.
+pub fn read_sectors(lba: u64, out: &mut [u8]) -> Result<usize, TransferError> {
+    let info = unsafe { INFO };
+    if !info.found || info.port == 0xFF {
+        return Err(TransferError::NotReady);
+    }
+    if out.is_empty() || out.len() > dma::PAGE_BYTES {
+        return Err(refuse(TransferError::Plan(prdt::PlanError::Overlong)));
+    }
+    let Some(mut buffer) = dma::Buffer::acquire() else {
+        return Err(refuse(TransferError::DmaUnavailable));
+    };
+    buffer.zero();
+    let bytes = out.len();
+    transfer(info.bar, info.port, lba, &mut buffer, bytes, false, false)?;
+    out.copy_from_slice(&buffer.as_slice()[..bytes]);
+    Ok(bytes)
+}
+
+/// Write `input.len()` whole sectors in one DMA command. The length is bounded
+/// by one DMA page, and the caller must flush before calling the write durable.
+pub fn write_sectors(lba: u64, input: &[u8]) -> Result<usize, TransferError> {
+    let info = unsafe { INFO };
+    if !info.found || info.port == 0xFF {
+        return Err(TransferError::NotReady);
+    }
+    if input.is_empty() || input.len() > dma::PAGE_BYTES {
+        return Err(refuse(TransferError::Plan(prdt::PlanError::Overlong)));
+    }
+    let Some(mut buffer) = dma::Buffer::acquire() else {
+        return Err(refuse(TransferError::DmaUnavailable));
+    };
+    buffer.zero();
+    let bytes = input.len();
+    buffer.as_mut_slice()[..bytes].copy_from_slice(input);
+    transfer(info.bar, info.port, lba, &mut buffer, bytes, true, false).map(|_| bytes)
+}
+
+/// Report of the descriptor and sector test.
+#[derive(Clone, Copy)]
+pub struct TransferReport {
+    pub ok: bool,
+    pub checks: usize,
+    pub failures: usize,
+    pub sectors: usize,
+    pub prdtl: u32,
+    pub prdbc: u32,
+    pub readback: bool,
+    pub refused: u64,
+    pub plan_refused: u64,
+    pub error: &'static str,
+}
+
+/// Exercise the fixed DMA path on the real controller: one sector, then a full
+/// DMA page of eight sectors, then write those same eight sectors back and read
+/// them again.
+///
+/// The eight sectors are written with the bytes that were just read, so the
+/// medium keeps its content; the test still covers WRITE DMA EXT, the sector
+/// count field, PRDTL and PRDBC in both directions.
+pub fn transfer_test() -> TransferReport {
+    let mut report = TransferReport {
+        ok: false,
+        checks: 0,
+        failures: 0,
+        sectors: 0,
+        prdtl: 0,
+        prdbc: 0,
+        readback: false,
+        refused: 0,
+        plan_refused: 0,
+        error: "AHCI port is not initialized",
+    };
+    let info = unsafe { INFO };
+    if !info.found || info.port == 0xFF {
+        report.checks = 1;
+        report.failures = 1;
+        return report;
+    }
+
+    // Smallest legal transfer: one sector.
+    let mut single = [0u8; 512];
+    let single_ok = read_sector_raw(info.bar, info.port, 0, &mut single, false);
+    report.checks += 1;
+    if !single_ok {
+        report.failures += 1;
+    }
+
+    // Full DMA page: eight sectors, one PRD, 4096 bytes.
+    let mut page = [0u8; 8 * 512];
+    let page_ok = read_sectors(0, &mut page).is_ok();
+    report.checks += 1;
+    if !page_ok {
+        report.failures += 1;
+    }
+    let after_read = transfer_stats();
+    report.prdtl = after_read.last_prdtl;
+    report.prdbc = after_read.last_prdbc;
+    report.sectors = page.len() / 512;
+    report.checks += 2;
+    if report.prdtl != 1 {
+        report.failures += 1;
+    }
+    if report.prdbc as usize != page.len() {
+        report.failures += 1;
+    }
+
+    // Write the same bytes back, then read and compare.
+    let write_ok = write_sectors(0, &page).is_ok();
+    report.checks += 1;
+    if !write_ok {
+        report.failures += 1;
+    }
+    let mut readback = [0u8; 8 * 512];
+    let readback_ok = read_sectors(0, &mut readback).is_ok();
+    report.checks += 1;
+    if !readback_ok {
+        report.failures += 1;
+    }
+    report.readback = readback_ok && readback == page;
+    report.checks += 1;
+    if !report.readback {
+        report.failures += 1;
+    }
+
+    let stats = transfer_stats();
+    report.refused = stats.refused;
+    report.plan_refused = stats.plan_refused;
+    report.ok = report.failures == 0;
+    report.error = if report.ok {
+        "ok"
+    } else {
+        "sector transfer test failed"
+    };
+    crate::kprintln!(
+        "[ahci] transfer    {} sectors | prdtl {} | prdbc {} | readback {} | refused {} | plan rejects {}",
+        report.sectors,
+        report.prdtl,
+        report.prdbc,
+        if report.readback { "ok" } else { "bad" },
+        report.refused,
+        report.plan_refused
+    );
+    report
 }
 
 /// Persist one sector. This is intentionally a single-sector, polling write:
@@ -410,8 +689,12 @@ pub fn flush_cache() -> bool {
     clear_page(table);
     mmio_write32(base, pbase + PX_IS, 0xFFFF_FFFF);
     mmio_write32(base, pbase + PX_SERR, 0xFFFF_FFFF);
+    // FLUSH CACHE EXT carries no data: PRDTL is zero and no PRD entry is
+    // written, which is the only case where a zero entry count is correct.
+    // SAFETY: `cmd` is the page-aligned command list in BSS and only its first
+    // 16 bytes are written here.
     unsafe {
-        ptr::write_volatile((cmd + 0) as *mut u32, 5 | (1 << 16));
+        ptr::write_volatile((cmd + 0) as *mut u32, CMD_CFL_DWORDS | CMD_CLEAR_BUSY);
         ptr::write_volatile((cmd + 4) as *mut u32, 0);
         ptr::write_volatile((cmd + 8) as *mut u32, table as u32);
         ptr::write_volatile((cmd + 12) as *mut u32, (table >> 32) as u32);
@@ -525,7 +808,9 @@ pub fn init() -> Info {
         report.last_fb = mmio_read32(abar, port_offset(port) + PX_FB);
         report.last_sact = mmio_read32(abar, port_offset(port) + 0x34);
         let cmd = page_address(ptr::addr_of!(CMD_LIST));
-        report.last_prdbc = unsafe { ptr::read_volatile((cmd + 4) as *const u32) };
+        // DW1 bits 31:16 are PRDBC: the bytes the HBA reports it moved.
+        let header_dw1 = unsafe { ptr::read_volatile((cmd + 4) as *const u32) };
+        report.last_prdbc = header_dw1 >> 16;
         report.cmd_dw0 = unsafe { ptr::read_volatile(cmd as *const u32) };
         report.cmd_dw1 = unsafe { ptr::read_volatile((cmd + 4) as *const u32) };
         report.cmd_ctba_low = unsafe { ptr::read_volatile((cmd + 8) as *const u32) };
@@ -543,7 +828,12 @@ pub fn init() -> Info {
     report.last_tfd = tfd;
     report.last_ci = mmio_read32(abar, port_offset(port) + PX_CI);
     report.last_is = mmio_read32(abar, port_offset(port) + PX_IS);
-    report.last_prdbc = unsafe { ptr::read_volatile((page_address(ptr::addr_of!(CMD_LIST)) + 4) as *const u32) };
+    // DW1 bits 31:16 are PRDBC, the byte count the HBA reports; bits 15:0 are
+    // PRDTL, the entry count this driver programmed.
+    let header_dw1 = unsafe {
+        ptr::read_volatile((page_address(ptr::addr_of!(CMD_LIST)) + 4) as *const u32)
+    };
+    report.last_prdbc = header_dw1 >> 16;
     report.last_cmd = mmio_read32(abar, port_offset(port) + PX_CMD);
     // A sector source is only useful if the disk reports the MBR signature; a
     // blank disk may legitimately lack it, but callers must see that fact.
