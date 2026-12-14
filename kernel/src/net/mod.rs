@@ -1,8 +1,8 @@
 //! ANGEL NET — Ethernet, ARP, IPv4 and ICMP echo over one Intel e1000.
 //!
 //! Scope of this slice: find a NIC during PCI enumeration, bring it up, and
-//! speak Ethernet/ARP/IPv4/ICMP echo, UDP and DNS. There is no TCP, DHCP, IPv6,
-//! routing or socket layer yet.
+//! speak Ethernet/ARP/IPv4/ICMP echo, UDP and DNS. UDP also carries the DHCP
+//! client in [`dhcp`]. There is no TCP, IPv6, routing or socket layer yet.
 //!
 //! Receive is polled. Interrupts stay masked in the controller (`IMS = 0`) and
 //! [`poll`] drains the ring on demand: the boot path is single-threaded, there is
@@ -14,6 +14,7 @@
 
 pub mod arp;
 pub mod config;
+pub mod dhcp;
 pub mod dns;
 pub mod e1000;
 pub mod ethernet;
@@ -217,6 +218,15 @@ pub fn configuration() -> Config {
     *CONFIG.lock()
 }
 
+/// Adopt a configuration that did not come from `/etc/network.conf`, which in
+/// this slice means a DHCP lease. One entry point, one store: ARP, IPv4, DNS and
+/// the boot probe read the address through [`configuration`] either way.
+pub fn adopt(config: Config) -> Config {
+    *CONFIG.lock() = config;
+    CACHE.lock().clear();
+    config
+}
+
 pub fn ready() -> bool {
     e1000::is_ready()
 }
@@ -329,6 +339,13 @@ fn handle_ipv4(source_mac: Mac, payload: &[u8]) {
         }
     };
     IPV4_FRAMES.fetch_add(1, Ordering::Relaxed);
+    if header.protocol == ipv4::PROTOC_UDP {
+        // The DHCP client is the one UDP listener that reads broadcasts: a reply
+        // is addressed to this machine only after it owns an address, so the
+        // datagram is handed over before the destination check. The DNS client
+        // sees the unicast datagrams below, through [`handle_udp`].
+        dhcp::handle_datagram(body, header.source, header.destination);
+    }
     let config = *CONFIG.lock();
     if header.destination != config.address {
         IPV4_NOT_OURS.fetch_add(1, Ordering::Relaxed);
@@ -387,8 +404,9 @@ fn handle_ipv4(source_mac: Mac, payload: &[u8]) {
     }
 }
 
-/// One received datagram. The DNS client is the only listener; a datagram for
-/// another port is counted and dropped.
+/// One received datagram. The DNS client is the listener here; DHCP datagrams
+/// were already taken by [`dhcp::handle_datagram`], and a datagram for another
+/// port is counted and dropped.
 fn handle_udp(source: Ipv4, payload: &[u8]) {
     let config = *CONFIG.lock();
     match udp::parse(payload, source, config.address) {
