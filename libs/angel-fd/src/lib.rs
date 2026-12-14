@@ -248,6 +248,22 @@ impl FdTable {
         Ok(slot as u64)
     }
 
+    /// Duplicate `fd` onto an exact slot. `dup2` is what redirection uses: it
+    /// replaces slot `target` even when another description lives there, and a
+    /// target outside the table is `EBADF`. `fd == target` changes nothing and
+    /// succeeds, as on Unix.
+    pub fn dup2(&mut self, fd: u64, target: u64) -> Result<u64, Errno> {
+        let file = self.fd(fd)?;
+        if target as usize >= MAX_FDS {
+            return Err(Errno::BadF);
+        }
+        if fd == target {
+            return Ok(target);
+        }
+        self.slots[target as usize] = Some(file);
+        Ok(target)
+    }
+
     /// Number of descriptors that point at `fd`'s description, including `fd`.
     /// Counted in place: cloning the description first would add one.
     pub fn strong_count(&self, fd: u64) -> Result<usize, Errno> {
@@ -756,6 +772,31 @@ mod tests {
         assert_eq!(fstat(&mut files, &stdin).unwrap().kind, KIND_CONSOLE);
         let mut buffer = [0u8; 4];
         assert_eq!(read(&mut files, &stdin, &mut buffer), Err(Errno::Inval));
+    }
+
+    #[test]
+    fn dup2_replaces_an_exact_slot_and_shares_the_offset() {
+        let mut files = Memory::with("/a", b"0123456789");
+        let mut table = stdio_table();
+        let fd = open(&mut files, &mut table, "/a", O_RDONLY).unwrap();
+        let target = table.dup2(fd, 1).unwrap();
+        assert_eq!(target, 1);
+        {
+            let replaced = table.fd(1).unwrap();
+            assert!(!replaced.is_console(), "slot 1 now holds the file");
+        }
+        assert_eq!(table.strong_count(fd).unwrap(), 2);
+
+        let a = table.fd(fd).unwrap();
+        let mut buffer = [0u8; 4];
+        assert_eq!(read(&mut files, &a, &mut buffer).unwrap(), 4);
+        let b = table.fd(1).unwrap();
+        assert_eq!(a.offset(), 4);
+        assert_eq!(b.offset(), 4);
+
+        assert_eq!(table.dup2(fd, fd), Ok(fd));
+        assert_eq!(table.dup2(fd, MAX_FDS as u64), Err(Errno::BadF));
+        assert_eq!(table.dup2(MAX_FDS as u64, 1), Err(Errno::BadF));
     }
 
     #[test]
