@@ -1,18 +1,17 @@
-branch=docs/architecture-diagram
-base=4723aebfab81e4a17521fbbb838731314f6398b3
+branch=fix/test-lines
+base=45b539442d744e88fd9585468401895a153f1135
 reapply=false
-Switched to a new branch 'integrate/docs/architecture-diagram'
+Switched to a new branch 'integrate/fix/test-lines'
 M	build/gates.txt
-branch 'integrate/docs/architecture-diagram' set up to track 'origin/main'.
+branch 'integrate/fix/test-lines' set up to track 'origin/main'.
 checkout code=0
-Auto-merging README.md
 Automatic merge went well; stopped before committing as requested
 merge code=0
 unmerged: 
 main.rs: no conflict
 commit code=0
-head is now 29cf532
-29cf532 docs: draw the architecture and generate it
+head is now 553aaa8
+553aaa8 fix: test the host checks and start the gfx shell at boot
 stage gates
 gate check=0 build=0 docs=0 smoke=0
 stage record
