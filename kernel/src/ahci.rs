@@ -260,7 +260,7 @@ fn start_port(base: u64, port: u8, cmd_phys: u64, fis_phys: u64) -> bool {
 }
 
 fn clear_page(address: u64) {
-    unsafe { ptr::write_bytes(address as *mut u8, 0, 4096) }
+    unsafe { ptr::write_bytes(address as *mut u8, 0, 4096) };
 }
 
 /// Why a DMA command did not run or did not complete.
@@ -324,7 +324,7 @@ pub fn transfer_stats() -> TransferStats {
         failed: FAILED.load(Ordering::Relaxed),
         plan_refused: prdt::rejected(),
         last_prdtl: LAST_PRDTL.load(Ordering::Relaxed),
-        last_prdbc: LAST_PRBDC_PLACEHOLDER,
+        last_prdbc: LAST_PRDBC.load(Ordering::Relaxed),
         last_tfd: LAST_TFD.load(Ordering::Relaxed),
     }
 }
