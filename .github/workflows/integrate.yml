@@ -3,8 +3,11 @@ name: integrate
 # Integration of one branch into main, on a runner with full git history.
 # Every stage writes its own result into build/gates.txt. The last step runs
 # even when an earlier step failed: it commits that file, pushes it to
-# integrate/<branch>, and moves main only after a real merge with four zero
+# integrate/<branch>, and moves main only after a real commit with four zero
 # gates.
+#
+# reapply=true first runs the revert of 47a589a on the integration branch, so
+# work that was removed by that revert comes back into the tree.
 
 on:
   workflow_dispatch:
@@ -13,6 +16,9 @@ on:
         required: true
       message:
         required: true
+      reapply:
+        required: false
+        default: false
 
 permissions:
   contents: write
@@ -26,6 +32,7 @@ env:
   CARGO_INCREMENTAL: "0"
   BRANCH: ${{ inputs.branch }}
   MESSAGE: ${{ inputs.message }}
+  REAPPLY: ${{ inputs.reapply }}
 
 jobs:
   integrate:
@@ -60,9 +67,11 @@ jobs:
           set +e
           mkdir -p build
           echo 0 > /tmp/merged
+          BASE=$(git rev-parse origin/main)
           {
             echo "branch=$BRANCH"
-            echo "base=$(git rev-parse origin/main)"
+            echo "base=$BASE"
+            echo "reapply=$REAPPLY"
           } > build/gates.txt
 
           git config user.name "Lunoriy"
@@ -72,6 +81,22 @@ jobs:
           echo "stage checkout" >> build/gates.txt
           git checkout -B "integrate/$BRANCH" origin/main >> build/gates.txt 2>&1
           echo "checkout code=$?" >> build/gates.txt
+
+          # Revert of the revert: brings back what 47a589a removed.
+          if [ "$REAPPLY" = "true" ]; then
+            echo "stage revert 47a589a" >> build/gates.txt
+            git revert --no-edit 47a589a >> build/gates.txt 2>&1
+            rc=$?
+            echo "revert code=$rc" >> build/gates.txt
+            if [ "$rc" != "0" ]; then
+              echo "revert conflict: $(git diff --name-only --diff-filter=U | paste -sd' ' -)" >> build/gates.txt
+              git revert --abort >> build/gates.txt 2>&1
+              echo "revert aborted, nothing forced" >> build/gates.txt
+              git log --oneline -1 >> build/gates.txt
+              exit 0
+            fi
+            echo "revert commit $(git rev-parse --short HEAD)" >> build/gates.txt
+          fi
 
           echo "stage merge" >> build/gates.txt
           git merge --no-ff --no-commit "origin/$BRANCH" >> build/gates.txt 2>&1
@@ -115,10 +140,10 @@ jobs:
           echo "stage commit" >> build/gates.txt
           git commit -q -m "$MESSAGE"
           echo "commit code=$?" >> build/gates.txt
-          if [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ]; then
+          if [ "$(git rev-parse HEAD)" = "$BASE" ]; then
             echo "nothing to merge: origin/$BRANCH is already in main" >> build/gates.txt
           else
-            echo "merge commit $(git rev-parse --short HEAD)" >> build/gates.txt
+            echo "head is now $(git rev-parse --short HEAD)" >> build/gates.txt
             echo 1 > /tmp/merged
           fi
           git log --oneline -1 >> build/gates.txt
@@ -148,7 +173,7 @@ jobs:
             tail -80 "/tmp/g-$name.log" >> build/gates.txt
           done
 
-          head -2 build/gates.txt
+          head -3 build/gates.txt
           tail -30 build/gates.txt
 
       - name: record and push
