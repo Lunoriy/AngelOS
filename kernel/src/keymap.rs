@@ -131,3 +131,15 @@ pub fn byte_for_make(make: u8, shift: bool, caps: bool, control_key: bool) -> Op
     }
     Some(byte)
 }
+
+/// Terminal sequence for a key that has no ASCII byte. F2, F5 and Delete use
+/// the same escape sequences a serial terminal sends, so the Files window sees
+/// one encoding from serial, PS/2 and USB.
+pub fn sequence_for_make(make: u8) -> Option<&'static [u8]> {
+    match make {
+        0x3C => Some(b"\x1b[12~"),
+        0x3F => Some(b"\x1b[15~"),
+        0x53 => Some(b"\x1b[3~"),
+        _ => None,
+    }
+}
