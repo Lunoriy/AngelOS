@@ -16,6 +16,10 @@ use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 use crate::arch;
 
 pub const TIMER_VECTOR: u8 = 0x20;
+/// PS/2 keyboard, ISA IRQ1 on the master 8259.
+pub const PS2_KEYBOARD_VECTOR: u8 = 0x21;
+/// PS/2 mouse, ISA IRQ12 on the slave 8259.
+pub const PS2_MOUSE_VECTOR: u8 = 0x2C;
 pub const RESCHED_VECTOR: u8 = 0x41;
 pub const TLB_VECTOR: u8 = 0x42;
 pub const WAKE_VECTOR: u8 = 0x43;
@@ -547,9 +551,118 @@ angel_spurious_stub:
 "#
 );
 
+// PS/2 device gates. The legacy PIC is the delivery path for these two lines -
+// IRQ1 on the master, IRQ12 on the slave - so the IOAPIC device window stays
+// free for PCI and the vectors stay at 0x21 and 0x2C.
+core::arch::global_asm!(
+    r#"
+    .section .text
+    .globl angel_ps2_keyboard_stub
+angel_ps2_keyboard_stub:
+    push r15
+    push r14
+    push r13
+    push r12
+    push r11
+    push r10
+    push r9
+    push r8
+    push rdi
+    push rsi
+    push rbp
+    push rbx
+    push rdx
+    push rcx
+    push rax
+    mov rbp, rsp
+    sub rsp, 40
+    and rsp, -16
+    call angel_ps2_keyboard_irq
+    mov rsp, rbp
+    pop rax
+    pop rcx
+    pop rdx
+    pop rbx
+    pop rbp
+    pop rsi
+    pop rdi
+    pop r8
+    pop r9
+    pop r10
+    pop r11
+    pop r12
+    pop r13
+    pop r14
+    pop r15
+    iretq
+
+    .globl angel_ps2_mouse_stub
+angel_ps2_mouse_stub:
+    push r15
+    push r14
+    push r13
+    push r12
+    push r11
+    push r10
+    push r9
+    push r8
+    push rdi
+    push rsi
+    push rbp
+    push rbx
+    push rdx
+    push rcx
+    push rax
+    mov rbp, rsp
+    sub rsp, 40
+    and rsp, -16
+    call angel_ps2_mouse_irq
+    mov rsp, rbp
+    pop rax
+    pop rcx
+    pop rdx
+    pop rbx
+    pop rbp
+    pop rsi
+    pop rdi
+    pop r8
+    pop r9
+    pop r10
+    pop r11
+    pop r12
+    pop r13
+    pop r14
+    pop r15
+    iretq
+"#
+);
+
+/// IRQ1: drain the keyboard bytes, then acknowledge the master PIC. The lines
+/// are edge triggered, so the acknowledge can follow the handler safely.
+#[no_mangle]
+pub extern "C" fn angel_ps2_keyboard_irq() {
+    crate::input::keyboard::irq_handler();
+    // SAFETY: CPL0 port I/O; EOI for the in-service IRQ1.
+    unsafe { crate::serial::outb(PIC1, 0x20) };
+}
+
+/// IRQ12: drain the auxiliary bytes, then acknowledge the slave and the master
+/// cascade line.
+#[no_mangle]
+pub extern "C" fn angel_ps2_mouse_irq() {
+    crate::input::mouse::irq_handler();
+    // SAFETY: CPL0 port I/O; IRQ12 is in service on the slave 8259.
+    unsafe {
+        crate::serial::outb(PIC2, 0x20);
+        crate::serial::outb(PIC1, 0x20);
+    }
+}
+
 extern "C" {
     fn angel_ioapic_irq_stub();
     fn angel_oneshot_stub();
+    fn angel_ps2_keyboard_stub();
+    fn angel_ps2_mouse_stub();
     fn angel_timer_stub();
     fn angel_lapic_timer_stub();
     fn angel_lapic_measure_stub();
@@ -783,6 +896,16 @@ pub fn install_idt() {
             base.add(IOAPIC_VECTOR as usize),
             IdtEntry::new(ioapic, selector, 0),
         );
+        let keyboard = angel_ps2_keyboard_stub as *const () as usize;
+        core::ptr::write(
+            base.add(PS2_KEYBOARD_VECTOR as usize),
+            IdtEntry::new(keyboard, selector, 0),
+        );
+        let mouse = angel_ps2_mouse_stub as *const () as usize;
+        core::ptr::write(
+            base.add(PS2_MOUSE_VECTOR as usize),
+            IdtEntry::new(mouse, selector, 0),
+        );
         let oneshot = angel_oneshot_stub as *const () as usize;
         core::ptr::write(
             base.add(ONESHOT_VECTOR as usize),
@@ -976,6 +1099,21 @@ pub fn mask_pic_timer() {
     unsafe {
         let imr = crate::serial::inb(PIC1 + 1);
         crate::serial::outb(PIC1 + 1, imr | 1);
+    }
+}
+
+/// Enable the two PS/2 lines and the cascade line the mouse needs. The timer
+/// line is left as it is: the active clock source owns it.
+pub fn unmask_ps2_irqs() {
+    // SAFETY: CPL0 port I/O; read-modify-write of both interrupt mask registers
+    // with interrupts disabled by the caller.
+    unsafe {
+        let master = crate::serial::inb(PIC1 + 1);
+        // IRQ1 keyboard, IRQ2 cascade to the slave.
+        crate::serial::outb(PIC1 + 1, master & !0b0110);
+        let slave = crate::serial::inb(PIC2 + 1);
+        // IRQ12 mouse is slave input 4.
+        crate::serial::outb(PIC2 + 1, slave & !(1 << 4));
     }
 }
 
