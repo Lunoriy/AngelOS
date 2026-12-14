@@ -1,26 +1,22 @@
 # AngelOS!
 
-A small x86_64 operating system kernel in Rust, with its own on-disk filesystem
-(AngelFS), its own VFS, a ring-3 user runtime and its own shell.
-
-AngelOS! boots as a UEFI application, takes the machine away from the firmware
-and gives you a shell within a second. Paging, interrupts, the scheduler, block
-drivers, the file store and the system calls are all code in this repository.
-No Linux, no libc.
+A small x86_64 operating system in Rust. A UEFI loader starts a separate kernel
+ELF; the kernel has its own paging, scheduler, block drivers, file store and a
+ring-3 user mode, behind its own shell and its own filesystem. No Linux, no
+libc.
 
 ![AngelOS! boot banner](docs/images/banner.png)
 
-[![build](https://img.shields.io/badge/build-cargo%20build%20%2B%20UEFI%20image-brightgreen)](Makefile)
+[![verify](https://github.com/Lunoriy/AngelOS/actions/workflows/verify.yml/badge.svg)](https://github.com/Lunoriy/AngelOS/actions/workflows/verify.yml)
+[![nightly](https://github.com/Lunoriy/AngelOS/actions/workflows/nightly.yml/badge.svg)](https://github.com/Lunoriy/AngelOS/actions/workflows/nightly.yml)
 [![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![rust](https://img.shields.io/badge/rust-stable%201.100-orange)](rust-toolchain.toml)
-[![release](https://img.shields.io/badge/release-v0.1.0-informational)](CHANGELOG.md)
-[![boot test](https://img.shields.io/badge/boot%20smoke%20test-PASS-brightgreen)](scripts/smoke.sh)
 
 ## What works today
 
-Everything below was observed on a booted machine. `make smoke` boots the
-kernel and checks that the shell answers; the screenshots come from the same
-headless QEMU session.
+Everything below was seen on a booted machine. `make smoke` boots the kernel and
+checks that the shell answers; the screenshots come from the same headless QEMU
+session.
 
 - **Boot** — UEFI loader hands a validated `BootInfo` to a separate kernel ELF.
 - **CPU** — own GDT/TSS/IDT, 4-level paging, NX/W^X, SMEP/SMAP, 1000 Hz tick.
@@ -29,11 +25,33 @@ headless QEMU session.
 - **Memory** — frame allocator, slab heap with `Box`/`Vec`, map/unmap self-tests.
 - **Scheduler** — kernel threads, per-CPU queues, work stealing, benchmarks.
 - **Storage** — AHCI and NVMe drivers, GPT parsing, synchronous block layer.
-- **Filesystem** — AngelFS: directories, files, permissions, inodes, backup
-  superblocks, behind a real kernel VFS.
+- **Filesystem** — AngelFS: directories, files, permissions, inode numbers,
+  backup superblocks, behind a real kernel VFS. `angelfs test` runs the on-disk
+  self-test from the shell.
 - **Users** — persistent accounts, passwords, `su`, `sudo`, home directories.
 - **Ring 3** — ELF64 loader with W^X checks, per-process address spaces, syscalls.
 - **Shells** — the kernel shell `angel` and the ring-3 shell `ush`.
+- **Boot log** — every console line is also written to `/var/log/boot.log` on
+  the AngelFS volume, with one marker line per boot (`kernel/src/log.rs`).
+
+## Built, not yet seen in a boot
+
+These parts are in the tree and have host tests, but no boot has used them yet.
+
+- **Windows.** A compositor with surfaces, alpha and damage tracking is in
+  `kernel/src/gfx/`, and a terminal widget built on it is in
+  `kernel/src/terminal/`. Host tests are `tests/gfx.rs` and `tests/terminal.rs`.
+  Nothing starts either one at boot, and `gfx` is not a shell command, so the
+  screen is still the framebuffer console in `kernel/src/splash.rs`.
+- **USB.** `kernel/src/xhci.rs` resets an xHCI controller, addresses one device
+  and arms a HID boot keyboard; `xhci::init()` is in the boot path
+  (`kernel/src/main.rs:578`). The report decoder has a host test,
+  `tests/xhci_hid.rs`. No controller was available, so enumeration and typing
+  are unverified.
+- **Network.** `kernel/src/net/` brings up an Intel e1000 and carries Ethernet,
+  ARP, IPv4, ICMP echo, UDP and a DNS client. `net::init()` runs at boot, but no
+  boot has used the interface; there is no socket API and no TCP. A DHCP client
+  exists on the `feat/dhcp` branch only.
 
 ## Quick start
 
@@ -53,7 +71,9 @@ make release   # dist/AngelOS-0.1.0-x86_64.img + sha256
 
 At the prompt type `help`. `vfs test` runs forty filesystem checks, `heap test`
 fifty allocator checks, `user run ush` starts the ring-3 shell. Write the
-release image to a USB stick with `dd`; Secure Boot must be off.
+release image to a USB stick with `dd`; Secure Boot must be off. The installer
+in `boot/angel-installer` writes the same image to a disk after a typed
+confirmation.
 
 A complete walkthrough from a fresh machine to a running prompt is in the
 [handbook](docs/handbook/README.md).
@@ -80,12 +100,14 @@ the kernel, types the commands and dumps the GOP framebuffer.
 ```
 kernel/          the kernel: arch, apic, smp, sched, memmap, heap, paging,
                  ahci, nvme, block, gpt, vfs, store, process, syscall, user,
-                 shell, users, splash
+                 users, shell, splash, log, gfx, terminal, xhci, net
 boot/            angel-boot (UEFI loader) and angel-installer
-libs/            angel-bootinfo: the BootInfo structure both sides share
+libs/            angel-bootinfo (the BootInfo both sides share), angelfs,
+                 angeldns
 user/            ring-3 programs in C, C++ and Rust; runtime.c, ush.c
+tests/           host tests for the parts that do not need a machine
 scripts/         build, run, test, smoke, screenshot, release, emulator helpers
-docs/images/     README images and the architecture diagram
+docs/            architecture chapters, guides, handbook, ADRs, images
 ```
 
 ## Architecture
@@ -118,10 +140,9 @@ flush; `block.rs` turns both into one synchronous sector interface, and `gpt.rs`
 checks the header and entry CRCs.
 
 **VFS and AngelFS.** `vfs.rs` owns paths, the working directory, permissions and
-inode numbers. `store.rs` is AngelFS: directory and file records, account
-records, a superblock with a backup copy, and a write path that survives a
-reboot on the `AngelData` partition. `vfs test` covers forty cases, including
-permission denial.
+inode numbers. `store.rs` keeps the directory, file and account records, and
+`libs/angelfs` formats and checks the volume that `fs_mount.rs` mounts behind the
+VFS. `vfs test` covers forty cases, including permission denial.
 
 **System calls and ring 3.** `syscall.rs` is the only door between privilege
 levels. `user.rs` loads an ELF64 image into a fresh address space, rejects
@@ -136,23 +157,25 @@ services, no kernel-private shortcuts.
 ## Limitations
 
 - **SMP is tested from the boot CPU.** The shell drives SMP bring-up, IPIs and
-the per-CPU scheduler, but with `-smp 1` the SMP self-test reports `FAIL` on
-purpose: there is no AP.
-- **AngelFS is young.** Files are limited to 4096 bytes, there is no journal
-and no `fsck`; recovery relies on the backup superblock.
-- **No network stack.** `manager` lists network, Bluetooth, USB and display
-boundaries, but only AHCI, NVMe, GOP and a serial HCI test double exist.
+  the per-CPU scheduler, but with `-smp 1` the SMP self-test reports `FAIL` on
+  purpose: there is no AP.
+- **AngelFS is young.** Files are limited to 4096 bytes through the VFS, and
+  there is no journal. Recovery relies on the backup superblock and on
+  `angelfs fsck`, which checks a volume offline.
+- **The network has no user-facing path.** Ethernet, ARP, IPv4, ICMP, UDP and
+  DNS are in the tree, but no boot has used them, there is no socket call, and
+  DHCP is not merged.
 - **Bluetooth is a test double** speaking H4 over COM2 to a host emulator.
-- **A ring-3 fault ends the session.** There is no per-process fault recovery.
-- **x86_64 UEFI only**, Secure Boot off, no CI pipeline yet.
+- **x86_64 UEFI only**, Secure Boot off, and no physical machine has booted the
+  system yet: every result comes from QEMU with OVMF.
 
 ## Roadmap
 
-- Kill a faulty user process instead of halting the kernel.
-- Journal or copy-on-write for AngelFS, plus an `fsck`.
-- Preemptive multi-process shells and pipelines on the `ush` side.
-- A network stack (e1000 first) behind the existing `manager` boundaries.
-- CI that builds the kernel and runs `make smoke` on every pull request.
+- Take the network code through a first real boot, then add sockets and TCP.
+- Merge or drop the DHCP client on `feat/dhcp`.
+- A journal or copy-on-write for AngelFS.
+- Start the compositor and the terminal at boot and register the `gfx` command.
+- Boot on one physical machine and write down what breaks.
 
 ## Contributing
 
