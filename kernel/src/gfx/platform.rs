@@ -13,8 +13,32 @@ pub const PANEL_RECT: Rect = Rect::new(32, 32, 320, 200);
 /// Corner radius of the panel.
 pub const PANEL_RADIUS: i32 = 24;
 
+/// The window the boot frame presents: a border, a title bar and a body.
+pub const WINDOW_RECT: Rect = Rect::new(96, 96, 360, 224);
+/// Width of the window border, in pixels.
+pub const WINDOW_BORDER: i32 = 2;
+/// Height of the title bar, in pixels.
+pub const TITLE_HEIGHT: i32 = 26;
+/// Title drawn centred in the title bar.
+pub const WINDOW_TITLE: &str = "AngelOS!";
+/// Border colour of the boot window.
+pub const WINDOW_FRAME_COLOR: u32 = 0xFF2F_3A46;
+/// Body colour of the boot window.
+pub const WINDOW_BODY_COLOR: u32 = 0xFF16_1B21;
+/// Title bar colour of the boot window.
+pub const TITLE_BAR_COLOR: u32 = 0xFF3A_6EA5;
+/// Title text colour.
+pub const TITLE_TEXT_COLOR: u32 = 0xFFFF_FFFF;
+
+/// Cell of the small title font, in pixels.
+const GLYPH_WIDTH: i32 = 5;
+const GLYPH_HEIGHT: i32 = 7;
+/// The title is drawn at 2x, so one glyph is 10x14 pixels.
+const GLYPH_SCALE: i32 = 2;
+
 static mut COMPOSITOR: Option<Compositor> = None;
 static mut PANEL: Option<u32> = None;
+static mut WINDOW: Option<u32> = None;
 static mut ERROR: &'static str = "not started";
 
 fn panel_id() -> Option<u32> {
@@ -26,6 +50,18 @@ fn set_panel(id: u32) {
     // SAFETY: single boot-time writer.
     unsafe {
         *core::ptr::addr_of_mut!(PANEL) = Some(id);
+    }
+}
+
+fn window_id() -> Option<u32> {
+    // SAFETY: written at most once during boot, read afterwards.
+    unsafe { *core::ptr::addr_of!(WINDOW) }
+}
+
+fn set_window(id: u32) {
+    // SAFETY: single boot-time writer.
+    unsafe {
+        *core::ptr::addr_of_mut!(WINDOW) = Some(id);
     }
 }
 
@@ -156,6 +192,146 @@ pub fn move_cursor(dx: i32, dy: i32) -> Option<(Rect, i64, i64)> {
     let composed = compositor.compose();
     let presented = if composed > 0 { compositor.present() } else { 0 };
     Some((damage, composed, presented))
+}
+
+/// Rows of the 5x7 title font. Only the characters the title needs are here;
+/// anything else draws nothing, which is the same rule the console font uses.
+fn glyph_rows(byte: u8) -> Option<[u8; 7]> {
+    let rows = match byte {
+        b'A' => [0b0_1110, 0b1_0001, 0b1_0001, 0b1_1111, 0b1_0001, 0b1_0001, 0b1_0001],
+        b'n' => [0b0_0000, 0b0_0000, 0b1_0110, 0b1_1001, 0b1_0001, 0b1_0001, 0b1_0001],
+        b'g' => [0b0_0000, 0b0_1111, 0b1_0001, 0b1_0001, 0b0_1111, 0b0_0001, 0b0_1110],
+        b'e' => [0b0_0000, 0b0_1110, 0b1_0001, 0b1_1111, 0b1_0000, 0b1_0001, 0b0_1110],
+        b'l' => [0b0_1100, 0b0_0100, 0b0_0100, 0b0_0100, 0b0_0100, 0b0_0100, 0b0_1110],
+        b'O' => [0b0_1110, 0b1_0001, 0b1_0001, 0b1_0001, 0b1_0001, 0b1_0001, 0b0_1110],
+        b'S' => [0b0_1111, 0b1_0000, 0b1_0000, 0b0_1110, 0b0_0001, 0b0_0001, 0b1_1110],
+        b'!' => [0b0_0100, 0b0_0100, 0b0_0100, 0b0_0100, 0b0_0100, 0b0_0000, 0b0_0100],
+        _ => return None,
+    };
+    Some(rows)
+}
+
+/// Draw the window title into the surface, one scaled glyph at a time.
+fn draw_title(surface: &mut Surface) {
+    let advance = (GLYPH_WIDTH + 1) * GLYPH_SCALE;
+    let text_width = WINDOW_TITLE.len() as i32 * advance - GLYPH_SCALE;
+    let inner_width = surface.width - 2 * WINDOW_BORDER;
+    let mut x = WINDOW_BORDER + (inner_width - text_width) / 2;
+    let y = WINDOW_BORDER + (TITLE_HEIGHT - GLYPH_HEIGHT * GLYPH_SCALE) / 2;
+    for byte in WINDOW_TITLE.bytes() {
+        if let Some(rows) = glyph_rows(byte) {
+            for (row, bits) in rows.iter().enumerate() {
+                for column in 0..GLYPH_WIDTH {
+                    // Bit 4 is the leftmost column of a 5-pixel cell.
+                    if bits & (0x10 >> column) == 0 {
+                        continue;
+                    }
+                    for dy in 0..GLYPH_SCALE {
+                        for dx in 0..GLYPH_SCALE {
+                            surface.put(
+                                x + column * GLYPH_SCALE + dx,
+                                y + row as i32 * GLYPH_SCALE + dy,
+                                TITLE_TEXT_COLOR,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        x += advance;
+    }
+}
+
+/// Create the boot window surface: border, title bar, body and title text.
+fn ensure_window(compositor: &mut Compositor) -> bool {
+    if window_id().is_some() {
+        return true;
+    }
+    let Some(id) = compositor.add_surface(WINDOW_RECT.width, WINDOW_RECT.height) else {
+        return false;
+    };
+    if let Some(surface) = compositor.surface_mut(id) {
+        surface.x = WINDOW_RECT.x;
+        surface.y = WINDOW_RECT.y;
+        surface.z = 20;
+        surface.opacity = OPAQUE;
+        // The outer fill is the border; the two insets leave it visible.
+        surface.fill_rect(
+            Rect::new(0, 0, WINDOW_RECT.width, WINDOW_RECT.height),
+            WINDOW_FRAME_COLOR,
+        );
+        surface.fill_rect(
+            Rect::new(
+                WINDOW_BORDER,
+                WINDOW_BORDER,
+                WINDOW_RECT.width - 2 * WINDOW_BORDER,
+                WINDOW_RECT.height - 2 * WINDOW_BORDER,
+            ),
+            WINDOW_BODY_COLOR,
+        );
+        surface.fill_rect(
+            Rect::new(
+                WINDOW_BORDER,
+                WINDOW_BORDER,
+                WINDOW_RECT.width - 2 * WINDOW_BORDER,
+                TITLE_HEIGHT,
+            ),
+            TITLE_BAR_COLOR,
+        );
+        draw_title(surface);
+    }
+    set_window(id);
+    true
+}
+
+/// What composing the boot window into the back buffer measured.
+pub struct BootFrame {
+    pub composed: i64,
+    pub compose_us: u64,
+    pub surfaces: usize,
+}
+
+/// Draw the boot window and compose it into the back buffer.
+///
+/// The frame is not presented here: the caller prints its log lines first, and
+/// then calls [`present_boot_frame`], so the frame is the last thing written to
+/// the display.
+pub fn compose_boot_frame() -> Option<BootFrame> {
+    let compositor = compositor()?;
+    if !ensure_window(compositor) {
+        set_error("window surface not allocated");
+        return None;
+    }
+    compositor.invalidate_all();
+    let composed = compositor.compose();
+    if composed == 0 {
+        set_error("boot window composed no pixels");
+        return None;
+    }
+    let frame = BootFrame {
+        composed,
+        compose_us: compositor.stats().compose_us_last,
+        surfaces: compositor.surfaces().len(),
+    };
+    set_error("ok");
+    Some(frame)
+}
+
+/// Present the composed boot window frame. Returns (pixels, rectangles, us).
+pub fn present_boot_frame() -> Option<(i64, u64, u64)> {
+    let compositor = compositor()?;
+    let before = compositor.stats();
+    let presented = compositor.present();
+    if presented == 0 {
+        set_error("boot frame presented no pixels");
+        return None;
+    }
+    let stats = compositor.stats();
+    Some((
+        presented,
+        stats.rects_presented - before.rects_presented,
+        stats.present_us_last,
+    ))
 }
 
 /// Read the presented pixel back from the framebuffer, decoded to
