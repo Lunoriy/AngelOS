@@ -1,11 +1,16 @@
-//! ANGEL INPUT — serial first, PS/2 keyboard second.
+//! ANGEL INPUT — serial first, PS/2 keyboard second, USB HID keyboard third.
 //!
 //! The shell has always been serial-first, which is ideal in QEMU and on
 //! servers with a management UART. On a normal UEFI laptop or desktop there is
-//! no serial console, so the same shell is also fed by the 8042/PS/2 keyboard.
-//! The driver is polled from the shell thread; it installs no IRQ handler and
-//! therefore cannot race the scheduler or the timer.
+//! no serial console, so the same shell is also fed by the 8042/PS/2 keyboard
+//! and, when the machine has an xHCI controller, by a USB HID boot keyboard
+//! (`xhci.rs`). Both keyboards reduce their key to a set-1 make code and go
+//! through the one ASCII table in `keymap.rs`.
+//!
+//! Every keyboard is polled from the shell thread; neither driver installs an
+//! IRQ handler and therefore neither can race the scheduler or the timer.
 
+use crate::keymap;
 use crate::serial;
 
 const STATUS: u16 = 0x64;
@@ -39,112 +44,6 @@ fn poll_scancode() -> Option<u8> {
         return None;
     }
     Some(data())
-}
-
-fn unshifted(code: u8) -> Option<u8> {
-    Some(match code {
-        0x02 => b'1',
-        0x03 => b'2',
-        0x04 => b'3',
-        0x05 => b'4',
-        0x06 => b'5',
-        0x07 => b'6',
-        0x08 => b'7',
-        0x09 => b'8',
-        0x0A => b'9',
-        0x0B => b'0',
-        0x0C => b'-',
-        0x0D => b'=',
-        0x0E => 0x08,
-        0x0F => b'\t',
-        0x10 => b'q',
-        0x11 => b'w',
-        0x12 => b'e',
-        0x13 => b'r',
-        0x14 => b't',
-        0x15 => b'y',
-        0x16 => b'u',
-        0x17 => b'i',
-        0x18 => b'o',
-        0x19 => b'p',
-        0x1A => b'[',
-        0x1B => b']',
-        0x1C => b'\r',
-        0x1E => b'a',
-        0x1F => b's',
-        0x20 => b'd',
-        0x21 => b'f',
-        0x22 => b'g',
-        0x23 => b'h',
-        0x24 => b'j',
-        0x25 => b'k',
-        0x26 => b'l',
-        0x27 => b';',
-        0x28 => b'\'',
-        0x29 => b'`',
-        0x2B => b'\\',
-        0x2C => b'z',
-        0x2D => b'x',
-        0x2E => b'c',
-        0x2F => b'v',
-        0x30 => b'b',
-        0x31 => b'n',
-        0x32 => b'm',
-        0x33 => b',',
-        0x34 => b'.',
-        0x35 => b'/',
-        0x39 => b' ',
-        _ => return None,
-    })
-}
-
-fn shifted(code: u8) -> Option<u8> {
-    Some(match code {
-        0x02 => b'!',
-        0x03 => b'@',
-        0x04 => b'#',
-        0x05 => b'$',
-        0x06 => b'%',
-        0x07 => b'^',
-        0x08 => b'&',
-        0x09 => b'*',
-        0x0A => b'(',
-        0x0B => b')',
-        0x0C => b'_',
-        0x0D => b'+',
-        0x1A => b'{',
-        0x1B => b'}',
-        0x27 => b':',
-        0x28 => b'"',
-        0x29 => b'~',
-        0x2B => b'|',
-        0x33 => b'<',
-        0x34 => b'>',
-        0x35 => b'?',
-        _ => return unshifted(code),
-    })
-}
-
-fn is_letter(code: u8) -> bool {
-    matches!(
-        code,
-        0x10..=0x19 | 0x1E..=0x26 | 0x2C..=0x32
-    )
-}
-
-fn control(byte: u8) -> Option<u8> {
-    let upper = byte.to_ascii_uppercase();
-    if upper.is_ascii_alphabetic() {
-        return Some(upper - b'A' + 1);
-    }
-    match byte {
-        b'[' => Some(0x1B),
-        b'\\' => Some(0x1C),
-        b']' => Some(0x1D),
-        b'^' => Some(0x1E),
-        b'_' => Some(0x1F),
-        _ => None,
-    }
 }
 
 fn pending(sequence: &[u8]) -> Option<u8> {
@@ -226,18 +125,7 @@ fn translate(code: u8) -> Option<u8> {
         if released {
             return None;
         }
-        let mut byte = if SHIFT {
-            shifted(make)
-        } else {
-            unshifted(make)
-        }?;
-        if is_letter(make) && SHIFT != CAPS {
-            byte = byte.to_ascii_uppercase();
-        }
-        if CONTROL {
-            return control(byte);
-        }
-        Some(byte)
+        keymap::byte_for_make(make, SHIFT, CAPS, CONTROL)
     }
 }
 
@@ -253,7 +141,12 @@ fn poll_keyboard() -> Option<u8> {
     None
 }
 
-/// Non-blocking read: UART byte first, then PS/2 keyboard.
+/// Non-blocking read: UART first, then a keyboard.
+///
+/// A USB keyboard only wins over PS/2 after it has actually delivered a key
+/// byte (`xhci::keyboard_live`). Until then PS/2 is asked first, which keeps a
+/// machine whose USB controller has no keyboard attached exactly as it was, and
+/// the USB path is still polled last so the first USB key can start it.
 pub fn try_read() -> Option<u8> {
     if let Some(byte) = pop_pending() {
         return Some(byte);
@@ -261,7 +154,16 @@ pub fn try_read() -> Option<u8> {
     if let Some(byte) = serial::try_read() {
         return Some(byte);
     }
-    poll_keyboard()
+    if crate::xhci::keyboard_live() {
+        if let Some(byte) = crate::xhci::try_read() {
+            return Some(byte);
+        }
+        return poll_keyboard();
+    }
+    if let Some(byte) = poll_keyboard() {
+        return Some(byte);
+    }
+    crate::xhci::try_read()
 }
 
 /// Blocking read used by the shell. `hlt` keeps the machine idle between polls;
