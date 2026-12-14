@@ -1,17 +1,20 @@
-branch=fix/test-lines
-base=45b539442d744e88fd9585468401895a153f1135
+branch=feat/gfx-boot
+base=56066bb2dd3227c860c4293c6937216d90f7ee55
 reapply=false
-Switched to a new branch 'integrate/fix/test-lines'
+Switched to a new branch 'integrate/feat/gfx-boot'
 M	build/gates.txt
-branch 'integrate/fix/test-lines' set up to track 'origin/main'.
+branch 'integrate/feat/gfx-boot' set up to track 'origin/main'.
 checkout code=0
-Automatic merge went well; stopped before committing as requested
-merge code=0
-unmerged: 
-main.rs: no conflict
+Auto-merging kernel/src/main.rs
+CONFLICT (content): Merge conflict in kernel/src/main.rs
+Automatic merge failed; fix conflicts and then commit the result.
+merge code=1
+unmerged: kernel/src/main.rs
+main.rs added: 0 line(s)
+main.rs code=0
 commit code=0
-head is now 553aaa8
-553aaa8 fix: test the host checks and start the gfx shell at boot
+head is now 4391497
+4391497 feat: start the compositor at boot and present a frame
 stage gates
 gate check=0 build=0 docs=0 smoke=0
 stage record
