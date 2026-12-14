@@ -80,6 +80,7 @@ mod uefi;
 mod user;
 mod users;
 mod vfs;
+mod wallpaper;
 mod xhci;
 mod xhci_core;
 
@@ -562,6 +563,27 @@ fn kernel_main() -> usize {
         }
     } else {
         kprintln!("[ gpt ] unavailable  {}", gpt.error);
+    }
+
+    // The desktop image. The disk and its GPT are readable now, so the opaque
+    // full-screen surface behind every window can be filled with the picture the
+    // blur behind the terminal reads. One log line either way: a missing or
+    // broken image leaves the flat background colour and never stops the boot.
+    let desktop = wallpaper::boot::load();
+    if desktop.loaded {
+        kprintln!(
+            "[ gfx ] wallpaper    {} {}x{} | {} KiB from the boot volume | fitted to the screen, one surface behind every window",
+            wallpaper::WALLPAPER_FILE,
+            desktop.width,
+            desktop.height,
+            desktop.bytes / 1024
+        );
+    } else {
+        kprintln!(
+            "[ gfx ] wallpaper    none ({}) | background stays {:#010X}",
+            desktop.note,
+            gfx::BACKGROUND
+        );
     }
 
     let phase_start = unsafe { core::arch::x86_64::_rdtsc() };
