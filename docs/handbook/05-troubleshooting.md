@@ -44,9 +44,9 @@ What to check:
   fails as a whole; the missing `.elf` is the symptom.
 - `make check` on a clean clone fails for this reason. Build before you check.
 
-## Probe failures
+## Gate failures
 
-A probe is a script that exits non-zero when a check fails. Three exist.
+A gate is a script that exits non-zero when a check fails. Three exist.
 
 **`scripts/test.sh` and `scripts/test-storage.sh`** print one line per assertion
 and count failures:
@@ -61,7 +61,7 @@ A `FAIL` names the log line it did not find. The run ends with
 Read the escape-free log and find the last assertion before the gap: that is
 where the boot or the command stopped.
 
-**`python3 scripts/check-docs.py`** is the documentation probe. It resolves every
+**`python3 scripts/check-docs.py`** is the documentation gate. It resolves every
 relative link in `README.md` and `docs/**/*.md` and requires a `CHANGELOG.md`
 section for the kernel version:
 
