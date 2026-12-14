@@ -23,3 +23,8 @@ dist/
 # Archives
 *.zip
 *.tar.gz
+
+# Private signing keys must never be committed
+docs/keys/*.key
+minisign.key
+minisign2.key
