@@ -223,6 +223,17 @@ fn with_volume<T>(f: &dyn Fn(&mut Volume<AhciDisk>) -> Result<T, FsError>) -> Re
     }
 }
 
+/// One directory of the mounted volume, sorted by name. This is the call the
+/// Files window uses: it reads the directory block and nothing else.
+pub fn list(path: &str) -> Result<Vec<EntryInfo>, &'static str> {
+    with_volume(&|volume| volume.list(path))
+}
+
+/// One node of the mounted volume, without reading its data.
+pub fn stat(path: &str) -> Result<EntryInfo, &'static str> {
+    with_volume(&|volume| volume.stat(path))
+}
+
 /// Files and directories of the mounted volume, sorted by path.
 pub fn tree() -> Result<Vec<(String, EntryInfo)>, &'static str> {
     let state = STATE.lock();
