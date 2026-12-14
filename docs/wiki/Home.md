@@ -23,6 +23,6 @@ holds the long-form design documents and the ADRs.
 ## Where to start
 
 Read [Building](Building) first if you want to run the system. Read
-[Architecture](Architecture) first if you want to read the code. The repository
-status lives in `docs/STATUS.md`; the roadmap here is a summary of
-`docs/ROADMAP.md`.
+[Architecture](Architecture) first if you want to read the code. What works is
+in the repository README; what is open is in [Roadmap](Roadmap). These pages are
+older than the chapters in `docs/architecture/`, and the chapters win.
