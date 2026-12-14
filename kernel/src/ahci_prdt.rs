@@ -2,10 +2,10 @@
 //! entries and a command-header length field.
 //!
 //! AHCI 1.3.1 §4.2.2 (Command Header): DW0 bits 4:0 are `CFL`, the Command FIS
-//! Length in DWORDs; DW1 bits 15:0 are `PRDTL`, the length of the scatter/gather
-//! descriptor table *in entries*, and DW1 bits 31:16 are `PRDBC`, the byte count
-//! the HBA reports for the command. `PRDTL` is a count of 16-byte entries, never
-//! a byte length.
+//! Length in DWORDs, and DW0 bits 31:16 are `PRDTL`, the length of the
+//! scatter/gather descriptor table *in entries*. DW1 bits 31:16 are `PRDBC`,
+//! the byte count the HBA reports; they belong to the HBA, not to the driver.
+//! `PRDTL` is a count of 16-byte entries, never a byte length.
 //!
 //! AHCI 1.3.1 §4.2.3 (Command Table): the table is one 4 KiB page — command FIS
 //! at 0x00, ATAPI command at 0x40, reserved to 0x80, and the Physical Region
@@ -151,7 +151,7 @@ pub struct Plan {
 }
 
 impl Plan {
-    /// Value for command-header DW1 bits 15:0.
+/// Value for command-header DW0 bits 31:16.
     pub fn prdtl(self) -> u16 {
         self.count as u16
     }
@@ -236,7 +236,7 @@ pub fn build(
 }
 
 /// Check the PRDTL field the driver is about to program into command-header
-/// DW1 bits 15:0.
+/// DW0 bits 31:16.
 ///
 /// This is the guard for the defect this module exists for: the old driver
 /// stored `512` (a byte count) in DW1, so an HBA was told to walk 512 entries of
