@@ -112,6 +112,16 @@ Transparency is a single alpha over the wallpaper. No blur, no tint, no
 per-window alpha control: one value, so a window cannot become unreadable by
 accident.
 
+The terminal widget in `kernel/src/terminal/` ships these numbers as code: a
+dark slate background at 88 % (`DEFAULT_OPACITY = 224`), 12 px corners
+(`DEFAULT_RADIUS`), text `#E6E6E6` (`DEFAULT_TEXT`) and one accent, warm amber
+`#FFC14D` (`DEFAULT_ACCENT`), used for the cursor and the selection and nothing
+else. They are the fields of `Style::DEFAULT` in `kernel/src/terminal/mod.rs`, one
+constant per value, so the whole look of the terminal changes in one place. The
+one deviation from the table above is the cell: the widget draws 8x16, because
+the embedded table is one bit per pixel and 8 px divides the panel width evenly;
+13x15 stays the target for the boot console.
+
 ## Browser
 
 A small browser, text-first, one window.
