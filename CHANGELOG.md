@@ -10,6 +10,10 @@ a new `## [<version>] - <date>` section.
 
 ## [Unreleased]
 
+- Network (M6b): UDP with checksum and port demultiplexing, a real TCP state
+  machine with retransmission and a reassembly window, and a socket table behind
+  a documented descriptor interface.
+
 ## [0.1.0] - 2026-12-13
 
 First public snapshot of the kernel. Everything listed here was run on a booted
