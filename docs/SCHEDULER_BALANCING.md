@@ -211,3 +211,46 @@ FAIL. That is why the probe now creates the backlog the balancer is for.
   chosen to make thrashing impossible, not to maximise throughput.
 * The stress test runs in one boot. It is long enough to expose the races above
   (each run does thousands of context switches), but it is not a formal proof.
+
+## 8. Fault: general protection in the timer return path (fixed)
+
+Symptom: the guest stopped on vector 13 in ring 0 with error 0, and the fault
+report placed RIP at the end of `angel_lapic_timer_stub`, on the `iretq`
+(`0x040049fd`; a second sample showed `0x04004a00` with error `0x200`). The
+register dump of the rejected return frame was `cs=0x0`, `rflags=0x0`,
+`rsp=0x4024f1b` and `ss=0x2e780`: no segment selector and no flag value the CPU
+can return to. The `iretq` frame came from a stack that was still in use.
+
+Cause: `Thread::new` initialised every thread with `migratable = true`. That
+constructor creates the per-CPU idle thread, the shell, the AP worker and the
+probe hogs, and three places in `sched.rs` state that these threads keep their
+CPU. Because the flag said otherwise, `Queue::may_migrate` admitted them, and a
+thief or the balancer could take a CPU's idle thread. The idle thread is also
+that CPU's fallback (`PerCpu::idle`), so CPU 0 went on selecting its own idle
+while another CPU was running it. Two CPUs then used one 64 KiB stack: the
+saved frame of the migrating copy was overwritten by the frames of the other
+CPU, and the timer return sequence restored a context that never existed.
+
+The same defect explains the balance probe failures seen before the fix
+(`0 balance moves`, `starved 4`): a moved hog or idle thread removed the
+deliberate imbalance the probe builds.
+
+Fix: `Thread::new` leaves `migratable` false. The pool threads that must be
+movable are opted in by `spawn`, which already set the flag. Ring-3 threads
+keep the decision from `spawn_user_affinity`.
+
+### Rules for anyone touching migration
+
+1. A thread is migratable only if it has no per-CPU state and no per-CPU
+   fallback role. Idle, the shell and the AP worker have both.
+2. The idle thread of a CPU belongs to that CPU. `PerCpu::idle` is selected as
+   a fallback without a queue check, so it must never be reachable by a thief
+   or by the balancer.
+3. `migratable` is fixed at creation. Change it only in the constructor that
+   owns the decision.
+4. A migration moves a queue entry of a thread with `state == READY`,
+   `on_cpu == false`, `pinned == false` and an expired cooldown. Anything else
+   is a running thread, and moving it duplicates a live stack.
+5. The saved frame must lie inside the thread's own stack. If a return frame is
+   outside `[kernel_stack - STACK_BYTES, kernel_stack]`, the pointer is stale
+   and the guest is about to fault on `iretq`.
