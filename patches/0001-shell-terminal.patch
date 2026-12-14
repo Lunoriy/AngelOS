@@ -1,0 +1,308 @@
+From f5b96107f5801cb703ac612c404373ac29b98be3 Mon Sep 17 00:00:00 2001
+From: Lunoriy <297418407+Lunoriy@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 03:08:55 +0000
+Subject: [PATCH 1/2] shell: feed every key and the prompt into the live
+ terminal
+
+read_key passes every byte to terminal::platform::push_key before the line
+editor sees it, so the widget draws what is typed without a second key table.
+The console sends 0x7F for Backspace; it becomes 0x08 in that one place and the
+widget gets the same byte the editor handles.
+
+The prompt, the line rewrite and clear print through console_router::route,
+which writes to the widget when one exists and to the console when none does.
+Key echo stays on the serial console so the log the tests read is unchanged,
+and the widget receives the same characters through push_key.
+
+The cursor blinks about once a second from the shell thread, driven by
+interrupts::ticks(). The timer interrupt only counts: the compositor has one
+writer and no interrupt handler may touch it.
+
+gfx is now a registered command. Without arguments it prints the compositor
+boot line, the frame counters and one fully composed frame with its damage
+rectangles; with arguments it passes them to gfx::shell::run.
+---
+ kernel/src/shell.rs | 181 +++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 170 insertions(+), 11 deletions(-)
+
+diff --git a/kernel/src/shell.rs b/kernel/src/shell.rs
+index c3106cf..f85a3bf 100644
+--- a/kernel/src/shell.rs
++++ b/kernel/src/shell.rs
+@@ -12,6 +12,82 @@ pub const LINE_MAX: usize = 256;
+ const HISTORY_MAX: usize = 16;
+ const HISTORY_LEN: usize = 128;
+ 
++// -- display path -----------------------------------------------------------
++
++/// The kernel console, seen from the terminal's output router. `serial` mirrors
++/// to the framebuffer, so this is the path a machine without a compositor uses.
++struct ConsoleSink;
++
++impl crate::console_router::Console for ConsoleSink {
++    fn write_str(&mut self, text: &str) {
++        serial::write_str(text);
++    }
++}
++
++/// Timer ticks at which the cursor blinked last. Only the shell thread touches
++/// it; the timer interrupt is not allowed to reach the compositor.
++static mut BLINK_TICK: u64 = 0;
++
++/// True when about a second of timer ticks has passed since the last blink.
++fn blink_due() -> bool {
++    let ticks = interrupts::ticks();
++    let period = interrupts::tick_hz().max(1) as u64;
++    // SAFETY: single writer, the shell thread, like the rest of this module.
++    unsafe {
++        let last = *core::ptr::addr_of!(BLINK_TICK);
++        if ticks.saturating_sub(last) < period {
++            return false;
++        }
++        *(&mut *core::ptr::addr_of_mut!(BLINK_TICK)) = ticks;
++    }
++    true
++}
++
++/// Block until one key arrives.
++///
++/// Every byte the shell reads also goes through the live terminal's key path,
++/// so the widget draws the key and presents what it changed. `hlt` keeps the
++/// machine idle between polls and the timer wakes it, which is where the cursor
++/// blink comes from: the timer counts, the shell thread paints.
++fn read_key() -> u8 {
++    loop {
++        if let Some(raw) = input::try_read() {
++            // The widget knows 0x08 as backspace and ignores 0x7F, so both are
++            // presented as 0x08. The line editor below already treats them
++            // the same way.
++            let byte = if raw == 0x7F { 0x08 } else { raw };
++            crate::terminal::platform::push_key(byte);
++            return byte;
++        }
++        if blink_due() {
++            crate::terminal::platform::blink();
++        }
++        interrupts::idle();
++    }
++}
++
++/// Write shell output to the live terminal, or to the console when there is no
++/// widget. The console stays the fallback: a failed widget never leaves a black
++/// screen.
++fn screen_str(text: &str) {
++    let widget = crate::terminal::platform::terminal();
++    crate::console_router::route(widget, &mut ConsoleSink, text);
++}
++
++fn screen_byte(byte: u8) {
++    if !crate::terminal::platform::write_byte(byte) {
++        serial::write_byte(byte);
++    }
++}
++
++/// Clear the row the cursor is on, on whichever display is live.
++fn clear_line() {
++    if crate::terminal::platform::clear_line_tail() {
++        return;
++    }
++    serial::write_str("\r\x1b[2K");
++}
++
+ static mut LINE: [u8; LINE_MAX] = [0; LINE_MAX];
+ 
+ struct Shell {
+@@ -145,7 +221,7 @@ impl Shell {
+     fn read_secret(&mut self) -> Option<usize> {
+         let mut len = 0usize;
+         loop {
+-            let byte = input::read_byte();
++            let byte = read_key();
+             match byte {
+                 b'\r' | b'\n' => {
+                     serial::write_str("\n");
+@@ -155,6 +231,9 @@ impl Shell {
+                     if len > 0 {
+                         len -= 1;
+                         serial::write_str("\x08 \x08");
++                        // The key path already moved the widget cursor one cell
++                        // left, so a space erases the character that was there.
++                        crate::terminal::platform::write_byte(b' ');
+                     }
+                 }
+                 0x03 => {
+@@ -166,6 +245,10 @@ impl Shell {
+                         write_line_byte(len, byte);
+                         len += 1;
+                         serial::write_byte(b'*');
++                        // The key path drew the real character; mask it on the
++                        // widget so a password is never on screen.
++                        crate::terminal::platform::write_byte(0x08);
++                        crate::terminal::platform::write_byte(b'*');
+                     }
+                 }
+                 _ => {}
+@@ -178,7 +261,7 @@ impl Shell {
+         self.history_pos = self.history_count;
+ 
+         loop {
+-            let byte = input::read_byte();
++            let byte = read_key();
+             match byte {
+                 b'\r' | b'\n' => {
+                     serial::write_str("\n");
+@@ -188,6 +271,9 @@ impl Shell {
+                     if len > 0 {
+                         len -= 1;
+                         serial::write_str("\x08 \x08");
++                        // The key path already moved the widget cursor one cell
++                        // left, so a space erases the character that was there.
++                        crate::terminal::platform::write_byte(b' ');
+                     }
+                 }
+                 0x03 => {
+@@ -259,22 +345,36 @@ fn line_text(len: usize) -> &'static str {
+ }
+ 
+ fn redraw(len: usize) {
+-    serial::write_str("\r\x1b[2K");
++    clear_line();
+     print_prompt();
+     for index in 0..len {
+-        serial::write_byte(read_line_byte(index));
++        screen_byte(read_line_byte(index));
+     }
+ }
+ 
+ fn print_prompt() {
+     let account = users::shell_account();
+-    serial::write_str("\x1b[38;5;51m");
+-    serial::write_str(account.name());
+-    serial::write_str("\x1b[0m\x1b[38;5;244m@angelos:\x1b[0m\x1b[38;5;213m");
+     let mut cwd = [0u8; vfs::PATH_MAX];
+     let cwd_text = vfs::cwd_into(&mut cwd)
+         .and_then(|len| core::str::from_utf8(&cwd[..len]).ok())
+         .unwrap_or("/");
++
++    // The widget gives every cell one text colour, so it gets the plain prompt.
++    // The console keeps the colour sequence for the serial log and for hardware
++    // without a compositor.
++    if crate::terminal::platform::terminal().is_some() {
++        screen_str(account.name());
++        screen_str("@angelos:");
++        screen_str(cwd_text);
++        screen_str(" ");
++        screen_byte(if account.is_root() { b'#' } else { b'$' });
++        screen_str(" ");
++        return;
++    }
++
++    serial::write_str("\x1b[38;5;51m");
++    serial::write_str(account.name());
++    serial::write_str("\x1b[0m\x1b[38;5;244m@angelos:\x1b[0m\x1b[38;5;213m");
+     serial::write_str(cwd_text);
+     serial::write_str("\x1b[0m");
+     if account.is_root() {
+@@ -312,6 +412,7 @@ const COMMANDS: &[CommandHelp] = &[
+     CommandHelp { name: "hw", argument: None, description: "CPU, topology, caches, ISA features" },
+     CommandHelp { name: "arch", argument: None, description: "GDT, TSS, kernel entry stack, double-fault IST" },
+     CommandHelp { name: "splash", argument: Some("[info|test]"), description: "GOP banner, framebuffer boot console, renderer self-test" },
++    CommandHelp { name: "gfx", argument: Some("[stat|demo|move <dx> <dy>|pixel <x> <y>|selftest]"), description: "compositor surfaces, frame budget, damage rectangles" },
+     CommandHelp { name: "vm", argument: Some("[info|test|fault]"), description: "paging state, map/unmap self-test" },
+     CommandHelp { name: "acpi", argument: None, description: "RSDP, MADT topology, MCFG ECAM, table list" },
+     CommandHelp { name: "bootinfo", argument: None, description: "versioned BootInfo handoff and validation" },
+@@ -2700,6 +2801,60 @@ fn parse_hex(text: &str, fallback: u64) -> u64 {
+     }
+ }
+ 
++/// Sink for the `gfx` command: every line goes to the live terminal and to the
++/// kernel console, so the report is readable in both places.
++struct GfxSink;
++
++impl core::fmt::Write for GfxSink {
++    fn write_str(&mut self, text: &str) -> core::fmt::Result {
++        crate::kprint!("{}", text);
++        crate::terminal::platform::write_str(text);
++        Ok(())
++    }
++}
++
++fn command_gfx(args: &[&str]) {
++    let mut sink = GfxSink;
++    if !args.is_empty() {
++        let _ = crate::gfx::shell::run(args, &mut sink);
++        return;
++    }
++    // The bare command reports what the compositor knows: geometry and surface
++    // count, the frame budget, and the damage rectangles of the frame it
++    // presents.
++    let _ = crate::gfx::shell::boot_line(&mut sink);
++    let _ = crate::gfx::shell::stat(&mut sink);
++    present_frame(&mut sink);
++}
++
++/// Compose and present one complete frame and report its damage rectangles.
++///
++/// The damage list is invalidated first, so the report describes a whole frame
++/// instead of the tail of the last prompt write.
++fn present_frame(sink: &mut GfxSink) {
++    use core::fmt::Write as _;
++
++    let Some(compositor) = crate::gfx::platform::compositor() else {
++        let _ = writeln!(sink, "[gfx] frame        no compositor to present");
++        return;
++    };
++    let before = compositor.stats();
++    compositor.invalidate_all();
++    let _ = compositor.compose();
++    let _ = compositor.present();
++    let stats = compositor.stats();
++    let screen_area = compositor.width() as i64 * compositor.height() as i64;
++    let _ = writeln!(
++        sink,
++        "[gfx] frame        {} rect(s) | {} px of {} | compose {} us | present {} us",
++        stats.rects_presented - before.rects_presented,
++        stats.presented_pixels - before.presented_pixels,
++        screen_area,
++        stats.compose_us_last,
++        stats.present_us_last
++    );
++}
++
+ fn execute(text: &str) {
+     let mut args = [""; 8];
+     let mut count = 0usize;
+@@ -2736,6 +2891,7 @@ fn execute(text: &str) {
+         "hw" | "cpu" => print_hardware(),
+         "arch" => print_arch(),
+         "splash" => command_splash(args),
++        "gfx" => command_gfx(args),
+         "acpi" => print_acpi(),
+         "bootinfo" => print_bootinfo(),
+         "bluetooth" => command_bluetooth(args),
+@@ -2787,15 +2943,18 @@ fn execute(text: &str) {
+         "uptime" => print_uptime(),
+         "history" => print_history(),
+         "version" => print_version(),
+-        "clear" => serial::write_str("\x1b[2J\x1b[1H"),
++        "clear" => {
++            serial::write_str("\x1b[2J\x1b[1H");
++            crate::terminal::platform::clear();
++        }
+         "echo" => {
+             for (index, argument) in args.iter().enumerate() {
+                 if index > 0 {
+-                    serial::write_str(" ");
++                    screen_str(" ");
+                 }
+-                serial::write_str(argument);
++                screen_str(argument);
+             }
+-            serial::write_str("\n");
++            screen_str("\n");
+         }
+         "reboot" => {
+             crate::kprintln!("\n[angel] resetting machine");
+-- 
+2.43.0
+

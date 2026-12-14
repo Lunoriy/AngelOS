@@ -1,0 +1,167 @@
+From 2143dca139299f7cb869e8205cba65d82512e190 Mon Sep 17 00:00:00 2001
+From: Lunoriy <297418407+Lunoriy@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 03:08:55 +0000
+Subject: [PATCH 2/2] docs: describe how the terminal is wired into the shell
+
+graphics.md drops the two planned sections and describes the boot order, the
+three call sites and where the fallback lives. CHANGELOG has the line under
+Unreleased.
+---
+ CHANGELOG.md                  | 13 ++++--
+ docs/architecture/graphics.md | 75 +++++++++++++++++++++++------------
+ 2 files changed, 58 insertions(+), 30 deletions(-)
+
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 72b7a1d..f22aca9 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -20,16 +20,21 @@ a new `## [<version>] - <date>` section.
+   fully opaque text, 12 px corners clipped with the compositor's integer
+   coverage, a block or bar cursor whose blink damages one cell, an amber accent
+   for the cursor and the selection, and `push_key` as the call site for the
+-  keyboard. Creating the widget at boot is still planned. Host tests are in
+-  `tests/terminal.rs`, 22 cases.
++  keyboard. The widget is created at boot and fed by the shell. Host tests are
++  in `tests/terminal.rs`, 24 cases.
+ - A compositor over the GOP framebuffer: a back buffer with the screen
+   geometry, surfaces with z-order, opacity and a clip rectangle, straight-alpha
+   blending in integer math with an opaque copy path, damage tracking that
+   presents only changed rectangles, a cursor surface with a test hook, and a
+   frame budget counter measured with the TSC. The kernel starts it at boot and
+   prints one summary line. The `gfx` command that prints the counters is ready
+-  in `gfx::shell` but not yet registered in the shell. Blur is not part of this
+-  and stays planned.
++  in `gfx::shell` and is registered in the shell as `gfx`. Blur is not part of
++  this and stays planned.
++- The terminal and the compositor are wired into the shell: the boot path starts
++  the widget after the compositor, every key the shell reads goes through
++  `terminal::platform::push_key`, the prompt and the line rewrite print into the
++  widget, the cursor blinks once a second from the shell thread, and the console
++  stays as the fallback when no widget exists.
+ - CI gates as GitHub Actions: `verify` (pinned toolchain, `cargo check
+   --workspace`, `scripts/build.sh`, boot smoke test, serial log as an artifact),
+   `docs` (relative links and a changelog section for the current version),
+diff --git a/docs/architecture/graphics.md b/docs/architecture/graphics.md
+index 7d63444..2b1e255 100644
+--- a/docs/architecture/graphics.md
++++ b/docs/architecture/graphics.md
+@@ -241,28 +241,36 @@ mentions would cost 384 000 bytes of history alone, which is why the default is
+ 512: `DEFAULT_SCROLLBACK_LINES` is the one constant to change. `Terminal::bytes()`
+ reports the real figure, and the host test asserts it against this table.
+ 
+-### Wiring (PLANNED)
++### How the terminal is wired in
+ 
+-Nothing creates the widget at boot. `kernel/src/main.rs` declares the module and
+-stops there, because the boot order, the keyboard routing and the shell command
+-belong to other changes. The calls somebody has to make are in
+-`kernel/src/terminal/platform.rs`:
++`kernel/src/main.rs` creates the widget once, directly after the compositor and
++its first frame. The boot log gets one line either way:
+ 
+ ```rust
+-// once, after gfx::platform::init() succeeded
+-terminal::platform::init();
++if terminal::platform::init() {
++    kprintln!("[ term] widget        {}x{} cells at {},{} | z {} | keyboard, prompt and blink wired", ...);
++} else {
++    kprintln!("[ term] widget        unavailable: {}", terminal::platform::last_error());
++}
++```
+ 
+-// from the keyboard path, one call per key, with the byte the key produces
+-terminal::platform::push_key(byte);
++Three call sites keep it alive:
+ 
+-// from the timer, about once per second
+-terminal::platform::blink();
+-```
++* `terminal::platform::push_key(byte)` - the shell's `read_key` calls it for
++  every byte it handles, between `input::try_read` and the line editor. The
++  shell keeps its own key table; the widget has none.
++* `terminal::platform::write_byte`, `write_str` and `clear` - the prompt, the
++  line rewrite and the `clear` command print through them.
++* `terminal::platform::blink()` - the shell thread calls it when
++  `interrupts::ticks()` shows that about a second has passed, and then `hlt`s
++  again. The timer interrupt only counts, because the compositor has one writer
++  and no interrupt handler may touch it.
+ 
+-`push_key(byte: u8) -> bool` is the exact signature: it feeds one byte into the
+-live terminal and presents the damage. It returns false when the widget does not
+-exist or the byte changed nothing on screen. Until those three calls exist, the
+-widget is only reachable from the host tests and from kernel code.
++The fallback lives in `kernel/src/console_router.rs`.
++`console_router::route(widget, console, text)` writes to the widget when one
++exists and to the console when none does, so a failed `init` leaves the shell on
++`serial` and the screen is never black. `tests/terminal.rs` drives both branches
++on the host with a recording console.
+ 
+ ## Limits
+ 
+@@ -283,21 +291,35 @@ The following are planned, not implemented:
+ * blur, behind and around a surface;
+ * a pointer driver: `input.rs` handles the PS/2 keyboard only, so the cursor is
+   moved by the `gfx move <dx> <dy>` test hook until a mouse driver exists;
+-* the terminal on screen. The widget exists as a surface
+-  (`kernel/src/terminal/`), but nothing creates it at boot and the boot console
+-  still writes the framebuffer directly through `splash.rs`, so the log and the
+-  widget are two different display paths until that is wired;
++* the terminal on screen is fed by the shell, but command output is not: the
++  prompt, the line rewrite and `clear` go to the widget while `kprintln!` from
++  the command implementations still writes the console through `splash.rs`, so
++  the log and the widget are two display paths;
+ * a window manager, window decorations and per-window input routing;
+ * occlusion culling: every visible surface is recomposed inside a damaged
+   rectangle, even when a nearer opaque surface covers it.
+ 
+-## The shell command (planned)
++## The gfx shell command
+ 
+ `gfx::shell` holds the whole command: `boot_line`, `stat` and a `run` that
+ understands `info`, `stat`, `demo`, `move <dx> <dy>`, `pixel <x> <y>` and
+ `selftest`. It writes to a `core::fmt::Write` sink, so the shell keeps its own
+-output path. Nothing is registered in `kernel/src/shell.rs` yet; that file
+-belongs to another change. Wiring it is three lines in that file:
++output path. The command is registered in `kernel/src/shell.rs`, in the help
++table and in the dispatch match, and its sink writes to the live terminal and to
++the console. Bare `gfx` prints three things:
++
++```rust
++fn command_gfx(args: &[&str]) {
++    let mut sink = GfxSink;
++    if !args.is_empty() {
++        let _ = crate::gfx::shell::run(args, &mut sink);
++        return;
++    }
++    let _ = crate::gfx::shell::boot_line(&mut sink);
++    let _ = crate::gfx::shell::stat(&mut sink);
++    present_frame(&mut sink);
++}
++```
+ 
+ ```rust
+ // 1. the import list at the top of kernel/src/shell.rs
+@@ -314,8 +336,9 @@ CommandHelp { name: "gfx", argument: Some("[info|stat|demo|move <dx> <dy>|pixel
+ }
+ ```
+ 
+-Until that exists, the counters are only reachable through the boot line and
+-through `gfx::shell::stat` from kernel code.
++The first line reports geometry and surface count, the second the frame
++counters with the compose and present time of the last frame, and the third
++composes one complete frame and reports its damage rectangles and pixels.
+ 
+ ## Verification
+ 
+@@ -326,7 +349,7 @@ damage counter and the GOP pixel layouts. The same `self_test` function is what
+ `gfx selftest` runs in the kernel, so the two cannot drift apart.
+ 
+ `scripts/test.sh` runs that host test before the emulator, then the terminal
+-host test (`tests/terminal.rs`, 22 cases), then boots QEMU and requires the
++host test (`tests/terminal.rs`, 24 cases), then boots QEMU and requires the
+ compositor boot line (`[ gfx ] compositor  back buffer ...`,
+ `damage tracking on`), so a compositor that cannot start is a test failure and
+ not a quiet log line.
+-- 
+2.43.0
+
