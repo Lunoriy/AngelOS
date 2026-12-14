@@ -1,8 +1,9 @@
 # AngelOS documentation
 
-Read from commit `e091c09`. Every page here was written against that tree, and
-every `file:line` reference points at it. If a page and the code disagree, the
-code is right and the page is a bug.
+Most pages were written against commit `e091c09`, and their `file:line`
+references point at that tree. The pages for the boot log, USB, the compositor
+and the network were written later. If a page and the code disagree, the code is
+right and the page is a bug.
 
 Start with the architecture chapter for the subsystem you are changing, then the
 guide that builds or boots it. Decisions that look arbitrary are recorded in
@@ -37,8 +38,11 @@ and line, the control flow, the invariants and the known limits.
 | [System calls](architecture/syscalls.md) | the ABI: numbers, registers, returns, errors, limits |
 | [Processes](architecture/process.md) | process table, address space, stack, exit, `wait`, faults |
 | [Userland](architecture/userland.md) | `ush`, `init`, the 27 images, the C runtime |
-| [Network](architecture/net.md) | what is missing, and the Bluetooth test double |
-| [Graphics](architecture/graphics.md) | framebuffer console today, what a UI needs |
+| [USB](architecture/usb.md) | xHCI bring-up and one HID boot keyboard, proven and unproven |
+| [Boot log](architecture/boot-log.md) | the ring, the marker, the size cap, reading a failed boot |
+| [Testing](architecture/testing.md) | how the boot tests wait for the log instead of sleeping |
+| [Network](architecture/net.md) | the e1000 driver, Ethernet/ARP/IPv4/ICMP/UDP, DNS, the Bluetooth test double |
+| [Graphics](architecture/graphics.md) | framebuffer console, compositor, terminal widget, what is wired |
 | [Security](architecture/security.md) | W^X, NX, SMEP/SMAP, pointer checks, accounts, prototypes |
 
 ## Decisions
@@ -130,10 +134,10 @@ section for the crate version.
 
 ## Limits
 
-- No page here was checked by a build. At `0d0e0db` the kernel entry called
-  `interrupts::nmi_count()`, which no file defined; that call is gone at
-  `e091c09` and the crate is not type-checked by this documentation. Every
-  statement comes from reading the tree.
+- No page here was checked by a build. Every statement comes from reading the
+  tree; the documentation does not type-check it.
+- Line numbers are a snapshot. Code added after `e091c09` moved some of them,
+  and a reference that no longer lands on the right line is a bug in the page.
 - Nothing here is validated on physical hardware. The hardware matrix says so on
   every positive row.
 - Where the code has no comment for a decision, the ADR marks the context as
