@@ -1,21 +1,18 @@
-branch=feat/shell-commands
-base=872a264a92c86b89320c585f81dc9806773bdd0b
+branch=chore/public-safety
+base=1c409d50d1ecc6047c56fa96ff65591e01d19f2c
 reapply=false
 From https://github.com/Lunoriy/AngelOS
-   f8de104..262801d  docs/architecture-diagram -> origin/docs/architecture-diagram
-   872a264..2432ae9  main       -> origin/main
-Switched to a new branch 'integrate/feat/shell-commands'
+   8177333..a8783ab  feat/dhcp-fix -> origin/feat/dhcp-fix
+Switched to a new branch 'integrate/chore/public-safety'
 M	build/gates.txt
-branch 'integrate/feat/shell-commands' set up to track 'origin/main'.
+branch 'integrate/chore/public-safety' set up to track 'origin/main'.
 checkout code=0
-Auto-merging CHANGELOG.md
-Automatic merge went well; stopped before committing as requested
-merge code=0
+merge code=2
 unmerged: 
 main.rs: no conflict
-commit code=0
-head is now 3ce678f
-3ce678f docs: describe the shell commands
+commit code=1
+nothing to merge: origin/chore/public-safety is already in main
+1c409d5 ci: record the gate result
 stage gates
 gate check=0 build=0 docs=0 smoke=0
 stage record
