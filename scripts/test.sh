@@ -335,14 +335,38 @@ sed 's/\x1b\[[0-9;]*m//g' "$LOG" >"$CLEAN"
 # Host test for the compositor core: blending, damage, clipping, z-order and
 # the cursor damage counter. It runs on the host first, so a regression in the
 # frame path fails here instead of only inside the emulator.
+# Both host tests are libtest binaries, so the evidence is their own summary:
+# every declared #[test] must have run and none of them may fail. A build and
+# an exit status alone would not show a test that the binary never ran.
+host_result() {
+    local name="$1" log="$2" source="$3"
+    local declared passed
+    declared="$(grep -c '^#\[test\]' "$source")"
+    passed="$(sed -n 's/^test result: ok\. \([0-9]\+\) passed; 0 failed;.*/\1/p' "$log" | tail -n 1)"
+    if [ -z "$passed" ]; then
+        echo "  FAIL  $name: no 'test result: ok. ... 0 failed' line in $log"
+        return 1
+    fi
+    if [ "$passed" -eq 0 ] || [ "$passed" -ne "$declared" ]; then
+        echo "  FAIL  $name: $passed of $declared declared tests ran, see $log"
+        return 1
+    fi
+    echo "[test] $name: PASS ($passed/$declared tests)"
+    return 0
+}
+
+FAILED_HOST=0
 echo "[test] compositor host test"
 RUSTC="$(command -v rustc)"
 [ -n "$RUSTC" ] || RUSTC="$HOME/.cargo/bin/rustc"
+GFX_HOST_LOG="$ROOT/build/gfx-host.log"
 if "$RUSTC" --edition 2021 --test "$ROOT/tests/gfx.rs" -o "$ROOT/build/gfx_test" \
-    >"$ROOT/build/gfx-host.log" 2>&1 && "$ROOT/build/gfx_test" >>"$ROOT/build/gfx-host.log" 2>&1; then
-    echo "[test] compositor host test: PASS"
+    >"$GFX_HOST_LOG" 2>&1 && "$ROOT/build/gfx_test" >>"$GFX_HOST_LOG" 2>&1; then
+    if ! host_result "compositor host test" "$GFX_HOST_LOG" "$ROOT/tests/gfx.rs"; then
+        FAILED_HOST=1
+    fi
 else
-    echo "  FAIL  compositor host test, see build/gfx-host.log"
+    echo "  FAIL  compositor host test did not build or run, see build/gfx-host.log"
     FAILED_HOST=1
 fi
 
@@ -351,12 +375,15 @@ fi
 # the background blend over a known colour, the opaque text rule, the cursor
 # damage rectangle and the embedded 8x16 font. It compiles the widget and the
 # compositor core into one binary, so it fails here and not only in an emulator.
+TERMINAL_HOST_LOG="$ROOT/build/terminal-host.log"
 echo "[test] terminal host test"
 if "$RUSTC" --edition 2021 --test "$ROOT/tests/terminal.rs" -o "$ROOT/build/terminal_test" \
-    >"$ROOT/build/terminal-host.log" 2>&1 && "$ROOT/build/terminal_test" >>"$ROOT/build/terminal-host.log" 2>&1; then
-    echo "[test] terminal host test: PASS"
+    >"$TERMINAL_HOST_LOG" 2>&1 && "$ROOT/build/terminal_test" >>"$TERMINAL_HOST_LOG" 2>&1; then
+    if ! host_result "terminal host test" "$TERMINAL_HOST_LOG" "$ROOT/tests/terminal.rs"; then
+        FAILED_HOST=1
+    fi
 else
-    echo "  FAIL  terminal host test, see build/terminal-host.log"
+    echo "  FAIL  terminal host test did not build or run, see build/terminal-host.log"
     FAILED_HOST=1
 fi
 
@@ -427,8 +454,6 @@ expect "GlobalAlloc: Box, Vec"
 expect "[heap] self-test"
 expect "checks: PASS"
 expect "[splash] self-test    21 checks, 0 failures: PASS"
-expect "[test] compositor host test: PASS"
-expect "[test] terminal host test: PASS"
 expect "[ gfx ] compositor  back buffer"
 expect "damage tracking on"
 expect "MADT cpus=$CPUS"
