@@ -116,7 +116,7 @@ pub fn boot_time_ms() -> u64 {
 
 #[panic_handler]
 fn panic_handler(info: &PanicInfo) -> ! {
-    serial::print_fmt(format_args!("\n\u001b[38;5;203m[kernel] panic\u001b[0m {}\n", info));
+    serial::print_fmt(format_args!("\n\x1b[38;5;203m[kernel] panic\x1b[0m {}\n", info));
     interrupts::halt()
 }
 
@@ -130,7 +130,7 @@ fn flag(value: bool) -> &'static str {
 
 fn print_banner() {
     kprintln!();
-    kprintln!("\u001b[38;5;51m\u001b[1mAngelOS!\u001b[0m");
+    kprintln!("\x1b[38;5;51m\x1b[1mAngelOS!\x1b[0m");
     kprintln!("Built for Performance. Engineered for Control.");
     kprintln!("Version {} :: UEFI-native bring-up", VERSION);
     kprintln!();
