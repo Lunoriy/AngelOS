@@ -1,8 +1,9 @@
 name: integrate
 
 # Integration of one branch into main, on a runner with full git history.
-# main only moves when every gate is green. The result is always recorded on
-# build/gates.txt in the integrate/<branch> branch.
+# Every stage writes its own result into build/gates.txt. The last step runs
+# even when an earlier step failed: it commits that file, pushes it to
+# integrate/<branch>, and moves main only when all four gates are zero.
 
 on:
   workflow_dispatch:
@@ -22,6 +23,8 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
+  BRANCH: ${{ inputs.branch }}
+  MESSAGE: ${{ inputs.message }}
 
 jobs:
   integrate:
@@ -46,86 +49,123 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            python3-pil gcc g++ qemu-system-x86 ovmf \
-            parted dosfstools mtools xorriso
+          sudo apt-get install -y --no-install-recommends python3-pil gcc g++ qemu-system-x86 ovmf parted dosfstools mtools xorriso
 
-      - name: merge, resolve, gate, record
-        timeout-minutes: 45
-        env:
-          BRANCH: ${{ inputs.branch }}
-          MESSAGE: ${{ inputs.message }}
+      # No -e here on purpose: a failing command must not end the script before
+      # it has recorded what happened.
+      - name: merge and resolve
+        timeout-minutes: 10
         run: |
-          set -uo pipefail
+          set +e
+          mkdir -p build
+          {
+            echo "branch=$BRANCH"
+            echo "base=$(git rev-parse origin/main)"
+          } > build/gates.txt
+
           git config user.name "Lunoriy"
           git config user.email "297418407+Lunoriy@users.noreply.github.com"
           git fetch origin
-          git checkout -B "integrate/$BRANCH" origin/main
-          git merge --no-ff --no-commit "origin/$BRANCH" >/tmp/merge.log 2>&1 || true
 
-          # kernel/src/main.rs: main's file stays, only the mod and use lines the
-          # branch brings are added.
+          echo "stage checkout" >> build/gates.txt
+          git checkout -B "integrate/$BRANCH" origin/main >> build/gates.txt 2>&1
+          echo "checkout code=$?" >> build/gates.txt
+
+          echo "stage merge" >> build/gates.txt
+          git merge --no-ff --no-commit "origin/$BRANCH" >> build/gates.txt 2>&1
+          echo "merge code=$?" >> build/gates.txt
+          echo "unmerged: $(git diff --name-only --diff-filter=U | paste -sd' ' -)" >> build/gates.txt
+
+          # kernel/src/main.rs: main's file stays, only the mod and use lines
+          # the branch brings are added. A plain merge would drop main's list.
+          echo "stage main.rs" >> build/gates.txt
           if git ls-files -u -- kernel/src/main.rs | grep -q .; then
-            git show :2:kernel/src/main.rs > /tmp/ours.rs
-            git diff "origin/main...origin/$BRANCH" -- kernel/src/main.rs \
-              | grep -E '^\+\s*(pub )?(mod|use) ' | sed 's/^+//' > /tmp/lines.txt || true
-            python3 -c "
-          import pathlib
-          ours = pathlib.Path('/tmp/ours.rs').read_text()
-          raw = pathlib.Path('/tmp/lines.txt').read_text().splitlines()
-          add = [l for l in raw if l.strip() and l.strip() not in ours]
-          lines = ours.splitlines(keepends=True)
-          at = 0
-          for i, l in enumerate(lines):
-              s = l.lstrip()
-              if s.startswith(('mod ', 'pub mod ', 'use ')):
-                  at = i + 1
-          lines[at:at] = [l + '\n' for l in add]
-          pathlib.Path('kernel/src/main.rs').write_text(''.join(lines))
-          print('main.rs added:', add)
-          "
-            git add kernel/src/main.rs
+            git show ":2:kernel/src/main.rs" > /tmp/ours.rs
+            git diff "origin/main...origin/$BRANCH" -- kernel/src/main.rs | grep -E '^[+][[:space:]]*(pub )?(mod|use) ' | sed 's/^[+]//' > /tmp/lines.txt
+            python3 scripts/main-rs-merge.py /tmp/ours.rs /tmp/lines.txt kernel/src/main.rs
+            echo "main.rs code=$?" >> build/gates.txt
+            git add kernel/src/main.rs >> build/gates.txt 2>&1
+          else
+            echo "main.rs: no conflict" >> build/gates.txt
           fi
 
-          # Markdown: join both sections. Other conflicts: the branch's own file.
+          # Markdown: join both sections. Any other file: the branch's version.
+          echo "stage other conflicts" >> build/gates.txt
           for path in $(git diff --name-only --diff-filter=U); do
             case "$path" in
               *.md)
-                git show ":2:$path" > /tmp/o.md; git show ":1:$path" > /tmp/b.md
-                git show ":3:$path" > /tmp/t.md; cp /tmp/o.md "$path"
-                git merge-file --union "$path" /tmp/b.md /tmp/t.md || true
-                git add "$path" ;;
+                git show ":2:$path" > /tmp/o.md
+                git show ":1:$path" > /tmp/b.md
+                git show ":3:$path" > /tmp/t.md
+                git merge-file --union /tmp/o.md /tmp/b.md /tmp/t.md
+                cp /tmp/o.md "$path"
+                echo "md union $path code=$?" >> build/gates.txt
+                git add "$path" >> build/gates.txt 2>&1
+                ;;
               *)
-                git checkout --theirs "$path"; git add "$path" ;;
+                git checkout --theirs "$path" >> build/gates.txt 2>&1
+                echo "theirs $path code=$?" >> build/gates.txt
+                git add "$path" >> build/gates.txt 2>&1
+                ;;
             esac
           done
-          git commit -q -m "$MESSAGE" || true
 
-          cargo check --workspace >/tmp/g-check.log 2>&1; c=$?
-          bash scripts/build.sh >/tmp/g-build.log 2>&1; b=$?
-          python3 scripts/check-docs.py >/tmp/g-docs.log 2>&1; d=$?
-          bash scripts/smoke.sh >/tmp/g-smoke.log 2>&1; s=$?
+          echo "stage commit" >> build/gates.txt
+          git commit -q -m "$MESSAGE"
+          echo "commit code=$?" >> build/gates.txt
+          git log --oneline -1 >> build/gates.txt
 
+      - name: gates
+        timeout-minutes: 45
+        run: |
+          set +e
+          touch build/gates.txt
+          echo "stage gates" >> build/gates.txt
+
+          cargo check --workspace > /tmp/g-check.log 2>&1; c=$?
+          bash scripts/build.sh > /tmp/g-build.log 2>&1; b=$?
+          python3 scripts/check-docs.py > /tmp/g-docs.log 2>&1; d=$?
+          bash scripts/smoke.sh > /tmp/g-smoke.log 2>&1; s=$?
+
+          echo "gate check=$c build=$b docs=$d smoke=$s" >> build/gates.txt
+          echo "GATE check=$c build=$b docs=$d smoke=$s" > /tmp/gate.txt
+
+          for pair in "check:$c" "build:$b" "docs:$d" "smoke:$s"; do
+            name=${pair%%:*}
+            code=${pair##*:}
+            [ "$code" = "0" ] && continue
+            echo "--- $name tail" >> build/gates.txt
+            tail -80 "/tmp/g-$name.log" >> build/gates.txt
+          done
+
+          head -2 build/gates.txt
+          tail -30 build/gates.txt
+
+      - name: record and push
+        if: always()
+        timeout-minutes: 10
+        run: |
+          set +e
           mkdir -p build
-          {
-            echo "gate check=$c build=$b docs=$d smoke=$s"
-            for pair in "check:$c" "build:$b" "docs:$d" "smoke:$s"; do
-              name=${pair%%:*}; code=${pair##*:}
-              [ "$code" = "0" ] && continue
-              echo "--- $name tail"
-              tail -80 "/tmp/g-$name.log"
-            done
-          } > build/gates.txt
-          echo "=== $(head -1 build/gates.txt)"
-          tail -40 build/gates.txt
+          touch build/gates.txt
+          echo "stage record" >> build/gates.txt
+
+          if git ls-files -u | grep -q .; then
+            echo "index still unmerged: recording on origin/main" >> build/gates.txt
+            git reset -q --hard origin/main
+          fi
 
           git add -f build/gates.txt
           git commit -q -m "ci: record the gate result"
-          git push origin "HEAD:refs/heads/integrate/$BRANCH" --force-with-lease
+          echo "record commit code=$?" >> build/gates.txt
 
-          if [ "$c$b$d$s" != "0000" ]; then
-            echo "red, main not touched"
+          git push origin "HEAD:refs/heads/integrate/$BRANCH" --force-with-lease
+          echo "record push code=$?" >> build/gates.txt
+
+          if [ "$(cat /tmp/gate.txt 2>/dev/null)" != "GATE check=0 build=0 docs=0 smoke=0" ]; then
+            echo "not green, main not touched"
             exit 1
           fi
+
           git push origin "HEAD:refs/heads/main"
           echo "main is now $(git rev-parse HEAD)"
