@@ -44,6 +44,7 @@ and line, the control flow, the invariants and the known limits.
 | [Testing](architecture/testing.md) | how the boot tests wait for the log instead of sleeping |
 | [Network](architecture/net.md) | the e1000 driver, Ethernet/ARP/IPv4/ICMP/UDP, DNS, the Bluetooth test double |
 | [Graphics](architecture/graphics.md) | framebuffer console, compositor, terminal widget, what is wired |
+| [Editor](architecture/editor.md) | `edit <file>`: the buffer, the keys, the save path, what it cannot do yet |
 | [Security](architecture/security.md) | W^X, NX, SMEP/SMAP, pointer checks, accounts, prototypes |
 
 ## Decisions
