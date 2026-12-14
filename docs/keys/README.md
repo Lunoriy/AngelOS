@@ -3,23 +3,16 @@
 Release artifacts are signed with Ed25519 in the minisign format. This
 directory holds the public half of the project key:
 
-| File | Purpose |
-| --- | --- |
-| `angelos-release.pub` | Public key used by `scripts/verify-release.sh`. |
+| File | Key ID | Created | Status |
+| --- | --- | --- | --- |
+| `angelos-release.pub` | `528903C2D3F6CC92` | 2026-12-14 | active |
 
-The current file is a placeholder. It contains no key, and the verification
-scripts refuse it on purpose. The project key does not exist yet: it has to be
-created once on the release machine, as described below. Until then no release
-can be verified.
+The key was created with minisign 0.11. The private half is in the owner's key
+store, outside this repository, and it has no passphrase. Access to that file is
+therefore the only protection. Whoever holds it can produce releases that verify
+against this public key. Keep it on the release machine and on offline media.
 
-## One project key, not a personal key
-
-This is the AngelOS project release key, not a developer key and not a per-build
-key. Everyone who verifies a release uses the public key in this directory.
-Only the release machine holds the private half. Signing does not require an
-account, a network connection or a CI service.
-
-The private key is a secret. It must never be:
+The private key must never be:
 
 - committed to this repository, including in a branch or in the history,
 - copied into a build artifact or a release directory,
@@ -29,28 +22,35 @@ The private key is a secret. It must never be:
 `scripts/sign-release.sh` refuses to run when the key path resolves inside the
 checkout.
 
-## Creating the project key (once)
+## One project key, not a personal key
 
-Run this on the machine that will sign releases. It needs `minisign` 2.x.
+This is the AngelOS project release key, not a developer key and not a per-build
+key. Everyone who verifies a release uses the public key in this directory.
+Only the release machine holds the private half. Signing does not require an
+account, a network connection or a CI service.
 
-The file in this repository is a placeholder, and `minisign` refuses to
-overwrite an existing public key unless it is forced. Use `-f` for this
-one-time replacement. If `docs/keys/angelos-release.pub` already holds a real
-key, do not generate over it: follow the rotation procedure instead.
+## Creating a key pair
+
+The command below creates a key pair. It is also the procedure for a rotation:
+retire the old public key first (see Rotation), because `minisign` refuses to
+overwrite an existing public key file.
+
+Run this on the machine that will sign releases.
 
 ```bash
 cd /path/to/AngelOS
 mkdir -p ~/.config/angelos
 chmod 700 ~/.config/angelos
-minisign -G -E -f \
+minisign -G -E \
     -p docs/keys/angelos-release.pub \
     -s ~/.config/angelos/angelos-release.key
 chmod 600 ~/.config/angelos/angelos-release.key
 ```
 
-`-E` creates an Ed25519 key. `minisign` asks for a passphrase; use one and do
-not add `-W`. `-W` writes an unencrypted private key, which is not acceptable
-for a release key.
+`-E` creates an Ed25519 key. `minisign` asks for a passphrase. The active key
+was created without one, which is not the default and not recommended; for a
+new key, use a passphrase. `-W` writes an unencrypted private key without
+asking; do not use it by accident.
 
 Only the public file is committed:
 
@@ -60,8 +60,8 @@ git commit -m "Add AngelOS release public key"
 ```
 
 Keep a backup of `~/.config/angelos/angelos-release.key` on offline media, and
-keep the passphrase somewhere else. A lost private key cannot be recovered; the
-only recovery is a new key and a rotation.
+keep the passphrase somewhere else if the key has one. A lost private key
+cannot be recovered; the only recovery is a new key and a rotation.
 
 Record the key ID from the first line of the public file:
 
@@ -69,26 +69,22 @@ Record the key ID from the first line of the public file:
 head -n 1 docs/keys/angelos-release.pub
 ```
 
-It looks like `untrusted comment: minisign public key 0123456789ABCDEF`. Add the
-ID and the creation date to the table when the key is created:
-
-| Key | ID | Created | Status |
-| --- | --- | --- | --- |
-| `angelos-release.pub` | placeholder | - | placeholder, not usable |
+It looks like `untrusted comment: minisign public key 528903C2D3F6CC92`. Add the
+ID and the creation date to the table at the top when a key becomes active.
 
 ## Rotation
 
-Rotate the key when the private half may have leaked, when the passphrase is
-lost, or on a regular schedule. A rotation is a new key pair, never a reused
-one.
+The active key `528903C2D3F6CC92` is the first project key. A rotation starts by
+retiring it.
 
 1. Stop signing with the old key.
 2. Move the old public key to `docs/keys/retired/angelos-release-<YYYYMMDD>.pub`
    and keep it there, so old releases stay verifiable. Add a line to the table
-   above that marks it as retired and gives the reason.
+   above that marks it as retired and gives the reason and the date.
 3. Generate a new pair as described above, with the same public path
-   `docs/keys/angelos-release.pub`.
-4. Commit both changes with the new public key, and record the new key ID.
+   `docs/keys/angelos-release.pub`. The path is free after step 2.
+4. Commit both changes with the new public key, and record the new key ID and
+   creation date.
 5. Re-sign the latest release with the new key. Old signatures stay valid for
    the old bytes, but artifacts signed with a leaked key are not trustworthy
    after the leak date, even if the signature still verifies.

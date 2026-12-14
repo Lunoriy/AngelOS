@@ -24,19 +24,19 @@ different SHA-256 and a different signature.
 ## Which key
 
 `docs/keys/angelos-release.pub` holds the public half of the project key. It is
-an Ed25519 key in minisign format. The private half never lives in this
-repository; it stays on the release machine. See
-[`keys/README.md`](keys/README.md) for the key policy and the rotation
-procedure.
+an Ed25519 key in minisign format, key ID `528903C2D3F6CC92`, created on
+2026-12-14 with minisign 0.11. See [`keys/README.md`](keys/README.md) for the
+key policy and the rotation procedure.
 
-The public file in the repository is currently a placeholder. It does not
-contain a key until the owner creates the pair. The verification script detects
-this and stops with a clear message.
+The private half is in the owner's key store, outside this repository, and it
+has no passphrase. The repository and CI hold neither half. Whoever holds the
+private file can sign releases that verify against this public key, so access
+to that file is the only protection.
 
 ## Signing
 
-The signing machine needs `minisign` 2.x. The private key and its passphrase
-stay on that machine.
+The signing machine needs `minisign` (0.11 or 2.x). The private key stays on
+that machine.
 
 ```bash
 make release
@@ -98,9 +98,9 @@ minisign -V -p docs/keys/angelos-release.pub \
 Both commands must succeed. `minisign` prints `Signature and comment signature
 verified` and a trusted comment. `sha256sum -c` prints `OK`.
 
-If the public key file was created later than the artifact, use the retired
-copy that was current at release time, or compare the key ID in the signature
-with the key ID recorded in `docs/keys/README.md`.
+If the public key file was replaced by a rotation after the artifact was
+published, use the retired copy that was current at release time, or compare
+the key ID in the signature with the key ID recorded in `docs/keys/README.md`.
 
 ## What a valid signature proves
 
@@ -137,17 +137,19 @@ procedure and the key table are in [`keys/README.md`](keys/README.md). In short:
 2. Move the old public key to `docs/keys/retired/` with a date in the name, and
    mark it retired with the reason.
 3. Generate a new Ed25519 pair and replace `docs/keys/angelos-release.pub`.
-4. Commit the new public key, record the new key ID, and re-sign the latest
-   release.
+4. Commit the new public key, record the new key ID and date, and re-sign the
+   latest release.
 5. Announce the new key ID and the date.
 
-Old signatures stay valid for the old bytes. After a leak, treat everything
-signed with the old key after the leak date as untrusted, even if `minisign`
-still accepts it.
+The active key `528903C2D3F6CC92` is the first project key; a rotation starts by
+retiring it. Old signatures stay valid for the old bytes. After a leak, treat
+everything signed with the old key after the leak date as untrusted, even if
+`minisign` still accepts it.
 
 ## Tools
 
-`minisign` 2.0.1 was used to test the scripts. `sha256sum` comes from
-coreutils; the scripts also fall back to `shasum -a 256` and
-`openssl dgst -sha256`. Any of these tools is enough. No network access is
-needed for signing or verification.
+The project key was created with minisign 0.11. The scripts were tested with
+minisign 2.0.1; both write and accept the same Ed25519 minisign format.
+`sha256sum` comes from coreutils; the scripts also fall back to
+`shasum -a 256` and `openssl dgst -sha256`. Any of these tools is enough. No
+network access is needed for signing or verification.
