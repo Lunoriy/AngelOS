@@ -1,8 +1,13 @@
-//! ANGEL NET — Ethernet, ARP, IPv4 and ICMP echo over one Intel e1000.
+//! ANGEL NET — Ethernet, ARP, IPv4, ICMP, UDP and TCP over one Intel e1000.
 //!
-//! Scope of this slice: find a NIC during PCI enumeration, bring it up, and
-//! speak Ethernet/ARP/IPv4/ICMP echo. There is no TCP, UDP, DHCP, IPv6, routing
-//! or socket layer yet.
+//! Scope of this slice: find a NIC during PCI enumeration, bring it up, speak
+//! Ethernet/ARP/IPv4/ICMP, carry UDP datagrams and run real TCP connections,
+//! and expose both transports through the socket table in [`socket`]. The
+//! descriptor binding of that table is the job of the descriptor slice; this
+//! module keeps the meeting point in [`sockfd`].
+//!
+//! There is no DHCP, IPv6, routing, forwarding, DNS, ICMP error generation or
+//! firewall yet.
 //!
 //! Receive is polled. Interrupts stay masked in the controller (`IMS = 0`) and
 //! [`poll`] drains the ring on demand: the boot path is single-threaded, there is
@@ -13,12 +18,17 @@
 //! promptly.
 
 pub mod arp;
+pub mod checksum;
 pub mod config;
 pub mod e1000;
 pub mod ethernet;
 pub mod icmp;
 pub mod ipv4;
 pub mod packet;
+pub mod sockfd;
+pub mod socket;
+pub mod tcp;
+pub mod udp;
 mod tests;
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -60,6 +70,10 @@ static ICMP_SENT: AtomicU64 = AtomicU64::new(0);
 static ICMP_REPLIES: AtomicU64 = AtomicU64::new(0);
 static ICMP_INVALID: AtomicU64 = AtomicU64::new(0);
 static ICMP_INVALID_REPLIES: AtomicU64 = AtomicU64::new(0);
+static ICMP_UNREACHABLE: AtomicU64 = AtomicU64::new(0);
+static UDP_INVALID: AtomicU64 = AtomicU64::new(0);
+static UDP_UNMATCHED: AtomicU64 = AtomicU64::new(0);
+static TCP_INVALID: AtomicU64 = AtomicU64::new(0);
 static TX_FAILED: AtomicU64 = AtomicU64::new(0);
 static IDENTIFICATION: AtomicU32 = AtomicU32::new(1);
 
@@ -126,6 +140,10 @@ pub struct Counters {
     pub icmp_replies: u64,
     pub icmp_invalid: u64,
     pub icmp_invalid_replies: u64,
+    pub icmp_unreachable: u64,
+    pub udp_invalid: u64,
+    pub udp_unmatched: u64,
+    pub tcp_invalid: u64,
     pub tx_failed: u64,
 }
 
@@ -150,6 +168,10 @@ pub fn counters() -> Counters {
         icmp_replies: ICMP_REPLIES.load(Ordering::Relaxed),
         icmp_invalid: ICMP_INVALID.load(Ordering::Relaxed),
         icmp_invalid_replies: ICMP_INVALID_REPLIES.load(Ordering::Relaxed),
+        icmp_unreachable: ICMP_UNREACHABLE.load(Ordering::Relaxed),
+        udp_invalid: UDP_INVALID.load(Ordering::Relaxed),
+        udp_unmatched: UDP_UNMATCHED.load(Ordering::Relaxed),
+        tcp_invalid: TCP_INVALID.load(Ordering::Relaxed),
         tx_failed: TX_FAILED.load(Ordering::Relaxed),
     }
 }
@@ -159,6 +181,7 @@ pub fn counters() -> Counters {
 pub fn init() -> Report {
     let config = config::load();
     *CONFIG.lock() = config;
+    sockfd::init();
     let mut report = Report {
         found: false,
         ready: false,
@@ -196,6 +219,7 @@ pub fn reload() -> Config {
     let config = config::load();
     *CONFIG.lock() = config;
     CACHE.lock().clear();
+    sockfd::init();
     config
 }
 
@@ -320,36 +344,42 @@ fn handle_ipv4(source_mac: Mac, payload: &[u8]) {
         IPV4_NOT_OURS.fetch_add(1, Ordering::Relaxed);
         return;
     }
-    if header.protocol != ipv4::PROTOC_ICMP {
-        IPV4_UNSUPPORTED.fetch_add(1, Ordering::Relaxed);
-        return;
+    match header.protocol {
+        ipv4::PROTOC_ICMP => handle_icmp(header.source, source_mac, config.address, body),
+        udp::PROTOC_UDP => handle_udp(header.source, body),
+        tcp::PROTOC_TCP => handle_tcp(header.source, source_mac, config.address, body),
+        _ => {
+            IPV4_UNSUPPORTED.fetch_add(1, Ordering::Relaxed);
+        }
     }
+}
+
+fn handle_icmp(source: Ipv4, source_mac: Mac, our_ip: Ipv4, body: &[u8]) {
     let echo = match icmp::parse(body) {
         Ok(echo) => echo,
         Err(_) => {
-            ICMP_INVALID.fetch_add(1, Ordering::Relaxed);
+            // Not an echo. A destination-unreachable is a documented error, not
+            // corruption, and it is the only error this slice acts on.
+            handle_icmp_error(body);
             return;
         }
     };
-    CACHE.lock().insert(header.source, source_mac, now_ms());
+    CACHE.lock().insert(source, source_mac, now_ms());
     if echo.kind == icmp::ECHO_REQUEST {
         ICMP_REQUESTS.fetch_add(1, Ordering::Relaxed);
         let mut reply = Packet::new();
         let body_len = icmp::HEADER_LEN + echo.payload_len;
-        let built = ethernet::write(
-            &mut reply,
-            source_mac,
-            our_mac(),
-            ethernet::ETHERTYPE_IPV4,
-        ) && ipv4::write(
-            &mut reply,
-            config.address,
-            header.source,
-            ipv4::PROTOC_ICMP,
-            IP_TTL,
-            next_identification(),
-            body_len,
-        ) && icmp::write_reply(&mut reply, body)
+        let built = ethernet::write(&mut reply, source_mac, our_mac(), ethernet::ETHERTYPE_IPV4)
+            && ipv4::write(
+                &mut reply,
+                our_ip,
+                source,
+                ipv4::PROTOC_ICMP,
+                IP_TTL,
+                next_identification(),
+                body_len,
+            )
+            && icmp::write_reply(&mut reply, body)
             && reply.pad_to_min();
         if built {
             send(reply.as_slice());
@@ -364,6 +394,56 @@ fn handle_ipv4(source_mac: Mac, payload: &[u8]) {
     if PING_SEQUENCE.load(Ordering::SeqCst) == echo.sequence as u32 {
         PING_SEEN.fetch_add(1, Ordering::SeqCst);
     }
+}
+
+/// An ICMP error message. Only destination-unreachable is recognised, and only
+/// to end the socket attempt it quotes. Every field is bounds-checked by the
+/// parser, so a malformed or hostile message is counted and dropped, never
+/// allowed to trap the stack.
+fn handle_icmp_error(body: &[u8]) {
+    match icmp::parse_unreachable(body) {
+        Ok(unreachable) => {
+            ICMP_UNREACHABLE.fetch_add(1, Ordering::Relaxed);
+            if unreachable.code == icmp::CODE_PORT_UNREACHABLE {
+                sockfd::on_unreachable(unreachable.source, unreachable.destination_port);
+            }
+        }
+        Err(_) => {
+            ICMP_INVALID.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+fn handle_udp(source: Ipv4, body: &[u8]) {
+    let config = *CONFIG.lock();
+    let datagram = match udp::parse(source, config.address, body) {
+        Ok(datagram) => datagram,
+        Err(_) => {
+            UDP_INVALID.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    };
+    let start = udp::HEADER_LEN;
+    let end = start + datagram.payload_len;
+    let delivered =
+        sockfd::on_udp(source, datagram.source_port, datagram.destination_port, &body[start..end]);
+    if !delivered {
+        // No socket waits on that port. This slice emits no ICMP errors, so the
+        // datagram is counted and dropped; the sender sees its own timeout.
+        UDP_UNMATCHED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn handle_tcp(source: Ipv4, source_mac: Mac, our_ip: Ipv4, body: &[u8]) {
+    let segment = match tcp::Segment::parse(source, our_ip, body) {
+        Ok(segment) => segment,
+        Err(_) => {
+            TCP_INVALID.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    };
+    CACHE.lock().insert(source, source_mac, now_ms());
+    sockfd::on_tcp(&segment);
 }
 
 fn send(frame: &[u8]) -> bool {
@@ -546,8 +626,46 @@ pub fn boot_probe() -> LiveReport {
 }
 
 /// Malformed-input and bounds suite. Returns `(checks, failures)`.
+///
+/// The parser checks come from `tests::run`; the socket checks add one real UDP
+/// datagram that is pushed through the IPv4 demultiplexer and read back from a
+/// bound socket. Nothing here needs a device, and the two lines this prints are
+/// the only place the boot log mentions the socket surface.
 pub fn self_test() -> (usize, usize) {
-    tests::run()
+    let (mut checks, mut failures) = tests::run();
+    checks += 1;
+    let (udp_sockets, tcp_sockets, listening) = sockfd::report();
+    crate::kprintln!(
+        "[net] socket     udp {}/{} tcp {}/{} | listening {} | descriptor binding pending",
+        udp_sockets,
+        socket::MAX_SOCKETS,
+        tcp_sockets,
+        socket::MAX_SOCKETS,
+        listening
+    );
+    match sockfd::loopback_test() {
+        Ok(bytes) => crate::kprintln!("[net] sock       udp loopback {} bytes: PASS", bytes),
+        Err(error) => {
+            failures += 1;
+            crate::kprintln!("[ net ] FAIL       socket: udp loopback: {}", error.text());
+        }
+    }
+    (checks, failures)
+}
+
+/// Feed one IPv4 payload through the real demultiplexer with a synthetic frame.
+/// Used by the socket loopback check only; it never leaves the kernel.
+pub fn inject_ipv4(payload: &[u8]) -> bool {
+    let peer: Mac = [0x52, 0x54, 0x00, 0x00, 0x00, 0x02];
+    let mut frame = Packet::new();
+    let built = ethernet::write(&mut frame, ethernet::BROADCAST, peer, ethernet::ETHERTYPE_IPV4)
+        && frame.push(payload)
+        && frame.pad_to_min();
+    if !built {
+        return false;
+    }
+    handle_frame(frame.as_slice());
+    true
 }
 
 pub fn mac_text(mac: Mac) -> alloc::string::String {
