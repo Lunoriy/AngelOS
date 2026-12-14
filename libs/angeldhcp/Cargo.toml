@@ -1,0 +1,12 @@
+[package]
+name = "angeldhcp"
+version = "0.1.0"
+edition = "2021"
+description = "DHCP client codec and state machine used by the AngelOS network start"
+publish = false
+
+[lib]
+name = "angeldhcp"
+path = "src/lib.rs"
+
+[dependencies]
