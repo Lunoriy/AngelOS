@@ -1,25 +1,21 @@
-branch=feat/terminal
-base=c90e430554047be9b0a6eb91b8975dbb0e180bfd
+branch=feat/clock
+base=f8de104892d58dce76a34de49e7fbe0b72e06f4b
 reapply=false
-From https://github.com/Lunoriy/AngelOS
-   3d49cb0..bdf6a78  feat/shell-commands -> origin/feat/shell-commands
-Switched to a new branch 'integrate/feat/terminal'
+Switched to a new branch 'integrate/feat/clock'
 M	build/gates.txt
-branch 'integrate/feat/terminal' set up to track 'origin/main'.
+branch 'integrate/feat/clock' set up to track 'origin/main'.
 checkout code=0
 Auto-merging CHANGELOG.md
+CONFLICT (content): Merge conflict in CHANGELOG.md
 Auto-merging kernel/src/main.rs
-Auto-merging scripts/test.sh
-CONFLICT (content): Merge conflict in scripts/test.sh
 Automatic merge failed; fix conflicts and then commit the result.
 merge code=1
-unmerged: scripts/test.sh
+unmerged: CHANGELOG.md
 main.rs: no conflict
-Updated 1 path from the index
-theirs scripts/test.sh code=0
+md union CHANGELOG.md code=0
 commit code=0
-head is now 92a8150
-92a8150 feat: add the terminal
+head is now b8bbb68
+b8bbb68 feat: add the real-time clock
 stage gates
 gate check=0 build=0 docs=0 smoke=0
 stage record
