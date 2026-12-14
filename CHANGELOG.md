@@ -26,10 +26,10 @@ a new `## [<version>] - <date>` section.
   geometry, surfaces with z-order, opacity and a clip rectangle, straight-alpha
   blending in integer math with an opaque copy path, damage tracking that
   presents only changed rectangles, a cursor surface with a test hook, and a
-  frame budget counter measured with the TSC. The kernel starts it at boot and
-  prints one summary line. The `gfx` command that prints the counters is ready
-  in `gfx::shell` but not yet registered in the shell. Blur is not part of this
-  and stays planned.
+  frame budget counter measured with the TSC. The module is declared in
+  `kernel/src/main.rs` and nothing starts it there yet, so the boot console is
+  still the only output. The `gfx` command that prints the counters is ready in
+  `gfx::shell` but not registered. Blur is not part of this and stays planned.
 - xHCI bring-up and one USB HID boot keyboard: `kernel/src/xhci.rs` resets the
   controller, runs its command and event rings, addresses a device on a root
   port, selects the HID boot interface and keeps one interrupt IN endpoint
@@ -79,6 +79,10 @@ a new `## [<version>] - <date>` section.
 
 - `scripts/check-docs.py` accepts wiki-style links without a file extension, so
   the pages under `docs/wiki/` resolve.
+- The documentation now matches the tree: the README separates what was seen in
+  a boot from what is only code, the hardware matrix marks USB and the network
+  as untested, and the roadmap and the wiki no longer point at pages that do
+  not exist.
 
 ### Removed
 
