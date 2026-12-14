@@ -46,6 +46,7 @@ mod bootinfo;
 mod clock;
 mod cpu;
 mod dma;
+mod editor;
 mod fs_mount;
 mod gfx;
 mod elf;
