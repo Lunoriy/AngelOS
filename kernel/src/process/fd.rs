@@ -34,9 +34,9 @@ static TABLES: SpinLock<[FdTable; process::MAX_PROCESSES]> =
 /// capped at 4096 bytes per file, so a read copies the whole file and the
 /// offset is applied here. That keeps the descriptor layer on top of the
 /// existing VFS instead of duplicating its node table.
-struct VfsFiles {
-    uid: u32,
-    gid: u32,
+pub struct VfsFiles {
+    pub uid: u32,
+    pub gid: u32,
 }
 
 impl VfsFiles {
@@ -44,13 +44,21 @@ impl VfsFiles {
         let (uid, gid) = process::credentials(index).unwrap_or((0, 0));
         Self { uid, gid }
     }
+
+    /// A backend with the credentials of a caller that is not a process, such
+    /// as the kernel shell. The shell commands run against the same rules as a
+    /// ring-3 `open`.
+    pub fn for_credentials(uid: u32, gid: u32) -> Self {
+        Self { uid, gid }
+    }
 }
 
 fn map(message: &'static str) -> Errno {
     match message {
-        "file does not exist" | "file is gone" | "parent directory does not exist" => {
-            Errno::NoEnt
-        }
+        "file does not exist"
+        | "file is gone"
+        | "parent directory does not exist"
+        | "directory does not exist" => Errno::NoEnt,
         "permission denied" => Errno::Access,
         "not a regular file" => Errno::IsDir,
         "parent is not a directory" => Errno::NotDir,
@@ -169,6 +177,14 @@ pub fn close(index: usize, fd: u64) -> Result<(), Errno> {
     };
     drop(file);
     Ok(())
+}
+
+/// `dup2(fd, target)`. Redirection replaces one exact slot instead of taking
+/// the lowest free one, so a file can become descriptor 1. Returns `target`.
+pub fn dup2(index: usize, fd: u64, target: u64) -> Result<u64, Errno> {
+    check(index)?;
+    let mut tables = TABLES.lock();
+    tables[index].dup2(fd, target)
 }
 
 /// Read from the description's offset and advance it. The console is not
