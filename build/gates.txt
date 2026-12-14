@@ -1,9 +1,11 @@
-branch=feat/power
-base=0b61d2dd62853fc3a167a02bc273bd2cd1c60949
+branch=feat/installer
+base=8c8e658224a6e8b23313f8c45f9eb6a6294d8dac
 reapply=false
-Switched to a new branch 'integrate/feat/power'
+From https://github.com/Lunoriy/AngelOS
+   3c2383c..c66f5e9  docs/public-cleanup -> origin/docs/public-cleanup
+Switched to a new branch 'integrate/feat/installer'
 M	build/gates.txt
-branch 'integrate/feat/power' set up to track 'origin/main'.
+branch 'integrate/feat/installer' set up to track 'origin/main'.
 checkout code=0
 Auto-merging CHANGELOG.md
 CONFLICT (content): Merge conflict in CHANGELOG.md
@@ -14,8 +16,8 @@ unmerged: CHANGELOG.md
 main.rs: no conflict
 md union CHANGELOG.md code=0
 commit code=0
-head is now d89ef45
-d89ef45 feat: add power management
+head is now 140629b
+140629b feat: add the disk installer
 stage gates
 gate check=0 build=0 docs=0 smoke=0
 stage record
