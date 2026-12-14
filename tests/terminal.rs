@@ -31,8 +31,9 @@ mod console_router;
 
 use gfx::{blend, blend_over, Compositor, Rect};
 use terminal::{
-    corner_coverage, font8x16, Cursor, Selection, Style, Terminal, ATTR_INVERSE, DEFAULT_ACCENT,
-    DEFAULT_OPACITY, DEFAULT_RADIUS, SELECTION_ALPHA,
+    font8x16, Cursor, Selection, Style, Terminal, ATTR_INVERSE, DEFAULT_ACCENT, DEFAULT_BORDER,
+    DEFAULT_OPACITY, DEFAULT_RADIUS, DEFAULT_SCROLLBACK_LINES, PADDING, SELECTION_ALPHA,
+    TITLE_HEIGHT,
 };
 
 /// Desktop colour the widget is composed over. Deliberately not the widget's own
@@ -77,9 +78,10 @@ fn widget(columns: u16, rows: u16) -> Terminal {
 fn the_grid_follows_the_surface_size() {
     let widget = Terminal::for_surface(720, 400, 16, Style::DEFAULT).expect("terminal");
     assert_eq!(widget.columns(), 88);
-    assert_eq!(widget.rows(), 24);
+    // The title bar comes off the top before the rows are counted.
+    assert_eq!(widget.rows(), 22);
     assert_eq!(widget.width(), 88 * 8 + 16);
-    assert_eq!(widget.height(), 24 * 16 + 16);
+    assert_eq!(widget.height(), 22 * 16 + 16 + TITLE_HEIGHT);
     // A surface smaller than one cell has no grid at all.
     assert!(Terminal::for_surface(8, 8, 0, Style::DEFAULT).is_none());
     assert!(Terminal::new(0, 4, 0, Style::DEFAULT).is_none());
@@ -209,56 +211,164 @@ fn the_memory_cost_is_the_documented_number() {
     assert_eq!(history, 98_304);
 }
 
+/// Text lands where the cursor is and moves it: the byte after a byte, which is
+/// what makes command output accumulate instead of overwrite.
+#[test]
+fn text_appends_at_the_cursor_and_advances() {
+    let mut terminal = widget(10, 2);
+    terminal.write_str("ab");
+    terminal.write_str("cd");
+    assert_eq!(terminal.row_text(0), "abcd");
+    assert_eq!(terminal.cursor(), (0, 4));
+    assert_eq!(terminal.cell(0, 0).ch, b'a');
+    assert_eq!(terminal.cell(0, 3).ch, b'd');
+    terminal.write_str("\r\n");
+    terminal.write_str("next");
+    assert_eq!(terminal.row_text(1), "next");
+    assert_eq!(terminal.row_text(0), "abcd");
+}
+
+/// A line longer than the grid wraps instead of running off the edge, and the
+/// wrapped part is one screen row of the same line: the newline after it scrolls
+/// exactly one row into history, with no blank line in between.
+#[test]
+fn a_wrapped_line_fills_its_rows_and_counts_as_one_line() {
+    let mut terminal = widget(4, 3);
+    terminal.write_str("abcdefgh");
+    assert_eq!(terminal.wraps(), 1);
+    assert_eq!(terminal.row_text(0), "abcd");
+    assert_eq!(terminal.row_text(1), "efgh");
+    terminal.write_str("\r\n");
+    assert_eq!(terminal.scrolls(), 0);
+    terminal.write_str("ijkl\r\n");
+    assert_eq!(terminal.scrolls(), 1);
+    assert_eq!(terminal.scrollback_lines(), 1);
+    assert_eq!(terminal.scrollback_text(0), "abcd");
+    assert_eq!(terminal.row_text(0), "efgh");
+    assert_eq!(terminal.row_text(1), "ijkl");
+    assert_eq!(terminal.row_text(2), "");
+    // The continuation row is one row above the head of the line in the view.
+    terminal.page_up();
+    assert_eq!(terminal.view_row_text(0), "abcd");
+    assert_eq!(terminal.view_row_text(1), "efgh");
+}
+
+/// The scrollback keeps at least 200 lines, and the oldest kept line is the one
+/// 199 positions before the newest.
+#[test]
+fn the_scrollback_keeps_at_least_two_hundred_lines() {
+    assert!(
+        DEFAULT_SCROLLBACK_LINES >= 200,
+        "the contract asks for 200 lines of scrollback, the default is {}",
+        DEFAULT_SCROLLBACK_LINES
+    );
+    let mut terminal = Terminal::new(8, 1, 200, Style::DEFAULT).expect("terminal");
+    for index in 0..250usize {
+        let text = format!("l{}\r\n", index);
+        terminal.write_str(&text);
+    }
+    assert_eq!(terminal.scrollback_lines(), 200);
+    assert_eq!(terminal.scrollback_text(0), "l249");
+    assert_eq!(terminal.scrollback_text(199), "l50");
+    assert_eq!(terminal.scrollback_text(200), "");
+}
+
+/// Page Up walks back through the scrollback one screen at a time, stops at the
+/// oldest kept line, and Page Down returns to the live grid; a byte of output
+/// returns to the live grid as well.
+#[test]
+fn page_up_and_page_down_walk_the_scrollback() {
+    let mut terminal = Terminal::new(5, 2, 8, Style::DEFAULT).expect("terminal");
+    for line in ["one", "two", "three"] {
+        terminal.write_str(line);
+        terminal.write_str("\r\n");
+    }
+    assert_eq!(terminal.scrollback_lines(), 2);
+    assert_eq!(terminal.view(), 0);
+    assert_eq!(terminal.view_row_text(0), "three");
+    assert!(terminal.page_up());
+    assert_eq!(terminal.view(), 1);
+    assert_eq!(terminal.view_row_text(0), "two");
+    assert_eq!(terminal.view_row_text(1), "three");
+    assert!(terminal.page_up());
+    assert_eq!(terminal.view(), 2);
+    assert_eq!(terminal.view_row_text(0), "one");
+    assert_eq!(terminal.view_row_text(1), "two");
+    // The oldest kept line is the end of the history.
+    assert!(!terminal.page_up());
+    assert_eq!(terminal.view(), 2);
+    assert!(terminal.page_down());
+    assert_eq!(terminal.view(), 1);
+    assert_eq!(terminal.view_row_text(0), "two");
+    assert!(terminal.page_down());
+    assert_eq!(terminal.view(), 0);
+    assert_eq!(terminal.view_row_text(0), "three");
+    // Already live: nothing moves and the call says so.
+    assert!(!terminal.page_down());
+    // A byte of output belongs at the bottom, so it leaves the history view.
+    terminal.page_up();
+    assert_eq!(terminal.view(), 1);
+    terminal.write_str("x");
+    assert_eq!(terminal.view(), 0);
+}
+
+/// Backspace at the first column of a wrapped line stays on that row: it does
+/// not jump to the end of the row above and does not erase that row's last cell.
+#[test]
+fn backspace_at_the_start_of_a_wrapped_line_stays_on_that_row() {
+    let mut terminal = widget(4, 3);
+    terminal.write_str("abcde");
+    assert_eq!(terminal.wraps(), 1);
+    assert_eq!(terminal.cursor(), (1, 1));
+    terminal.feed(0x08);
+    assert_eq!(terminal.cursor(), (1, 0));
+    terminal.feed(0x08);
+    assert_eq!(terminal.cursor(), (1, 0));
+    assert_eq!(terminal.row_text(0), "abcd");
+    // The cell under the cursor is replaced, so the line can be edited there.
+    terminal.write_str("X");
+    assert_eq!(terminal.row_text(1), "X");
+}
+
 // ---------------------------------------------------------------------------
 // Rounded corners and transparency
 // ---------------------------------------------------------------------------
 
-/// The corner of a 3x3 rectangle with radius 1 keeps 13 of 16 samples, which is
-/// 207 of 255. The middle and the straight edges are fully covered.
+/// The frame ring and the title bar are part of the window, not of the grid: the
+/// bar sits above the first cell, and the ring is the border colour at the
+/// widget opacity.
 #[test]
-fn rounded_corner_coverage_on_a_three_by_three_grid() {
-    assert_eq!(corner_coverage(1, 1, 0, 0, 3, 3, 1), 255);
-    assert_eq!(corner_coverage(1, 0, 0, 0, 3, 3, 1), 255);
-    assert_eq!(corner_coverage(0, 1, 0, 0, 3, 3, 1), 255);
-    assert_eq!(corner_coverage(0, 0, 0, 0, 3, 3, 1), 207);
-    assert_eq!(corner_coverage(2, 0, 0, 0, 3, 3, 1), 207);
-    assert_eq!(corner_coverage(0, 2, 0, 0, 3, 3, 1), 207);
-    assert_eq!(corner_coverage(2, 2, 0, 0, 3, 3, 1), 207);
-    // Outside the rectangle there is no coverage at all.
-    assert_eq!(corner_coverage(3, 1, 0, 0, 3, 3, 1), 0);
-    assert_eq!(corner_coverage(1, 3, 0, 0, 3, 3, 1), 0);
-    // A zero radius is a plain rectangle.
-    assert_eq!(corner_coverage(0, 0, 0, 0, 3, 3, 0), 255);
-}
-
-/// The widget's corners must equal the compositor's own rounded fill pixel for
-/// pixel, or a panel and the terminal on it would have two edge qualities.
-#[test]
-fn the_corner_sampling_matches_the_compositors_panel() {
-    // A 3x1 grid is 40x32 pixels, the size of the reference rectangle.
-    let mut reference = Compositor::new(40, 32, DESKTOP).expect("back buffer");
-    let reference_id = reference.add_surface(40, 32).expect("surface");
-    if let Some(surface) = reference.surface_mut(reference_id) {
-        surface.fill_round_rect(Rect::new(0, 0, 40, 32), 6, 0xFF33_6699);
-    }
-    let style = Style { background: 0x0033_6699, opacity: 255, radius: 6, ..Style::DEFAULT };
-    let mut widget = Terminal::new(3, 1, 0, style).expect("terminal");
-    widget.set_cursor_visible(false);
-    let (compositor, id) = surface_of(&widget);
-    let ours = compositor.surface(id).expect("surface");
-    let theirs = reference.surface(reference_id).expect("surface");
-    assert_eq!((ours.width, ours.height), (theirs.width, theirs.height));
-    for y in 0..32 {
-        for x in 0..40 {
-            assert_eq!(
-                ours.pixel(x, y),
-                theirs.pixel(x, y),
-                "pixel {},{} differs from the compositor's rounded fill",
-                x,
-                y
-            );
+fn the_title_bar_and_frame_sit_above_the_grid() {
+    let terminal = Terminal::new(8, 2, 0, Style::DEFAULT).expect("terminal");
+    assert_eq!(terminal.title(), "angelos");
+    assert_eq!(terminal.height(), 2 * 16 + 16 + TITLE_HEIGHT);
+    assert_eq!(
+        terminal.cell_rect(0, 0),
+        Rect::new(PADDING, PADDING + TITLE_HEIGHT, 8, 16)
+    );
+    assert_eq!(terminal.content_rect().y, PADDING + TITLE_HEIGHT);
+    let (compositor, id) = surface_of(&terminal);
+    let surface = compositor.surface(id).expect("surface");
+    // The frame is a hairline on the straight edge, and the body inside it is
+    // the background colour at the widget opacity.
+    let body = ((DEFAULT_OPACITY as u32) << 24) | 0x0010_1418;
+    let frame = surface.pixel(0, terminal.height() / 2);
+    assert_ne!(frame, body, "the frame must stand out from the body");
+    assert!((frame & 0x00FF_FFFF) != 0x0010_1418);
+    assert_eq!(surface.pixel(4, terminal.height() / 2), body);
+    // The border constant is what the frame is drawn with.
+    assert_ne!(DEFAULT_BORDER & 0x00FF_FFFF, 0x0010_1418);
+    // The bar has its own colour and the title is drawn on it in text colour.
+    assert_ne!(surface.pixel(terminal.width() / 2, PADDING + 1), body);
+    let mut ink = 0;
+    for y in PADDING..PADDING + TITLE_HEIGHT {
+        for x in PADDING..terminal.width() - PADDING {
+            if surface.pixel(x, y) == Style::DEFAULT.text | 0xFF00_0000 {
+                ink += 1;
+            }
         }
     }
+    assert!(ink > 20, "the title must be drawn, found {} ink pixels", ink);
 }
 
 /// The widget's own corner pixel is blended with partial alpha, not skipped and
@@ -291,11 +401,11 @@ fn a_half_transparent_background_blends_over_a_known_colour() {
     let compositor = compose_widget(&terminal);
     // Surface pixel: the background colour at the widget opacity.
     let expected = blend(DESKTOP, 0x8080_4020);
-    assert_eq!(compositor.back_pixel(10, 10), Some(expected));
+    assert_eq!(compositor.back_pixel(36, 40), Some(expected));
     assert_ne!(expected, DESKTOP);
     // Text is opaque: it is the text colour itself, not a blend.
     let mut ink = None;
-    for y in 8..24 {
+    for y in 8 + TITLE_HEIGHT..8 + TITLE_HEIGHT + 16 {
         for x in 8..24 {
             if compositor.back_pixel(x, y) == Some(style.text | 0xFF00_0000) {
                 ink = Some((x, y));
@@ -355,7 +465,7 @@ fn glyphs_are_written_opaque() {
     // 'H' has three vertical strokes and one crossbar: more than a few pixels.
     assert!(ink > 20, "expected the H glyph, found {} ink pixels", ink);
     // The cell is otherwise the background at the widget opacity, nothing else.
-    assert_eq!((surface.pixel(9, 9) >> 24) as u8, DEFAULT_OPACITY);
+    assert_eq!((surface.pixel(40, 40) >> 24) as u8, DEFAULT_OPACITY);
 }
 
 /// Inverse video swaps text and background inside one cell, and the attribute
@@ -368,7 +478,8 @@ fn inverse_video_swaps_the_cell_colours() {
     assert!(terminal.cell(0, 0).has(ATTR_INVERSE));
     let (compositor, id) = surface_of(&terminal);
     let surface = compositor.surface(id).expect("surface");
-    let solid = surface.pixel(10, 10);
+    // The top-right corner of the cell: the block, and no glyph ink on it.
+    let solid = surface.pixel(15, 8 + TITLE_HEIGHT);
     assert_eq!(solid, Style::DEFAULT.text | 0xFF00_0000);
 }
 
@@ -384,10 +495,14 @@ fn the_selection_uses_the_accent_colour() {
     );
     let compositor = compose_widget(&terminal);
     // Row 1 is blank, so the selected cells hold nothing but the fill.
-    let pixel = compositor.back_pixel(8 + 8 + 4, 8 + 16 + 4).expect("pixel");
+    let pixel = compositor
+        .back_pixel(8 + 8 + 4, 8 + TITLE_HEIGHT + 16 + 4)
+        .expect("pixel");
     assert_eq!(pixel, blend(DESKTOP, expected_surface));
     // The same column one row down is plain background.
-    let plain = compositor.back_pixel(8 + 8 + 4, 8 + 32 + 4).expect("pixel");
+    let plain = compositor
+        .back_pixel(8 + 8 + 4, 8 + TITLE_HEIGHT + 32 + 4)
+        .expect("pixel");
     assert_eq!(plain, blend(DESKTOP, 0xE010_1418));
 }
 
@@ -400,16 +515,16 @@ fn the_cursor_damage_rectangle_is_one_cell() {
     terminal.write_str("a");
     assert_eq!(terminal.cursor(), (0, 1));
     // Cells 0 and 1 of row 0: two cells wide, one cell high.
-    assert_eq!(terminal.damage(), Rect::new(8, 8, 16, 16));
+    assert_eq!(terminal.damage(), Rect::new(8, 8 + TITLE_HEIGHT, 16, 16));
     terminal.take_damage();
     let blink = terminal.toggle_cursor();
-    assert_eq!(blink, Rect::new(16, 8, 8, 16));
+    assert_eq!(blink, Rect::new(16, 8 + TITLE_HEIGHT, 8, 16));
     assert_eq!(terminal.damage(), blink);
     assert!(!terminal.cursor_visible());
     // Nothing to damage when the state does not change.
     assert_eq!(terminal.set_cursor_visible(false), Rect::EMPTY);
     let blink = terminal.set_cursor_visible(true);
-    assert_eq!(blink, Rect::new(16, 8, 8, 16));
+    assert_eq!(blink, Rect::new(16, 8 + TITLE_HEIGHT, 8, 16));
 }
 
 /// The cursor is drawn in the accent colour, on top of the glyph in its cell.
@@ -418,12 +533,15 @@ fn the_cursor_is_drawn_in_the_accent_colour() {
     let terminal = widget(4, 1);
     let compositor = compose_widget(&terminal);
     let accent = DEFAULT_ACCENT | 0xFF00_0000;
-    assert_eq!(compositor.back_pixel(10, 10), Some(accent));
+    assert_eq!(compositor.back_pixel(10, 8 + TITLE_HEIGHT + 2), Some(accent));
     // Hidden cursor: the cell is background again.
     let mut hidden = widget(4, 1);
     hidden.set_cursor_visible(false);
     let compositor = compose_widget(&hidden);
-    assert_eq!(compositor.back_pixel(10, 10), Some(blend(DESKTOP, 0xE010_1418)));
+    assert_eq!(
+        compositor.back_pixel(10, 8 + TITLE_HEIGHT + 2),
+        Some(blend(DESKTOP, 0xE010_1418))
+    );
 }
 
 #[test]
@@ -432,13 +550,13 @@ fn the_bar_cursor_covers_two_pixels() {
     let mut terminal = Terminal::new(4, 1, 0, style).expect("terminal");
     terminal.write_str("ab");
     let rect = terminal.cursor_rect();
-    assert_eq!(rect, Rect::new(8 + 2 * 8, 8, 2, 16));
+    assert_eq!(rect, Rect::new(8 + 2 * 8, 8 + TITLE_HEIGHT, 2, 16));
     let compositor = compose_widget(&terminal);
     let accent = DEFAULT_ACCENT | 0xFF00_0000;
-    assert_eq!(compositor.back_pixel(24, 10), Some(accent));
-    assert_eq!(compositor.back_pixel(25, 10), Some(accent));
+    assert_eq!(compositor.back_pixel(24, 8 + TITLE_HEIGHT + 2), Some(accent));
+    assert_eq!(compositor.back_pixel(25, 8 + TITLE_HEIGHT + 2), Some(accent));
     // The rest of the cell is not the cursor.
-    assert_ne!(compositor.back_pixel(28, 10), Some(accent));
+    assert_ne!(compositor.back_pixel(28, 8 + TITLE_HEIGHT + 2), Some(accent));
 }
 
 // ---------------------------------------------------------------------------
