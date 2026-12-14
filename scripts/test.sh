@@ -387,6 +387,22 @@ else
     FAILED_HOST=1
 fi
 
+# Host test for the editor buffer: insert, delete, line split and join at the
+# cursor, the cursor over long lines, the view that scrolls to keep it visible,
+# the status and help rows, and the save that refuses a read-only file. It
+# compiles the buffer and screen model only; nothing here boots the kernel.
+EDITOR_HOST_LOG="$ROOT/build/editor-host.log"
+echo "[test] editor host test"
+if "$RUSTC" --edition 2021 --test "$ROOT/tests/editor.rs" -o "$ROOT/build/editor_test" \
+    >"$EDITOR_HOST_LOG" 2>&1 && "$ROOT/build/editor_test" >>"$EDITOR_HOST_LOG" 2>&1; then
+    if ! host_result "editor host test" "$EDITOR_HOST_LOG" "$ROOT/tests/editor.rs"; then
+        FAILED_HOST=1
+    fi
+else
+    echo "  FAIL  editor host test did not build or run, see build/editor-host.log"
+    FAILED_HOST=1
+fi
+
 # Independent host-side proof that the guest's NVMe Write/Flush reached the
 # backing image, not just a RAM buffer. LBA 1 carries the documented pattern.
 echo "[test] NVMe host readback"
