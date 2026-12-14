@@ -47,6 +47,7 @@ mod clock;
 mod cpu;
 mod dma;
 mod fs_mount;
+mod gfx;
 mod elf;
 mod gpt;
 mod heap;
@@ -84,7 +85,6 @@ mod xhci_core;
 
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicU64, Ordering};
-mod gfx;
 
 /// Kernel heap: slab allocator in front of the buddy frame allocator.
 #[global_allocator]
@@ -376,6 +376,21 @@ fn kernel_main() -> usize {
         heap_stats.slab_bytes / 1024,
         heap_stats.slab_pages
     );
+
+    // Graphics: the compositor takes the framebuffer once the heap can hold the
+    // back buffer. A refused allocation or a hardware fault is logged and the
+    // boot continues on the direct console.
+    let gfx_ready = gfx::platform::init();
+    if gfx_ready {
+        // Compose one frame before the line, so it reports a measured time.
+        let _ = gfx::platform::compose_boot_frame();
+        let _ = gfx::shell::boot_line(&mut gfx::shell::Console);
+    } else {
+        kprintln!(
+            "[ gfx ] error        compositor unavailable: {} | console stays direct",
+            gfx::platform::last_error()
+        );
+    }
 
     if acpi::init() {
         let acpi = acpi::info();
@@ -790,6 +805,46 @@ fn kernel_main() -> usize {
     // Keep the boot log: the buffered console lines go to /var/log/boot.log on
     // the mounted AngelFS volume, once, before the shell takes the console.
     log::init(interrupts::ticks());
+
+    // The window system's first real frame: one window with a border and a
+    // title bar. The boot console writes to the framebuffer directly, so the
+    // frame goes up after the last boot line: the serial log keeps the text and
+    // the display shows the window.
+    if gfx_ready {
+        match gfx::platform::compose_boot_frame() {
+            Some(frame) => {
+                kprintln!(
+                    "[ gfx ] window       '{}' {}x{} at {},{} | border {} px | title bar {} px | {} surfaces | composed {} px in {} us",
+                    gfx::platform::WINDOW_TITLE,
+                    gfx::platform::WINDOW_RECT.width,
+                    gfx::platform::WINDOW_RECT.height,
+                    gfx::platform::WINDOW_RECT.x,
+                    gfx::platform::WINDOW_RECT.y,
+                    gfx::platform::WINDOW_BORDER,
+                    gfx::platform::TITLE_HEIGHT,
+                    frame.surfaces,
+                    frame.composed,
+                    frame.compose_us
+                );
+                match gfx::platform::present_boot_frame() {
+                    Some((pixels, rects, present_us)) => kprintln!(
+                        "[ gfx ] present      {} px in {} rect(s) | present {} us",
+                        pixels,
+                        rects,
+                        present_us
+                    ),
+                    None => kprintln!(
+                        "[ gfx ] present      none: {}",
+                        gfx::platform::last_error()
+                    ),
+                }
+            }
+            None => kprintln!(
+                "[ gfx ] window       not drawn: {}",
+                gfx::platform::last_error()
+            ),
+        }
+    }
 
     // Hand the BSP to the scheduler. The shell continues as a real kernel
     // thread; the shell thread is created here so the console is never idle.
