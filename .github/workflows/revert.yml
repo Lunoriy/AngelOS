@@ -1,0 +1,49 @@
+name: revert
+
+# One-shot helper: reverts one commit against its first parent and pushes.
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        required: true
+        default: main
+      sha:
+        description: commit to revert
+        required: true
+      message:
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: revert
+  cancel-in-progress: false
+
+jobs:
+  revert:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: checkout
+        timeout-minutes: 3
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+
+      - name: revert and push
+        timeout-minutes: 5
+        env:
+          BRANCH: ${{ inputs.branch }}
+          SHA: ${{ inputs.sha }}
+          MESSAGE: ${{ inputs.message }}
+        run: |
+          set -euo pipefail
+          git fetch origin
+          git checkout -B "$BRANCH" "origin/$BRANCH"
+          git config user.name "Lunoriy"
+          git config user.email "297418407+Lunoriy@users.noreply.github.com"
+          git revert --no-edit -m 1 "$SHA" -m "$MESSAGE" 2>/dev/null || git revert --no-edit "$SHA"
+          git log -1 --format='%H %an <%ae>'
+          git push origin "HEAD:refs/heads/$BRANCH"
