@@ -21,6 +21,24 @@ mkdir -p "$ROOT/build"
 # same block device that a USB stick would expose.
 "$ROOT/scripts/make-image.sh" >/dev/null || exit 1
 
+# Host tests for the pure input code: the set-1 translation table with shift and
+# caps lock, the 0xE0 prefix, mouse packets with negative deltas and overflow,
+# partial packets, button transitions and the queue overflow rule. No emulator
+# and no hardware are involved, so these run first and cheaply.
+echo "[test] host input tests"
+HOST_INPUT_LOG="$ROOT/build/input-host-tests.log"
+HOST_INPUT_FAILED=0
+if ( export PATH="$HOME/.cargo/bin:$PATH"
+     cargo test --manifest-path "$ROOT/Cargo.toml" -p angel-input \
+         --target x86_64-unknown-linux-gnu ) >"$HOST_INPUT_LOG" 2>&1; then
+    HOST_INPUT_SUMMARY=$(grep -E "^test result: ok\. [0-9]+ passed" "$HOST_INPUT_LOG" | head -1)
+    echo "[test] host input tests: ${HOST_INPUT_SUMMARY:-ok}"
+else
+    echo "  FAIL  host input tests" >&2
+    tail -20 "$HOST_INPUT_LOG" >&2
+    HOST_INPUT_FAILED=1
+fi
+
 # A separate 8 MiB raw disk for the NVMe path. The first bytes are a known
 # payload, so the test proves that the controller read the namespace rather
 # than a stale buffer.
@@ -377,7 +395,7 @@ else
 fi
 
 FAILED=0
-FAILED=$((FAILED + ${FAILED_HOST:-0}))
+FAILED=$((FAILED + ${FAILED_HOST:-0} + ${HOST_INPUT_FAILED:-0}))
 expect() {
     if ! grep -qF -- "$1" "$CLEAN"; then
         echo "  FAIL  missing: $1"
@@ -480,6 +498,9 @@ expect "[apic] irq        ISA IRQ0 -> GSI 2 -> vector 0x50"
 expect "delivered in"
 expect "[irq] vectors     0x60-0xfe"
 expect "[irq] ahci        link 0 PIRQ 0x0a -> GSI 16 -> vector 0x60"
+expect "[input] ps2        8042 | keyboard IRQ 0x"
+expect "[input] self-test  27 checks, 0 failures: PASS"
+expect "[usb] xhci"
 expect "dest cpu 1 apic 1 -> handler cpu 1 apic 1"
 expect "159 vectors allocated, 159 free after, reuse=yes unique=yes: PASS"
 expect "1 interrupt(s), sector read=yes: PASS"
