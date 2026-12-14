@@ -12,6 +12,13 @@ a new `## [<version>] - <date>` section.
 
 ### Added
 
+- xHCI bring-up and one USB HID boot keyboard: `kernel/src/xhci.rs` resets the
+  controller, runs its command and event rings, addresses a device on a root
+  port, selects the HID boot interface and keeps one interrupt IN endpoint
+  armed; key bytes go through `keymap.rs`, the table the PS/2 path uses, and a
+  USB keyboard only outranks PS/2 after it has delivered a key
+  (`docs/architecture/usb.md`).
+
 - CI gates as GitHub Actions: `verify` (pinned toolchain, `cargo check
   --workspace`, `scripts/build.sh`, boot smoke test, serial log as an artifact),
   `docs` (relative links and a changelog section for the current version),
