@@ -1,0 +1,23 @@
+branch=feat/compositor
+base=38299f55ac86bd92cacc66205ec37892d5e1efb9
+reapply=true
+Switched to a new branch 'integrate/feat/compositor'
+branch 'integrate/feat/compositor' set up to track 'origin/main'.
+checkout code=0
+revert code=0
+main.rs added: 1 line(s)
+  mod gfx;
+dropped workflow .github/workflows/revert.yml
+reapply commit code=0
+reapply head=4379b88
+workflow files in this reapply commit: 
+Already up to date.
+merge code=0
+unmerged: 
+main.rs: no conflict
+commit code=1
+head is now 4379b88
+4379b88 reapply: undo the compositor revert
+stage gates
+gate check=0 build=0 docs=0 smoke=0
+stage record
