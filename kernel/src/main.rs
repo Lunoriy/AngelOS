@@ -295,7 +295,7 @@ fn kernel_main() -> usize {
     }
     bootinfo::adopt_acpi_root();
     kprintln!(
-        "[ core ] bootinfo     validated | framebuffer {} | rsdp {:#x} | map {} bytes | kernel {} KiB",
+        "[ mem  ] bootinfo     validated | framebuffer {} | rsdp {:#x} | map {} bytes | kernel {} KiB",
         if handoff.framebuffer.valid { "yes" } else { "none" },
         handoff.rsdp,
         handoff.memory_map_bytes,
@@ -725,6 +725,7 @@ fn kernel_main() -> usize {
     } else {
         kprintln!("[ net ] stack      unavailable: {}", net.error);
     }
+    net::dhcp::boot();
     // Device-independent parser and buffer suite. It runs on every boot, like
     // the other subsystem self-tests, and prints one stable line.
     let (net_checks, net_failures) = net::self_test();
