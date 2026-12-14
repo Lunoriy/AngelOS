@@ -16,6 +16,13 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LOG="$ROOT/build/serial.log"
 mkdir -p "$ROOT/build"
 
+# Host unit tests for the browser logic. They need no network, no target and no
+# device: the TCP client runs against a scripted peer. They run before the boot
+# test so a broken parser fails in a second rather than in ten minutes.
+echo "[test] browser host tests"
+rustc --edition 2021 --test "$ROOT/tests/browser.rs" -o "$ROOT/build/browser_test" || exit 1
+"$ROOT/build/browser_test" || exit 1
+
 "$ROOT/scripts/build.sh" >/dev/null || exit 1
 # Boot from the real GPT/FAT image so AHCI and the GPT parser run against the
 # same block device that a USB stick would expose.
@@ -421,6 +428,7 @@ expect "GlobalAlloc: Box, Vec"
 expect "[heap] self-test"
 expect "checks: PASS"
 expect "[splash] self-test    21 checks, 0 failures: PASS"
+expect "[web ] self-test"
 expect "MADT cpus=$CPUS"
 expect "ISA IRQ overrides"
 expect "[loader] file       KERNEL.ELF"
