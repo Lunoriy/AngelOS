@@ -1,0 +1,148 @@
+name: integrate
+
+# One-shot integration of a branch into main, done on a runner with full git
+# history. Nothing reaches main unless every gate passes here.
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        required: true
+      message:
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: integrate
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  integrate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: checkout
+        timeout-minutes: 5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+
+      - name: rust toolchain and pinned targets
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add x86_64-unknown-none x86_64-unknown-uefi
+          rustc --version
+
+      - name: host build and emulator dependencies
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            python3-pil gcc g++ qemu-system-x86 ovmf \
+            parted dosfstools mtools xorriso
+
+      - name: merge, resolve, gate and merge into main
+        timeout-minutes: 40
+        env:
+          BRANCH: ${{ inputs.branch }}
+          MESSAGE: ${{ inputs.message }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -uo pipefail
+          git config user.name "Lunoriy"
+          git config user.email "297418407+Lunoriy@users.noreply.github.com"
+          git fetch origin
+          git checkout -B "integrate/$BRANCH" origin/main
+
+          if git merge --no-ff --no-commit "origin/$BRANCH" >/tmp/merge.log 2>&1; then
+            echo "merge was clean"
+          else
+            echo "conflicts:"
+            git diff --name-only --diff-filter=U
+          fi
+
+          # kernel/src/main.rs: keep main's file, add only the mod and use lines
+          # the branch brings.
+          if git ls-files -u -- kernel/src/main.rs | grep -q .; then
+            git show :2:kernel/src/main.rs > /tmp/main_ours.rs
+            git diff "origin/main...origin/$BRANCH" -- kernel/src/main.rs \
+              | grep -E '^\+\s*(pub )?(mod|use) ' | sed 's/^+//' > /tmp/main_lines.txt || true
+            python3 - <<'PY'
+          import pathlib
+
+          ours = pathlib.Path('/tmp/main_ours.rs').read_text()
+          wanted = []
+          try:
+              raw = pathlib.Path('/tmp/main_lines.txt').read_text().splitlines()
+          except FileNotFoundError:
+              raw = []
+          for line in raw:
+              key = line.strip()
+              if key and key not in ours and line not in wanted:
+                  wanted.append(line)
+          lines = ours.splitlines(keepends=True)
+          anchor = 0
+          for index, line in enumerate(lines):
+              stripped = line.lstrip()
+              if stripped.startswith('mod ') or stripped.startswith('pub mod ') \
+                      or stripped.startswith('use '):
+                  anchor = index + 1
+          lines[anchor:anchor] = [line + '\n' for line in wanted]
+          pathlib.Path('kernel/src/main.rs').write_text(''.join(lines))
+          print('added to main.rs:', wanted)
+          PY
+            git add kernel/src/main.rs
+          fi
+
+          # Markdown: join both sides, never replace one. Everything else that is
+          # still conflicted comes from the branch, it is the feature's own file.
+          for path in $(git diff --name-only --diff-filter=U); do
+            case "$path" in
+              *.md)
+                git show ":2:$path" > /tmp/ours.md
+                git show ":1:$path" > /tmp/base.md
+                git show ":3:$path" > /tmp/theirs.md
+                cp /tmp/ours.md "$path"
+                git merge-file --union "$path" /tmp/base.md /tmp/theirs.md || true
+                git add "$path"
+                ;;
+              *)
+                git checkout --theirs "$path"
+                git add "$path"
+                ;;
+            esac
+          done
+
+          git commit -q -m "$MESSAGE" || git commit -q --allow-empty -m "$MESSAGE"
+          echo "head: $(git rev-parse HEAD)"
+          git log -1 --format='author: %an <%ae>'
+
+          build=1; check=1; docs=1; smoke=1
+          cargo check --workspace >/tmp/check.log 2>&1; check=$?
+          bash scripts/build.sh >/tmp/build.log 2>&1; build=$?
+          python3 scripts/check-docs.py >/tmp/docs.log 2>&1; docs=$?
+          bash scripts/smoke.sh >/tmp/smoke.log 2>&1; smoke=$?
+          echo "gate check=$check build=$build docs=$docs smoke=$smoke"
+
+          git push origin "HEAD:refs/heads/integrate/$BRANCH"
+
+          if [ "$check$build$docs$smoke" != "0000" ]; then
+            echo '--- check tail'; tail -20 /tmp/check.log
+            echo '--- build tail'; tail -20 /tmp/build.log
+            echo '--- docs tail'; tail -5 /tmp/docs.log
+            echo '--- smoke tail'; tail -20 /tmp/smoke.log
+            echo 'red, not merged'
+            exit 1
+          fi
+
+          git push origin "HEAD:refs/heads/main"
+          echo "main is now $(git rev-parse HEAD)"
