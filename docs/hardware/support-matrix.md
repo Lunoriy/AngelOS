@@ -1,0 +1,118 @@
+# Hardware support matrix
+
+Read from commit `e091c09`. Line numbers refer to that tree.
+
+Status words have one meaning each and are taken from the code, not from the
+README:
+
+| Word | Meaning |
+| --- | --- |
+| `works` | implemented and observed in QEMU/OVMF |
+| `partial` | implemented, with a stated limit that the code enforces |
+| `untested` | implemented from the specification, never observed |
+| `missing` | no code in the tree |
+
+No row is `works` on physical hardware. AngelOS has never booted on a real
+machine (`docs/HARDWARE.md`).
+
+## Firmware and platform
+
+| Item | Status | Evidence |
+| --- | --- | --- |
+| UEFI, x86-64 | `works` | `boot/angel-boot/src/main.rs` loads `KERNEL.ELF` and hands off; observed under OVMF |
+| BIOS / CSM | `missing` | no 16-bit path, no E820, no VGA text; artifacts are PE32+ only (`boot/angel-boot/Cargo.toml`) |
+| Security: Secure Boot | `missing` | unsigned loader; `SECURITY.md` |
+| UEFI installer | `works` | `boot/angel-installer/src/main.rs` writes GPT plus payload over block I/O |
+| ACPI: RSDP, MADT, MCFG, FADT, HPET | `works` | `kernel/src/acpi.rs` |
+| ACPI: DSDT/SSDT, SCI handler | `missing` | `docs/HARDWARE.md`, "Deliberately left out" |
+| S5 power off | `partial` | two candidate `SLP_TYP` values, no `_S5` parse (`docs/HARDWARE.md`) |
+| Reboot | `works` | ACPI reset register through 0xCF9 in QEMU |
+| ACPI power button | `partial` | status readable, nothing consumes the event (`docs/HARDWARE.md`) |
+
+## Input and display
+
+| Item | Status | Evidence |
+| --- | --- | --- |
+| COM1 serial console | `works` | `kernel/src/serial.rs`; first call in both entry paths |
+| PS/2 keyboard | `partial` | polled, no IRQ, US layout only (`kernel/src/input.rs:238`) |
+| PS/2 mouse | `missing` | mouse bytes are skipped (`kernel/src/input.rs:37`) |
+| USB host controller | `missing` | `manager usb` reports 0 controllers, `driver: none` (`kernel/src/shell.rs:1805`) |
+| USB HID | `missing` | same row; no xHCI/EHCI/OHCI code |
+| VGA text mode | `missing` | not used on the UEFI path (`docs/UEFI_BOOT.md`) |
+| GOP framebuffer | `works` | `kernel/src/splash.rs:270`; RGB, BGR, bitmask |
+| 24 bpp / palette modes | `missing` | only the three formats above, else no framebuffer (`kernel/src/splash.rs:523`) |
+| Display hotplug / mode change | `missing` | geometry captured once (`kernel/src/splash.rs:79`) |
+| GPU driver, compositor | `missing` | no window manager; see [graphics](../architecture/graphics.md) |
+
+## Storage
+
+| Item | Status | Evidence |
+| --- | --- | --- |
+| PCI / PCIe enumeration | `works` | ECAM from MCFG, 0xCF8/0xCFC fallback (`kernel/src/pci.rs`) |
+| AHCI (SATA) | `works` | port reset, READ/WRITE DMA EXT, FLUSH CACHE EXT, one to eight sectors per command, PRDTL from the plan (`kernel/src/ahci.rs`); a bad length is refused and counted (`kernel/src/ahci.rs:323`) |
+| AHCI descriptor plan | `partial` | pure arithmetic in `kernel/src/ahci_prdt.rs`, checked on the host by `tests/ahci_prdt.rs`; the QEMU half (`scripts/test-storage.sh:135`) has no recorded run for this commit |
+| NVMe | `works` | reset, admin queue, one I/O queue, read/write/flush (`kernel/src/nvme.rs`); a command that would leave the DMA page is refused and counted (`kernel/src/nvme.rs:411`) |
+| PATA / IDE | `missing` | no code anywhere in `kernel/src` |
+| USB mass storage | `missing` | no USB stack |
+| 4K-native drives | `missing` | block layer refuses an NVMe LBA size other than 512 (`kernel/src/block.rs:110`) |
+| AHCI on NVMe-only machine | `partial` | only AHCI carries the store, so an NVMe-only box has no persistent store |
+| GPT read | `works` | header and entry CRC checked (`kernel/src/gpt.rs`) |
+| GPT write | `partial` | only the installer writes a table; the kernel parses read-only |
+| MBR-only disks | `missing` | protective MBR only (`kernel/src/gpt.rs`) |
+
+## Interrupts, time, CPUs
+
+| Item | Status | Evidence |
+| --- | --- | --- |
+| Own IDT, 32 exception gates | `works` | `kernel/src/interrupts.rs:758` |
+| Legacy 8259 PIC + 8254 PIT | `works` | bootstrap and fallback clock (`kernel/src/interrupts.rs:823`) |
+| LAPIC timer | `works` | calibrated against the TSC (`kernel/src/apic.rs`) |
+| IOAPIC routing | `works` | `kernel/src/apic.rs`; 159 vectors reserved (`kernel/src/irq.rs:508`) |
+| MSI / MSI-X | `missing` | capability recorded, nothing enabled (`docs/HARDWARE.md`) |
+| HPET | `partial` | diagnostic timebase only, not the clock source (`docs/HARDWARE.md`) |
+| NMI | `untested` | IST slot exists, no delivery observed (`docs/HARDWARE.md`) |
+| SMP bring-up | `works` | INIT-SIPI-SIPI trampoline, per-CPU state, IPIs (`kernel/src/smp.rs`) |
+| SMP beyond QEMU | `untested` | never run on a board with real APs |
+| More than 64 CPUs | `missing` | `MAX_CPUS` is 64, a fixed table (`kernel/src/acpi.rs:27`) |
+
+## Networking
+
+| Item | Status | Evidence |
+| --- | --- | --- |
+| e1000 | `missing` | `[pm] boundary no e1000/virtio driver` (`kernel/src/shell.rs:1826`) |
+| virtio-net | `missing` | same line |
+| IP, TCP, UDP, sockets | `missing` | no network stack in the tree |
+| Bluetooth HCI (H4 over COM2) | `partial` | real framing to a host test double, no radio (`kernel/src/bluetooth.rs:1`) |
+
+## How to read this table
+
+- `works` means "observed in QEMU with OVMF", nothing more. The scripts boot
+  `q35` with `-cpu max` (`scripts/run.sh:14`).
+- A `partial` row names the limit. The limit is a constant or a branch in the
+  code, not a note in a TODO.
+- An `untested` row is code written from a specification with no run behind it.
+  It is a bug report waiting to happen, not a feature.
+- `docs/HARDWARE.md` holds the long form of these rows, with the run table and
+  the list of what has never executed.
+
+## Limits
+
+- No physical hardware row is `works`. Every positive row is an emulator
+  observation, and emulator firmware is more forgiving than a real board.
+- The matrix says nothing about performance. A `works` row can still be slow.
+- `-cpu max` exposes SMEP, SMAP and invariant TSC. A CPU without them takes a
+  different path at boot, and that path has not been measured.
+- No row is covered by a test that runs on hardware, because no such test exists.
+- The two AHCI rows describe the driver after the PRDT rewrite. The last
+  recorded QEMU runs predate it, so the `works` word rests on the test the
+  scripts define (`scripts/test-storage.sh`), not on a run quoted here.
+
+## See also
+
+- [Boot](../guides/boot.md) — how to put this on a stick.
+- [Interrupts](../architecture/interrupts.md) — the timer and vector tables.
+- [Storage](../architecture/storage.md) — AHCI, NVMe, GPT.
+- [Graphics](../architecture/graphics.md) — framebuffer and input.
+- [Network](../architecture/net.md) — what is missing.
+- [Performance baseline](../performance/baseline.md)
+- [Documentation index](../README.md)
