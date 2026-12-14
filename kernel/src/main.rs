@@ -42,9 +42,11 @@ mod bench;
 mod block;
 mod bluetooth;
 mod bootinfo;
+mod console_router;
 mod cpu;
 mod dma;
 mod elf;
+mod fs_mount;
 mod gfx;
 mod gpt;
 mod heap;
@@ -579,6 +581,26 @@ fn kernel_main() -> usize {
         let _ = gfx::shell::boot_line(&mut sink);
     } else {
         kprintln!("[ gfx ] compositor  unavailable: {}", gfx::platform::last_error());
+    }
+
+    // The live terminal joins the same compositor as one more surface. The
+    // shell feeds it and presents the damage, so it is what the user sees. When
+    // it cannot start, the shell keeps its console path and the screen is never
+    // black.
+    if terminal::platform::init() {
+        kprintln!(
+            "[ term] widget        {}x{} cells at {},{} | z {} | keyboard, prompt and blink wired",
+            terminal::platform::COLUMNS,
+            terminal::platform::ROWS,
+            terminal::platform::WIDGET_X,
+            terminal::platform::WIDGET_Y,
+            terminal::platform::WIDGET_Z
+        );
+    } else {
+        kprintln!(
+            "[ term] widget        unavailable: {}",
+            terminal::platform::last_error()
+        );
     }
 
     let clock = apic::init(tick_hz);
