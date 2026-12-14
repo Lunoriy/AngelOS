@@ -155,8 +155,8 @@ machine before the release.
 
 ### Removed
 
-The separate status, blocker, queue and architecture documents that had drifted
-apart. Their content lives in the README now.
+- The separate status, blocker, queue and architecture documents that had drifted
+  apart. Their content lives in the README now.
 
 ### Known limitations
 
