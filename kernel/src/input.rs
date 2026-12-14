@@ -1,4 +1,5 @@
-//! ANGEL INPUT — serial first, PS/2 keyboard second, USB HID keyboard third.
+//! ANGEL INPUT — serial first, PS/2 keyboard second, USB HID keyboard third,
+//! USB HID mouse for the pointer.
 //!
 //! The shell has always been serial-first, which is ideal in QEMU and on
 //! servers with a management UART. On a normal UEFI laptop or desktop there is
@@ -7,11 +8,18 @@
 //! (`xhci.rs`). Both keyboards reduce their key to a set-1 make code and go
 //! through the one ASCII table in `keymap.rs`.
 //!
-//! Every keyboard is polled from the shell thread; neither driver installs an
-//! IRQ handler and therefore neither can race the scheduler or the timer.
+//! The same queue carries the USB mouse. Its reports become movement and
+//! button edges here ([`pump_pointer`]), the compositor moves the cursor by the
+//! sum and presents only the damage that move produced, and a button press is
+//! reported at the position the cursor has now — the place the keyboard input
+//! goes to. A click never takes a separate path around this file.
+//!
+//! Every device is polled from the shell thread; no driver installs an IRQ
+//! handler and therefore none of them can race the scheduler or the timer.
 
 use crate::keymap;
 use crate::serial;
+use crate::xhci_core::{MouseEvent, Pointer};
 
 const STATUS: u16 = 0x64;
 const DATA: u16 = 0x60;
@@ -23,6 +31,18 @@ static mut EXTENDED: bool = false;
 static mut PENDING: [u8; 3] = [0; 3];
 static mut PENDING_INDEX: usize = 0;
 static mut PENDING_LEN: usize = 0;
+/// Movement and button state of the USB mouse between two frames.
+static mut POINTER: Pointer = Pointer::new();
+/// Presses already reported, so a held button is one click and not one per
+/// report.
+static mut CLICKS: u32 = 0;
+
+/// The one pointer state. Only the shell thread touches it.
+fn pointer() -> &'static mut Pointer {
+    // SAFETY: single writer, the shell thread, as with the keyboard state
+    // above. No interrupt handler calls into this module.
+    unsafe { &mut *core::ptr::addr_of_mut!(POINTER) }
+}
 
 fn status() -> u8 {
     // SAFETY: port 0x64 is the standard 8042 status register.
@@ -168,8 +188,13 @@ pub fn try_read() -> Option<u8> {
 
 /// Blocking read used by the shell. `hlt` keeps the machine idle between polls;
 /// the timer interrupt wakes it even when no keyboard IRQ is installed.
+///
+/// The pointer is polled in this loop because this is where the shell waits
+/// between keys. A mouse that moves on its own therefore needs no key press: the
+/// move is composed and presented before the machine goes back to sleep.
 pub fn read_byte() -> u8 {
     loop {
+        pump_pointer();
         if let Some(byte) = try_read() {
             return byte;
         }
@@ -180,4 +205,47 @@ pub fn read_byte() -> u8 {
 /// True when the 8042 reports a keyboard controller. This is diagnostic only.
 pub fn keyboard_present() -> bool {
     status() != 0xFF
+}
+
+/// One mouse report, in arrival order. `None` when the mouse has sent nothing.
+pub fn try_mouse() -> Option<MouseEvent> {
+    crate::xhci::try_mouse()
+}
+
+/// Take every mouse report that has arrived, move the cursor by their sum and
+/// report a button press.
+///
+/// The sum goes through `Pointer`, so a burst of reports becomes one cursor move
+/// and one damaged rectangle instead of one per report. The compositor clamps
+/// the result to the screen, so a large delta stops at the edge.
+pub fn pump_pointer() {
+    let mut received = false;
+    while let Some(event) = try_mouse() {
+        pointer().feed(event);
+        received = true;
+    }
+    if !received {
+        return;
+    }
+    let (dx, dy) = pointer().take_motion();
+    if dx != 0 || dy != 0 {
+        crate::gfx::platform::move_cursor(dx, dy);
+    }
+    let presses = pointer().presses();
+    // SAFETY: only the shell thread reads and writes this counter.
+    let reported = unsafe { CLICKS };
+    if presses == reported {
+        return;
+    }
+    unsafe {
+        CLICKS = presses;
+    }
+    let (x, y) = crate::gfx::platform::cursor().unwrap_or((0, 0));
+    crate::kprintln!(
+        "[mouse] click      buttons 0x{:02x} at {},{} | {} report(s)",
+        pointer().buttons(),
+        x,
+        y,
+        pointer().events()
+    );
 }
