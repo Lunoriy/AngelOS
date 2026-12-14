@@ -662,36 +662,65 @@ pub fn rmdir(path: &str, uid: u32, gid: u32) -> Result<(), &'static str> {
     result
 }
 
+/// Why a write into the tree failed. A reason without numbers stays text; a
+/// refused block address keeps its numbers so the shell line can show them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteError {
+    Reason(&'static str),
+    Mount(fs_mount::Error),
+}
+
+impl core::fmt::Display for WriteError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Reason(text) => f.write_str(text),
+            Self::Mount(error) => core::fmt::Display::fmt(error, f),
+        }
+    }
+}
+
+impl From<&'static str> for WriteError {
+    fn from(text: &'static str) -> Self {
+        Self::Reason(text)
+    }
+}
+
+impl From<fs_mount::Error> for WriteError {
+    fn from(error: fs_mount::Error) -> Self {
+        Self::Mount(error)
+    }
+}
+
 pub fn create_file(
     path: &str,
     content: &[u8],
     uid: u32,
     gid: u32,
-) -> Result<Entry, &'static str> {
+) -> Result<Entry, WriteError> {
     let mut mirrored = false;
-    let result = {
+    let result: Result<Entry, WriteError> = {
         let mut state = TREE.lock();
         let (parent_path, name) = split_parent(path)?;
         let parent = resolve_in(&state, parent_path).ok_or("parent directory does not exist")?;
         if !live(&state, parent) || !state.nodes[parent].is_dir {
-            return Err("parent is not a directory");
+            return Err("parent is not a directory".into());
         }
         if !permitted(&state.nodes[parent], uid, gid, ACCESS_WRITE | ACCESS_EXEC) {
-            return Err("permission denied");
+            return Err("permission denied".into());
         }
         if state.nodes[parent]
             .children
             .iter()
             .any(|child| state.nodes[*child].alive && state.nodes[*child].name == name)
         {
-            return Err("name already exists");
+            return Err("name already exists".into());
         }
         if let Some(relative) = mount_relative(&state, path) {
             if state.nodes.len() >= MAX_NODES {
-                return Err("VFS node table full");
+                return Err("VFS node table full".into());
             }
             if live_file_count(&state) >= store::MAX_FILES {
-                return Err("file table full");
+                return Err("file table full".into());
             }
             fs_mount::create_file(&relative, uid, gid, MODE_FILE)?;
             if !content.is_empty() {
@@ -700,7 +729,7 @@ pub fn create_file(
             mirrored = true;
         }
         let index = push_file(&mut state, parent, name, uid, gid, MODE_FILE, content)?;
-        entry(&state, index).ok_or("file disappeared")
+        entry(&state, index).ok_or(WriteError::Reason("file disappeared"))
     };
     if result.is_ok() && !mirrored {
         let _ = persist_files();
@@ -708,22 +737,22 @@ pub fn create_file(
     result
 }
 
-pub fn write_file(path: &str, content: &[u8], uid: u32, gid: u32) -> Result<Entry, &'static str> {
+pub fn write_file(path: &str, content: &[u8], uid: u32, gid: u32) -> Result<Entry, WriteError> {
     if content.len() > FILE_CONTENT_MAX {
-        return Err("file content exceeds 4096 bytes");
+        return Err("file content exceeds 4096 bytes".into());
     }
     let mut mirrored = false;
-    let result = {
+    let result: Result<Entry, WriteError> = {
         let mut state = TREE.lock();
         let index = resolve_in(&state, path).ok_or("file does not exist")?;
         if !live(&state, index) {
-            return Err("file is gone");
+            return Err("file is gone".into());
         }
         if state.nodes[index].is_dir {
-            return Err("not a regular file");
+            return Err("not a regular file".into());
         }
         if !permitted(&state.nodes[index], uid, gid, ACCESS_WRITE) {
-            return Err("permission denied");
+            return Err("permission denied".into());
         }
         if let Some(relative) = mount_relative(&state, path) {
             fs_mount::write_file(&relative, content)?;
@@ -731,7 +760,7 @@ pub fn write_file(path: &str, content: &[u8], uid: u32, gid: u32) -> Result<Entr
         }
         state.nodes[index].content.clear();
         state.nodes[index].content.extend_from_slice(content);
-        entry(&state, index).ok_or("file disappeared")
+        entry(&state, index).ok_or(WriteError::Reason("file disappeared"))
     };
     if result.is_ok() && !mirrored {
         let _ = persist_files();
