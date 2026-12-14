@@ -1,0 +1,77 @@
+From efea903d3f761aeb33b95213d4cfc7aa4b64504f Mon Sep 17 00:00:00 2001
+From: Lunoriy <297418407+Lunoriy@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 04:40:59 +0000
+Subject: [PATCH] shell: print command output into the live terminal window
+
+serial::print_fmt is the one function every shell print goes through. When the
+shell takes the screen, that function feeds the text to the terminal widget and
+leaves the framebuffer console alone, so the window shows the commands and their
+output instead of the raw screen; the UART keeps writing the log the tests read.
+Without a widget, or before the shell starts, the console path is exactly what it
+was.
+
+Return also sends a line feed to the widget, because the key path only echoed the
+character. Page Up and Page Down move the widget's view through the scrollback
+from the line editor's escape handler, so the same keys work from a serial
+terminal and from the PS/2 driver, which now sends the same escape sequence.
+---
+ kernel/src/shell.rs | 22 ++++++++++++++++++++++
+ 1 file changed, 22 insertions(+)
+
+diff --git a/kernel/src/shell.rs b/kernel/src/shell.rs
+index f85a3bf..b542dc2 100644
+--- a/kernel/src/shell.rs
++++ b/kernel/src/shell.rs
+@@ -212,6 +212,18 @@ impl Shell {
+                     *len = 0;
+                 }
+             }
++            // Page Up and Page Down: the escape sequence ends with a tilde, and
++            // the widget clamps the view to the lines it kept.
++            b'5' => {
++                if input::read_byte() == b'~' {
++                    crate::terminal::platform::page_up();
++                }
++            }
++            b'6' => {
++                if input::read_byte() == b'~' {
++                    crate::terminal::platform::page_down();
++                }
++            }
+             _ => {}
+         }
+     }
+@@ -225,6 +237,9 @@ impl Shell {
+             match byte {
+                 b'\r' | b'\n' => {
+                     serial::write_str("\n");
++                    // The window needs the line feed too; the key path only drew
++                    // the character.
++                    crate::terminal::platform::write_byte(b'\n');
+                     return Some(len);
+                 }
+                 0x7F | 0x08 => {
+@@ -265,6 +280,9 @@ impl Shell {
+             match byte {
+                 b'\r' | b'\n' => {
+                     serial::write_str("\n");
++                    // The window needs the line feed too; the key path only drew
++                    // the character.
++                    crate::terminal::platform::write_byte(b'\n');
+                     return Some(len);
+                 }
+                 0x7F | 0x08 => {
+@@ -2973,6 +2991,10 @@ fn execute(text: &str) {
+ }
+ 
+ pub fn run() -> ! {
++    // Every line from here on is shell output: the window takes it when one is
++    // live, and the UART keeps the log. With no window the console path is what
++    // it was before.
++    serial::route_to_terminal(true);
+     print_welcome();
+     loop {
+         print_prompt();
+-- 
+2.43.0
+

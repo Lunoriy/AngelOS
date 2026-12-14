@@ -12,6 +12,30 @@ const SCRATCH: u16 = 7;
 static mut PORT: u16 = COM1;
 static mut PRESENT: bool = false;
 
+/// True when the shell owns the screen, so its text belongs in the live terminal
+/// window. Set once, when the shell starts; the boot log before that keeps the
+/// console.
+static mut SCREEN_IS_TERMINAL: bool = false;
+
+/// Hand the screen to the terminal window, or take it back.
+///
+/// This is the one switch between the two displays. While it is on, everything
+/// printed through [`print_fmt`] goes to the window as well, and the framebuffer
+/// console stays quiet so the screen shows one picture; the UART keeps writing
+/// every byte as the log. With no window, or with the switch off, the console
+/// path is exactly what it was before.
+pub fn route_to_terminal(enable: bool) {
+    // SAFETY: written once by the shell thread and read by the same thread.
+    unsafe {
+        SCREEN_IS_TERMINAL = enable;
+    }
+}
+
+fn terminal_owns_screen() -> bool {
+    // SAFETY: see `route_to_terminal`.
+    unsafe { SCREEN_IS_TERMINAL }
+}
+
 /// Write one byte to an I/O port.
 ///
 /// # Safety
@@ -196,7 +220,14 @@ pub struct SerialWriter;
 
 impl fmt::Write for SerialWriter {
     fn write_str(&mut self, text: &str) -> fmt::Result {
-        emit(text, true, true);
+        // The window is a second screen for the same text: when the shell handed
+        // it the screen and the widget exists, the text goes there and the UART
+        // keeps the log. Otherwise this is the console path, unchanged.
+        if terminal_owns_screen() && crate::terminal::platform::write_str(text) {
+            emit(text, true, false);
+        } else {
+            emit(text, true, true);
+        }
         Ok(())
     }
 }
