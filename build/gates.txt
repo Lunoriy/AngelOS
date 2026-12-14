@@ -1,23 +1,18 @@
-branch=feat/usb-hid
-base=04a7b6f7835d624c983691242694c315198f1dfd
+branch=feat/dns
+base=1d224d186cd12824acbd3aae146b25165c718718
 reapply=false
-From https://github.com/Lunoriy/AngelOS
-   97ae3be..23f8024  feat/dhcp  -> origin/feat/dhcp
-Switched to a new branch 'integrate/feat/usb-hid'
+Switched to a new branch 'integrate/feat/dns'
 M	build/gates.txt
-branch 'integrate/feat/usb-hid' set up to track 'origin/main'.
+branch 'integrate/feat/dns' set up to track 'origin/main'.
 checkout code=0
 Auto-merging CHANGELOG.md
-CONFLICT (content): Merge conflict in CHANGELOG.md
-Auto-merging kernel/src/main.rs
-Automatic merge failed; fix conflicts and then commit the result.
-merge code=1
-unmerged: CHANGELOG.md
+Automatic merge went well; stopped before committing as requested
+merge code=0
+unmerged: 
 main.rs: no conflict
-md union CHANGELOG.md code=0
 commit code=0
-head is now 51f8b32
-51f8b32 feat: add xHCI and a USB keyboard
+head is now 4a273c4
+4a273c4 feat: add the DNS client
 stage gates
 gate check=0 build=0 docs=0 smoke=0
 stage record
