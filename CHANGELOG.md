@@ -33,6 +33,10 @@ a new `## [<version>] - <date>` section.
 - `scripts/test-storage.sh`: the descriptor plan as a host unit test plus a real
   boot that reads, writes and reads back through AHCI.
 
+- Input: PS/2 keyboard (IRQ1) and PS/2 mouse (IRQ12) now feed one bounded event queue
+  with key down/up, mouse movement, button and wheel events, a clamped screen cursor and
+  an in-kernel self-test; USB HID is planned and stops after xHCI bring-up.
+
 ### Changed
 
 - `scripts/test-storage.sh` boots the raw GPT/FAT image with an NVMe namespace
