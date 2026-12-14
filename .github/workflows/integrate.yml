@@ -1,14 +1,7 @@
 name: integrate
 
-# One branch into main, on a runner with full git history. scripts/integrate-merge.sh
-# builds the integration branch and records every stage in build/gates.txt. The
-# last step runs even when an earlier step failed: it pushes build/gates.txt to
-# integrate/<branch> and moves main only after a real merge with four zero gates.
-#
-# reapply=true first reverts 47a589a, so work that revert removed comes back.
-#
-# A push made with GITHUB_TOKEN starts no workflow run. workflow_dispatch is the
-# one event that token may cause, so verify is dispatched on main after the push.
+# scripts/integrate-merge.sh builds the branch; the last step moves main only
+# after four zero gates.
 
 on:
   workflow_dispatch:
@@ -20,6 +13,9 @@ on:
       reapply:
         required: false
         default: false
+      patch:
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -35,6 +31,7 @@ env:
   BRANCH: ${{ inputs.branch }}
   MESSAGE: ${{ inputs.message }}
   REAPPLY: ${{ inputs.reapply }}
+  PATCH: ${{ inputs.patch }}
   GH_TOKEN: ${{ github.token }}
 
 jobs:
@@ -65,6 +62,18 @@ jobs:
       - name: merge and resolve
         timeout-minutes: 10
         run: bash scripts/integrate-merge.sh
+
+      # A branch may carry a patch instead of a big file: apply it first.
+      - name: apply the branch patch
+        if: inputs.patch != ''
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          git apply --index "$PATCH"
+          git -c user.name=Lunoriy \
+              -c user.email=297418407+Lunoriy@users.noreply.github.com \
+              commit -q -m "$MESSAGE (patch)"
+          echo "patch $PATCH applied, head $(git rev-parse --short HEAD)"
 
       # scripts/build.sh comes first: kernel/src uses include_bytes! on files in
       # build/, so cargo check cannot pass on a clean checkout.
