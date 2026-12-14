@@ -3,9 +3,11 @@
 #
 #   bash scripts/test-storage.sh
 #
-# Two parts, both bounded:
+# Three parts, all bounded:
 #   1. host unit test of the PRDT plan (tests/ahci_prdt.rs, needs rustc only);
-#   2. QEMU run that boots the kernel, types `block test` at the shell and
+#   2. host unit test of the range rule (tests/storage_range.rs, needs rustc
+#      only) that decides whether an address is inside the device;
+#   3. QEMU run that boots the kernel, types `block test` at the shell and
 #      asserts that one sector and a full DMA page of eight sectors read, write
 #      and read back through the fixed descriptor path with PRDTL 1.
 #
@@ -43,7 +45,28 @@ else
     echo "[storage] rustc not found; host unit test skipped"
 fi
 
-# ---- 2. QEMU sector test -------------------------------------------------
+# ---- 2. host unit test of the range rule ---------------------------------
+RANGE_BIN="$ROOT/build/storage_range_test"
+echo "[storage] host unit test: tests/storage_range.rs"
+if command -v rustc >/dev/null 2>&1; then
+    if rustc --edition 2021 --test "$ROOT/tests/storage_range.rs" -o "$RANGE_BIN" 2>"$ROOT/build/storage_range_build.log"; then
+        if "$RANGE_BIN" >"$ROOT/build/storage_range_test.log" 2>&1; then
+            RESULT="$(grep -E '^test result:' "$ROOT/build/storage_range_test.log")"
+            echo "[storage] ${RESULT}"
+            pass "host range test: ${RESULT}"
+        else
+            cat "$ROOT/build/storage_range_test.log"
+            fail "host range test reported failures"
+        fi
+    else
+        cat "$ROOT/build/storage_range_build.log"
+        fail "host range test did not compile"
+    fi
+else
+    echo "[storage] rustc not found; host range test skipped"
+fi
+
+# ---- 3. QEMU sector test -------------------------------------------------
 # shellcheck source=scripts/emulator-env.sh
 if ! . "$ROOT/scripts/emulator-env.sh"; then
     echo "[storage] no QEMU/OVMF; the sector test was not run"
