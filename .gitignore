@@ -1,7 +1,8 @@
 # Rust build output
 target/
 
-# Build output: kernel ELF, UEFI loader, ring-3 images, ESP tree, logs
+# Build output:
+# kernel ELF, UEFI loader, ring-3 images, ESP tree, logs
 build/
 dist/
 
@@ -11,14 +12,40 @@ dist/
 *.iso
 *.o
 *.elf
+*.sha256
 
-# Emulator, firmware and test artefacts
+# Emulator, firmware and test artifacts
 .angel-tools/
 *.log
 *.ppm
 *.fd
 *qemu-monitor.sock
 *smoke-monitor.sock
+
+# Python bytecode from scripts/
+__pycache__/
+*.pyc
+
+# Local keys and credentials are never committed
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.ppk
+id_rsa*
+id_ed25519*
+.env
+.env.*
+
+# Editor and OS files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
 
 # Archives
 *.zip

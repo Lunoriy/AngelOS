@@ -9,6 +9,7 @@ rewritten or closed. See [docs/COMMUNITY.md](docs/COMMUNITY.md).
 ```bash
 rustup target add x86_64-unknown-none x86_64-unknown-uefi
 make build      # kernel, loader, installer, ESP under build/
+make check      # cargo check --workspace
 make run        # boot the ESP in QEMU with OVMF
 make smoke      # 30 second headless boot test
 make test       # full end-to-end run, 193 assertions
@@ -17,10 +18,22 @@ make test       # full end-to-end run, 193 assertions
 `scripts/build.sh`, `scripts/run.sh`, `scripts/smoke.sh` and `scripts/test.sh`
 are the same steps by hand. The README lists the tool versions.
 
-A change is tested when `make build` passes and `make smoke` passes, or when the
-report says which check could not run and why. The boot path, the installer and
-the block layer have their own scripts: `make test`,
-`make test-installer`, `make test-persistence`, `make test-recovery`.
+The self-tests are `make test` and the extra suites `make test-installer`,
+`make test-persistence` and `make test-recovery`. A change is tested when
+`make build` and `make check` pass and `make smoke` passes, or when the report
+says which check could not run and why. The boot path, the installer and the
+block layer have their own scripts.
+
+## Branches and commits
+
+Work on a branch and open a pull request against `main`. `main` is the only
+long-lived branch. A merge is a squash, so the pull request title becomes the
+commit message in the history: write it as the sentence you want in `git log`.
+
+Every commit in this repository is authored and committed as
+`Lunoriy <297418407+Lunoriy@users.noreply.github.com>`. The owner commits an
+outside patch himself, so a contributor does not need to set this identity.
+There is no CLA and no DCO; the owner decides whether to add one.
 
 ## Changelog
 
@@ -60,7 +73,7 @@ Open an issue with the bug template. It asks for:
 - the serial log, which is `build/serial.log` after `make test`.
 
 A report that reproduces in `make smoke` is the most useful one. If the kernel
-panics or faults, the exception dump and the last lines before it are the part
+panics or faults, the exception dump and the last lines before it are part
 that matters.
 
 ## Proposing a feature
