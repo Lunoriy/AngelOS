@@ -41,6 +41,7 @@ pub const SYS_OPEN: u64 = 15;
 pub const SYS_LSEEK: u64 = 16;
 pub const SYS_STAT: u64 = 17;
 pub const SYS_FSTAT: u64 = 18;
+pub const SYS_DUP2: u64 = 19;
 
 const PROT_WRITE: u64 = 2;
 const PROT_EXEC: u64 = 4;
@@ -613,6 +614,15 @@ pub extern "C" fn angel_syscall_dispatch(frame: *mut SyscallFrame) -> u64 {
             };
             match fd::fstat(index, rdi) {
                 Ok(info) => write_stat(root, rsi, &info),
+                Err(err) => error(err),
+            }
+        }
+        SYS_DUP2 => {
+            let Some(index) = process::current_index() else {
+                return error(fd::Errno::BadF);
+            };
+            match fd::dup2(index, rdi, rsi) {
+                Ok(target) => target,
                 Err(err) => error(err),
             }
         }
