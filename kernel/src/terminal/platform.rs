@@ -1,49 +1,77 @@
-//! ANGEL TERM platform — the live terminal widget on the compositor.
+//! ANGEL TERM platform — the terminal window on the compositor.
 //!
 //! `mod.rs` is the widget itself and has no kernel dependency. This module owns
-//! the single instance, its surface and the three calls that put it on screen.
+//! the single instance, the window around it and the console sink.
 //!
-//! Status: PLANNED. Nothing calls this module yet. `kernel/src/main.rs` only
-//! declares it, because the boot order, the keyboard routing and the shell
-//! command belong to other changes. The exact calls somebody has to make are in
-//! `docs/architecture/graphics.md`, and they are:
+//! The window is sized from the framebuffer minus a margin and has two
+//! compositor surfaces:
 //!
-//! ```text
-//! terminal::platform::init()          once, after gfx::platform::init()
-//! terminal::platform::push_key(byte)  from the keyboard path, one byte per key
-//! terminal::platform::blink()         once per cursor blink period, about 1 Hz
-//! ```
+//!   * the frame: the border, the body and the title bar with the window title,
+//!     painted once and never touched again,
+//!   * the terminal: the widget's own surface, placed inside the frame.
 //!
-//! `push_key` takes a raw byte, so the keyboard driver keeps its own scancode
-//! translation and the shell keeps its own line editing. This module never
-//! reads a scancode and never parses a command.
+//! Boot lines and shell output both come in through [`console_byte`], which
+//! `serial::emit_byte` checks before it paints the direct framebuffer console.
+//! Once the window exists, every console byte goes into a grid cell, and
+//! [`flush`] composes and presents only the damaged rectangle after a batch of
+//! output. Nothing here writes the GOP buffer.
+//!
+//! When the compositor cannot start, [`init`] returns false, no surface is
+//! created and the direct console keeps the screen, so the boot still reaches
+//! the shell.
 
+use core::fmt;
+
+use super::font8x16;
 use super::*;
-
 use crate::gfx;
-use crate::gfx::Rect;
+use crate::gfx::{Rect, Surface};
 
-/// Position of the widget on screen, in pixels.
-pub const WIDGET_X: i32 = 64;
-/// Position of the widget on screen, in pixels.
-pub const WIDGET_Y: i32 = 64;
-/// Z-order: above the compositor's demo panel (10), below the cursor surface.
+/// Margin between the framebuffer edge and the window, in pixels.
+pub const MARGIN: i32 = 24;
+
+/// Width of the window border, in pixels.
+pub const BORDER: i32 = 2;
+
+/// Height of the title bar, in pixels.
+pub const TITLE_HEIGHT: i32 = 26;
+
+/// Title drawn centred in the title bar.
+pub const TITLE: &str = "AngelOS terminal";
+
+/// Z-order of the frame: under the terminal grid, over the desktop.
+pub const FRAME_Z: i32 = 19;
+
+/// Z-order of the terminal grid.
 pub const WIDGET_Z: i32 = 20;
 
-/// Grid of the live widget: 96 columns is the boot console geometry.
-pub const COLUMNS: u16 = 96;
-/// Grid of the live widget: 30 rows.
-pub const ROWS: u16 = 30;
+/// Border colour of the window.
+pub const FRAME_COLOR: u32 = 0xFF2F_3A46;
+/// Body colour behind the terminal grid.
+pub const BODY_COLOR: u32 = 0xFF10_1418;
+/// Title bar colour.
+pub const TITLE_BAR_COLOR: u32 = 0xFF3A_6EA5;
+/// Title text colour.
+pub const TITLE_TEXT_COLOR: u32 = 0xFFFF_FFFF;
 
 static mut TERMINAL: Option<Terminal> = None;
+static mut FRAME: Option<u32> = None;
 static mut SURFACE: Option<u32> = None;
+static mut WINDOW: Rect = Rect::EMPTY;
 static mut ERROR: &'static str = "not started";
+static mut ESCAPE: u8 = 0;
+static mut CSI_PARAM: u32 = 0;
 
 fn state() -> &'static mut Option<Terminal> {
     // SAFETY: written once during boot and afterwards only by the shell thread,
     // the same single-writer rule the compositor follows. No interrupt handler
     // calls in here.
     unsafe { &mut *core::ptr::addr_of_mut!(TERMINAL) }
+}
+
+fn frame_id() -> &'static mut Option<u32> {
+    // SAFETY: same single writer as `state`.
+    unsafe { &mut *core::ptr::addr_of_mut!(FRAME) }
 }
 
 fn surface_id() -> &'static mut Option<u32> {
@@ -59,7 +87,7 @@ fn set_error(message: &'static str) {
     }
 }
 
-/// Why the widget is not on screen, in one line.
+/// Why the window is not on screen, in one line.
 pub fn last_error() -> &'static str {
     // SAFETY: a `&'static str` copy, written by the single writer above.
     unsafe { *core::ptr::addr_of!(ERROR) }
@@ -70,8 +98,28 @@ pub fn terminal() -> Option<&'static mut Terminal> {
     state().as_mut()
 }
 
-/// Create the widget and its surface on the compositor. Safe to call twice:
-/// the second call does nothing and reports success.
+/// Window rectangle in screen space, empty before [`init`].
+pub fn window() -> Rect {
+    // SAFETY: a plain `Copy` read of a value written during boot.
+    unsafe { WINDOW }
+}
+
+/// Window geometry for a framebuffer: the screen minus the margin on each side.
+pub fn window_rect(screen_width: i32, screen_height: i32) -> Rect {
+    let width = screen_width - 2 * MARGIN;
+    let height = screen_height - 2 * MARGIN;
+    if width <= 2 * BORDER || height <= TITLE_HEIGHT + 2 * BORDER {
+        return Rect::EMPTY;
+    }
+    Rect::new(MARGIN, MARGIN, width, height)
+}
+
+/// Create the terminal window: the frame surface and the terminal surface.
+///
+/// Safe to call twice: the second call does nothing and reports success. Returns
+/// false when there is no compositor, when the framebuffer leaves no room for a
+/// window, or when the heap refuses the grid or a surface. In that case the
+/// console stays direct.
 pub fn init() -> bool {
     if terminal().is_some() {
         return true;
@@ -80,37 +128,167 @@ pub fn init() -> bool {
         set_error("no compositor to draw on");
         return false;
     };
-    let Some(mut widget) = Terminal::new(COLUMNS, ROWS, DEFAULT_SCROLLBACK_LINES, Style::DEFAULT)
-    else {
+    let window = window_rect(compositor.width(), compositor.height());
+    if window.is_empty() {
+        set_error("framebuffer leaves no room for the terminal window");
+        return false;
+    }
+    let content_width = window.width - 2 * BORDER;
+    let content_height = window.height - TITLE_HEIGHT - 2 * BORDER;
+    let Some(mut widget) = Terminal::for_surface(
+        content_width,
+        content_height,
+        DEFAULT_SCROLLBACK_LINES,
+        Style::DEFAULT,
+    ) else {
         set_error("terminal grid allocation refused");
         return false;
     };
-    widget.write_str(
-        "angel terminal\n\
-         grid 96x30 cells, 8x16 embedded font, 88 % background, 12 px corners\n\
-         keyboard and shell are not wired yet: push_key is the call site\n",
-    );
+    // The grid sits in the body, centred on whichever axis has pixels left
+    // over from the cell size.
+    let grid_x = window.x + BORDER + (content_width - widget.width()) / 2;
+    let grid_y = window.y + BORDER + TITLE_HEIGHT + (content_height - widget.height()) / 2;
+
+    let Some(frame) = compositor.add_surface(window.width, window.height) else {
+        set_error("window frame surface refused by the compositor");
+        return false;
+    };
+    if let Some(surface) = compositor.surface_mut(frame) {
+        surface.x = window.x;
+        surface.y = window.y;
+        surface.z = FRAME_Z;
+        surface.opacity = gfx::OPAQUE;
+        paint_chrome(surface);
+    }
     let Some(id) = compositor.add_surface(widget.width(), widget.height()) else {
+        compositor.remove_surface(frame);
         set_error("terminal surface refused by the compositor");
         return false;
     };
     if let Some(surface) = compositor.surface_mut(id) {
-        surface.x = WIDGET_X;
-        surface.y = WIDGET_Y;
+        surface.x = grid_x;
+        surface.y = grid_y;
         surface.z = WIDGET_Z;
-        // The transparency lives in the background pixels, so the compositor's
-        // whole-surface opacity stays neutral and the text is not dimmed twice.
+        // The transparency lives in the widget background pixels, so the
+        // compositor's whole-surface opacity stays neutral.
         surface.opacity = gfx::OPAQUE;
         widget.redraw(surface);
     }
+    // The surface is painted above, so the widget starts with no damage.
+    widget.take_damage();
     *state() = Some(widget);
+    *frame_id() = Some(frame);
     *surface_id() = Some(id);
+    // SAFETY: single boot-time writer of the geometry, like the fields above.
+    unsafe {
+        WINDOW = window;
+    }
+    compositor.invalidate_all();
     set_error("ok");
     true
 }
 
+/// Fill the border, the body and the title bar, then draw the title.
+fn paint_chrome(surface: &mut Surface) {
+    surface.fill_rect(
+        Rect::new(0, 0, surface.width, surface.height),
+        FRAME_COLOR,
+    );
+    surface.fill_rect(
+        Rect::new(
+            BORDER,
+            BORDER,
+            surface.width - 2 * BORDER,
+            surface.height - 2 * BORDER,
+        ),
+        BODY_COLOR,
+    );
+    surface.fill_rect(
+        Rect::new(BORDER, BORDER, surface.width - 2 * BORDER, TITLE_HEIGHT),
+        TITLE_BAR_COLOR,
+    );
+    draw_title(surface);
+}
+
+/// Draw the window title centred in the title bar with the terminal font.
+fn draw_title(surface: &mut Surface) {
+    let text_width = TITLE.len() as i32 * font8x16::WIDTH;
+    let mut x = BORDER + ((surface.width - 2 * BORDER) - text_width) / 2;
+    let y = BORDER + (TITLE_HEIGHT - font8x16::HEIGHT) / 2;
+    for byte in TITLE.bytes() {
+        if font8x16::has_glyph(byte) {
+            let glyph = font8x16::glyph(byte);
+            for (row, bits) in glyph.iter().enumerate() {
+                if *bits == 0 {
+                    continue;
+                }
+                for column in 0..font8x16::WIDTH {
+                    let mask = 1 << (font8x16::WIDTH - 1 - column);
+                    if *bits as i32 & mask != 0 {
+                        surface.put(x + column, y + row as i32, TITLE_TEXT_COLOR);
+                    }
+                }
+            }
+        }
+        x += font8x16::WIDTH;
+    }
+}
+
+/// Feed one console byte into the terminal window.
+///
+/// Returns false when the window does not exist, so the caller keeps the direct
+/// console. ANSI colour and cursor sequences are consumed here the same way the
+/// direct console consumes them, so a colour code never lands in a cell.
+pub fn console_byte(byte: u8) -> bool {
+    let Some(widget) = terminal() else {
+        return false;
+    };
+    // SAFETY: same single writer as the widget: the boot and shell thread.
+    let escape = unsafe { &mut *core::ptr::addr_of_mut!(ESCAPE) };
+    let csi = unsafe { &mut *core::ptr::addr_of_mut!(CSI_PARAM) };
+    match *escape {
+        1 => {
+            *escape = if byte == b'[' {
+                2
+            } else if byte == b']' {
+                3
+            } else {
+                0
+            };
+            return true;
+        }
+        2 => {
+            if byte.is_ascii_digit() {
+                *csi = csi.saturating_mul(10).saturating_add((byte - b'0') as u32);
+            } else if byte == b';' {
+                *csi = 0;
+            } else if (0x40..=0x7e).contains(&byte) {
+                *escape = 0;
+            }
+            return true;
+        }
+        3 => {
+            if byte == 0x07 {
+                *escape = 0;
+            }
+            return true;
+        }
+        _ => {}
+    }
+    if byte == 0x1B {
+        *escape = 1;
+        return true;
+    }
+    widget.feed(byte);
+    // A line end is a natural batch boundary: present it right away.
+    if byte == b'\n' {
+        show();
+    }
+    true
+}
+
 /// Paint the damaged area and present the frame. Returns false when nothing
-/// changed, so an idle loop costs no bus traffic.
+/// changed, so an idle console costs no bus traffic.
 pub fn show() -> bool {
     let Some(compositor) = gfx::platform::compositor() else {
         return false;
@@ -131,12 +309,17 @@ pub fn show() -> bool {
     compositor.frame() > 0
 }
 
-/// Push one byte into the live terminal and present what it changed.
+/// Present what the console has written since the last frame. This is the batch
+/// flush `serial::print_fmt` calls after one formatted write, so typing and
+/// scrolling show up without waiting for the next line end.
+pub fn flush() -> bool {
+    show()
+}
+
+/// Push one byte into the terminal window and present what it changed.
 ///
-/// This is the call site for the keyboard owner:
-/// `terminal::platform::push_key(byte)`, where `byte` is 0x0A for Return, 0x0D
-/// for Return as well if the driver sends CR, 0x08 for Backspace and the ASCII
-/// code of the key for everything else. It returns false when the widget does
+/// This is the call site for the keyboard owner: the ASCII code of the key,
+/// 0x0A for Return and 0x08 for Backspace. It returns false when the window does
 /// not exist or the byte changed nothing on screen.
 pub fn push_key(byte: u8) -> bool {
     let Some(widget) = terminal() else {
@@ -157,7 +340,36 @@ pub fn blink() -> bool {
 }
 
 /// Damage the widget reports right now, in its own surface space. Used by a
-/// caller that wants to present later instead of inside `show`.
+/// caller that wants to present later instead of inside [`show`].
 pub fn damage() -> Rect {
     terminal().map(|widget| widget.damage()).unwrap_or(Rect::EMPTY)
+}
+
+/// One line about the window for the boot log: geometry, chrome and the grid.
+pub fn window_line(sink: &mut dyn fmt::Write) -> fmt::Result {
+    let Some(widget) = terminal() else {
+        return writeln!(sink, "[ term ] window      unavailable: {}", last_error());
+    };
+    let window = window();
+    writeln!(
+        sink,
+        "[ term ] window      '{}' {}x{} at {},{} | border {} px | title bar {} px | grid {}x{} cells",
+        TITLE,
+        window.width,
+        window.height,
+        window.x,
+        window.y,
+        BORDER,
+        TITLE_HEIGHT,
+        widget.columns(),
+        widget.rows()
+    )?;
+    writeln!(
+        sink,
+        "[ term ] surface     grid {}x{} px | {} KiB | {} scrollback lines | console text goes to the surface only | damage per frame",
+        widget.width(),
+        widget.height(),
+        widget.bytes() / 1024,
+        widget.scrollback_lines()
+    )
 }
