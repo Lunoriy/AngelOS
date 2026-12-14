@@ -44,6 +44,7 @@ mod bluetooth;
 mod bootinfo;
 mod cpu;
 mod dma;
+mod files_ui;
 mod fs_mount;
 mod elf;
 mod gpt;
@@ -769,6 +770,11 @@ fn kernel_main() -> usize {
     }
     kprintln!("Kernel initialization successful.");
     kprintln!();
+
+    // The file window is the first view of the volume. It takes the screen,
+    // hands it back on Escape or on any key it does not use, and returns at
+    // once when there is no framebuffer.
+    files_ui::start();
 
     // Hand the BSP to the scheduler. The shell continues as a real kernel
     // thread; the shell thread is created here so the console is never idle.
