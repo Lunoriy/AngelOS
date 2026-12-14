@@ -46,6 +46,7 @@ mod bootinfo;
 mod clock;
 mod cpu;
 mod dma;
+mod files_ui;
 mod fs_mount;
 mod gfx;
 mod elf;
@@ -802,6 +803,11 @@ fn kernel_main() -> usize {
     // Keep the boot log: the buffered console lines go to /var/log/boot.log on
     // the mounted AngelFS volume, once, before the shell takes the console.
     log::init(interrupts::ticks());
+
+    // The Files window is the first view of the volume. It takes the screen,
+    // hands it back on Escape or on any key it does not use, and returns at
+    // once when there is no framebuffer.
+    files_ui::start();
 
     // Hand the BSP to the scheduler. The shell continues as a real kernel
     // thread; the shell thread is created here so the console is never idle.
