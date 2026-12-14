@@ -1,23 +1,21 @@
-branch=feat/installer
-base=8c8e658224a6e8b23313f8c45f9eb6a6294d8dac
+branch=feat/shell-commands
+base=872a264a92c86b89320c585f81dc9806773bdd0b
 reapply=false
 From https://github.com/Lunoriy/AngelOS
-   3c2383c..c66f5e9  docs/public-cleanup -> origin/docs/public-cleanup
-Switched to a new branch 'integrate/feat/installer'
+   f8de104..262801d  docs/architecture-diagram -> origin/docs/architecture-diagram
+   872a264..2432ae9  main       -> origin/main
+Switched to a new branch 'integrate/feat/shell-commands'
 M	build/gates.txt
-branch 'integrate/feat/installer' set up to track 'origin/main'.
+branch 'integrate/feat/shell-commands' set up to track 'origin/main'.
 checkout code=0
 Auto-merging CHANGELOG.md
-CONFLICT (content): Merge conflict in CHANGELOG.md
-Auto-merging kernel/src/main.rs
-Automatic merge failed; fix conflicts and then commit the result.
-merge code=1
-unmerged: CHANGELOG.md
+Automatic merge went well; stopped before committing as requested
+merge code=0
+unmerged: 
 main.rs: no conflict
-md union CHANGELOG.md code=0
 commit code=0
-head is now 140629b
-140629b feat: add the disk installer
+head is now 3ce678f
+3ce678f docs: describe the shell commands
 stage gates
 gate check=0 build=0 docs=0 smoke=0
 stage record
