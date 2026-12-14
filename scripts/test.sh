@@ -346,6 +346,20 @@ else
     FAILED_HOST=1
 fi
 
+# Host test for the terminal widget: the text grid, wrapping at the right edge,
+# the scroll at the last row, the scrollback ring, the rounded-corner coverage,
+# the background blend over a known colour, the opaque text rule, the cursor
+# damage rectangle and the embedded 8x16 font. It compiles the widget and the
+# compositor core into one binary, so it fails here and not only in an emulator.
+echo "[test] terminal host test"
+if "$RUSTC" --edition 2021 --test "$ROOT/tests/terminal.rs" -o "$ROOT/build/terminal_test" \
+    >"$ROOT/build/terminal-host.log" 2>&1 && "$ROOT/build/terminal_test" >>"$ROOT/build/terminal-host.log" 2>&1; then
+    echo "[test] terminal host test: PASS"
+else
+    echo "  FAIL  terminal host test, see build/terminal-host.log"
+    FAILED_HOST=1
+fi
+
 # Independent host-side proof that the guest's NVMe Write/Flush reached the
 # backing image, not just a RAM buffer. LBA 1 carries the documented pattern.
 echo "[test] NVMe host readback"
@@ -414,6 +428,7 @@ expect "[heap] self-test"
 expect "checks: PASS"
 expect "[splash] self-test    21 checks, 0 failures: PASS"
 expect "[test] compositor host test: PASS"
+expect "[test] terminal host test: PASS"
 expect "[ gfx ] compositor  back buffer"
 expect "damage tracking on"
 expect "MADT cpus=$CPUS"
