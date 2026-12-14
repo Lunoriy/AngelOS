@@ -53,6 +53,7 @@ mod kimage;
 mod input;
 mod interrupts;
 mod irq;
+mod log;
 mod memmap;
 mod net;
 mod nvme;
@@ -769,6 +770,10 @@ fn kernel_main() -> usize {
     }
     kprintln!("Kernel initialization successful.");
     kprintln!();
+
+    // Keep the boot log: the buffered console lines go to /var/log/boot.log on
+    // the mounted AngelFS volume, once, before the shell takes the console.
+    log::init(interrupts::ticks());
 
     // Hand the BSP to the scheduler. The shell continues as a real kernel
     // thread; the shell thread is created here so the console is never idle.
