@@ -20,7 +20,9 @@ static mut SHIFT: bool = false;
 static mut CONTROL: bool = false;
 static mut CAPS: bool = false;
 static mut EXTENDED: bool = false;
-static mut PENDING: [u8; 3] = [0; 3];
+// Four bytes, because the editor keys Home, End, PageUp, PageDown and Delete
+// arrive as `ESC [ 3 ~` and friends.
+static mut PENDING: [u8; 4] = [0; 4];
 static mut PENDING_INDEX: usize = 0;
 static mut PENDING_LEN: usize = 0;
 
@@ -52,12 +54,12 @@ fn pending(sequence: &[u8]) -> Option<u8> {
     }
     // SAFETY: only the shell thread calls the input driver.
     unsafe {
-        PENDING = [0; 3];
-        for (index, byte) in sequence.iter().take(3).enumerate() {
+        PENDING = [0; 4];
+        for (index, byte) in sequence.iter().take(4).enumerate() {
             PENDING[index] = *byte;
         }
         PENDING_INDEX = 1;
-        PENDING_LEN = sequence.len().min(3);
+        PENDING_LEN = sequence.len().min(4);
     }
     Some(sequence[0])
 }
@@ -100,6 +102,11 @@ fn translate(code: u8) -> Option<u8> {
                 0x50 => pending(&[0x1B, b'[', b'B']),
                 0x4B => pending(&[0x1B, b'[', b'D']),
                 0x4D => pending(&[0x1B, b'[', b'C']),
+                0x47 => pending(&[0x1B, b'[', b'H']),
+                0x4F => pending(&[0x1B, b'[', b'F']),
+                0x49 => pending(&[0x1B, b'[', b'5', b'~']),
+                0x51 => pending(&[0x1B, b'[', b'6', b'~']),
+                0x53 => pending(&[0x1B, b'[', b'3', b'~']),
                 0x1C => Some(b'\r'),
                 0x35 => Some(b'/'),
                 _ => None,
