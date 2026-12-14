@@ -1,9 +1,10 @@
 # Browser
 
 Stage 1 of the OS's own browser: one window, one address bar, one `GET` and a
-page of plain text. This page says what works, what does not, and why. It is
-written from the code in `kernel/src/browser/` and from a request that was made
-to DuckDuckGo while the branch was open.
+page of plain text. Stage 2 adds HTTPS on top of it: a small TLS 1.3 client that
+accepts only a pinned leaf certificate. This page says what works, what does not,
+and why. It is written from the code in `kernel/src/browser/` and from requests
+that were made while the branch was open.
 
 `TASK_QUEUE.md` calls this M7e, task `WP-22-BROWSER-1`.
 
@@ -20,7 +21,9 @@ to DuckDuckGo while the branch was open.
 | HTTP response parsing | `kernel/src/browser/http.rs` | implemented, host-tested |
 | HTML to text, entities, wrapping | `kernel/src/browser/text.rs` | implemented, host-tested |
 | Scrolling | `kernel/src/browser/session.rs` | implemented, host-tested |
-| CSS, layout engine, images, JavaScript, TLS | — | not implemented |
+| SHA-256, HMAC, HKDF, AES-128-GCM, X25519 | `kernel/src/browser/crypto.rs` | implemented, vector-tested |
+| TLS 1.3 client, pinned certificates | `kernel/src/browser/tls.rs` | implemented, replayed against a recorded session |
+| CSS, layout engine, images, JavaScript | — | not implemented |
 
 The window is a title row with the current URL, an address row, a status row and
 a scrolling block of text lines. The font is the one the boot splash already
@@ -55,12 +58,63 @@ TLS in the path:
 | `http://api.duckduckgo.com/?q=angelos&format=json` | `301`, `Location: https://api.duckduckgo.com/?q=angelos&format=json&redirected=1` |
 
 So a search typed into the address bar reaches DuckDuckGo today and the answer
-is a redirect to `https`. Stage 1 has no TLS, so the window shows the status
-line, the `Location` header and the redirect body, and says that it cannot
-follow it. That is the honest result: the search works up to the redirect and
-stops there. It does not fake a result page.
+is a redirect to `https`. The window shows the status line, the `Location`
+header and the redirect body; it does not follow redirects, because it has no
+history and no redirect rule. Typing the `https://` address by hand does not
+help either yet: `html.duckduckgo.com` is not in the pin table, so the TLS client
+refuses it. The search works up to the redirect and stops there. It does not fake
+a result page.
 
 When a plain-HTTP host answers `200`, the body is shown as text.
+
+## HTTPS and the TLS client
+
+`kernel/src/browser/tls.rs` is a TLS 1.3 client written for this kernel, limited
+to what one page needs:
+
+| Part | Detail |
+| --- | --- |
+| Key exchange | X25519 (`crypto.rs`), one key share; no HelloRetryRequest |
+| Cipher suite | `TLS_AES_128_GCM_SHA256` (0x1301) only |
+| Hashes | SHA-256 for the transcript, HKDF-SHA256 for the key schedule |
+| Handshake messages | ClientHello, ServerHello, EncryptedExtensions, Certificate, CertificateVerify (parsed, not verified), Finished (verified), both ways |
+| Records | AES-128-GCM, sequence numbers reset per epoch, alerts read, close_notify closes the page |
+| Randomness | RDRAND; when it fails the connection is refused, never faked |
+| Extensions | `server_name`, `supported_versions`, `supported_groups`, `key_share`, `signature_algorithms` |
+
+The certificate check is pinning, and only pinning:
+
+- `tls::PINS` holds one entry per host: the host name and the SHA-256 of the
+  **whole leaf certificate** in DER, exactly as the server sends it.
+- `verify_certificate` compares the leaf with the pin for the requested host. A
+  host without a pin is `NoPin`; a different certificate is
+  `CertificateRejected`. Both fail closed: no request is sent and no page is
+  shown.
+- The server's Finished MAC is checked against the transcript, so the pinned
+  certificate belongs to the handshake that actually happened.
+- The list is short and deliberately incomplete. It is not a trust store.
+
+What is not checked, and what that costs:
+
+| Missing | Consequence |
+| --- | --- |
+| Certificate chain, CA signatures | Only the exact pinned leaf is accepted; a renewed certificate needs a new pin |
+| `CertificateVerify` signature | The handshake is authenticated by the pin and the Finished MAC. Checking the signature without a chain would prove only that the peer holds the key of the certificate it sent. |
+| Validity dates | There is no reliable clock in the kernel, so `notAfter` is documentation, not a check |
+| Revocation | No OCSP, no CRLs |
+| SNI for several names on one host | One name per connection: the one in the address bar |
+| Session resumption, 0-RTT, client certificates | Not implemented |
+
+The pin table has one entry: `example.com`, taken from the certificate that the
+server presented on 2026-12-14 (subject `CN=example.com`, `notAfter` 2027-02-22). The
+fingerprint and the date are in `tls.rs`. To add a host, hash its leaf DER with
+SHA-256 and add a `Pin::from_hex` line; `tests/tls13.rs` fails if the table is
+empty, if an entry is not 32 bytes, or if the first entry stops being
+`example.com`.
+
+Because the table is incomplete, most `https://` addresses are refused with
+`TLS: no pinned certificate for this host, so nothing is trusted`. That is the
+intended result for a stage that cannot check a chain: refuse, do not accept.
 
 ## Missing pieces, and what each one is
 
@@ -81,9 +135,9 @@ When a plain-HTTP host answers `200`, the body is shown as text.
   user-mode resolver `10.0.2.3` and, failing that, to the configured gateway.
   `/etc/network.conf` has no resolver key yet, so a machine with a resolver on a
   different address needs this file edited.
-- **No TLS.** Not a stub and not planned for stage 1: a TLS client needs a
-  random source, a certificate store, X.509 parsing and a cipher suite. That is
-  its own stage, and it is what `https://` will need.
+- **Pinned certificates, not a trust store.** The HTTPS section above says what
+  that costs: one pin per host, no renewal, no expiry check, no revocation, and
+  a hand-written list that has to be maintained.
 - **No layout, no CSS, no images, no JavaScript.** The body is stripped to text
   and wrapped at the window width. There are no fonts per element, no inline
   formatting, no tables and no cursor for links.
@@ -123,7 +177,11 @@ body. None of them hangs, and none of them shows an empty page:
 | No SYN-ACK | `fetch failed`: no SYN-ACK within 6000 ms |
 | RST | `fetch failed`: the peer closed with RST |
 | Not HTTP | `not an HTTP answer`, with the first line of what did arrive |
-| 3xx to https | the status line, the `Location` and why it cannot be followed |
+| 3xx to https | the status line, the `Location`, and that redirects are not followed |
+| `https` host not pinned | `fetch failed`: `TLS: no pinned certificate for this host` |
+| Certificate does not match | `fetch failed`: `TLS: the certificate does not match the pin` |
+| Handshake or record failure | `fetch failed`, with the TLS sentence for that error |
+| No RDRAND | `fetch failed`: the CPU refused random bytes, so nothing was sent |
 | Non-200 | the status line and the body, as text |
 | Non-text body | `not text`, with the Content-Type and the byte count |
 
@@ -140,6 +198,24 @@ peer cannot drain the heap.
 with `rustc --edition 2021 --test`. `scripts/test.sh` runs that binary before
 the boot test. The scripted peer in the test file answers a real handshake with
 real segments and real checksums, so the client is exercised without a network.
+
+`tests/tls13.rs` runs the TLS client against bytes, not against a network:
+
+- a TLS 1.3 session recorded from OpenSSL 3.0.13 over loopback, replayed
+  byte-for-byte (`tests/tls13_vectors.rs`). The client parses the ServerHello,
+  derives the handshake keys, verifies the server's Finished, decrypts the
+  certificate, accepts the pinned leaf, sends its own Finished and decrypts the
+  response. Every byte of that exchange came from a real server. No test claims
+  a network run that did not happen.
+- the RFC 8448 key schedule, `expand_label` vectors and encrypted server flight.
+- certificate rejection: no pin, wrong pin, truncated chain, oversized
+  certificate.
+- parser and record refusals: wrong version, unoffered suite, missing key share,
+  HelloRetryRequest, bad tag, truncated record, out-of-order handshake, alert.
+
+The kernel build and the boot path are not covered by these tests: the host
+tests compile `crypto.rs`, `tls.rs`, `address.rs` and `tcp.rs` with `rustc`, and
+nothing in this branch was run on a machine with a NIC.
 
 In the kernel, `browser::self_test()` runs on every boot and prints
 `[web ] self-test  N checks, 0 failures: PASS`, in the same style as the other

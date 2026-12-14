@@ -4,9 +4,10 @@
 //! by the keyboard driver, one `GET` over a minimal TCP client, and the answer
 //! shown as plain text with a scroll position.
 //!
-//! What this is not: there is no CSS, no layout engine, no images and no
-//! JavaScript, and there is no TLS. Those are named here because a browser that
-//! hides them lies about itself.
+//! What this is not: there is no CSS, no layout engine, no images, no
+//! JavaScript and no certificate chain. `https` runs over the TLS 1.3 client in
+//! `tls.rs`, which accepts only a leaf certificate pinned in that file. Those
+//! gaps are named here because a browser that hides them lies about itself.
 //!
 //! Two things changed under this stage's feet, and both are written down in
 //! `docs/architecture/browser.md`:
@@ -23,6 +24,7 @@
 //! message format and the TCP client are all host-tested by `tests/browser.rs`.
 
 mod address;
+mod crypto;
 mod dns;
 mod http;
 mod netwire;
@@ -30,9 +32,11 @@ mod render;
 mod session;
 mod tcp;
 mod text;
+mod tls;
 
 use crate::splash::{self, Screen};
 use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 use core::ptr;
 use render::{Layout, Rect};
 use session::{Action, Mode, Session};
@@ -45,13 +49,15 @@ Angel Browser, stage 1.
 Type a URL or a phrase in the address bar and press Enter.
 
   http://example.com/
+  https://example.com/
   angelos
 
 A phrase becomes a DuckDuckGo search. The answer is shown as plain text.
 
-This stage has no CSS, no layout, no images and no JavaScript, and it speaks
-plain HTTP only. DuckDuckGo answers plain HTTP with a redirect to https, so a
-search shows that redirect instead of results.
+This stage has no CSS, no layout, no images and no JavaScript. Plain HTTP is
+fetched as it is. HTTPS runs over a TLS 1.3 client in this kernel and accepts
+only a server whose certificate is pinned there. The pin list is short and
+incomplete on purpose: a host that is not pinned is refused, never trusted.
 
 On a page: j and k scroll, Space pages down, g and G jump to the ends,
 Enter or / returns to the address bar, q leaves the browser.";
@@ -89,8 +95,13 @@ pub fn self_test() -> (usize, usize) {
     ));
     check!(matches!(
         address::classify("https://example.com/"),
-        Some(address::Target::Unsupported { .. })
+        Some(address::Target::SecureUrl { .. })
     ));
+    check!(!tls::PINS.is_empty() && tls::PINS[0].host == "example.com");
+    // SHA-256 of "abc" (FIPS 180-2). Every pin depends on this digest, so the
+    // boot line checks one published value.
+    let digest = crypto::sha256(b"abc");
+    check!(digest[0] == 0xba && digest[31] == 0xad);
 
     let response = http::parse(b"HTTP/1.0 200 OK\r\nContent-Length: 5\r\n\r\nhello");
     check!(response.map(|response| response.status == 200 && response.body.len() == 5).unwrap_or(false));
@@ -171,7 +182,7 @@ pub fn run_session() {
 /// failed. There is no path here that leaves a blank window or a hang: each
 /// network step has a budget, and each error has its own sentence.
 fn fetch(target: &address::Target, session: &mut Session) {
-    let (host, port, path, url) = match resolve_request(target) {
+    let (host, port, path, url, secure) = match resolve_request(target) {
         Ok(request) => request,
         Err(line) => {
             session.message("not fetched", &line);
@@ -206,27 +217,33 @@ fn fetch(target: &address::Target, session: &mut Session) {
         );
         return;
     };
-    let request = alloc::format!(
-        "GET {} HTTP/1.0\r\nHost: {}\r\nUser-Agent: AngelOS-Browser/0.1\r\nAccept: text/html,text/plain\r\nConnection: close\r\n\r\n",
-        path, host
-    );
     let mut wire = netwire::KernelWire::new(peer, mac);
     let local_port = 49152u16.wrapping_add((wire.now_ms() & 0x3FFF) as u16);
     let budget = FETCH_BUDGET_MS;
-    let answer = tcp::get(
-        &mut wire,
-        peer,
-        port,
-        local_port,
-        request.as_bytes(),
-        budget,
-        &http::is_complete,
-    );
-    let bytes = match answer {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            session.message("fetch failed", &tcp_error_text(error, &url, budget));
-            return;
+    let bytes = if secure {
+        match https_get(wire, peer, port, local_port, &host, &path, budget) {
+            Ok((bytes, _pin)) => bytes,
+            Err(error) => {
+                session.message("fetch failed", &secure_error_text(error, &url, budget));
+                return;
+            }
+        }
+    } else {
+        let request = request_text(&host, &path);
+        match tcp::get(
+            &mut wire,
+            peer,
+            port,
+            local_port,
+            request.as_bytes(),
+            budget,
+            &http::is_complete,
+        ) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                session.message("fetch failed", &tcp_error_text(error, &url, budget));
+                return;
+            }
         }
     };
     match http::parse(&bytes) {
@@ -248,7 +265,7 @@ fn fetch(target: &address::Target, session: &mut Session) {
                     &url,
                     &response.summary(),
                     &alloc::format!(
-                        "The server answered {} {} and pointed at:\n\n  {}\n\nTLS is out of scope for stage 1, so this window cannot follow that redirect.\nThis is what DuckDuckGo returns over plain HTTP today: a redirect to https.\n\nStatus line: {} {}\nBody bytes: {}\n\n{}",
+                        "The server answered {} {} and pointed at:\n\n  {}\n\nThis window does not follow redirects. Type that address in the bar and press\nEnter to open it; an https address runs over TLS when its host is pinned.\n\nStatus line: {} {}\nBody bytes: {}\n\n{}",
                         response.status,
                         response.reason,
                         location,
@@ -293,8 +310,10 @@ fn fetch(target: &address::Target, session: &mut Session) {
     }
 }
 
-/// Turn a target into `(host, port, path, display URL)`.
-fn resolve_request(target: &address::Target) -> Result<(String, u16, String, String), String> {
+/// Turn a target into `(host, port, path, display URL, secure)`.
+fn resolve_request(
+    target: &address::Target,
+) -> Result<(String, u16, String, String, bool), String> {
     match target {
         address::Target::Url { host, port, path } => {
             let url = if *port == 80 {
@@ -302,7 +321,15 @@ fn resolve_request(target: &address::Target) -> Result<(String, u16, String, Str
             } else {
                 alloc::format!("http://{}:{}{}", host, port, path)
             };
-            Ok((host.clone(), *port, path.clone(), url))
+            Ok((host.clone(), *port, path.clone(), url, false))
+        }
+        address::Target::SecureUrl { host, port, path } => {
+            let url = if *port == 443 {
+                alloc::format!("https://{}{}", host, path)
+            } else {
+                alloc::format!("https://{}:{}{}", host, port, path)
+            };
+            Ok((host.clone(), *port, path.clone(), url, true))
         }
         address::Target::Search { query } => {
             let path = String::from("/html/?q=") + &address::encode_query(query);
@@ -311,17 +338,128 @@ fn resolve_request(target: &address::Target) -> Result<(String, u16, String, Str
                 80,
                 path,
                 address::search_url(query),
+                false,
             ))
         }
         address::Target::Unsupported { scheme } => Err(alloc::format!(
-            "The URL starts with '{}'.\n\nStage 1 speaks plain HTTP only: there is no TLS and no certificate handling in this kernel.\nUse an http:// address, or type a phrase to search.",
+            "The URL starts with '{}'.\n\nThis window fetches http:// and https:// only.\nUse one of those, or type a phrase to search.",
             scheme
         )),
     }
 }
 
-/// A redirect to `https` is the one answer a plain-HTTP browser cannot follow,
-/// and DuckDuckGo always gives it. Show it, do not fake a page.
+/// One HTTPS page: TCP, then the TLS 1.3 client, then the same `GET`.
+///
+/// The TLS client owns the handshake and the record layer. This function only
+/// opens the connection, hands it over and keeps the certificate fingerprint for
+/// the status row.
+fn https_get(
+    wire: netwire::KernelWire,
+    peer: [u8; 4],
+    port: u16,
+    local_port: u16,
+    host: &str,
+    path: &str,
+    budget_ms: u64,
+) -> Result<(Vec<u8>, Option<[u8; 32]>), SecureError> {
+    let mut connection =
+        tcp::Connection::open(wire, peer, port, local_port, budget_ms).map_err(SecureError::Tcp)?;
+    let mut random = [0u8; 32];
+    let mut private = [0u8; 32];
+    if !entropy(&mut random) || !entropy(&mut private) {
+        return Err(SecureError::Entropy);
+    }
+    let mut client = tls::Client::new(host, random, private);
+    client
+        .connect(&mut connection, tls::PINS)
+        .map_err(SecureError::Tls)?;
+    let pin = client.certificate_sha256();
+    let response = client
+        .get(&mut connection, path, &http::is_complete, tcp::MAX_RESPONSE)
+        .map_err(SecureError::Tls)?;
+    connection.close();
+    Ok((response, pin))
+}
+
+/// Why an HTTPS page did not arrive. The TCP failures read like the plain-HTTP
+/// ones; the TLS failures get their own sentence per error.
+enum SecureError {
+    Tcp(tcp::TcpError),
+    Tls(tls::TlsError),
+    /// RDRAND produced nothing, so the handshake has no honest randomness and is
+    /// not attempted.
+    Entropy,
+}
+
+fn secure_error_text(error: SecureError, url: &str, budget_ms: u64) -> String {
+    match error {
+        SecureError::Tcp(error) => tcp_error_text(error, url, budget_ms),
+        SecureError::Tls(error) => alloc::format!(
+            "The TLS connection to {} did not complete: {}.\n\n             This browser trusts only the certificates pinned in `kernel/src/browser/tls.rs`,\n             and it checks nothing else. Nothing was displayed.",
+            url,
+            error.text()
+        ),
+        SecureError::Entropy => alloc::format!(
+            "The CPU refused to produce random bytes for {}, so no handshake was started.\n\n             Without a real random value the key exchange would be decoration, not security.",
+            url
+        ),
+    }
+}
+
+impl tls::Transport for tcp::Connection<netwire::KernelWire> {
+    fn send(&mut self, bytes: &[u8]) -> bool {
+        tcp::Connection::send(self, bytes)
+    }
+
+    fn receive(&mut self) -> Option<Vec<u8>> {
+        tcp::Connection::receive(self)
+    }
+}
+
+/// Fill `out` from RDRAND. False means the CPU could not: there is no fallback,
+/// because a made-up random value would make the key exchange look encrypted
+/// while it is not.
+fn entropy(out: &mut [u8]) -> bool {
+    let mut filled = 0usize;
+    while filled < out.len() {
+        let Some(value) = rdrand64() else {
+            return false;
+        };
+        let bytes = value.to_le_bytes();
+        let take = (out.len() - filled).min(bytes.len());
+        out[filled..filled + take].copy_from_slice(&bytes[..take]);
+        filled += take;
+    }
+    true
+}
+
+/// RDRAND sets CF=1 when the value is good. A few retries are what Intel's
+/// errata note asks for; after that the caller must refuse the connection.
+fn rdrand64() -> Option<u64> {
+    for _ in 0..10 {
+        let value: u64;
+        let ok: u8;
+        // SAFETY: RDRAND writes one register and the carry flag; it touches no
+        // memory and has no other effect.
+        unsafe {
+            core::arch::asm!(
+                "rdrand {value}",
+                "setc {ok}",
+                value = out(reg) value,
+                ok = out(reg_byte) ok,
+                options(nomem, nostack)
+            );
+        }
+        if ok != 0 {
+            return Some(value);
+        }
+    }
+    None
+}
+
+/// A redirect to `https` from a plain-HTTP page. It is shown, not followed: the
+/// window has no history and no redirect rule, and following one silently would
+/// hide what actually happened.
 fn redirect_target(response: &http::Response) -> Option<String> {
     if !(300..=399).contains(&response.status) {
         return None;

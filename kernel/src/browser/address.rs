@@ -11,9 +11,9 @@
 //! http://html.duckduckgo.com/html/?q=<percent-encoded query>
 //! ```
 //!
-//! `https` is recognised on purpose: the address bar has to be able to say "I
-//! know what you meant, and I cannot do it", instead of quietly searching for
-//! the scheme as a phrase.
+//! `https` is a target of its own: the fetch layer runs it over the TLS 1.3
+//! client in `tls.rs`. A scheme that is neither is reported as unsupported
+//! instead of being searched as a phrase.
 
 use alloc::string::{String, ToString};
 
@@ -31,6 +31,13 @@ pub enum Target {
         host: String,
         port: u16,
         /// Path including the query, always starting with `/`.
+        path: String,
+    },
+    /// An HTTPS URL. The fetch path runs the TLS client and refuses a host
+    /// that has no pinned certificate.
+    SecureUrl {
+        host: String,
+        port: u16,
         path: String,
     },
     /// A phrase. The caller turns this into [`SEARCH_TEMPLATE`] plus the query.
@@ -130,20 +137,28 @@ pub fn classify(input: &str) -> Option<Target> {
     }
     if let Some(marker) = text.find("://") {
         let scheme = &text[..marker];
-        if !scheme.eq_ignore_ascii_case("http") {
+        let secure = if scheme.eq_ignore_ascii_case("https") {
+            true
+        } else if scheme.eq_ignore_ascii_case("http") {
+            false
+        } else {
             return Some(Target::Unsupported {
                 scheme: scheme.to_ascii_lowercase(),
             });
-        }
-        // An http:// line whose host part is unusable has no target at all; the
-        // status line then says so instead of fetching a made-up host.
-        let (host, port, path) = authority(&text[marker + 3..])?;
-        return Some(Target::Url { host, port, path });
+        };
+        // A URL whose host part is unusable has no target at all; the status
+        // line then says so instead of fetching a made-up host.
+        let (host, port, path) = authority(&text[marker + 3..], if secure { 443 } else { 80 })?;
+        return Some(if secure {
+            Target::SecureUrl { host, port, path }
+        } else {
+            Target::Url { host, port, path }
+        });
     }
     // No scheme: a single token that looks like a host is a URL, anything else
     // is a search. "example.com" is a URL, "example com" and "hello" are not.
     if !text.chars().any(|c| c.is_whitespace()) && looks_like_host(text) {
-        if let Some((host, port, path)) = authority(text) {
+        if let Some((host, port, path)) = authority(text, 80) {
             return Some(Target::Url { host, port, path });
         }
     }
@@ -153,8 +168,9 @@ pub fn classify(input: &str) -> Option<Target> {
 }
 
 /// Split `host[:port][/path]` into its three parts. Returns `None` when the host
-/// part is empty or the port is not a number.
-fn authority(rest: &str) -> Option<(String, u16, String)> {
+/// part is empty or the port is not a number. `default_port` is 80 for `http`
+/// and 443 for `https`.
+fn authority(rest: &str, default_port: u16) -> Option<(String, u16, String)> {
     let (authority, path) = match rest.find('/') {
         Some(index) => (&rest[..index], &rest[index..]),
         None => (rest, "/"),
@@ -174,7 +190,7 @@ fn authority(rest: &str) -> Option<(String, u16, String)> {
             }
             (&authority[..index], port as u16)
         }
-        None => (authority, 80),
+        None => (authority, default_port),
     };
     if host.is_empty() {
         return None;
@@ -229,7 +245,7 @@ pub fn encode_query(query: &str) -> String {
 /// The path and query of a target, for the `GET` line.
 pub fn request_path(target: &Target) -> Option<String> {
     match target {
-        Target::Url { path, .. } => Some(path.clone()),
+        Target::Url { path, .. } | Target::SecureUrl { path, .. } => Some(path.clone()),
         Target::Search { query } => Some(String::from("/html/?q=") + &encode_query(query)),
         Target::Unsupported { .. } => None,
     }
@@ -238,7 +254,7 @@ pub fn request_path(target: &Target) -> Option<String> {
 /// Host name for a target, empty for a search phrase until the URL is built.
 pub fn request_host(target: &Target) -> Option<&str> {
     match target {
-        Target::Url { host, .. } => Some(host),
+        Target::Url { host, .. } | Target::SecureUrl { host, .. } => Some(host),
         Target::Search { .. } => Some("html.duckduckgo.com"),
         Target::Unsupported { .. } => None,
     }

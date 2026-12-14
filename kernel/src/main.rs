@@ -42,6 +42,7 @@ mod bench;
 mod block;
 mod bluetooth;
 mod bootinfo;
+mod browser;
 #[path = "rtc.rs"]
 mod clock;
 mod cpu;
@@ -787,6 +788,22 @@ fn kernel_main() -> usize {
                 net::BOOT_PING_COUNT
             );
         }
+    }
+
+    // M7e: the browser, stage 1, with HTTPS. Its pure parts run as a self-test on
+    // every boot, like the other subsystems. The window itself is opt-in at build
+    // time (`--features browser-autostart`) because it takes the console from the
+    // shell, and there is no compositor yet to share it.
+    let (web_checks, web_failures) = browser::self_test();
+    kprintln!(
+        "[web ] self-test  {} checks, {} failures: {}",
+        web_checks,
+        web_failures,
+        if web_failures == 0 { "PASS" } else { "FAIL" }
+    );
+    #[cfg(feature = "browser-autostart")]
+    if net.ready {
+        browser::run_session();
     }
 
     // M5: the first ring-3 process is the user-space service supervisor. It

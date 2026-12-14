@@ -344,6 +344,220 @@ pub fn get<W: Wire>(
     Ok(response)
 }
 
+/// One connection that stays open for several exchanges.
+///
+/// [`get`] above is the one-shot path for plain HTTP. TLS needs at least three
+/// round trips in both directions: ClientHello, the server flight with the
+/// certificate, Finished, then the request and the response. This type keeps the
+/// sequence numbers and the deadline while that happens, and hands the payloads
+/// to the TLS record layer.
+pub struct Connection<W: Wire> {
+    wire: W,
+    source: [u8; 4],
+    remote: [u8; 4],
+    local_port: u16,
+    remote_port: u16,
+    send_sequence: u32,
+    receive_sequence: u32,
+    deadline: u64,
+    closed: bool,
+}
+
+impl<W: Wire> Connection<W> {
+    /// Open the connection: SYN, SYN-ACK, ACK. The whole exchange, including the
+    /// later reads and writes, must finish before `budget_ms` from now.
+    pub fn open(
+        mut wire: W,
+        remote: [u8; 4],
+        remote_port: u16,
+        local_port: u16,
+        budget_ms: u64,
+    ) -> Result<Self, TcpError> {
+        let source = wire.local_ip();
+        let start = wire.now_ms();
+        let deadline = start.saturating_add(budget_ms);
+        let isn = initial_sequence(start, local_port);
+        let syn = build_segment(local_port, remote_port, isn, 0, FLAG_SYN, &[], source, remote);
+        if !wire.send(PROTO_TCP, &syn) {
+            return Err(TcpError::SendFailed);
+        }
+        let mut buffer: Vec<u8> = Vec::new();
+        let mut last_syn = start;
+        let peer_syn = loop {
+            if wire.now_ms() >= deadline {
+                return Err(TcpError::ConnectTimeout);
+            }
+            if wire.receive(PROTO_TCP, &mut buffer) {
+                if let Some(segment) = parse(&buffer) {
+                    if segment.destination_port == local_port
+                        && segment.source_port == remote_port
+                    {
+                        if segment.flags & FLAG_RST != 0 {
+                            return Err(TcpError::Reset);
+                        }
+                        if segment.flags & FLAG_SYN != 0 && segment.flags & FLAG_ACK != 0 {
+                            break segment.sequence;
+                        }
+                    }
+                }
+                continue;
+            }
+            if wire.now_ms().saturating_sub(last_syn) >= SYN_RETRY_MS {
+                if !wire.send(PROTO_TCP, &syn) {
+                    return Err(TcpError::SendFailed);
+                }
+                last_syn = wire.now_ms();
+            }
+        };
+        let receive_sequence = peer_syn.wrapping_add(1);
+        let send_sequence = isn.wrapping_add(1);
+        let ack = build_segment(
+            local_port,
+            remote_port,
+            send_sequence,
+            receive_sequence,
+            FLAG_ACK,
+            &[],
+            source,
+            remote,
+        );
+        if !wire.send(PROTO_TCP, &ack) {
+            return Err(TcpError::SendFailed);
+        }
+        Ok(Connection {
+            wire,
+            source,
+            remote,
+            local_port,
+            remote_port,
+            send_sequence,
+            receive_sequence,
+            deadline,
+            closed: false,
+        })
+    }
+
+    /// Move the deadline without reopening: the handshake and the response share
+    /// one budget, so the caller only extends it when it knows why.
+    pub fn set_budget(&mut self, budget_ms: u64) {
+        self.deadline = self.wire.now_ms().saturating_add(budget_ms);
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    /// Send one segment with the whole payload. False means it did not leave.
+    pub fn send(&mut self, data: &[u8]) -> bool {
+        if self.closed {
+            return false;
+        }
+        if data.is_empty() {
+            return true;
+        }
+        let segment = build_segment(
+            self.local_port,
+            self.remote_port,
+            self.send_sequence,
+            self.receive_sequence,
+            FLAG_PSH | FLAG_ACK,
+            data,
+            self.source,
+            self.remote,
+        );
+        if !self.wire.send(PROTO_TCP, &segment) {
+            return false;
+        }
+        self.send_sequence = self.send_sequence.wrapping_add(data.len() as u32);
+        true
+    }
+
+    /// Wait for the next in-order payload. `None` means the deadline passed, the
+    /// peer closed, or the peer reset the connection.
+    pub fn receive(&mut self) -> Option<Vec<u8>> {
+        let mut buffer: Vec<u8> = Vec::new();
+        while !self.closed {
+            if self.wire.now_ms() >= self.deadline {
+                return None;
+            }
+            if !self.wire.receive(PROTO_TCP, &mut buffer) {
+                continue;
+            }
+            let Some(segment) = parse(&buffer) else {
+                continue;
+            };
+            if segment.destination_port != self.local_port
+                || segment.source_port != self.remote_port
+            {
+                continue;
+            }
+            if segment.flags & FLAG_RST != 0 {
+                self.closed = true;
+                return None;
+            }
+            if !segment.payload.is_empty() {
+                if segment.sequence != self.receive_sequence {
+                    // Out of order: repeat the acknowledgement we already owe,
+                    // so the peer can retransmit from the hole.
+                    let ack = self.acknowledgement();
+                    let _ = self.wire.send(PROTO_TCP, &ack);
+                    continue;
+                }
+                self.receive_sequence = self
+                    .receive_sequence
+                    .wrapping_add(segment.payload.len() as u32);
+                let ack = self.acknowledgement();
+                if !self.wire.send(PROTO_TCP, &ack) {
+                    return None;
+                }
+                return Some(segment.payload.to_vec());
+            }
+            if segment.flags & FLAG_FIN != 0 {
+                self.receive_sequence = self.receive_sequence.wrapping_add(1);
+                let ack = self.acknowledgement();
+                let _ = self.wire.send(PROTO_TCP, &ack);
+                self.closed = true;
+                return None;
+            }
+        }
+        None
+    }
+
+    fn acknowledgement(&self) -> Vec<u8> {
+        build_segment(
+            self.local_port,
+            self.remote_port,
+            self.send_sequence,
+            self.receive_sequence,
+            FLAG_ACK,
+            &[],
+            self.source,
+            self.remote,
+        )
+    }
+
+    /// Send FIN and forget the connection. Nothing waits for the peer's FIN: the
+    /// page is already in hand, and one page does not justify a state machine.
+    pub fn close(&mut self) {
+        if self.closed {
+            return;
+        }
+        let fin = build_segment(
+            self.local_port,
+            self.remote_port,
+            self.send_sequence,
+            self.receive_sequence,
+            FLAG_FIN | FLAG_ACK,
+            &[],
+            self.source,
+            self.remote,
+        );
+        let _ = self.wire.send(PROTO_TCP, &fin);
+        self.send_sequence = self.send_sequence.wrapping_add(1);
+        self.closed = true;
+    }
+}
+
 /// Send one datagram and wait for the answer. Used for the DNS query.
 pub fn udp_exchange<W: Wire>(
     wire: &mut W,

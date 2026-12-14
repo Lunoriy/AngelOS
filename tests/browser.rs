@@ -96,17 +96,38 @@ fn a_bare_host_is_a_url() {
 }
 
 #[test]
-fn a_known_scheme_is_reported_not_searched() {
+fn https_is_a_target_and_other_schemes_are_reported_not_searched() {
     assert_eq!(
         address::classify("https://example.com/"),
-        Some(address::Target::Unsupported {
-            scheme: "https".to_string()
+        Some(address::Target::SecureUrl {
+            host: "example.com".to_string(),
+            port: 443,
+            path: "/".to_string()
         })
     );
+    assert_eq!(
+        address::classify("https://example.com:8443/a?b=1"),
+        Some(address::Target::SecureUrl {
+            host: "example.com".to_string(),
+            port: 8443,
+            path: "/a?b=1".to_string()
+        })
+    );
+    // A host-less https URL is not a target, and it is not a search either.
+    assert_eq!(address::classify("https://:443/"), None);
     assert_eq!(
         address::classify("ftp://example.com/file"),
         Some(address::Target::Unsupported {
             scheme: "ftp".to_string()
+        })
+    );
+    // The scheme is matched without case.
+    assert_eq!(
+        address::classify("HTTPS://EXAMPLE.COM/"),
+        Some(address::Target::SecureUrl {
+            host: "example.com".to_string(),
+            port: 443,
+            path: "/".to_string()
         })
     );
 }
@@ -805,7 +826,7 @@ fn typing_and_enter_submits_a_search() {
 }
 
 #[test]
-fn a_url_line_submits_a_url_and_https_is_refused() {
+fn a_url_line_submits_a_url_and_https_is_a_secure_target() {
     let mut session = session::Session::new(80, 24);
     for byte in b"example.com" {
         session.key(*byte);
@@ -820,10 +841,12 @@ fn a_url_line_submits_a_url_and_https_is_refused() {
         session.key(*byte);
     }
     match session.key(b'\r') {
-        session::Action::Fetch(address::Target::Unsupported { scheme }) => {
-            assert_eq!(scheme, "https")
+        session::Action::Fetch(address::Target::SecureUrl { host, port, path }) => {
+            assert_eq!(host, "example.com");
+            assert_eq!(port, 443);
+            assert_eq!(path, "/");
         }
-        other => panic!("expected an unsupported scheme, got {:?}", other),
+        other => panic!("expected an https target, got {:?}", other),
     }
 }
 
