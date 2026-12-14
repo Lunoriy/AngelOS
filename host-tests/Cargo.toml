@@ -1,0 +1,13 @@
+[package]
+name = "angelos-net-host"
+version = "0.1.0"
+edition = "2021"
+description = "Host tests for the AngelOS! network modules that need no hardware"
+publish = false
+
+# Detached from the root workspace on purpose: the workspace builds for
+# x86_64-unknown-uefi/none, this crate builds for the host.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
