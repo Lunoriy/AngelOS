@@ -1,18 +1,25 @@
-branch=feat/dns
-base=1d224d186cd12824acbd3aae146b25165c718718
+branch=feat/terminal
+base=c90e430554047be9b0a6eb91b8975dbb0e180bfd
 reapply=false
-Switched to a new branch 'integrate/feat/dns'
+From https://github.com/Lunoriy/AngelOS
+   3d49cb0..bdf6a78  feat/shell-commands -> origin/feat/shell-commands
+Switched to a new branch 'integrate/feat/terminal'
 M	build/gates.txt
-branch 'integrate/feat/dns' set up to track 'origin/main'.
+branch 'integrate/feat/terminal' set up to track 'origin/main'.
 checkout code=0
 Auto-merging CHANGELOG.md
-Automatic merge went well; stopped before committing as requested
-merge code=0
-unmerged: 
+Auto-merging kernel/src/main.rs
+Auto-merging scripts/test.sh
+CONFLICT (content): Merge conflict in scripts/test.sh
+Automatic merge failed; fix conflicts and then commit the result.
+merge code=1
+unmerged: scripts/test.sh
 main.rs: no conflict
+Updated 1 path from the index
+theirs scripts/test.sh code=0
 commit code=0
-head is now 4a273c4
-4a273c4 feat: add the DNS client
+head is now 92a8150
+92a8150 feat: add the terminal
 stage gates
 gate check=0 build=0 docs=0 smoke=0
 stage record
