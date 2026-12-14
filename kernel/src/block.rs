@@ -12,6 +12,11 @@
 //! explicit NVMe write self-test) must call [`invalidate`] before cached data
 //! may be used again.
 
+// The range rule lives in its own file so `tests/storage_range.rs` can compile
+// it on the host without the rest of the kernel.
+#[path = "storage_range.rs"]
+mod storage_range;
+
 use crate::sync::SpinLock;
 use crate::{ahci, nvme};
 
@@ -39,7 +44,9 @@ impl Device {
 pub enum Error {
     NoDevice,
     NotReady,
-    OutOfRange,
+    /// A request outside the device. `lba` and `capacity` are device sectors,
+    /// `count` is the number of sectors the request asked for.
+    OutOfRange { lba: u64, count: u32, capacity: u64 },
     DmaUnavailable,
     Io,
     Busy,
@@ -50,7 +57,7 @@ impl Error {
         match self {
             Self::NoDevice => "device not found",
             Self::NotReady => "device not ready",
-            Self::OutOfRange => "LBA outside the device",
+            Self::OutOfRange { .. } => "LBA outside the device",
             Self::DmaUnavailable => "no free DMA page",
             Self::Io => "device I/O failed",
             Self::Busy => "request gate busy",
@@ -67,8 +74,14 @@ pub struct DeviceInfo {
 }
 
 impl DeviceInfo {
-    fn contains(self, lba: u64) -> bool {
-        self.sectors == 0 || lba < self.sectors
+    /// Refuse a request this device cannot hold. A device that did not report
+    /// a capacity refuses every request: the rule is in `storage_range`.
+    fn check(&self, lba: u64, count: u32) -> Result<(), Error> {
+        storage_range::check(lba, count, self.sectors).map_err(|error| Error::OutOfRange {
+            lba: error.lba,
+            count: error.count,
+            capacity: error.capacity,
+        })
     }
 }
 
@@ -81,11 +94,13 @@ pub fn info(device: Device) -> DeviceInfo {
             DeviceInfo {
                 available,
                 sector_size: SECTOR_BYTES as u32,
-                sectors: 0,
-                error: if available {
-                    "blocks; capacity not queried"
-                } else {
+                sectors: if available { report.sectors } else { 0 },
+                error: if !available {
                     report.error
+                } else if report.sectors == 0 {
+                    "blocks; IDENTIFY DEVICE did not report a capacity"
+                } else {
+                    "ok"
                 },
             }
         }
@@ -278,8 +293,8 @@ pub fn read(device: Device, lba: u64, out: &mut [u8; SECTOR_BYTES]) -> Result<()
             Error::NotReady
         }));
     }
-    if !report.contains(lba) {
-        return Err(record_error(Error::OutOfRange));
+    if let Err(error) = report.check(lba, 1) {
+        return Err(record_error(error));
     }
     let ok = match device {
         Device::Ahci => ahci::read_sector(lba, out),
@@ -307,8 +322,8 @@ pub fn write(device: Device, lba: u64, input: &[u8; SECTOR_BYTES]) -> Result<(),
             Error::NotReady
         }));
     }
-    if !report.contains(lba) {
-        return Err(record_error(Error::OutOfRange));
+    if let Err(error) = report.check(lba, 1) {
+        return Err(record_error(error));
     }
     let ok = match device {
         Device::Ahci => ahci::write_sector(lba, input),
@@ -423,8 +438,13 @@ pub fn self_test() -> (usize, usize) {
     let nvme = info(Device::Nvme);
     if nvme.available && nvme.sectors > 0 {
         let mut beyond = [0u8; SECTOR_BYTES];
-        check(read(Device::Nvme, nvme.sectors, &mut beyond) == Err(Error::OutOfRange));
-        check(last_error() == Error::OutOfRange);
+        let past = Error::OutOfRange {
+            lba: nvme.sectors,
+            count: 1,
+            capacity: nvme.sectors,
+        };
+        check(read(Device::Nvme, nvme.sectors, &mut beyond) == Err(past));
+        check(last_error() == past);
     }
 
     let (dma_checks, dma_failures) = crate::dma::self_test();
