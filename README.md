@@ -33,25 +33,25 @@ session.
 - **Shells** — the kernel shell `angel` and the ring-3 shell `ush`.
 - **Boot log** — every console line is also written to `/var/log/boot.log` on
   the AngelFS volume, with one marker line per boot (`kernel/src/log.rs`).
+- **Network** — an Intel e1000 with Ethernet, ARP, IPv4, ICMP echo, UDP and a
+  DNS client in `kernel/src/net/`. `scripts/test-net.sh` records three ICMP
+  replies from QEMU's user-mode network in `docs/NETWORK.md`. No hardware has
+  run it, there is no socket call, and there is no TCP.
 
-## Built, not yet seen in a boot
+## In the tree, not yet seen in a boot
 
-These parts are in the tree and have host tests, but no boot has used them yet.
+Both parts have host tests and neither one is started at boot.
 
 - **Windows.** A compositor with surfaces, alpha and damage tracking is in
   `kernel/src/gfx/`, and a terminal widget built on it is in
   `kernel/src/terminal/`. Host tests are `tests/gfx.rs` and `tests/terminal.rs`.
-  Nothing starts either one at boot, and `gfx` is not a shell command, so the
-  screen is still the framebuffer console in `kernel/src/splash.rs`.
+  Nothing starts either one, and `gfx` is not a shell command, so the screen is
+  still the framebuffer console in `kernel/src/splash.rs`.
 - **USB.** `kernel/src/xhci.rs` resets an xHCI controller, addresses one device
   and arms a HID boot keyboard; `xhci::init()` is in the boot path
   (`kernel/src/main.rs:578`). The report decoder has a host test,
   `tests/xhci_hid.rs`. No controller was available, so enumeration and typing
   are unverified.
-- **Network.** `kernel/src/net/` brings up an Intel e1000 and carries Ethernet,
-  ARP, IPv4, ICMP echo, UDP and a DNS client. `net::init()` runs at boot, but no
-  boot has used the interface; there is no socket API and no TCP. A DHCP client
-  exists on the `feat/dhcp` branch only.
 
 ## Quick start
 
@@ -162,16 +162,15 @@ services, no kernel-private shortcuts.
 - **AngelFS is young.** Files are limited to 4096 bytes through the VFS, and
   there is no journal. Recovery relies on the backup superblock and on
   `angelfs fsck`, which checks a volume offline.
-- **The network has no user-facing path.** Ethernet, ARP, IPv4, ICMP, UDP and
-  DNS are in the tree, but no boot has used them, there is no socket call, and
-  DHCP is not merged.
+- **The network has no user-facing path.** No socket call, no TCP, no IPv6, and
+  the only driver is the e1000. DHCP lives on the `feat/dhcp` branch.
 - **Bluetooth is a test double** speaking H4 over COM2 to a host emulator.
 - **x86_64 UEFI only**, Secure Boot off, and no physical machine has booted the
   system yet: every result comes from QEMU with OVMF.
 
 ## Roadmap
 
-- Take the network code through a first real boot, then add sockets and TCP.
+- Add sockets and TCP on top of the network slice.
 - Merge or drop the DHCP client on `feat/dhcp`.
 - A journal or copy-on-write for AngelFS.
 - Start the compositor and the terminal at boot and register the `gfx` command.
