@@ -1,0 +1,240 @@
+From d8b506dd782d12129506903c4f2839894959a223 Mon Sep 17 00:00:00 2001
+From: Lunoriy <297418407+Lunoriy@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 23:50:12 +0000
+Subject: [PATCH] usb: read whole blocks from the stick in the xHCI driver
+
+Part 4 of 5. storage_read splits a request into page-sized READ(10) commands
+and copies each reply into the caller's buffer, so the block layer and the GPT
+and FAT32 readers work on a stick unchanged. Reading only.
+---
+ kernel/src/xhci.rs | 144 +++++++++++++++++++++++++++++++--------------
+ 1 file changed, 101 insertions(+), 43 deletions(-)
+
+diff --git a/kernel/src/xhci.rs b/kernel/src/xhci.rs
+index a7ae7d0..0150e61 100644
+--- a/kernel/src/xhci.rs
++++ b/kernel/src/xhci.rs
+@@ -1986,12 +1986,11 @@ pub fn init() -> Info {
+                 if status & PORTSC_PP != 0 { "on" } else { "off" }
+             );
+             match attach_port(ctl, port) {
+-                Ok(true) => {
++                Ok(Attached::Keyboard) => {
+                     unsafe {
+                         INFO.keyboard = true;
+                         INFO.keyboard_port = port;
+                     }
+-                    arm_endpoint(ctl);
+                     set_state("keyboard armed");
+                     kprintln!(
+                         "[ xhci ] keyboard    slot {} | address {} | {:04x}:{:04x} | endpoint 0x{:02x} | MPS {} B | interval {}",
+@@ -2003,11 +2002,28 @@ pub fn init() -> Info {
+                         unsafe { INFO.endpoint_mps },
+                         unsafe { INFO.interval }
+                     );
+-                    return info();
+                 }
+-                Ok(false) => {
++                Ok(Attached::Storage) => {
++                    let storage = storage();
++                    let vendor = core::str::from_utf8(usb_msc::trimmed(&storage.vendor))
++                        .unwrap_or("?");
++                    let product = core::str::from_utf8(usb_msc::trimmed(&storage.product))
++                        .unwrap_or("?");
+                     kprintln!(
+-                        "[ xhci ] port {}      no HID boot keyboard on this port",
++                        "[ xhci ] storage     {} {} | slot {} | LUN {} of {} | {} blocks x {} bytes | {} MiB",
++                        vendor,
++                        product,
++                        storage.slot,
++                        storage.lun,
++                        storage.max_lun,
++                        storage.sectors,
++                        storage.block_bytes,
++                        storage.sectors * storage.block_bytes as u64 / (1024 * 1024)
++                    );
++                }
++                Ok(Attached::Other) => {
++                    kprintln!(
++                        "[ xhci ] port {}      no HID boot keyboard and no mass storage on this port",
+                         port
+                     );
+                 }
+@@ -2019,6 +2035,13 @@ pub fn init() -> Info {
+         port += 1;
+     }
+ 
++    // The keyboard endpoint is armed only now: its transfer stays pending, and a
++    // report event in the middle of a storage wait would be consumed by the
++    // wrong caller.
++    if unsafe { INFO.keyboard } {
++        arm_endpoint(ctl);
++    }
++
+     if connected == 0 {
+         set_state("running, no device");
+         kprintln!("[ xhci ] ports       no device attached to any root port");
+@@ -2028,13 +2051,21 @@ pub fn init() -> Info {
+     info()
+ }
+ 
+-fn attach_port(ctl: &mut Controller, port: u8) -> Result<bool, &'static str> {
+-    let (_status, speed) = match port_reset(ctl, port) {
+-        Ok(result) => result,
+-        Err(error) => {
+-            return Err(error);
+-        }
+-    };
++/// What one root port turned out to hold. The pointer path is its own branch,
++/// so a boot mouse is reported as `Other` and left configured but unused.
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum Attached {
++    Keyboard,
++    Storage,
++    Other,
++}
++
++/// Reset one root port, address the device, read its descriptors and set up the
++/// one interface this driver supports: a HID boot keyboard, or a mass-storage
++/// interface with bulk-only transport. A port carries one device, so the class
++/// in the configuration descriptor decides which path runs.
++fn attach_port(ctl: &mut Controller, port: u8) -> Result<Attached, &'static str> {
++    let (_status, speed) = port_reset(ctl, port)?;
+     unsafe {
+         INFO.speed = speed;
+     }
+@@ -2045,10 +2076,23 @@ fn attach_port(ctl: &mut Controller, port: u8) -> Result<bool, &'static str> {
+     );
+ 
+     let slot = enable_slot(ctl)?;
+-    ctl.slot = slot;
+-    let address = address_device(ctl, slot, speed, port)?;
+-    unsafe {
+-        INFO.address = address;
++    // The first device on the bus keeps the keyboard's endpoint 0 ring and slot
++    // context; a later one gets the storage pair, so neither device can move
++    // the other's producer state.
++    let ep0 = if unsafe { INFO.keyboard || STORAGE.present } {
++        Ep0::Storage
++    } else {
++        Ep0::Keyboard
++    };
++    match ep0 {
++        Ep0::Keyboard => ctl.slot = slot,
++        Ep0::Storage => ctl.msc_slot = slot,
++    }
++    let address = address_device(ctl, slot, speed, port, ep0)?;
++    if ep0 == Ep0::Keyboard {
++        unsafe {
++            INFO.address = address;
++        }
+     }
+     kprintln!(
+         "[ xhci ] slot {}      enabled | device address {}",
+@@ -2062,16 +2106,18 @@ fn attach_port(ctl: &mut Controller, port: u8) -> Result<bool, &'static str> {
+         reset_device(ctl, slot)?;
+     }
+ 
+-    let length = ctl.get_descriptor(1, 18)?;
++    let length = ctl.get_descriptor_on(ep0, slot, 1, 18)?;
+     if length < 18 {
+         return Err("device descriptor came back short");
+     }
+     let descriptor = descriptor_bytes(length);
+     let vendor = u16::from_le_bytes([descriptor[8], descriptor[9]]);
+     let product = u16::from_le_bytes([descriptor[10], descriptor[11]]);
+-    unsafe {
+-        INFO.vendor = vendor;
+-        INFO.product = product;
++    if ep0 == Ep0::Keyboard {
++        unsafe {
++            INFO.vendor = vendor;
++            INFO.product = product;
++        }
+     }
+     kprintln!(
+         "[ xhci ] device      {:04x}:{:04x} | USB {}.{} | EP0 max packet {} | {} configuration(s)",
+@@ -2083,7 +2129,7 @@ fn attach_port(ctl: &mut Controller, port: u8) -> Result<bool, &'static str> {
+         descriptor[17]
+     );
+ 
+-    let header = ctl.get_descriptor(2, 9)?;
++    let header = ctl.get_descriptor_on(ep0, slot, 2, 9)?;
+     if header < 9 {
+         return Err("configuration descriptor header came back short");
+     }
+@@ -2092,29 +2138,41 @@ fn attach_port(ctl: &mut Controller, port: u8) -> Result<bool, &'static str> {
+     if total < 9 || total > 512 {
+         return Err("configuration descriptor reports an impossible length");
+     }
+-    let read = ctl.get_descriptor(2, total)?;
++    let read = ctl.get_descriptor_on(ep0, slot, 2, total)?;
+     let (interface, kind) = scan_configuration(descriptor_bytes(read));
+-    if kind == 2 {
+-        return Ok(false);
+-    }
+-    if interface.config_value == 0 {
+-        return Err("configuration descriptor has no usable configuration value");
+-    }
+-
+-    ctl.request(0x09, interface.config_value as u16, 0, 0)?;
+-    kprintln!(
+-        "[ xhci ] config      set to {} | interface {} | protocol {}{}",
+-        interface.config_value,
+-        interface.interface,
+-        interface.protocol,
+-        if kind == 1 {
+-            " (boot mouse, not a keyboard)"
+-        } else {
+-            ""
++    if kind == 0 {
++        // Only one keyboard is wired into this driver, and it needs the
++        // keyboard's own endpoint 0 ring.
++        if ep0 != Ep0::Keyboard {
++            kprintln!(
++                "[ xhci ] port {}      a second HID keyboard is not supported",
++                port
++            );
++            return Ok(Attached::Other);
+         }
+-    );
+-    if kind == 1 {
+-        return Ok(false);
++        if interface.config_value == 0 {
++            return Err("configuration descriptor has no usable configuration value");
++        }
++        ctl.request(0x09, interface.config_value as u16, 0, 0)?;
++        kprintln!(
++            "[ xhci ] config      set to {} | interface {} | protocol {}",
++            interface.config_value, interface.interface, interface.protocol
++        );
++    } else if kind == 1 {
++        if interface.config_value != 0 {
++            let _ = ctl.request(0x09, interface.config_value as u16, 0, 0);
++        }
++        kprintln!(
++            "[ xhci ] config      set to {} | interface {} | boot mouse, the pointer path is a separate branch",
++            interface.config_value, interface.interface
++        );
++        return Ok(Attached::Other);
++    } else {
++        let Some(msc) = scan_storage(descriptor_bytes(read)) else {
++            return Ok(Attached::Other);
++        };
++        enumerate_storage(ctl, ep0, slot, speed, port, address, &msc)?;
++        return Ok(Attached::Storage);
+     }
+ 
+     // Boot protocol, then an indefinite idle period: the keyboard reports only
+@@ -2137,7 +2195,7 @@ fn attach_port(ctl: &mut Controller, port: u8) -> Result<bool, &'static str> {
+         interface.interval,
+         page_address(ptr::addr_of_mut!(EPDATA))
+     );
+-    Ok(true)
++    Ok(Attached::Keyboard)
+ }
+ 
+ // ------------------------------- polling ----------------------------------
+-- 
+2.43.0
+
