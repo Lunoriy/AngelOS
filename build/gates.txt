@@ -1,18 +1,286 @@
-branch=feat/dns
-base=1d224d186cd12824acbd3aae146b25165c718718
+branch=feat/dhcp
+base=c90e430554047be9b0a6eb91b8975dbb0e180bfd
 reapply=false
-Switched to a new branch 'integrate/feat/dns'
+Switched to a new branch 'integrate/feat/dhcp'
 M	build/gates.txt
-branch 'integrate/feat/dns' set up to track 'origin/main'.
+branch 'integrate/feat/dhcp' set up to track 'origin/main'.
 checkout code=0
 Auto-merging CHANGELOG.md
-Automatic merge went well; stopped before committing as requested
-merge code=0
-unmerged: 
+CONFLICT (content): Merge conflict in CHANGELOG.md
+Auto-merging Cargo.lock
+CONFLICT (content): Merge conflict in Cargo.lock
+Auto-merging Cargo.toml
+CONFLICT (content): Merge conflict in Cargo.toml
+Auto-merging docs/architecture/net.md
+Auto-merging kernel/Cargo.toml
+CONFLICT (content): Merge conflict in kernel/Cargo.toml
+Auto-merging kernel/src/main.rs
+Auto-merging kernel/src/net/config.rs
+CONFLICT (content): Merge conflict in kernel/src/net/config.rs
+Auto-merging kernel/src/net/mod.rs
+CONFLICT (content): Merge conflict in kernel/src/net/mod.rs
+Auto-merging kernel/src/net/tests.rs
+Automatic merge failed; fix conflicts and then commit the result.
+merge code=1
+unmerged: CHANGELOG.md Cargo.lock Cargo.toml kernel/Cargo.toml kernel/src/net/config.rs kernel/src/net/mod.rs
 main.rs: no conflict
+md union CHANGELOG.md code=0
+Updated 1 path from the index
+theirs Cargo.lock code=0
+Updated 1 path from the index
+theirs Cargo.toml code=0
+Updated 1 path from the index
+theirs kernel/Cargo.toml code=0
+Updated 1 path from the index
+theirs kernel/src/net/config.rs code=0
+Updated 1 path from the index
+theirs kernel/src/net/mod.rs code=0
 commit code=0
-head is now 4a273c4
-4a273c4 feat: add the DNS client
+head is now 19d2593
+19d2593 feat: add the DHCP client
 stage gates
-gate check=0 build=0 docs=0 smoke=0
+gate check=101 build=101 docs=0 smoke=1
+--- check tail
+
+[1m[91merror[E0433][0m[1m: cannot find module or crate `angeldns` in this scope[0m
+   [1m[94m--> [0mkernel/src/net/tests.rs:549:9
+    [1m[94m|[0m
+[1m[94m549[0m [1m[94m|[0m         angeldns::parse_answer(&[], 1, angeldns::TYPE_A).is_err(),
+    [1m[94m|[0m         [1m[91m^^^^^^^^[0m [1m[91muse of unresolved module or unlinked crate `angeldns`[0m
+    [1m[94m|[0m
+[1m[96mhelp[0m: there is a crate or module with a similar name
+    [1m[94m|[0m
+[1m[94m549[0m [91m- [0m        [91mangeldns[0m::parse_answer(&[], 1, angeldns::TYPE_A).is_err(),
+[1m[94m549[0m [92m+ [0m        [92mangelfs[0m::parse_answer(&[], 1, angeldns::TYPE_A).is_err(),
+    [1m[94m|[0m
+
+[1m[91merror[E0433][0m[1m: cannot find module or crate `angeldns` in this scope[0m
+   [1m[94m--> [0mkernel/src/net/tests.rs:549:40
+    [1m[94m|[0m
+[1m[94m549[0m [1m[94m|[0m         angeldns::parse_answer(&[], 1, angeldns::TYPE_A).is_err(),
+    [1m[94m|[0m                                        [1m[91m^^^^^^^^[0m [1m[91muse of unresolved module or unlinked crate `angeldns`[0m
+    [1m[94m|[0m
+[1m[96mhelp[0m: there is a crate or module with a similar name
+    [1m[94m|[0m
+[1m[94m549[0m [91m- [0m        angeldns::parse_answer(&[], 1, [91mangeldns[0m::TYPE_A).is_err(),
+[1m[94m549[0m [92m+ [0m        angeldns::parse_answer(&[], 1, [92mangelfs[0m::TYPE_A).is_err(),
+    [1m[94m|[0m
+
+[1m[91merror[E0433][0m[1m: cannot find module or crate `angeldns` in this scope[0m
+   [1m[94m--> [0mkernel/src/net/tests.rs:553:9
+    [1m[94m|[0m
+[1m[94m553[0m [1m[94m|[0m         angeldns::build_query("angel/example", angeldns::TYPE_A, 1, &mut query).is_err(),
+    [1m[94m|[0m         [1m[91m^^^^^^^^[0m [1m[91muse of unresolved module or unlinked crate `angeldns`[0m
+    [1m[94m|[0m
+[1m[96mhelp[0m: there is a crate or module with a similar name
+    [1m[94m|[0m
+[1m[94m553[0m [91m- [0m        [91mangeldns[0m::build_query("angel/example", angeldns::TYPE_A, 1, &mut query).is_err(),
+[1m[94m553[0m [92m+ [0m        [92mangelfs[0m::build_query("angel/example", angeldns::TYPE_A, 1, &mut query).is_err(),
+    [1m[94m|[0m
+
+[1m[91merror[E0433][0m[1m: cannot find module or crate `angeldns` in this scope[0m
+   [1m[94m--> [0mkernel/src/net/tests.rs:553:48
+    [1m[94m|[0m
+[1m[94m553[0m [1m[94m|[0m         angeldns::build_query("angel/example", angeldns::TYPE_A, 1, &mut query).is_err(),
+    [1m[94m|[0m                                                [1m[91m^^^^^^^^[0m [1m[91muse of unresolved module or unlinked crate `angeldns`[0m
+    [1m[94m|[0m
+[1m[96mhelp[0m: there is a crate or module with a similar name
+    [1m[94m|[0m
+[1m[94m553[0m [91m- [0m        angeldns::build_query("angel/example", [91mangeldns[0m::TYPE_A, 1, &mut query).is_err(),
+[1m[94m553[0m [92m+ [0m        angeldns::build_query("angel/example", [92mangelfs[0m::TYPE_A, 1, &mut query).is_err(),
+    [1m[94m|[0m
+
+[1m[91merror[E0433][0m[1m: cannot find module or crate `angeldns` in this scope[0m
+   [1m[94m--> [0mkernel/src/net/tests.rs:562:48
+    [1m[94m|[0m
+[1m[94m562[0m [1m[94m|[0m         super::dns::cache_status().capacity == angeldns::MAX_CACHE_ENTRIES,
+    [1m[94m|[0m                                                [1m[91m^^^^^^^^[0m [1m[91muse of unresolved module or unlinked crate `angeldns`[0m
+    [1m[94m|[0m
+[1m[96mhelp[0m: there is a crate or module with a similar name
+    [1m[94m|[0m
+[1m[94m562[0m [91m- [0m        super::dns::cache_status().capacity == [91mangeldns[0m::MAX_CACHE_ENTRIES,
+[1m[94m562[0m [92m+ [0m        super::dns::cache_status().capacity == [92mangelfs[0m::MAX_CACHE_ENTRIES,
+    [1m[94m|[0m
+
+[1m[91merror[E0308][0m[1m: mismatched types[0m
+   [1m[94m--> [0mkernel/src/net/tests.rs:567:41
+    [1m[94m|[0m
+[1m[94m567[0m [1m[94m|[0m             .map(|parsed| parsed.dns == [10, 0, 2, 9])
+    [1m[94m|[0m                           [1m[94m----------[0m    [1m[91m^^^^^^^^^^^^^[0m [1m[91mexpected `Option<[u8; 4]>`, found `[{integer}; 4]`[0m
+    [1m[94m|[0m                           [1m[94m|[0m
+    [1m[94m|[0m                           [1m[94mexpected because this is `core::option::Option<[u8; 4]>`[0m
+    [1m[94m|[0m
+    [1m[94m= [0m[1mnote[0m: expected enum `[1m[35mcore::option::Option<[u8; 4]>[0m`
+              found array `[1m[35m[{integer}; 4][0m`
+[1m[96mhelp[0m: try wrapping the expression in `core::prelude::v1::Some`
+    [1m[94m|[0m
+[1m[94m567[0m [1m[94m| [0m            .map(|parsed| parsed.dns == [92mcore::prelude::v1::Some([0m[10, 0, 2, 9][92m)[0m)
+    [1m[94m|[0m                                         [92m++++++++++++++++++++++++[0m             [92m+[0m
+
+[1mSome errors have detailed explanations: E0308, E0432, E0433.[0m
+[1mFor more information about an error, try `rustc --explain E0308`.[0m
+[1m[33mwarning[0m: `angelos-kernel` (bin "angelos") generated 1 warning
+[1m[91merror[0m: could not compile `angelos-kernel` (bin "angelos") due to 17 previous errors; 1 warning emitted
+--- build tail
+
+[1m[91merror[E0433][0m[1m: cannot find module or crate `angeldns` in this scope[0m
+   [1m[94m--> [0mkernel/src/net/tests.rs:549:9
+    [1m[94m|[0m
+[1m[94m549[0m [1m[94m|[0m         angeldns::parse_answer(&[], 1, angeldns::TYPE_A).is_err(),
+    [1m[94m|[0m         [1m[91m^^^^^^^^[0m [1m[91muse of unresolved module or unlinked crate `angeldns`[0m
+    [1m[94m|[0m
+[1m[96mhelp[0m: there is a crate or module with a similar name
+    [1m[94m|[0m
+[1m[94m549[0m [91m- [0m        [91mangeldns[0m::parse_answer(&[], 1, angeldns::TYPE_A).is_err(),
+[1m[94m549[0m [92m+ [0m        [92mangelfs[0m::parse_answer(&[], 1, angeldns::TYPE_A).is_err(),
+    [1m[94m|[0m
+
+[1m[91merror[E0433][0m[1m: cannot find module or crate `angeldns` in this scope[0m
+   [1m[94m--> [0mkernel/src/net/tests.rs:549:40
+    [1m[94m|[0m
+[1m[94m549[0m [1m[94m|[0m         angeldns::parse_answer(&[], 1, angeldns::TYPE_A).is_err(),
+    [1m[94m|[0m                                        [1m[91m^^^^^^^^[0m [1m[91muse of unresolved module or unlinked crate `angeldns`[0m
+    [1m[94m|[0m
+[1m[96mhelp[0m: there is a crate or module with a similar name
+    [1m[94m|[0m
+[1m[94m549[0m [91m- [0m        angeldns::parse_answer(&[], 1, [91mangeldns[0m::TYPE_A).is_err(),
+[1m[94m549[0m [92m+ [0m        angeldns::parse_answer(&[], 1, [92mangelfs[0m::TYPE_A).is_err(),
+    [1m[94m|[0m
+
+[1m[91merror[E0433][0m[1m: cannot find module or crate `angeldns` in this scope[0m
+   [1m[94m--> [0mkernel/src/net/tests.rs:553:9
+    [1m[94m|[0m
+[1m[94m553[0m [1m[94m|[0m         angeldns::build_query("angel/example", angeldns::TYPE_A, 1, &mut query).is_err(),
+    [1m[94m|[0m         [1m[91m^^^^^^^^[0m [1m[91muse of unresolved module or unlinked crate `angeldns`[0m
+    [1m[94m|[0m
+[1m[96mhelp[0m: there is a crate or module with a similar name
+    [1m[94m|[0m
+[1m[94m553[0m [91m- [0m        [91mangeldns[0m::build_query("angel/example", angeldns::TYPE_A, 1, &mut query).is_err(),
+[1m[94m553[0m [92m+ [0m        [92mangelfs[0m::build_query("angel/example", angeldns::TYPE_A, 1, &mut query).is_err(),
+    [1m[94m|[0m
+
+[1m[91merror[E0433][0m[1m: cannot find module or crate `angeldns` in this scope[0m
+   [1m[94m--> [0mkernel/src/net/tests.rs:553:48
+    [1m[94m|[0m
+[1m[94m553[0m [1m[94m|[0m         angeldns::build_query("angel/example", angeldns::TYPE_A, 1, &mut query).is_err(),
+    [1m[94m|[0m                                                [1m[91m^^^^^^^^[0m [1m[91muse of unresolved module or unlinked crate `angeldns`[0m
+    [1m[94m|[0m
+[1m[96mhelp[0m: there is a crate or module with a similar name
+    [1m[94m|[0m
+[1m[94m553[0m [91m- [0m        angeldns::build_query("angel/example", [91mangeldns[0m::TYPE_A, 1, &mut query).is_err(),
+[1m[94m553[0m [92m+ [0m        angeldns::build_query("angel/example", [92mangelfs[0m::TYPE_A, 1, &mut query).is_err(),
+    [1m[94m|[0m
+
+[1m[91merror[E0433][0m[1m: cannot find module or crate `angeldns` in this scope[0m
+   [1m[94m--> [0mkernel/src/net/tests.rs:562:48
+    [1m[94m|[0m
+[1m[94m562[0m [1m[94m|[0m         super::dns::cache_status().capacity == angeldns::MAX_CACHE_ENTRIES,
+    [1m[94m|[0m                                                [1m[91m^^^^^^^^[0m [1m[91muse of unresolved module or unlinked crate `angeldns`[0m
+    [1m[94m|[0m
+[1m[96mhelp[0m: there is a crate or module with a similar name
+    [1m[94m|[0m
+[1m[94m562[0m [91m- [0m        super::dns::cache_status().capacity == [91mangeldns[0m::MAX_CACHE_ENTRIES,
+[1m[94m562[0m [92m+ [0m        super::dns::cache_status().capacity == [92mangelfs[0m::MAX_CACHE_ENTRIES,
+    [1m[94m|[0m
+
+[1m[91merror[E0308][0m[1m: mismatched types[0m
+   [1m[94m--> [0mkernel/src/net/tests.rs:567:41
+    [1m[94m|[0m
+[1m[94m567[0m [1m[94m|[0m             .map(|parsed| parsed.dns == [10, 0, 2, 9])
+    [1m[94m|[0m                           [1m[94m----------[0m    [1m[91m^^^^^^^^^^^^^[0m [1m[91mexpected `Option<[u8; 4]>`, found `[{integer}; 4]`[0m
+    [1m[94m|[0m                           [1m[94m|[0m
+    [1m[94m|[0m                           [1m[94mexpected because this is `core::option::Option<[u8; 4]>`[0m
+    [1m[94m|[0m
+    [1m[94m= [0m[1mnote[0m: expected enum `[1m[35mcore::option::Option<[u8; 4]>[0m`
+              found array `[1m[35m[{integer}; 4][0m`
+[1m[96mhelp[0m: try wrapping the expression in `core::prelude::v1::Some`
+    [1m[94m|[0m
+[1m[94m567[0m [1m[94m| [0m            .map(|parsed| parsed.dns == [92mcore::prelude::v1::Some([0m[10, 0, 2, 9][92m)[0m)
+    [1m[94m|[0m                                         [92m++++++++++++++++++++++++[0m             [92m+[0m
+
+[1mSome errors have detailed explanations: E0308, E0432, E0433.[0m
+[1mFor more information about an error, try `rustc --explain E0308`.[0m
+[1m[33mwarning[0m: `angelos-kernel` (bin "angelos") generated 1 warning
+[1m[91merror[0m: could not compile `angelos-kernel` (bin "angelos") due to 17 previous errors; 1 warning emitted
+--- smoke tail
+[1m[91merror[E0433][0m[1m: cannot find module or crate `angeldns` in this scope[0m
+   [1m[94m--> [0mkernel/src/net/tests.rs:549:9
+    [1m[94m|[0m
+[1m[94m549[0m [1m[94m|[0m         angeldns::parse_answer(&[], 1, angeldns::TYPE_A).is_err(),
+    [1m[94m|[0m         [1m[91m^^^^^^^^[0m [1m[91muse of unresolved module or unlinked crate `angeldns`[0m
+    [1m[94m|[0m
+[1m[96mhelp[0m: there is a crate or module with a similar name
+    [1m[94m|[0m
+[1m[94m549[0m [91m- [0m        [91mangeldns[0m::parse_answer(&[], 1, angeldns::TYPE_A).is_err(),
+[1m[94m549[0m [92m+ [0m        [92mangelfs[0m::parse_answer(&[], 1, angeldns::TYPE_A).is_err(),
+    [1m[94m|[0m
+
+[1m[91merror[E0433][0m[1m: cannot find module or crate `angeldns` in this scope[0m
+   [1m[94m--> [0mkernel/src/net/tests.rs:549:40
+    [1m[94m|[0m
+[1m[94m549[0m [1m[94m|[0m         angeldns::parse_answer(&[], 1, angeldns::TYPE_A).is_err(),
+    [1m[94m|[0m                                        [1m[91m^^^^^^^^[0m [1m[91muse of unresolved module or unlinked crate `angeldns`[0m
+    [1m[94m|[0m
+[1m[96mhelp[0m: there is a crate or module with a similar name
+    [1m[94m|[0m
+[1m[94m549[0m [91m- [0m        angeldns::parse_answer(&[], 1, [91mangeldns[0m::TYPE_A).is_err(),
+[1m[94m549[0m [92m+ [0m        angeldns::parse_answer(&[], 1, [92mangelfs[0m::TYPE_A).is_err(),
+    [1m[94m|[0m
+
+[1m[91merror[E0433][0m[1m: cannot find module or crate `angeldns` in this scope[0m
+   [1m[94m--> [0mkernel/src/net/tests.rs:553:9
+    [1m[94m|[0m
+[1m[94m553[0m [1m[94m|[0m         angeldns::build_query("angel/example", angeldns::TYPE_A, 1, &mut query).is_err(),
+    [1m[94m|[0m         [1m[91m^^^^^^^^[0m [1m[91muse of unresolved module or unlinked crate `angeldns`[0m
+    [1m[94m|[0m
+[1m[96mhelp[0m: there is a crate or module with a similar name
+    [1m[94m|[0m
+[1m[94m553[0m [91m- [0m        [91mangeldns[0m::build_query("angel/example", angeldns::TYPE_A, 1, &mut query).is_err(),
+[1m[94m553[0m [92m+ [0m        [92mangelfs[0m::build_query("angel/example", angeldns::TYPE_A, 1, &mut query).is_err(),
+    [1m[94m|[0m
+
+[1m[91merror[E0433][0m[1m: cannot find module or crate `angeldns` in this scope[0m
+   [1m[94m--> [0mkernel/src/net/tests.rs:553:48
+    [1m[94m|[0m
+[1m[94m553[0m [1m[94m|[0m         angeldns::build_query("angel/example", angeldns::TYPE_A, 1, &mut query).is_err(),
+    [1m[94m|[0m                                                [1m[91m^^^^^^^^[0m [1m[91muse of unresolved module or unlinked crate `angeldns`[0m
+    [1m[94m|[0m
+[1m[96mhelp[0m: there is a crate or module with a similar name
+    [1m[94m|[0m
+[1m[94m553[0m [91m- [0m        angeldns::build_query("angel/example", [91mangeldns[0m::TYPE_A, 1, &mut query).is_err(),
+[1m[94m553[0m [92m+ [0m        angeldns::build_query("angel/example", [92mangelfs[0m::TYPE_A, 1, &mut query).is_err(),
+    [1m[94m|[0m
+
+[1m[91merror[E0433][0m[1m: cannot find module or crate `angeldns` in this scope[0m
+   [1m[94m--> [0mkernel/src/net/tests.rs:562:48
+    [1m[94m|[0m
+[1m[94m562[0m [1m[94m|[0m         super::dns::cache_status().capacity == angeldns::MAX_CACHE_ENTRIES,
+    [1m[94m|[0m                                                [1m[91m^^^^^^^^[0m [1m[91muse of unresolved module or unlinked crate `angeldns`[0m
+    [1m[94m|[0m
+[1m[96mhelp[0m: there is a crate or module with a similar name
+    [1m[94m|[0m
+[1m[94m562[0m [91m- [0m        super::dns::cache_status().capacity == [91mangeldns[0m::MAX_CACHE_ENTRIES,
+[1m[94m562[0m [92m+ [0m        super::dns::cache_status().capacity == [92mangelfs[0m::MAX_CACHE_ENTRIES,
+    [1m[94m|[0m
+
+[1m[91merror[E0308][0m[1m: mismatched types[0m
+   [1m[94m--> [0mkernel/src/net/tests.rs:567:41
+    [1m[94m|[0m
+[1m[94m567[0m [1m[94m|[0m             .map(|parsed| parsed.dns == [10, 0, 2, 9])
+    [1m[94m|[0m                           [1m[94m----------[0m    [1m[91m^^^^^^^^^^^^^[0m [1m[91mexpected `Option<[u8; 4]>`, found `[{integer}; 4]`[0m
+    [1m[94m|[0m                           [1m[94m|[0m
+    [1m[94m|[0m                           [1m[94mexpected because this is `core::option::Option<[u8; 4]>`[0m
+    [1m[94m|[0m
+    [1m[94m= [0m[1mnote[0m: expected enum `[1m[35mcore::option::Option<[u8; 4]>[0m`
+              found array `[1m[35m[{integer}; 4][0m`
+[1m[96mhelp[0m: try wrapping the expression in `core::prelude::v1::Some`
+    [1m[94m|[0m
+[1m[94m567[0m [1m[94m| [0m            .map(|parsed| parsed.dns == [92mcore::prelude::v1::Some([0m[10, 0, 2, 9][92m)[0m)
+    [1m[94m|[0m                                         [92m++++++++++++++++++++++++[0m             [92m+[0m
+
+[1mSome errors have detailed explanations: E0308, E0432, E0433.[0m
+[1mFor more information about an error, try `rustc --explain E0308`.[0m
+[1m[33mwarning[0m: `angelos-kernel` (bin "angelos") generated 1 warning
+[1m[91merror[0m: could not compile `angelos-kernel` (bin "angelos") due to 17 previous errors; 1 warning emitted
+[smoke] build failed
 stage record
