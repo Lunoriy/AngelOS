@@ -1,0 +1,12 @@
+[package]
+name = "angelfs"
+version = "0.1.0"
+edition = "2021"
+description = "AngelFS: checksummed, copy-on-write metadata filesystem used by the AngelOS kernel"
+publish = false
+
+[lib]
+name = "angelfs"
+path = "src/lib.rs"
+
+[dependencies]
