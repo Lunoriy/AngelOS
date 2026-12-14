@@ -594,6 +594,59 @@ fn kernel_main() -> usize {
         kprintln!("[ core ] ioapic      not initialized: {}", clock.ioapic_error);
     }
 
+    // Input comes up after the APIC: the PS/2 lines are taken on the legacy
+    // 8259 with fixed vectors, so this only needs the IDT and the PIC to be
+    // live. A device that does not answer leaves the 8042 in polled mode.
+    let ps2 = input::init();
+    if ps2.controller {
+        kprintln!(
+            "[input] ps2        8042 | keyboard IRQ {:#04x} | mouse IRQ {:#04x} | mouse packets {} | {} events",
+            ps2.keyboard_irq,
+            ps2.mouse_irq,
+            ps2.mouse_packet_len,
+            ps2.events
+        );
+    } else {
+        kprintln!("[input] ps2        unavailable: {}", ps2.error);
+    }
+    if ps2.controller && (ps2.keyboard_irq == 0 || ps2.mouse_irq == 0) {
+        kprintln!(
+            "[input] ps2        fallback: polled 8042 ({}), the shell still reads keys",
+            ps2.error
+        );
+    }
+    let input_test = input::self_test();
+    kprintln!(
+        "[input] self-test  {} checks, {} failures: {}",
+        input_test.checks,
+        input_test.failures,
+        if input_test.ok() { "PASS" } else { "FAIL" }
+    );
+
+    // xHCI discovery is read-only bring-up. USB HID needs enumeration and the
+    // boot protocol, which this slice does not have; the PS/2 path is the live
+    // one and the absence of a controller is reported, never fatal.
+    let xhci = input::usb::init();
+    if xhci.found {
+        kprintln!(
+            "[usb] xhci         BAR={:#x} | version {:#06x} | slots {} ports {} | no-op {} | connected {}",
+            xhci.bar,
+            xhci.version,
+            xhci.max_slots,
+            xhci.max_ports,
+            if xhci.noop_ok { "PASS" } else { "FAIL" },
+            xhci.ports_connected
+        );
+        if !xhci.initialized {
+            kprintln!("[usb] xhci         stopped: {}", xhci.error);
+        } else if !xhci.error.is_empty() {
+            kprintln!("[usb] xhci         note: {}", xhci.error);
+        }
+        kprintln!("[usb] hid          PLANNED: enumeration, HID boot protocol and transfers are not implemented");
+    } else {
+        kprintln!("[usb] xhci         no controller on the PCI bus");
+    }
+
     let smp = smp::init();
     kprintln!(
         "[ smp ] cpus       {} discovered | BSP apic {} | APs online {}/{}",
