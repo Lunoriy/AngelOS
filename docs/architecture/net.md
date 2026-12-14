@@ -11,11 +11,11 @@ unchanged.
 
 | Layer | State | Evidence |
 | --- | --- | --- |
-| Network device discovery | partial | PCI class `0x02` functions are listed, nothing is bound to them (`kernel/src/shell.rs:1743`, `kernel/src/shell.rs:1823`) |
+| Network device discovery | present | PCI enumeration in `kernel/src/pci.rs`; the e1000 function is bound in `kernel/src/net/e1000.rs` |
 | Device driver | present | Intel e1000 bring-up with 32 receive and 8 transmit descriptors (`docs/NETWORK.md`) |
 | Packet buffer, RX/TX ring | present | fixed buffers in the driver arena, copied into `kernel/src/net/packet.rs` |
 | Link layer (Ethernet/ARP) | present | `kernel/src/net/ethernet.rs`, `kernel/src/net/arp.rs` |
-| IP, ICMP, UDP, TCP | partial | IPv4, ICMP echo, UDP and the DNS client in `kernel/src/net/`; TCP is still missing |
+| IP, ICMP, UDP, TCP | partial | IPv4, ICMP echo, UDP and the DNS client in `kernel/src/net/`; TCP is not written |
 | Sockets and syscalls | missing | the syscall table has no socket or send/recv call |
 | Bluetooth HCI transport | partial | H4 framing over COM2 to a host-side test controller (`kernel/src/bluetooth.rs:1`) |
 
@@ -25,21 +25,15 @@ unchanged.
 `kernel/src/pci.rs` already found and prints every function whose class byte is
 `0x02`. The listing is informational.
 
-```
-kernel/src/shell.rs:1823  fn manager_network() {
-kernel/src/shell.rs:1825      manager_list(0x02, None, "network");
-kernel/src/shell.rs:1826      kprintln!("[pm] boundary   no e1000/virtio driver, no RX/TX, no IP stack");
-```
+The boundary line in `kernel/src/shell.rs:1998` still says there is no e1000
+driver and no IP stack, and the help text above it (`kernel/src/shell.rs:1992`)
+still says no network or USB driver is implemented. Both lines are older than
+the drivers: `kernel/src/net/e1000.rs` binds the device and moves frames, and
+`kernel/src/xhci.rs` drives the USB controller. `manager` looks at the PCI table
+and not at either driver.
 
-No BAR is programmed and no function is enabled (`kernel/src/pci.rs:298` reads
-the class byte; enumeration is read-only), so the listing cannot be turned into
-a working interface without a driver.
-
-The `manager` help text states the same boundary for all buses:
-
-```
-kernel/src/shell.rs:1820  [pm] boundary   inventory only; network/USB/HDMI/DP drivers are not implemented
-```
+The listing itself is read-only: `kernel/src/pci.rs:298` reads the class byte
+and writes nothing.
 
 ## Bluetooth transport
 
@@ -185,8 +179,10 @@ NXDOMAIN, TTL expiry and the 32-entry limit.
 
 - No TCP and no IPv6, and no socket interface: user space cannot reach the
   network. UDP exists for the DNS client only.
-- No Ethernet or Wi-Fi driver. Network-class PCI functions are printed and
-  then ignored.
+- One driver: Intel e1000. There is no Wi-Fi and no virtio-net, and any other
+  network-class function is printed and then ignored.
+- No DHCP client in this tree. The address and the DNS server come from
+  `/etc/network.conf`; `feat/dhcp` has a client that is not merged.
 - The Bluetooth path is a protocol test double. It needs a host harness on the
   other end of COM2 and it does no pairing, no L2CAP, no SDP and no GATT.
 - COM2 is a fixed port. A machine without a second UART cannot run the test
@@ -195,8 +191,8 @@ NXDOMAIN, TTL expiry and the 32-entry limit.
   waits for its 1500 ms deadline.
 - No statistics beyond command and event counters, and no error recovery: after
   `fail()` the only way back is another `init()`.
-- USB networking is out of reach as long as there is no USB host controller
-  driver (`kernel/src/shell.rs:1832`).
+- USB networking is out of reach. The xHCI driver carries one HID boot keyboard
+  and no other class.
 
 ## See also
 
