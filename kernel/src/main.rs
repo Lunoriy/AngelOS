@@ -377,14 +377,20 @@ fn kernel_main() -> usize {
         heap_stats.slab_pages
     );
 
-    // Graphics: the compositor takes the framebuffer once the heap can hold the
-    // back buffer. A refused allocation or a hardware fault is logged and the
-    // boot continues on the direct console.
+    // Graphics: the compositor and then the terminal window take the framebuffer
+    // once the heap can hold the back buffer. The window is created before the
+    // next console line, so every boot line from here on lands in its grid. A
+    // refused allocation is logged and the boot continues on the direct console.
     let gfx_ready = gfx::platform::init();
-    if gfx_ready {
-        // Compose one frame before the line, so it reports a measured time.
-        let _ = gfx::platform::compose_boot_frame();
+    let terminal_ready = gfx_ready && terminal::platform::init();
+    if terminal_ready {
         let _ = gfx::shell::boot_line(&mut gfx::shell::Console);
+        let _ = terminal::platform::window_line(&mut gfx::shell::Console);
+    } else if gfx_ready {
+        kprintln!(
+            "[ gfx ] error        terminal window unavailable: {} | console stays direct",
+            terminal::platform::last_error()
+        );
     } else {
         kprintln!(
             "[ gfx ] error        compositor unavailable: {} | console stays direct",
@@ -806,44 +812,15 @@ fn kernel_main() -> usize {
     // the mounted AngelFS volume, once, before the shell takes the console.
     log::init(interrupts::ticks());
 
-    // The window system's first real frame: one window with a border and a
-    // title bar. The boot console writes to the framebuffer directly, so the
-    // frame goes up after the last boot line: the serial log keeps the text and
-    // the display shows the window.
-    if gfx_ready {
-        match gfx::platform::compose_boot_frame() {
-            Some(frame) => {
-                kprintln!(
-                    "[ gfx ] window       '{}' {}x{} at {},{} | border {} px | title bar {} px | {} surfaces | composed {} px in {} us",
-                    gfx::platform::WINDOW_TITLE,
-                    gfx::platform::WINDOW_RECT.width,
-                    gfx::platform::WINDOW_RECT.height,
-                    gfx::platform::WINDOW_RECT.x,
-                    gfx::platform::WINDOW_RECT.y,
-                    gfx::platform::WINDOW_BORDER,
-                    gfx::platform::TITLE_HEIGHT,
-                    frame.surfaces,
-                    frame.composed,
-                    frame.compose_us
-                );
-                match gfx::platform::present_boot_frame() {
-                    Some((pixels, rects, present_us)) => kprintln!(
-                        "[ gfx ] present      {} px in {} rect(s) | present {} us",
-                        pixels,
-                        rects,
-                        present_us
-                    ),
-                    None => kprintln!(
-                        "[ gfx ] present      none: {}",
-                        gfx::platform::last_error()
-                    ),
-                }
-            }
-            None => kprintln!(
-                "[ gfx ] window       not drawn: {}",
-                gfx::platform::last_error()
-            ),
-        }
+    // Every boot line printed since the window was created is already in the
+    // terminal grid. Present the last batch and report the window once more, so
+    // the log states what the shell starts with.
+    if terminal_ready {
+        let presented = terminal::platform::flush();
+        kprintln!(
+            "[ gfx ] terminal     window is the only text target | boot lines in the grid | presented: {}",
+            flag(presented)
+        );
     }
 
     // Hand the BSP to the scheduler. The shell continues as a real kernel
