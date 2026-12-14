@@ -112,7 +112,7 @@ The frame counters report what that costs:
 
 ```
 [gfx] stat         frames 1 | idle 0 | damage merges 0 | composed 786432 px | presented 0 px | rects 0
-[gfx] budget       compose 514 us | present 0 us | last frame 514 us | tsc 2400 MHz
+[gfx] budget       compose 514 us | present 0 us | last frame 514 us | blur 0 us | tsc 2400 MHz
 ```
 
 A cursor moved by (4, 4) on a 1280x800 screen damages a 16x23 rectangle, 368
@@ -206,6 +206,31 @@ background alpha is applied once per paint and never accumulates: painting the
 same area twice produces the same image. That is what makes damage-tracked
 repainting safe.
 
+### Backdrop blur
+
+A surface can ask for a blurred backdrop with `Surface::set_blur_radius`. Before
+the surface is blended, the compositor box-blurs the rectangle behind it — the
+part of the frame it has just repainted from the background up through the
+surfaces below — and then draws the surface on top. The blur is separable and
+integer only: one horizontal pass, one vertical pass, a sliding window of
+`2 * radius + 1` samples with one add and one subtract per pixel, and edge
+samples clamped so the border keeps its own colour instead of fading out.
+
+The window slides, so the cost per pixel does not depend on the radius. The
+terminal window asks for 8 px. Measured on the host harness (Ryzen 7 3800X,
+optimised build, 1280x800 screen, window 1232x752, one run):
+
+| frame                 | compose, sharp | compose, 8 px blur | blur    |
+| --------------------- | -------------- | ------------------ | ------- |
+| full window, 1232x752 | 3 358 us       | 10 044 us          | 6 686 us |
+| one cell, 8x16        | 0.56 us        | 2.02 us            | 1.46 us |
+
+The radius sweep over 2, 4, 8, 12 and 16 px stays between 6 653 us and 6 784 us,
+which is the point of the sliding window: a smaller radius would not buy back the
+time. The lever that does is the area, and the blur only ever covers the damage
+rectangle. When the scratch buffer cannot be allocated the blur is skipped and
+the window draws sharp; nothing else changes.
+
 ### Cursor, selection and damage
 
 The cursor is a block or a bar, drawn in the accent colour, on top of the glyph
@@ -280,7 +305,6 @@ widget is only reachable from the host tests and from kernel code.
 
 The following are planned, not implemented:
 
-* blur, behind and around a surface;
 * a pointer driver: `input.rs` handles the PS/2 keyboard only, so the cursor is
   moved by the `gfx move <dx> <dy>` test hook until a mouse driver exists;
 * the terminal on screen. The widget exists as a surface
