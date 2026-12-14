@@ -1,8 +1,9 @@
 //! ANGEL NET — Ethernet, ARP, IPv4 and ICMP echo over one Intel e1000.
 //!
 //! Scope of this slice: find a NIC during PCI enumeration, bring it up, and
-//! speak Ethernet/ARP/IPv4/ICMP echo. There is no TCP, UDP, DHCP, IPv6, routing
-//! or socket layer yet.
+//! speak Ethernet/ARP/IPv4/ICMP echo. UDP exists only as the carrier of the
+//! DHCP client in [`dhcp`]. There is no TCP, no IPv6, no routing and no socket
+//! layer yet.
 //!
 //! Receive is polled. Interrupts stay masked in the controller (`IMS = 0`) and
 //! [`poll`] drains the ring on demand: the boot path is single-threaded, there is
@@ -14,6 +15,7 @@
 
 pub mod arp;
 pub mod config;
+pub mod dhcp;
 pub mod e1000;
 pub mod ethernet;
 pub mod icmp;
@@ -203,6 +205,15 @@ pub fn configuration() -> Config {
     *CONFIG.lock()
 }
 
+/// Adopt a configuration that did not come from `/etc/network.conf`, which in
+/// this slice means a DHCP lease. One entry point, one store: ARP, IPv4 and the
+/// boot probe read the address through [`configuration`] either way.
+pub fn adopt(config: Config) -> Config {
+    *CONFIG.lock() = config;
+    CACHE.lock().clear();
+    config
+}
+
 pub fn ready() -> bool {
     e1000::is_ready()
 }
@@ -315,6 +326,13 @@ fn handle_ipv4(source_mac: Mac, payload: &[u8]) {
         }
     };
     IPV4_FRAMES.fetch_add(1, Ordering::Relaxed);
+    if header.protocol == ipv4::PROTOC_UDP {
+        // The DHCP client is the only UDP user in this slice. Its reply arrives
+        // as a broadcast until the machine owns an address, so it is handed
+        // over before the destination check.
+        dhcp::handle_datagram(body, header.source, header.destination);
+        return;
+    }
     let config = *CONFIG.lock();
     if header.destination != config.address {
         IPV4_NOT_OURS.fetch_add(1, Ordering::Relaxed);
