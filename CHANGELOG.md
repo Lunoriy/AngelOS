@@ -12,6 +12,20 @@ a new `## [<version>] - <date>` section.
 
 ### Added
 
+- A login gate in front of the shell. The boot ends at an `angelos login:`
+  prompt that asks for a user name and a password; the password read echoes
+  nothing, a wrong password prints `Login incorrect.` and asks again, and the
+  shell does not start until one login succeeds. A fresh image has no root
+  password: the first boot prints a one-time setup screen that asks for it
+  twice, so no default password ships. Passwords are stored as an 8-byte salt
+  plus a 32-byte PBKDF2-HMAC-SHA256 hash with 50 000 iterations
+  (`kernel/src/login.rs`, `kernel/src/crypto.rs`), in the `ANGELUSR` table on
+  `AngelData` (format version 2); the plain password is never written. Three
+  wrong passwords lock the account for 30 seconds and every refusal is logged,
+  and the boot prompt, `su`, `sudo` and `passwd` share the same check. Host
+  tests: `tests/crypto.rs` against the NIST, RFC 4231 and RFC 7914 vectors and
+  `tests/login.rs` for the password rules, the lockout and the no-echo prompt;
+  `docs/LOGIN.md` explains the path and what is still weak.
 - A terminal widget for the compositor, in `kernel/src/terminal/`: an embedded
   8x16 bitmap font for ASCII 32..126, a text grid of character and attribute
   cells with a deferred wrap at the right edge, line feed, carriage return,
