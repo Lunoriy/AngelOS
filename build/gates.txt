@@ -1,19 +1,25 @@
-branch=feat/shell-wiring
-base=5ed8d4baddddbffd2f11e79f887ab3dbb9a8cc51
+branch=feat/dhcp-fix
+base=33f509fa0f3b142f656cdabcf3b7508d4918de30
 reapply=false
-From https://github.com/Lunoriy/AngelOS
-   67c6c24..2994dac  feat/terminal-transparent -> origin/feat/terminal-transparent
-Switched to a new branch 'integrate/feat/shell-wiring'
+Switched to a new branch 'integrate/feat/dhcp-fix'
 M	build/gates.txt
-branch 'integrate/feat/shell-wiring' set up to track 'origin/main'.
+branch 'integrate/feat/dhcp-fix' set up to track 'origin/main'.
 checkout code=0
-Automatic merge went well; stopped before committing as requested
-merge code=0
-unmerged: 
+Auto-merging kernel/src/net/dhcp.rs
+CONFLICT (add/add): Merge conflict in kernel/src/net/dhcp.rs
+Auto-merging kernel/src/net/mod.rs
+CONFLICT (content): Merge conflict in kernel/src/net/mod.rs
+Automatic merge failed; fix conflicts and then commit the result.
+merge code=1
+unmerged: kernel/src/net/dhcp.rs kernel/src/net/mod.rs
 main.rs: no conflict
+Updated 1 path from the index
+theirs kernel/src/net/dhcp.rs code=0
+Updated 1 path from the index
+theirs kernel/src/net/mod.rs code=0
 commit code=0
-head is now af69c5b
-af69c5b feat: wire dns, dhcp, date, time, install, shutdown and reboot into the shell
+head is now 3a1fca5
+3a1fca5 fix: keep the dns dependency and one dns field for dhcp
 stage gates
 gate check=0 build=0 docs=0 smoke=0
 stage record
