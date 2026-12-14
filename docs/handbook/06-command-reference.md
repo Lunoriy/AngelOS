@@ -122,7 +122,7 @@ hello world
 
 ## Notes
 
-- `help` prints 52 entries. `sched` and `echo` are implemented and are not in
+- `help` prints 51 entries. `sched` and `echo` are implemented and are not in
   that list.
 - Aliases the match accepts and `help` does not show: `?`, `info`, `cpu`,
   `ports`, `perf`, `halt`, `poweroff`.
