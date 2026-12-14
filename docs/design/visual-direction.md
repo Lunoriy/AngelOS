@@ -2,10 +2,12 @@
 
 Read from commit `e091c09`.
 
-**Status: not built.** This page is a design brief for an interface that does
-not exist in the tree. There is no compositor, no window manager, no font
+**Status: not built.** This page is a design brief. A compositor core and a
+terminal widget exist as code (`kernel/src/gfx`, `kernel/src/terminal`) with host
+tests, but nothing starts them at boot. There is no window manager, no font
 scaling and no pointing device ([graphics](../architecture/graphics.md)). What
-exists today is one black framebuffer with a 13x15 bitmap font and grey text.
+is on screen is still one black framebuffer with a 13x15 bitmap font and grey
+text.
 
 The brief is written as specifications, not as wishes: every number here is a
 decision that code can implement directly.
@@ -159,7 +161,7 @@ gets out of the way.
 
 | Need | Why | Missing today |
 | --- | --- | --- |
-| Compositor | alpha over a wallpaper, overlapping windows | nothing in the tree |
+| Compositor | alpha over a wallpaper, overlapping windows | the core is in `kernel/src/gfx`, nothing starts it at boot |
 | Window manager | placement, focus, the task strip | nothing |
 | Input events | mouse, keys routed to the focused window | polled PS/2 only, no mouse |
 | 2x font rendering | 26x30 headings | one fixed cell size |
@@ -167,8 +169,9 @@ gets out of the way.
 | A clock | cursor blink, progress timing | the tick counter exists, no wall clock |
 | Pixel blit with alpha | transparency | the splash path has alpha, the console does not |
 
-Until those exist, this page is a target and nothing more. `kernel/src/splash.rs`
-implements 0 of the 7 rows above.
+Until those exist, this page is a target and nothing more. The compositor covers
+the first row, the terminal covers part of the last, and the other five are
+missing.
 
 ## What this direction rejects
 
