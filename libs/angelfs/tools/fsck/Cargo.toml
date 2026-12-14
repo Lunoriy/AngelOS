@@ -1,0 +1,19 @@
+[package]
+name = "angelfs-fsck"
+version = "0.1.0"
+edition = "2021"
+description = "Offline checker for AngelFS images"
+publish = false
+
+# Separate workspace on purpose: the kernel workspace builds for UEFI and must
+# not pull a std binary into its dependency graph. Build this tool with
+#   cargo build --manifest-path libs/angelfs/tools/fsck/Cargo.toml \
+#       --target x86_64-unknown-linux-gnu
+[workspace]
+
+[[bin]]
+name = "angelfs-fsck"
+path = "src/main.rs"
+
+[dependencies]
+angelfs = { path = "../.." }
