@@ -187,6 +187,9 @@ pub const REPORT_BYTES: usize = 8;
 /// USB HID usage IDs, keyboard page 0x07, that this driver names.
 pub const USAGE_ROLLOVER: u8 = 0x01;
 pub const USAGE_CAPS_LOCK: u8 = 0x39;
+pub const USAGE_F2: u8 = 0x3B;
+pub const USAGE_F5: u8 = 0x3E;
+pub const USAGE_DELETE: u8 = 0x4C;
 pub const USAGE_RIGHT: u8 = 0x4F;
 pub const USAGE_LEFT: u8 = 0x50;
 pub const USAGE_DOWN: u8 = 0x51;
@@ -250,6 +253,9 @@ pub fn usage_to_make(usage: u8) -> Option<u8> {
         0x37 => 0x34, // .
         0x38 => 0x35, // /
         0x39 => 0x3A, // Caps Lock
+        0x3B => 0x3C, // F2
+        0x3E => 0x3F, // F5
+        0x4C => 0x53, // Delete
         _ => return None,
     })
 }
@@ -387,7 +393,11 @@ impl Decoder {
                 }
                 _ => {
                     if let Some(make) = usage_to_make(key) {
-                        if let Some(byte) =
+                        if let Some(sequence) = keymap::sequence_for_make(make) {
+                            for byte in sequence {
+                                self.push(*byte);
+                            }
+                        } else if let Some(byte) =
                             keymap::byte_for_make(make, self.shift, self.caps, self.control)
                         {
                             self.push(byte);
