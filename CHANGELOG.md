@@ -31,6 +31,23 @@ a new `## [<version>] - <date>` section.
   `Cargo.toml`.
 - The README front page, the community files, the UEFI and hardware notes and
   the project audit are merged into `main`.
+- A base network stack: `kernel/src/net/` brings the e1000 up and moves Ethernet,
+  ARP, IPv4 and ICMP packets into an in-memory ring, with a config layer,
+  `docs/NETWORK.md` and `scripts/test-net.sh`.
+- AngelFS on disk: the `libs/angelfs` crate formats, allocates and checks an
+  image, `kernel/src/fs_mount.rs` mounts it through the VFS, `angelfs test` runs
+  the self-test inside the kernel and `scripts/test-angelfs.sh` runs the host
+  suite and a real boot.
+- `scripts/test-storage.sh`: the descriptor plan as a host unit test plus a real
+  boot that reads, writes and reads back through AHCI.
+
+### Changed
+
+- The boot tests wait for the shell prompt with a timeout instead of sleeping
+  a fixed time, so a slow emulator no longer turns a good boot red.
+- `scripts/test-storage.sh` boots the raw GPT/FAT image with an NVMe namespace
+  instead of a vvfat ESP, so its block self-test runs all sixteen checks rather
+  than the nine the device set left it.
 
 ### Fixed
 
