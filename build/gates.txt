@@ -1,19 +1,23 @@
-branch=feat/persistent-log
-base=3ea3fca81e4a183b2c744c8d5b61e58ffbd8ae47
+branch=feat/usb-hid
+base=04a7b6f7835d624c983691242694c315198f1dfd
 reapply=false
-Switched to a new branch 'integrate/feat/persistent-log'
+From https://github.com/Lunoriy/AngelOS
+   97ae3be..23f8024  feat/dhcp  -> origin/feat/dhcp
+Switched to a new branch 'integrate/feat/usb-hid'
 M	build/gates.txt
-branch 'integrate/feat/persistent-log' set up to track 'origin/main'.
+branch 'integrate/feat/usb-hid' set up to track 'origin/main'.
 checkout code=0
 Auto-merging CHANGELOG.md
+CONFLICT (content): Merge conflict in CHANGELOG.md
 Auto-merging kernel/src/main.rs
-Automatic merge went well; stopped before committing as requested
-merge code=0
-unmerged: 
+Automatic merge failed; fix conflicts and then commit the result.
+merge code=1
+unmerged: CHANGELOG.md
 main.rs: no conflict
+md union CHANGELOG.md code=0
 commit code=0
-head is now 77338f6
-77338f6 feat: add the persistent boot log
+head is now 51f8b32
+51f8b32 feat: add xHCI and a USB keyboard
 stage gates
 gate check=0 build=0 docs=0 smoke=0
 stage record
