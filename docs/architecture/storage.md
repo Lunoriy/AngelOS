@@ -40,7 +40,7 @@ cache uses that byte as the device tag.
 | --- | --- | --- |
 | `NoDevice` | device not found | `read`/`write`/`flush` when `sector_size == 0` |
 | `NotReady` | device not ready | same, when a device exists but is not usable |
-| `OutOfRange` | LBA outside the device | `read`/`write` after `DeviceInfo::contains` |
+| `OutOfRange` | LBA outside the device | `read`/`write` after `DeviceInfo::check`; carries `lba`, `count` and `capacity` |
 | `DmaUnavailable` | no free DMA page | declared only; drivers return `Io` instead |
 | `Io` | device I/O failed | driver `read_sector`/`write_sector`/`flush_cache` returned `false` |
 | `Busy` | request gate busy | declared only; nothing returns it |
@@ -49,13 +49,41 @@ cache uses that byte as the device tag.
 blocking `SpinLock`, so a second caller waits instead of failing
 (`kernel/src/block.rs:186`).
 
+### What a refused address looks like
+
+`storage_range::check` in `kernel/src/storage_range.rs` is the only range rule.
+It accepts a request only when `lba + count` fits inside `capacity`, and it
+refuses `count == 0` and `capacity == 0`. A zero capacity is a refusal, not a
+free pass: a device whose size nothing knows cannot prove any address good. The
+rule is pure arithmetic; `tests/storage_range.rs` checks it on the host.
+
+The error carries its three numbers, so a range violation no longer reads like a
+controller failure:
+
+| Layer | Error | Text |
+| --- | --- | --- |
+| block | `Error::OutOfRange { lba, count, capacity }` | `out of range (lba 4194304, 8 sectors, capacity 4096)` |
+| AngelFS | `Error::OutOfRange { lba, count, capacity }` | the same wording through `Display` |
+| mount | `fs_mount::Error::OutOfRange` | the same numbers, moved back into device sectors |
+| VFS | `vfs::WriteError::Mount` | printed unchanged by the shell |
+
+The shell line reads `write /mnt/logs/boot: out of range (lba 4194304, 8
+sectors, capacity 4096)`. `Error::Io` keeps its own text, `device I/O failed`,
+and stays reserved for a driver that started a command and did not finish it.
+
+A refused request never reaches the driver. `block::read` and `block::write`
+check before the command header is built, and AngelFS checks a whole 4096-byte
+block before the first of its eight sectors is written, so a refused write
+leaves no partial data behind. `kernel/src/fs_mount.rs` clamps the partition to
+the capacity the block layer reports, which is what makes that pre-check exact.
+
 `DeviceInfo` carries `available`, `sector_size`, `sectors` and a static error
-string (`kernel/src/block.rs:62`). `contains` treats `sectors == 0` as "no
-capacity known" and accepts any LBA (`kernel/src/block.rs:66`). AHCI always
-reports 0 there, because the driver never asks the drive for its capacity: the
-`info` text says `blocks; capacity not queried` (`kernel/src/block.rs:86`).
-NVMe reports the namespace size and is rejected unless the LBA size is 512
-(`kernel/src/block.rs:110`).
+string (`kernel/src/block.rs:62`). `check` hands `sectors` to the range rule,
+so a capacity of zero refuses every request instead of accepting any address
+(`kernel/src/block.rs:66`). AHCI reports the sector count from the drive's
+IDENTIFY DEVICE data; when the drive does not answer, the count stays zero and
+the `info` text says so (`kernel/src/block.rs:86`). NVMe reports the namespace
+size and is rejected unless the LBA size is 512 (`kernel/src/block.rs:110`).
 
 `Stats` counts reads, writes, flushes, cache hits, misses, evictions,
 invalidations and errors (`kernel/src/block.rs:129`). `queue_info` reports the
@@ -349,8 +377,8 @@ low bytes, which is how `store.rs` finds `AngelData`.
   stay leased until command completion.
 - The block cache is only authoritative for data read or written through
   `block.rs`. Any driver call that bypasses it needs `invalidate`.
-- AHCI LBA bounds are not checked by `block.rs`, because AHCI reports no
-  capacity; the driver only rejects LBAs above 48 bits.
+- Every block request is checked against the device capacity before a register
+  is programmed; the AHCI driver adds only the reject for LBAs above 48 bits.
 - GPT parsing never writes, and a bad CRC is a normal negative result.
 
 ## Limits
@@ -361,8 +389,9 @@ low bytes, which is how `store.rs` finds `AngelData`.
   AHCI port is not reset and the NVMe queue is not recreated.
 - Timeouts are spin budgets (2,000,000 AHCI iterations, 10,000,000 NVMe
   iterations), not measured times. A slow device can fail there.
-- AHCI capacity is unknown to the block layer, so `OutOfRange` cannot trigger on
-  an AHCI disk.
+- AHCI capacity comes from IDENTIFY DEVICE. A drive that does not answer leaves
+  the block layer with zero capacity, and every request is then refused with
+  `OutOfRange` rather than accepted unchecked.
 - NVMe has one namespace, one I/O pair, no PRP lists for multi-page transfers
   and no MSI-X.
 - `block::self_test` rewrites the AHCI sectors with the bytes it just read, so

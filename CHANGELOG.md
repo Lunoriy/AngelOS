@@ -32,6 +32,10 @@ a new `## [<version>] - <date>` section.
   suite and a real boot.
 - `scripts/test-storage.sh`: the descriptor plan as a host unit test plus a real
   boot that reads, writes and reads back through AHCI.
+- A refused block address is its own error, `out of range (lba …, … sectors,
+  capacity …)`, instead of `device I/O failed`: AHCI reports its capacity from
+  IDENTIFY DEVICE, the block layer and AngelFS check every request before a
+  register is programmed, and `Error::Io` stays for real controller failures.
 
 ### Changed
 
