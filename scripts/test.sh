@@ -61,271 +61,166 @@ fi
 VARS="$ROOT/build/OVMF_VARS.fd"
 cp -f "$OVMF_VARS" "$VARS"
 MON="$ROOT/build/qemu-monitor.sock"
-rm -f "$MON"
+rm -f "$MON" "$LOG"
 
 CPUS="${ANGEL_TEST_CPUS:-2}"
 APS=$((CPUS - 1))
 
 echo "[test] booting AngelOS! (headless, scripted shell input, $CPUS vCPUs)"
 
+# The guest drives the pace: a line is typed only after the previous command
+# returned to the prompt the kernel prints. Password steps wait for the
+# question the shell really asks, so a slow host cannot make the test type
+# into an answer that has not arrived yet.
+TEST_LOG="$LOG"
+TEST_CLEAN="$ROOT/build/serial-live.log"
+# shellcheck source=scripts/testlib.sh
+. "$ROOT/scripts/testlib.sh"
+
+step() {
+    TEST_STEP="$1"
+    send_keys "$2"
+    wait_for_prompt || {
+        quit_qemu "$MON"
+        exit 1
+    }
+}
+
+step_until() {
+    TEST_STEP="$1"
+    send_keys "$2"
+    wait_for "$3" "$TEST_PROMPT_TIMEOUT" || {
+        quit_qemu "$MON"
+        exit 1
+    }
+}
+
 (
-    sleep 9
-    printf 'sysinfo\r'
-    sleep 2
-    printf 'hw\r'
-    sleep 2
-    printf 'arch\r'
-    sleep 1
-    printf 'acpi\r'
-    sleep 2
-    printf 'bootinfo\r'
-    sleep 1
-    printf 'bluetooth init\r'
-    sleep 2
-    printf 'manager\r'
-    sleep 1
-    printf 'nvme test\r'
-    sleep 2
-    printf 'block info\r'
-    sleep 2
-    printf 'block test\r'
-    sleep 5
-    printf 'block queue\r'
-    sleep 2
-    printf 'nvme write\r'
-    sleep 5
-    printf 'pci list\r'
-    sleep 2
-    printf 'ahci\r'
-    sleep 2
-    printf 'gpt list\r'
-    sleep 2
-    printf 'apic\r'
-    sleep 1
-    printf 'apic test\r'
-    sleep 2
-    printf 'apic route\r'
-    sleep 2
-    printf 'irq info\r'
-    sleep 2
-    printf 'irq alloc\r'
-    sleep 2
-    printf 'irq test 1\r'
-    sleep 3
-    printf 'apic oneshot\r'
-    sleep 2
-    printf 'smp\r'
-    sleep 2
-    printf 'smp test\r'
-    sleep 3
-    printf 'sched test\r'
-    sleep 3
-    printf 'sched stats\r'
-    sleep 1
-    printf 'sched steal\r'
-    sleep 4
-    printf 'sched bench\r'
-    sleep 4
-    printf 'mem\r'
-    sleep 2
-    printf 'mem test 8\r'
-    sleep 2
-    printf 'mem stress 100000\r'
-    sleep 3
-    printf 'vm test\r'
-    sleep 2
-    printf 'heap test\r'
-    sleep 3
-    printf 'splash test\r'
-    sleep 2
-    printf 'profile latency\r'
-    sleep 2
-    printf 'bench\r'
-    sleep 6
-    printf 'uptime\r'
-    sleep 2
-    printf 'user test\r'
-    sleep 24
-    printf 'user security\r'
-    sleep 8
-    printf 'user cleanup\r'
-    sleep 10
-    printf 'ps\r'
-    sleep 3
-    printf 'user run argspawn\r'
-    sleep 3
-    printf 'user smp\r'
-    sleep 6
-    printf 'user parallel\r'
-    sleep 5
-    printf 'user run ush\r'
-    sleep 2
-    printf 'hello\r'
-    sleep 2
-    printf 'info\r'
-    sleep 2
-    printf 'exit\r'
-    sleep 2
-    printf 'users\r'
-    sleep 1
-    printf 'users test\r'
-    sleep 2
-    printf 'whoami\r'
-    sleep 1
-    printf 'id\r'
-    sleep 1
-    printf 'home\r'
-    sleep 1
-    printf 'vfs test\r'
-    sleep 2
-    printf 'vfs format\r'
-    sleep 1
-    printf 'vfs inodes\r'
-    sleep 1
+    TEST_STEP="boot prompt"
+    wait_for_prompt || {
+        quit_qemu "$MON"
+        exit 1
+    }
+    step "sysinfo" "sysinfo"
+    step "hw" "hw"
+    step "arch" "arch"
+    step "acpi" "acpi"
+    step "bootinfo" "bootinfo"
+    step "bluetooth init" "bluetooth init"
+    step "manager" "manager"
+    step "nvme test" "nvme test"
+    step "block info" "block info"
+    step "block test" "block test"
+    step "block queue" "block queue"
+    step "nvme write" "nvme write"
+    step "pci list" "pci list"
+    step "ahci" "ahci"
+    step "gpt list" "gpt list"
+    step "apic" "apic"
+    step "apic test" "apic test"
+    step "apic route" "apic route"
+    step "irq info" "irq info"
+    step "irq alloc" "irq alloc"
+    step "irq test 1" "irq test 1"
+    step "apic oneshot" "apic oneshot"
+    step "smp" "smp"
+    step "smp test" "smp test"
+    step "sched test" "sched test"
+    step "sched stats" "sched stats"
+    step "sched steal" "sched steal"
+    step "sched bench" "sched bench"
+    step "mem" "mem"
+    step "mem test 8" "mem test 8"
+    step "mem stress 100000" "mem stress 100000"
+    step "vm test" "vm test"
+    step "heap test" "heap test"
+    step "splash test" "splash test"
+    step "profile latency" "profile latency"
+    step "bench" "bench"
+    step "uptime" "uptime"
+    step "user test" "user test"
+    step "user security" "user security"
+    step "user cleanup" "user cleanup"
+    step "ps" "ps"
+    step "user run argspawn" "user run argspawn"
+    step "user smp" "user smp"
+    step "user parallel" "user parallel"
+    step_until "user run ush" "user run ush" 'ush> '
+    step_until "ush hello" "hello" 'ush> '
+    step_until "ush info" "info" 'ush> '
+    step "ush exit" "exit"
+    step "users" "users"
+    step "users test" "users test"
+    step "whoami" "whoami"
+    step "id" "id"
+    step "home" "home"
+    step "vfs test" "vfs test"
+    step "vfs format" "vfs format"
+    step "vfs inodes" "vfs inodes"
     # AngelFS: in-kernel self-test, format, mount, write below the mount point,
     # offline check, unmount and remount with the file still there.
-    printf 'angelfs test\r'
-    sleep 25
-    printf 'angelfs format\r'
-    sleep 4
-    printf 'vfs mount /mnt\r'
-    sleep 3
-    printf 'mkdir /mnt/logs\r'
-    sleep 2
-    printf 'write /mnt/logs/boot ok\r'
-    sleep 2
-    printf 'angelfs fsck\r'
-    sleep 3
-    printf 'vfs unmount /mnt\r'
-    sleep 3
-    printf 'vfs mount /mnt\r'
-    sleep 3
-    printf 'cat /mnt/logs/boot\r'
-    sleep 2
-    printf 'vfs unmount /mnt\r'
-    sleep 3
-    printf 'write /tmp/filecheck hello persistent file\r'
-    sleep 2
-    printf 'cat /tmp/filecheck\r'
-    sleep 2
-    printf 'ls /tmp\r'
-    sleep 1
-    printf 'rm /tmp/filecheck\r'
-    sleep 2
-    printf 'cat /tmp/filecheck\r'
-    sleep 1
-    printf 'ls /home\r'
-    sleep 1
-    printf 'mkdir /tmp/dircheck\r'
-    sleep 1
-    printf 'cd /tmp/dircheck\r'
-    sleep 1
-    printf 'pwd\r'
-    sleep 1
-    printf 'cd /tmp\r'
-    sleep 1
-    printf 'rmdir /tmp/dircheck\r'
-    sleep 1
-    printf 'user run id\r'
-    sleep 2
-    printf 'su angel\r'
-    sleep 2
-    printf 'whoami\r'
-    sleep 1
-    printf 'id\r'
-    sleep 1
-    printf 'home\r'
-    sleep 1
-    printf 'mkdir /root/denied\r'
-    sleep 1
-    printf 'ls /root\r'
-    sleep 1
-    printf 'mkdir /home/angel/work\r'
-    sleep 1
-    printf 'ls /home/angel\r'
-    sleep 1
-    printf 'rmdir /home/angel/work\r'
-    sleep 1
-    printf 'useradd bob\r'
-    sleep 1
-    printf 'sudo id\r'
-    sleep 1
-    printf 'wrong-password\r'
-    sleep 1
-    printf 'fly passwd -s root\r'
-    sleep 1
-    printf 'angel\r'
-    sleep 2
-    printf 'sudo useradd bob\r'
-    sleep 1
-    printf 'angel\r'
-    sleep 2
-    printf 'sudo passwd bob\r'
-    sleep 1
-    printf 'angel\r'
-    sleep 1
-    printf 'secret\r'
-    sleep 1
-    printf 'secret\r'
-    sleep 2
-    printf 'su bob\r'
-    sleep 1
-    printf 'secret\r'
-    sleep 2
-    printf 'whoami\r'
-    sleep 1
-    printf 'user run id\r'
-    sleep 2
-    printf 'su root\r'
-    sleep 1
-    printf 'angelos\r'
-    sleep 2
-    printf 'passwd -s bob\r'
-    sleep 1
-    printf 'userdel bob\r'
-    sleep 2
-    printf 'whoami\r'
-    sleep 1
-    printf 'nonsense\r'
-    sleep 1
-    printf 'echo VECTOR_ALLOC_DONE\r'
-    sleep 1
-    printf 'fault\r'
-    sleep 1
-    # The shell halts after the intentional fault. Stop QEMU only after the
-    # unique marker and the final fatal report have reached the serial log, so
-    # a slow TCG run cannot lose queued shell output. Read the monitor greeting
-    # first: QEMU 7's line editor otherwise drops an immediate command.
-    python3 - "$MON" "$LOG" <<'PY'
-import socket, sys, time
-path, log_path = sys.argv[1], sys.argv[2]
-marker_at = -1
-for _ in range(1200):
-    try:
-        data = open(log_path, "rb").read()
-    except OSError:
-        data = b""
-    if marker_at < 0:
-        marker_at = data.find(b"VECTOR_ALLOC_DONE")
-    if marker_at >= 0 and data.find(b"fatal: stage 2", marker_at) >= 0:
-        break
-    time.sleep(0.1)
-for _ in range(50):
-    try:
-        monitor = socket.socket(socket.AF_UNIX)
-        monitor.settimeout(1)
-        monitor.connect(path)
-        try:
-            monitor.recv(4096)
-        except OSError:
-            pass
-        monitor.sendall(b"quit\r\n")
-        time.sleep(0.5)
-        monitor.close()
-        break
-    except OSError:
-        time.sleep(0.1)
-PY
+    step "angelfs test" "angelfs test"
+    step "angelfs format" "angelfs format"
+    step "vfs mount /mnt" "vfs mount /mnt"
+    step "mkdir /mnt/logs" "mkdir /mnt/logs"
+    step "write /mnt/logs/boot ok" "write /mnt/logs/boot ok"
+    step "angelfs fsck" "angelfs fsck"
+    step "vfs unmount /mnt" "vfs unmount /mnt"
+    step "vfs mount /mnt" "vfs mount /mnt"
+    step "cat /mnt/logs/boot" "cat /mnt/logs/boot"
+    step "vfs unmount /mnt" "vfs unmount /mnt"
+    step "write /tmp/filecheck" "write /tmp/filecheck hello persistent file"
+    step "cat /tmp/filecheck" "cat /tmp/filecheck"
+    step "ls /tmp" "ls /tmp"
+    step "rm /tmp/filecheck" "rm /tmp/filecheck"
+    step "cat /tmp/filecheck gone" "cat /tmp/filecheck"
+    step "ls /home" "ls /home"
+    step "mkdir /tmp/dircheck" "mkdir /tmp/dircheck"
+    step "cd /tmp/dircheck" "cd /tmp/dircheck"
+    step "pwd" "pwd"
+    step "cd /tmp" "cd /tmp"
+    step "rmdir /tmp/dircheck" "rmdir /tmp/dircheck"
+    step "user run id" "user run id"
+    step "su angel" "su angel"
+    step "whoami angel" "whoami"
+    step "id angel" "id"
+    step "home angel" "home"
+    step "mkdir /root/denied" "mkdir /root/denied"
+    step "ls /root" "ls /root"
+    step "mkdir /home/angel/work" "mkdir /home/angel/work"
+    step "ls /home/angel" "ls /home/angel"
+    step "rmdir /home/angel/work" "rmdir /home/angel/work"
+    step "useradd bob" "useradd bob"
+    step_until "sudo id (password prompt)" "sudo id" '\[sudo\] password: '
+    step "sudo id (wrong password)" "wrong-password"
+    step_until "fly passwd (password prompt)" "fly passwd -s root" '\[fly\] password: '
+    step "fly passwd" "angel"
+    step_until "sudo useradd (password prompt)" "sudo useradd bob" '\[sudo\] password: '
+    step "sudo useradd" "angel"
+    step_until "sudo passwd (password prompt)" "sudo passwd bob" '\[sudo\] password: '
+    step_until "sudo passwd (new password)" "angel" 'New password: '
+    step_until "sudo passwd (retype)" "secret" 'Retype new password: '
+    step "sudo passwd" "secret"
+    step_until "su bob (password prompt)" "su bob" 'Password: '
+    step "su bob" "secret"
+    step "whoami bob" "whoami"
+    step "user run id bob" "user run id"
+    step_until "su root (password prompt)" "su root" 'Password: '
+    step "su root" "angelos"
+    step "passwd -s bob" "passwd -s bob"
+    step "userdel bob" "userdel bob"
+    step "whoami root" "whoami"
+    step "nonsense" "nonsense"
+    step "echo VECTOR_ALLOC_DONE" "echo VECTOR_ALLOC_DONE"
+    # The shell halts after the intentional fault. Wait for the final fatal
+    # report before stopping QEMU, so a slow TCG run cannot lose queued output.
+    TEST_STEP="fault"
+    send_keys "fault"
+    wait_for 'fatal: stage 2' "$TEST_PROMPT_TIMEOUT" || {
+        quit_qemu "$MON"
+        exit 1
+    }
+    quit_qemu "$MON"
 ) | timeout 600 "$ANGEL_QEMU" \
     -machine q35 \
     -m 512M \
@@ -346,9 +241,10 @@ PY
     >"$LOG" 2>&1
 
 STATUS=$?
-# The shell halts the CPU; QEMU stays alive until the timeout fires.
+# A timeout of the whole run (124) is not a driver failure.
 if [ "$STATUS" -ne 0 ] && [ "$STATUS" -ne 124 ]; then
     echo "[test] qemu exited with status $STATUS" >&2
+    exit 1
 fi
 
 CLEAN="$ROOT/build/serial-clean.log"
@@ -378,13 +274,9 @@ fi
 
 FAILED=0
 FAILED=$((FAILED + ${FAILED_HOST:-0}))
+TEST_CLEAN="$CLEAN"
 expect() {
-    if ! grep -qF -- "$1" "$CLEAN"; then
-        echo "  FAIL  missing: $1"
-        FAILED=$((FAILED + 1))
-    else
-        echo "  ok    $1"
-    fi
+    expect_output "$1"
 }
 
 expect_absent() {
