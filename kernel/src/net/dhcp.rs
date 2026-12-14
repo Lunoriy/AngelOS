@@ -275,7 +275,8 @@ fn run(
 
 /// Hand the lease to the one configuration store, so ARP, IPv4 and the boot
 /// probe all read the same address. A lease without a router keeps the gateway
-/// that was configured before; a lease without DNS keeps the previous value.
+/// that was configured before; a lease without a DNS server keeps the previous
+/// one, and `Config.dns` holds one `Ipv4` either way.
 fn adopt(lease: Lease) -> super::Config {
     let current = super::configuration();
     let config = super::Config {
@@ -286,6 +287,16 @@ fn adopt(lease: Lease) -> super::Config {
         source: "dhcp",
     };
     super::adopt(config)
+}
+
+/// A `0.0.0.0` resolver address is what disables DNS in `config.rs`, so the
+/// boot line shows it as a dash instead of an address.
+fn dns_text(value: Ipv4) -> alloc::string::String {
+    if value == [0, 0, 0, 0] {
+        alloc::string::String::from("-")
+    } else {
+        super::ip_text(value)
+    }
 }
 
 /// Run the client once and report. Called from the boot path after the adapter
@@ -330,7 +341,7 @@ pub fn boot() -> Report {
                 super::ip_text(config.address),
                 config.prefix,
                 super::ip_text(config.gateway),
-                super::ip_text(config.dns),
+                dns_text(config.dns),
                 super::ip_text(lease.server),
                 lease.lease_seconds,
                 match lease.mask_source {

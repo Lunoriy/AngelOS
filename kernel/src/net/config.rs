@@ -15,8 +15,8 @@
 //! ```
 //!
 //! `dns` is optional: without it the resolver uses [`DEFAULT_DNS`], the QEMU
-//! user-mode resolver. There is no DHCP client in this tree, so the file is the
-//! only source for a server address.
+//! user-mode resolver. A DHCP lease fills the same [`Config`], so the resolver
+//! asks the same field whichever one supplied it.
 
 use super::ipv4::{self, Ipv4};
 
