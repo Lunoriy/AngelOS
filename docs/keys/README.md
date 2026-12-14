@@ -33,11 +33,16 @@ checkout.
 
 Run this on the machine that will sign releases. It needs `minisign` 2.x.
 
+The file in this repository is a placeholder, and `minisign` refuses to
+overwrite an existing public key unless it is forced. Use `-f` for this
+one-time replacement. If `docs/keys/angelos-release.pub` already holds a real
+key, do not generate over it: follow the rotation procedure instead.
+
 ```bash
 cd /path/to/AngelOS
 mkdir -p ~/.config/angelos
 chmod 700 ~/.config/angelos
-minisign -G -E \
+minisign -G -E -f \
     -p docs/keys/angelos-release.pub \
     -s ~/.config/angelos/angelos-release.key
 chmod 600 ~/.config/angelos/angelos-release.key
