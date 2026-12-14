@@ -77,49 +77,40 @@ with open(sys.argv[1], "wb") as image:
 IMGEOF
 
 LOG="$ROOT/build/storage-serial.log"
+rm -f "$LOG"
 CLEAN="$ROOT/build/storage-clean.log"
 MON="$ROOT/build/storage-monitor.sock"
 VARS="$ROOT/build/OVMF_VARS.fd"
 cp -f "$OVMF_VARS" "$VARS"
 rm -f "$MON"
 
+TEST_LOG="$LOG"
+TEST_CLEAN="$ROOT/build/storage-live.log"
+# shellcheck source=scripts/testlib.sh
+. "$ROOT/scripts/testlib.sh"
+
+step() {
+    TEST_STEP="$1"
+    send_keys "$2"
+    wait_for_prompt || {
+        quit_qemu "$MON"
+        exit 1
+    }
+}
+
 driver() {
-    python3 - "$MON" <<'PY'
-import socket, sys, time
-
-monitor_path = sys.argv[1]
-
-
-def monitor(command):
-    for _ in range(50):
-        try:
-            sock = socket.socket(socket.AF_UNIX)
-            sock.settimeout(2)
-            sock.connect(monitor_path)
-            try:
-                sock.recv(4096)
-            except OSError:
-                pass
-            sock.sendall(command.encode() + b"\n")
-            time.sleep(0.3)
-            sock.close()
-            return
-        except OSError:
-            time.sleep(0.1)
-    raise SystemExit("monitor socket unavailable")
-
-
-for wait, command in ((20, "version"), (2, "block info"), (2, "block test"), (4, "exit")):
-    time.sleep(wait)
-    sys.stdout.write(command + "\r")
-    sys.stdout.flush()
-time.sleep(2)
-monitor("quit")
-PY
+    TEST_STEP="boot prompt"
+    wait_for_prompt || {
+        quit_qemu "$MON"
+        exit 1
+    }
+    step "block info" "block info"
+    step "block test" "block test"
+    quit_qemu "$MON"
 }
 
 echo "[storage] booting AngelOS! (headless, -smp 1)"
-driver | timeout 45 "$ANGEL_QEMU" \
+driver | timeout 120 "$ANGEL_QEMU" \
     -machine q35 \
     -m 512M \
     -cpu max \
