@@ -67,6 +67,7 @@ mod splash;
 mod store;
 mod sync;
 mod syscall;
+mod terminal;
 mod uefi;
 mod user;
 mod users;
