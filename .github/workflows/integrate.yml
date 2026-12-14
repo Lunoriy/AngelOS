@@ -1,13 +1,11 @@
 name: integrate
 
-# Integration of one branch into main, on a runner with full git history.
-# Every stage writes its own result into build/gates.txt. The last step runs
-# even when an earlier step failed: it commits that file, pushes it to
-# integrate/<branch>, and moves main only after a real commit with four zero
-# gates.
+# One branch into main, on a runner with full git history. scripts/integrate-merge.sh
+# builds the integration branch and records every stage in build/gates.txt. The
+# last step runs even when an earlier step failed: it pushes build/gates.txt to
+# integrate/<branch> and moves main only after a real merge with four zero gates.
 #
-# reapply=true first runs the revert of 47a589a on the integration branch, so
-# work that was removed by that revert comes back into the tree.
+# reapply=true first reverts 47a589a, so work that revert removed comes back.
 
 on:
   workflow_dispatch:
@@ -59,126 +57,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends python3-pil gcc g++ qemu-system-x86 ovmf parted dosfstools mtools xorriso
 
-      # No -e here on purpose: a failing command must not end the script before
-      # it has recorded what happened.
       - name: merge and resolve
         timeout-minutes: 10
-        run: |
-          set +e
-          # Annotations are the only step output that can be read back later.
-          ann() {
-            echo "::error title=$1::$(printf '%s' "$2" | sed 's/%/%25/g' | paste -sd'|' - | cut -c1-600)"
-          }
-          mkdir -p build
-          echo 0 > /tmp/merged
-          BASE=$(git rev-parse origin/main)
-          {
-            echo "branch=$BRANCH"
-            echo "base=$BASE"
-            echo "reapply=$REAPPLY"
-          } > build/gates.txt
-
-          git config user.name "Lunoriy"
-          git config user.email "297418407+Lunoriy@users.noreply.github.com"
-          git fetch origin "+refs/heads/*:refs/remotes/origin/*" >> build/gates.txt 2>&1
-
-          echo "stage checkout" >> build/gates.txt
-          git checkout -B "integrate/$BRANCH" origin/main >> build/gates.txt 2>&1
-          echo "checkout code=$?" >> build/gates.txt
-
-          # Revert of the revert: brings back what 47a589a removed.
-          if [ "$REAPPLY" = "true" ]; then
-            echo "stage revert 47a589a" >> build/gates.txt
-            GIT_EDITOR=true git revert --no-edit 47a589a >> build/gates.txt 2>&1
-            rc=$?
-            echo "revert code=$rc" >> build/gates.txt
-            if [ "$rc" != "0" ]; then
-              echo "revert conflict: $(git diff --name-only --diff-filter=U | paste -sd' ' -)" >> build/gates.txt
-              other=$(git diff --name-only --diff-filter=U | grep -v '^kernel/src/main.rs$' | paste -sd' ' -)
-              ann revert-conflict "code=$rc other=$other"
-              if [ -n "$other" ]; then
-                git revert --abort >> build/gates.txt 2>&1
-                echo "revert aborted, nothing forced" >> build/gates.txt
-                git log --oneline -1 >> build/gates.txt
-                exit 0
-              fi
-              git show "origin/main:kernel/src/main.rs" > /tmp/ours.rs
-              git show ":3:kernel/src/main.rs" | grep -E '^[[:space:]]*(pub )?(mod|use) ' > /tmp/lines.txt
-              python3 scripts/main-rs-merge.py /tmp/ours.rs /tmp/lines.txt kernel/src/main.rs >> build/gates.txt 2>&1
-              git add kernel/src/main.rs >> build/gates.txt 2>&1
-              if ! GIT_EDITOR=true git revert --continue >> build/gates.txt 2>&1; then
-                echo "revert continue failed, aborting" >> build/gates.txt
-                git revert --abort >> build/gates.txt 2>&1
-                exit 0
-              fi
-            fi
-
-            # main's kernel/src/main.rs stays: only the mod and use lines of the
-            # reverted tree are added, the same rule as for a merge.
-            git show "origin/main:kernel/src/main.rs" > /tmp/ours.rs
-            git show "HEAD:kernel/src/main.rs" | grep -E '^[[:space:]]*(pub )?(mod|use) ' > /tmp/lines.txt
-            python3 scripts/main-rs-merge.py /tmp/ours.rs /tmp/lines.txt kernel/src/main.rs >> build/gates.txt 2>&1
-            git add kernel/src/main.rs >> build/gates.txt 2>&1
-
-            # Keep main's helper workflows: a push that changes a file under
-            # .github/workflows needs the workflows scope, which GITHUB_TOKEN
-            # does not have.
-            git checkout origin/main -- .github/workflows >> build/gates.txt 2>&1
-            git commit --amend --no-edit >> build/gates.txt 2>&1
-            echo "revert commit $(git rev-parse --short HEAD)" >> build/gates.txt
-            ann revert-ok "head=$(git rev-parse --short HEAD) files=$(git show --name-only --pretty=format: HEAD | paste -sd, - | cut -c1-300)"
-          fi
-
-          echo "stage merge" >> build/gates.txt
-          git merge --no-ff --no-commit "origin/$BRANCH" >> build/gates.txt 2>&1
-          echo "merge code=$?" >> build/gates.txt
-          echo "unmerged: $(git diff --name-only --diff-filter=U | paste -sd' ' -)" >> build/gates.txt
-
-          # kernel/src/main.rs: main's file stays, only the mod and use lines
-          # the branch brings are added. A plain merge would drop main's list.
-          echo "stage main.rs" >> build/gates.txt
-          if git ls-files -u -- kernel/src/main.rs | grep -q .; then
-            git show ":2:kernel/src/main.rs" > /tmp/ours.rs
-            git diff "origin/main...origin/$BRANCH" -- kernel/src/main.rs | grep -E '^[+][[:space:]]*(pub )?(mod|use) ' | sed 's/^[+]//' > /tmp/lines.txt
-            python3 scripts/main-rs-merge.py /tmp/ours.rs /tmp/lines.txt kernel/src/main.rs
-            echo "main.rs code=$?" >> build/gates.txt
-            git add kernel/src/main.rs >> build/gates.txt 2>&1
-          else
-            echo "main.rs: no conflict" >> build/gates.txt
-          fi
-
-          # Markdown: join both sections. Any other file: the branch's version.
-          echo "stage other conflicts" >> build/gates.txt
-          for path in $(git diff --name-only --diff-filter=U); do
-            case "$path" in
-              *.md)
-                git show ":2:$path" > /tmp/o.md
-                git show ":1:$path" > /tmp/b.md
-                git show ":3:$path" > /tmp/t.md
-                git merge-file --union /tmp/o.md /tmp/b.md /tmp/t.md
-                cp /tmp/o.md "$path"
-                echo "md union $path code=$?" >> build/gates.txt
-                git add "$path" >> build/gates.txt 2>&1
-                ;;
-              *)
-                git checkout --theirs "$path" >> build/gates.txt 2>&1
-                echo "theirs $path code=$?" >> build/gates.txt
-                git add "$path" >> build/gates.txt 2>&1
-                ;;
-            esac
-          done
-
-          echo "stage commit" >> build/gates.txt
-          git commit -q -m "$MESSAGE"
-          echo "commit code=$?" >> build/gates.txt
-          if [ "$(git rev-parse HEAD)" = "$BASE" ]; then
-            echo "nothing to merge: origin/$BRANCH is already in main" >> build/gates.txt
-          else
-            echo "head is now $(git rev-parse --short HEAD)" >> build/gates.txt
-            echo 1 > /tmp/merged
-          fi
-          git log --oneline -1 >> build/gates.txt
-          ann merge "head=$(git rev-parse --short HEAD) base=$(git rev-parse --short $BASE)"
+        run: bash scripts/integrate-merge.sh
 
       # scripts/build.sh comes first: kernel/src uses include_bytes! on files in
       # build/, so cargo check cannot pass on a clean checkout.
@@ -188,15 +69,12 @@ jobs:
           set +e
           touch build/gates.txt
           echo "stage gates" >> build/gates.txt
-
           bash scripts/build.sh > /tmp/g-build.log 2>&1; b=$?
           cargo check --workspace > /tmp/g-check.log 2>&1; c=$?
           python3 scripts/check-docs.py > /tmp/g-docs.log 2>&1; d=$?
           bash scripts/smoke.sh > /tmp/g-smoke.log 2>&1; s=$?
-
           echo "gate check=$c build=$b docs=$d smoke=$s" >> build/gates.txt
           echo "GATE check=$c build=$b docs=$d smoke=$s" > /tmp/gate.txt
-
           for pair in "check:$c" "build:$b" "docs:$d" "smoke:$s"; do
             name=${pair%%:*}
             code=${pair##*:}
@@ -204,7 +82,6 @@ jobs:
             echo "--- $name tail" >> build/gates.txt
             tail -80 "/tmp/g-$name.log" >> build/gates.txt
           done
-
           head -3 build/gates.txt
           tail -30 build/gates.txt
 
@@ -213,9 +90,7 @@ jobs:
         timeout-minutes: 10
         run: |
           set +e
-          ann() {
-            echo "::error title=$1::$(printf '%s' "$2" | sed 's/%/%25/g' | paste -sd'|' - | cut -c1-600)"
-          }
+          ann() { echo "::error title=$1::$(printf '%s' "$2" | sed 's/%/%25/g' | paste -sd'|' - | cut -c1-600)"; }
           ann gate "$(cat /tmp/gate.txt 2>/dev/null)"
           ann build "$(grep -m3 -E '^error' /tmp/g-build.log | paste -sd' ' -)"
           ann check "$(grep -m3 -E '^error' /tmp/g-check.log | paste -sd' ' -)"
@@ -223,17 +98,14 @@ jobs:
           mkdir -p build
           touch build/gates.txt
           echo "stage record" >> build/gates.txt
-
           if git ls-files -u | grep -q .; then
             echo "index still unmerged: recording on origin/main" >> build/gates.txt
             git reset -q --hard origin/main
             echo 0 > /tmp/merged
           fi
-
           git add -f build/gates.txt
           git commit -q -m "ci: record the gate result"
           echo "record commit code=$?" >> build/gates.txt
-
           # The integration branch is scratch: a plain force push keeps it in
           # step with this run, which fetched every branch above.
           git push --force origin "HEAD:refs/heads/integrate/$BRANCH" > /tmp/push.log 2>&1
@@ -241,7 +113,6 @@ jobs:
           echo "record push code=$prc" >> build/gates.txt
           [ "$prc" = "0" ] || ann push-failed "$(tail -5 /tmp/push.log)"
           git ls-remote origin "refs/heads/integrate/$BRANCH" >> build/gates.txt 2>&1
-
           if [ "$(cat /tmp/gate.txt 2>/dev/null)" != "GATE check=0 build=0 docs=0 smoke=0" ]; then
             echo "not green, main not touched"
             exit 1
@@ -250,6 +121,5 @@ jobs:
             echo "nothing merged, main not touched"
             exit 1
           fi
-
           git push origin "HEAD:refs/heads/main"
           echo "main is now $(git rev-parse HEAD)"
