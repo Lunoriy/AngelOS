@@ -1,0 +1,100 @@
+name: sync-gate
+
+# One-shot helper: takes the named paths from main, adds workspace members back,
+# optionally hooks scripts/fd-assertions.sh into main's test.sh, commits on the
+# branch and pushes. It merges nothing.
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        required: true
+      message:
+        required: true
+      paths:
+        required: true
+      members:
+        description: comma separated crate paths to add to the workspace, or none
+        required: false
+        default: none
+      hook:
+        description: fd to hook scripts/fd-assertions.sh into test.sh, none to skip
+        required: false
+        default: none
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-gate
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: checkout
+        timeout-minutes: 3
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+
+      - name: take the paths from main
+        timeout-minutes: 5
+        env:
+          BRANCH: ${{ inputs.branch }}
+          MESSAGE: ${{ inputs.message }}
+          PATHS: ${{ inputs.paths }}
+          MEMBERS: ${{ inputs.members }}
+          HOOK: ${{ inputs.hook }}
+        run: |
+          set -euo pipefail
+          git fetch origin
+          git checkout -B "$BRANCH" "origin/$BRANCH"
+          git checkout origin/main -- $PATHS
+          python3 - <<'PY'
+          import os, pathlib
+
+          members = os.environ.get("MEMBERS", "none")
+          if members and members != "none":
+              crates = [m.strip() for m in members.split(",") if m.strip()]
+              root = pathlib.Path("Cargo.toml")
+              text = root.read_text()
+              for crate in crates:
+                  if crate in text:
+                      continue
+                  head, rest = text.split(']', 1)
+                  text = head + ', "' + crate + '"]' + rest
+              root.write_text(text)
+              kernel = pathlib.Path("kernel/Cargo.toml")
+              ktext = kernel.read_text()
+              for crate in crates:
+                  name = pathlib.Path(crate).name
+                  if name + " =" in ktext:
+                      continue
+                  ktext = ktext.rstrip("\n") + '\n' + name + ' = { path = "../' + crate + '" }\n'
+              kernel.write_text(ktext)
+
+          hook = os.environ.get("HOOK", "none")
+          if hook == "fd":
+              src = pathlib.Path("scripts/fd-assertions.sh")
+              suite = pathlib.Path("scripts/test.sh")
+              text = suite.read_text()
+              if src.exists() and "fd-assertions.sh" not in text:
+                  boot = "    printf 'users test\\r'\n    sleep 2\n"
+                  text = text.replace(boot, boot + "    printf 'user test\\r'\n    sleep 24\n", 1)
+                  anchor = 'if [ "$FAILED" -ne 0 ]; then'
+                  text = text.replace(anchor, '. "$ROOT/scripts/fd-assertions.sh"\n\n' + anchor, 1)
+                  suite.write_text(text)
+          PY
+          git config user.name "Lunoriy"
+          git config user.email "297418407+Lunoriy@users.noreply.github.com"
+          git rm -q --ignore-unmatch .github/workflows/sync-gate.yml || true
+          git add -A
+          if git diff --cached --quiet; then
+            echo "nothing to change"
+            exit 0
+          fi
+          git commit -q -m "$MESSAGE"
+          git push origin "HEAD:refs/heads/$BRANCH"
