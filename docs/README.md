@@ -90,6 +90,15 @@ decision, alternatives rejected and consequences.
 | --- | --- |
 | [Visual direction](design/visual-direction.md) | the plain interface the owner wants, with numbers. Not built. |
 
+## Release signing
+
+| Page | Covers |
+| --- | --- |
+| [SIGNING.md](SIGNING.md) | the project key, how a release is signed and verified, and what a valid signature does not prove |
+
+The key policy, the private-key rules and the rotation procedure are in
+[`keys/README.md`](keys/README.md).
+
 ## Older pages in this directory
 
 These pages are outside the set above. They are kept because they hold run
