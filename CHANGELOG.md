@@ -38,6 +38,11 @@ a new `## [<version>] - <date>` section.
   image, `kernel/src/fs_mount.rs` mounts it through the VFS, `angelfs test` runs
   the self-test inside the kernel and `scripts/test-angelfs.sh` runs the host
   suite and a real boot.
+- A persistent boot log: `kernel/src/log.rs` buffers every console line in a
+  static 4 KiB ring and appends it to `/var/log/boot.log` on the AngelFS volume,
+  with one marker line per boot and the oldest half dropped at the size cap.
+  `tests/boot_log.rs` and `scripts/test-bootlog.sh` cover the ring, the marker,
+  the cap and the single-report write fault on the host.
 - `scripts/test-storage.sh`: the descriptor plan as a host unit test plus a real
   boot that reads, writes and reads back through AHCI.
 

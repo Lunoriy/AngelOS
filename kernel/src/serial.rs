@@ -152,6 +152,9 @@ pub fn emit_byte(byte: u8, uart: bool, screen: bool) {
 
 /// Send a string to the selected sinks, translating `\n` into CRLF.
 pub fn emit(text: &str, uart: bool, screen: bool) {
+    // Every console line also reaches the boot log ring. Buffering does no I/O,
+    // so a fault handler may log here; the disk write waits for a flush.
+    crate::log::capture(text);
     for byte in text.bytes() {
         if byte == b'\n' {
             emit_byte(b'\r', uart, screen);
