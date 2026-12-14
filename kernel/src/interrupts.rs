@@ -186,6 +186,9 @@ angel_exc_common:
     push r15
     sub rsp, 40
     mov rdi, qword ptr [rip + {save}]
+    # Second argument: the saved general-purpose registers, so the report can
+    # show which address the faulting instruction was actually using.
+    mov rsi, rsp
     call angel_exception
 
     # Stage 2 has no fault recovery: the handler reports and the CPU stops
@@ -630,11 +633,111 @@ fn read_cr2() -> u64 {
     value
 }
 
+fn read_cr0() -> u64 {
+    let value: u64;
+    unsafe {
+        core::arch::asm!("mov {}, cr0", out(reg) value, options(nomem, nostack, preserves_flags));
+    }
+    value
+}
+
+fn read_cr3() -> u64 {
+    let value: u64;
+    unsafe {
+        core::arch::asm!("mov {}, cr3", out(reg) value, options(nomem, nostack, preserves_flags));
+    }
+    value
+}
+
+fn read_cr4() -> u64 {
+    let value: u64;
+    unsafe {
+        core::arch::asm!("mov {}, cr4", out(reg) value, options(nomem, nostack, preserves_flags));
+    }
+    value
+}
+
+fn dump_control_registers(vector: u64) {
+    let cr2 = if vector == 14 { read_cr2() } else { 0 };
+    crate::kprintln!(
+        "[fault] cr0={:#018x} cr2={:#018x} cr3={:#018x} cr4={:#018x}",
+        read_cr0(),
+        cr2,
+        read_cr3(),
+        read_cr4()
+    );
+}
+
+/// Print the general-purpose registers of the faulting context. `angel_exc_common`
+/// pushes rax first and r15 last, so the block is stored in reverse push order.
+fn dump_general_registers(regs: *const u64) {
+    if regs.is_null() {
+        return;
+    }
+    let names = [
+        "r15", "r14", "r13", "r12", "r11", "r10", "r9", "r8", "rdi", "rsi", "rbp", "rbx",
+        "rdx", "rcx", "rax",
+    ];
+    let mut slot = 0;
+    while slot + 1 < names.len() {
+        let first = unsafe { core::ptr::read_volatile(regs.add(slot)) };
+        let second = unsafe { core::ptr::read_volatile(regs.add(slot + 1)) };
+        crate::kprintln!(
+            "[fault] {:<3}={:#018x} {:<3}={:#018x}",
+            names[slot],
+            first,
+            names[slot + 1],
+            second
+        );
+        slot += 2;
+    }
+    if slot < names.len() {
+        let last = unsafe { core::ptr::read_volatile(regs.add(slot)) };
+        crate::kprintln!("[fault] {:<3}={:#018x}", names[slot], last);
+    }
+}
+
+/// Print the five words at the interrupted stack pointer. For a fault raised by
+/// the `iretq` at the end of an interrupt stub these are exactly the values the
+/// CPU rejected, which is the only place where they can still be read.
+fn dump_interrupted_stack(frame: *const u64) {
+    let rip = unsafe { core::ptr::read_volatile(frame.add(2)) };
+    let rsp = unsafe { core::ptr::read_volatile(frame.add(5)) };
+    // Only walk a canonical address. A non-canonical value is the finding, not
+    // something to dereference.
+    let upper = rsp >> 47;
+    if upper != 0 && upper != 0x1_FFFF {
+        crate::kprintln!("[fault] interrupted rsp is not canonical, not read");
+        return;
+    }
+    // Label the words as the rejected return frame only when the faulting
+    // instruction really is `iretq` (`cf`, optionally preceded by `rex.w`).
+    let is_return = if rip >= 0x1000 {
+        let bytes = rip as *const u8;
+        let first = unsafe { core::ptr::read_volatile(bytes) };
+        let second = unsafe { core::ptr::read_volatile(bytes.add(1)) };
+        first == 0xcf || (first == 0x48 && second == 0xcf)
+    } else {
+        false
+    };
+    let labels = ["rip", "cs", "rflags", "rsp", "ss"];
+    let mut index = 0;
+    while index < labels.len() {
+        let value = unsafe { core::ptr::read_volatile((rsp as *const u64).add(index)) };
+        if is_return {
+            crate::kprintln!("[fault] iretq {:<6}={:#018x}", labels[index], value);
+        } else {
+            crate::kprintln!("[fault] stack {:<6}={:#018x}", labels[index], value);
+        }
+        index += 1;
+    }
+}
+
 /// Common exception entry point. Stage 2 reports the frame and halts: a
 /// corrupt context is never resumed. Fault recovery (page-in, user signals)
 /// lands with the virtual memory subsystem, which can validate the frame.
 #[no_mangle]
-pub extern "C" fn angel_exception(frame: *const u64) -> ! {
+pub extern "C" fn angel_exception(frame: *const u64, regs: *const u64) -> ! {
     let vector = unsafe { core::ptr::read_volatile(frame) } & 0xFF;
     let error = unsafe { core::ptr::read_volatile(frame.add(1)) };
     let rip = unsafe { core::ptr::read_volatile(frame.add(2)) };
@@ -661,9 +764,9 @@ pub extern "C" fn angel_exception(frame: *const u64) -> ! {
         unsafe { core::ptr::read_volatile(frame.add(5)) }
     );
     crate::kprintln!("[fault] rip={:#018x}  cs={:#06x}  rflags={:#018x}", rip, cs, rflags);
-    if vector == 14 {
-        crate::kprintln!("[fault] cr2={:#018x}", read_cr2());
-    }
+    dump_control_registers(vector);
+    dump_general_registers(regs);
+    dump_interrupted_stack(frame);
 
     crate::kprintln!("[fault] fatal: stage 2 has no fault recovery - halting, context preserved on the IST stack");
     halt()
