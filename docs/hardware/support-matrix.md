@@ -25,8 +25,8 @@ machine (`docs/HARDWARE.md`).
 | UEFI installer | `works` | `boot/angel-installer/src/main.rs` writes GPT plus payload over block I/O |
 | ACPI: RSDP, MADT, MCFG, FADT, HPET | `works` | `kernel/src/acpi.rs` |
 | ACPI: DSDT/SSDT, SCI handler | `missing` | `docs/HARDWARE.md`, "Deliberately left out" |
-| S5 power off | `partial` | two candidate `SLP_TYP` values, no `_S5` parse (`docs/HARDWARE.md`) |
-| Reboot | `works` | ACPI reset register through 0xCF9 in QEMU |
+| S5 power off | `partial` | `kernel/src/power.rs` writes `SLP_TYP` 5 into PM1a/PM1b from the FADT, bounded wait, then a triple fault; the real `_S5` value is not parsed (`docs/HARDWARE.md`) |
+| Reboot | `works` | ACPI reset register through 0xCF9 in QEMU, keyboard controller `0xFE` as the fallback (`kernel/src/power.rs`) |
 | ACPI power button | `partial` | status readable, nothing consumes the event (`docs/HARDWARE.md`) |
 
 ## Input and display

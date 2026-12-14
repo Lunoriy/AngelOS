@@ -62,6 +62,7 @@ mod net;
 mod nvme;
 mod paging;
 mod pci;
+mod power;
 mod process;
 mod profile;
 mod sched;
@@ -387,6 +388,7 @@ fn kernel_main() -> usize {
     } else {
         kprintln!("[ acpi ] tables       unavailable: {}", acpi::last_error());
     }
+    power::init();
     let acpi_info = acpi::info();
     if acpi_info.fadt {
         kprintln!(
