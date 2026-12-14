@@ -27,6 +27,72 @@ pub const VOLUME_OFFSET_SECTORS: u64 = 2048;
 pub const VOLUME_BLOCKS: u32 = 4096;
 const SECTOR: usize = 512;
 
+/// Why a write through the mount failed. A refused address keeps its numbers so
+/// the shell can show them; every other failure stays a constant sentence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    Reason(&'static str),
+    OutOfRange { lba: u64, count: u32, capacity: u64 },
+}
+
+impl Error {
+    /// One constant sentence for `last_error`, which cannot hold numbers.
+    pub const fn summary(self) -> &'static str {
+        match self {
+            Self::Reason(text) => text,
+            Self::OutOfRange { .. } => "block address outside the device",
+        }
+    }
+}
+
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Reason(text) => f.write_str(text),
+            Self::OutOfRange { lba, count, capacity } => write!(
+                f,
+                "out of range (lba {}, {} sectors, capacity {})",
+                lba, count, capacity
+            ),
+        }
+    }
+}
+
+impl From<&'static str> for Error {
+    fn from(text: &'static str) -> Self {
+        Self::Reason(text)
+    }
+}
+
+/// A block error keeps its range numbers; every other driver failure is I/O.
+fn map_block_error(error: block::Error) -> FsError {
+    match error {
+        block::Error::OutOfRange { lba, count, capacity } => {
+            FsError::OutOfRange { lba, count, capacity }
+        }
+        _ => FsError::Io,
+    }
+}
+
+/// AngelFS reports a refused block in volume sectors. The shell line names the
+/// device, so the volume offset and the clamped end are added back here.
+fn translate(error: FsError, base_lba: u64) -> Error {
+    match error {
+        FsError::OutOfRange { lba, count, capacity } => Error::OutOfRange {
+            lba: base_lba.saturating_add(lba),
+            count,
+            // Zero means "no capacity at all"; it stays zero rather than
+            // becoming the volume offset.
+            capacity: if capacity == 0 {
+                0
+            } else {
+                base_lba.saturating_add(capacity)
+            },
+        },
+        other => Error::Reason(other.reason()),
+    }
+}
+
 /// Block device for the AngelFS partition, addressed from the volume start.
 #[derive(Clone, Copy)]
 pub struct AhciDisk {
@@ -35,7 +101,18 @@ pub struct AhciDisk {
 }
 
 impl AhciDisk {
+    /// A volume may only address sectors the whole device really has. When the
+    /// block layer knows the capacity, the partition is clamped to it, so
+    /// AngelFS refuses a block that would leave the device before the first of
+    /// its eight sectors is written. An unknown capacity is left alone here;
+    /// the block layer then refuses the first sector instead.
     fn new(base: u64, sectors: u64) -> Self {
+        let capacity = block::info(block::Device::Ahci).sectors;
+        let sectors = if capacity == 0 {
+            sectors
+        } else {
+            sectors.min(capacity.saturating_sub(base))
+        };
         Self { base, sectors }
     }
 }
@@ -46,27 +123,40 @@ impl BlockDevice for AhciDisk {
     }
 
     fn read_sector(&mut self, lba: u64, out: &mut [u8]) -> Result<(), FsError> {
-        if out.len() != SECTOR || lba >= self.sectors {
+        if out.len() != SECTOR {
             return Err(FsError::Io);
+        }
+        if lba >= self.sectors {
+            return Err(FsError::OutOfRange {
+                lba,
+                count: 1,
+                capacity: self.sectors,
+            });
         }
         let mut sector = [0u8; SECTOR];
-        if !block::read_sector(block::Device::Ahci, self.base + lba, &mut sector) {
-            return Err(FsError::Io);
+        match block::read(block::Device::Ahci, self.base + lba, &mut sector) {
+            Ok(()) => {
+                out.copy_from_slice(&sector);
+                Ok(())
+            }
+            Err(error) => Err(map_block_error(error)),
         }
-        out.copy_from_slice(&sector);
-        Ok(())
     }
 
     fn write_sector(&mut self, lba: u64, data: &[u8]) -> Result<(), FsError> {
-        if data.len() != SECTOR || lba >= self.sectors {
+        if data.len() != SECTOR {
             return Err(FsError::Io);
+        }
+        if lba >= self.sectors {
+            return Err(FsError::OutOfRange {
+                lba,
+                count: 1,
+                capacity: self.sectors,
+            });
         }
         let mut sector = [0u8; SECTOR];
         sector.copy_from_slice(data);
-        if !block::write_sector(block::Device::Ahci, self.base + lba, &sector) {
-            return Err(FsError::Io);
-        }
-        Ok(())
+        block::write(block::Device::Ahci, self.base + lba, &sector).map_err(map_block_error)
     }
 
     fn flush(&mut self) -> Result<(), FsError> {
@@ -244,8 +334,19 @@ pub fn mkdir(path: &str, uid: u32, gid: u32, mode: u16) -> Result<(), &'static s
     with_volume(&|volume| volume.mkdir(path, uid, gid, mode).map(|_| ()))
 }
 
-pub fn write_file(path: &str, data: &[u8]) -> Result<(), &'static str> {
-    with_volume(&|volume| volume.write_file(path, data))
+/// Write a file. This is the one mount operation that reports a refused block
+/// address, because a write is where a wrong geometry shows up first.
+pub fn write_file(path: &str, data: &[u8]) -> Result<(), Error> {
+    let mut state = STATE.lock();
+    let base = state.base_lba;
+    let result = match state.volume.as_mut() {
+        Some(volume) => volume.write_file(path, data).map_err(|error| translate(error, base)),
+        None => Err(Error::Reason("no AngelFS volume is mounted")),
+    };
+    if let Err(error) = &result {
+        state.error = error.summary();
+    }
+    result
 }
 
 pub fn unlink(path: &str) -> Result<(), &'static str> {
