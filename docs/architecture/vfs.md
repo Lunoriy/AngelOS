@@ -1,220 +1,138 @@
-# VFS
+# VFS and the file descriptor layer
 
-Read from commit `e091c09`. Line numbers refer to that tree.
+The kernel has two layers between a user program and a file:
 
-`kernel/src/vfs.rs` is the path, node and permission layer. It keeps one
-directory tree in RAM and writes a full snapshot to the AngelData partition
-after every successful mutation. The shell and the kernel use the same tree, so
-`/root` and `/home/<user>` are real directories with owner and mode, not display
-strings. The on-disk side is [AngelFS](angelfs.md); this page is the tree.
+- the **VFS** (`kernel/src/vfs.rs`), which owns the directory tree, the file
+  table, permissions and persistence;
+- the **descriptor layer** (`libs/angel-fd` plus `kernel/src/process/fd.rs`), which owns
+  the per-process descriptor table, the open file descriptions and the file
+  offsets.
 
-## Node model
+Ring 0 code (the `angel` shell, the account database, the image loader) can call
+the VFS by path. Ring 3 code cannot: every file operation goes through a
+descriptor, so a process can only touch what it opened.
 
-Two structures carry everything:
+## The VFS
 
-| Type | Line | Role |
-| --- | --- | --- |
-| `Node` | `kernel/src/vfs.rs:59` | live node: name, parent index, children, owner, mode, content |
-| `Entry` | `kernel/src/vfs.rs:34` | copy handed to callers: ino, parent ino, name, uid, gid, mode, child count, size, type |
+- In-memory tree of `MAX_NODES` (64) nodes, each with name, parent, owner, group,
+  mode and either children (directory) or content (file).
+- Files hold up to 4096 bytes (`FILE_CONTENT_MAX`). A write that does not fit is
+  short; the caller gets the number of bytes that were stored.
+- Path resolution is relative to the tree's single working directory and
+  understands `.`, `..`, `/` and absolute paths.
+- Permissions are checked against the caller's uid/gid; uid 0 bypasses them.
+- Directories and files are persisted to the `AngelData` partition through
+  `store.rs` after every successful mutation. Without that partition the tree is
+  RAM-only and the VFS says so; it does not pretend the write reached a disk.
 
-A `Node` has no timestamps, no link count and no separate inode table. Its
-index in the `nodes` vector is its inode number. The tree is one
-`SpinLock<State>` (`kernel/src/vfs.rs:85`) that holds the node vector and the
-current working directory index.
+The VFS keeps its path API and reports failures as messages, because the kernel
+shell prints them. The descriptor layer calls `stat`, `read_file`, `write_file`
+and `create_file` and translates those messages into error numbers in one place
+(`kernel/src/process/fd.rs`). A file is at most 4096 bytes, so a read copies the
+whole file and the descriptor applies its offset afterwards. Two processes that
+write the same file at the same time can lose an update, because the VFS has no
+read-modify-write transaction; the layer documents this limit instead of hiding
+it.
 
-Invariants:
+## The descriptor table
 
-- Node 0 is `/`. Its parent is itself and its name is `/`.
-- A live node is reachable from node 0 by walking `children`. Removal only
-  clears `alive` and drops the index from the parent's child list.
-- `nodes.len()` never shrinks. A removed node still occupies its slot and its
-  inode number is never reused during a boot.
-- `nodes.len()` is capped at `MAX_NODES` = 64 (`kernel/src/vfs.rs:22`), and the
-  cap counts dead nodes too. Creating and deleting 64 times in one boot
-  exhausts the table.
-- Every directory has a parent index below its own index, because
-  `push_node` (`kernel/src/vfs.rs:178`) appends.
-- Path length is capped at `PATH_MAX` = 160 and one name at `NAME_MAX` = 32
-  (`kernel/src/vfs.rs:20`).
+`libs/angel-fd` holds the table; the kernel gives it a VFS-backed `Files`
+implementation. Keeping the table in a library is what makes it testable on the
+host (`cargo test -p angel-fd`).
 
-## Path resolution
+- One table per process, `MAX_FDS = 64` slots, indexed by descriptor number.
+- A slot holds `Option<Arc<OpenFile>>`. Reference counting is `Arc`: the last
+  close drops the description and frees it.
+- `OpenFile` is the **open file description**. It owns:
+  - the path (or the console marker),
+  - the access mode and `O_APPEND`,
+  - the offset, an `AtomicU64`.
+- Two descriptors that share one `Arc` share one offset. Two separate `open`
+  calls on the same path create two descriptions with independent offsets, the
+  way POSIX does it.
 
-`resolve_in` (`kernel/src/vfs.rs:105`) turns a path into a node index:
+### Slots 0, 1 and 2
 
-1. A path that starts with `/` starts at node 0; anything else starts at the
-   current working directory.
-2. An empty path returns the start node.
-3. Split on `/`. Empty components and `.` are skipped. `..` moves to the
-   parent index, which for node 0 is node 0.
-4. Any other component is matched against the live children by name.
-5. A missing component, a dead node, or a non-directory in the middle returns
-   `None`.
+Every process starts with three console descriptors:
 
-There is no symlink, no mount point and no case folding beyond byte equality.
+| fd | target | access |
+|----|--------|--------|
+| 0  | serial console (stdin) | read |
+| 1  | serial console (stdout) | write |
+| 2  | serial console (stderr) | write |
 
-`split_parent` (`kernel/src/vfs.rs:144`) is the reverse for creation and
-removal: it trims trailing slashes, rejects a path that names the root, splits
-at the last `/`, and validates the final component with `valid_component`
-(`kernel/src/vfs.rs:136`). A component is valid when it is 1 to 32 bytes, not
-`.` or `..`, and contains no `/` or NUL. That is why `mkdir /tmp/` fails while
-`cd /tmp/` works: `cd` only resolves, `mkdir` splits.
+They are ordinary slots: a process may close them, and a second close returns
+`EBADF`. They are not re-created for the life of the process. Console I/O does
+not go through the VFS; the syscall layer reads and writes the serial port
+directly, and `seek` on a console descriptor returns `ESPIPE`.
 
-## Permissions
+### Allocation
 
-`permitted` (`kernel/src/vfs.rs:91`) is the whole model:
+`open` uses the lowest free slot. A full table is `EMFILE` and changes nothing:
+the file is not created and not truncated. The slot is reserved before the file
+is touched, so an `O_CREAT | O_TRUNC` open that fails with `EMFILE` leaves the
+existing file intact.
 
-- uid 0 is allowed everything, including execute on a directory it does not own.
-- Otherwise the owner bits apply when `uid == node.uid`, the group bits when
-  `gid == node.gid`, and the other bits otherwise. All requested bits must be
-  present.
+### Lifetime and sharing
 
-What each operation asks for:
+- `close(fd)` removes the slot and drops one reference. The description and its
+  offset survive while any other descriptor still references them.
+- A child process inherits the parent's descriptors as **shared descriptions**:
+  `fork`-style offset sharing without a `fork` syscall. `process::allocate` asks
+  the descriptor layer for a table; it copies the parent's `Arc`s. A read in the
+  parent therefore moves the offset the child sees, and the other way round.
+- Slot 0, 1 and 2 are always created for a new process. If the parent had closed
+  its own stdout, the child still starts with a working stdout; this is a
+  deliberate deviation from POSIX, documented because there is no job control or
+  redirection yet that would make an inherited closed console useful.
+- On exit every slot is drained: `mark_exit`, `release` and `wait` all call the
+  same idempotent close-all, so a process cannot leak a description no matter
+  which exit path it takes. The drained `Arc`s are dropped after the table lock
+  is released, so no deallocation runs while the spinlock is held.
 
-| Operation | Node | Bits |
-| --- | --- | --- |
-| `list` | the directory | read + execute |
-| `chdir` | the target directory | execute |
-| `mkdir` | the parent | write + execute |
-| `rmdir` | the parent | write + execute |
-| `create_file` | the parent | write + execute |
-| `write_file` | the file itself | write |
-| `read_file` | the file itself | read |
-| `unlink` | the parent | write + execute |
+### Limits that are real
 
-There is no sticky bit, no setuid, no ACL and no ownership change call. The
-sticky-bit behaviour of `/tmp` is therefore absent: any user who can write a
-directory can unlink any file in it that they can see.
+- One thread per process. Two threads of one process never race on one offset.
+  A parent and a child can, because they share the description; the offset is
+  atomic per operation, not per sequence of read and update.
+- There is no `dup` syscall yet. The table implements `dup` and the tests use
+  it; userland gets the same effect only through inheritance until the syscall
+  exists.
+- There are no pipes, no unlinked-but-open files, and a path is resolved again
+  on every operation, so `unlink` between operations turns the next read into
+  `ENOENT`.
 
-## Operations
+## Error values
 
-| Call | Line | Notes |
-| --- | --- | --- |
-| `stat` | `kernel/src/vfs.rs:561` | no permission check, no path normalisation |
-| `list` | `kernel/src/vfs.rs:567` | sorted by name, live children only |
-| `mkdir` | `kernel/src/vfs.rs:583` | mode is always `0755`, ignoring the caller |
-| `rmdir` | `kernel/src/vfs.rs:595` | refuses non-empty, root, and any directory on the cwd chain |
-| `create_file` | `kernel/src/vfs.rs:606` | mode is always `0644`, content up to 4096 bytes |
-| `write_file` | `kernel/src/vfs.rs:638` | replaces the whole content, no offset and no append |
-| `read_file` | `kernel/src/vfs.rs:664` | returns a copy of the content |
-| `unlink` | `kernel/src/vfs.rs:676` | files only, permission checked on the parent |
-| `chdir` | `kernel/src/vfs.rs:699` | updates the shared cwd |
-| `cwd_into` | `kernel/src/vfs.rs:716` | writes the canonical path into a caller buffer |
-| `create_home` | `kernel/src/vfs.rs:750` | `/home/<name>`, owner forced to the account |
-| `remove_home` | `kernel/src/vfs.rs:771` | removes an empty home, leaves a non-empty one |
+Descriptor syscalls return the negated error number, never `-1`:
 
-Missing on purpose: `rename`, `link`, `chmod`, `chown`, `truncate`, `open`,
-`close`, `readdir` with a cursor, and any file descriptor. Errors are
-`&'static str` values, not an enum (`kernel/src/vfs.rs:583`). The strings are
-the messages the shell prints, for example `permission denied`,
-`directory is not empty` and `name already exists`.
+| name | value | when |
+|------|-------|------|
+| `ENOENT` | 2 | the path does not exist, or the file behind an open descriptor is gone |
+| `EBADF` | 9 | the descriptor is not open, is out of range, or the access mode forbids the operation |
+| `EACCES` | 13 | the VFS permission check failed |
+| `EFAULT` | 14 | the user pointer or its range failed validation |
+| `EISDIR` | 21 | the path names a directory |
+| `EINVAL` | 22 | unknown open flag, empty path, or a negative seek result |
+| `EMFILE` | 24 | the per-process table is full |
+| `ENOSPC` | 28 | the file is at its 4096-byte limit |
+| `ESPIPE` | 29 | `seek` on the console |
 
-`rmdir` has one extra rule (`kernel/src/vfs.rs:272`): it walks the parent chain
-from the current working directory and refuses to remove a directory that
-contains it. Removing `/tmp/vfs-selftest` while the cwd is inside it fails with
-`directory contains the current working directory`.
+A short read is not an error: `read` at end of file returns 0, and a read that
+crosses the end returns the bytes that exist. A short write at the file limit
+returns the bytes that were stored.
 
-## Persistence
+## Syscall ABI
 
-- `persist` (`kernel/src/vfs.rs:430`) writes every live directory: for each
-  live directory node it builds the canonical path with `path_of`
-  (`kernel/src/vfs.rs:363`) and hands a `Record` list to `store::save`.
-- `persist_files` (`kernel/src/vfs.rs:439`) does the same for files, with
-  content, through `store::save_files`.
-- Both are called from inside the mutating call, after the tree changed and the
-  lock was released. The result is discarded (`let _ = persist()`), so a failed
-  commit does not fail the call. The shell prints a warning instead:
-  `store_warning` at `kernel/src/shell.rs:948`.
-- Without an `AngelData` partition the tree stays in RAM and `vfs info` says
-  `memory-only: <reason>`.
+The full table is in `docs/api/syscalls.md`. In short: `open`, `read`, `write`,
+`close`, `lseek`, `stat` and `fstat` operate on descriptors, `stat` and `open`
+take a NUL-terminated path, and `stat`/`fstat` fill a 32-byte `Stat` structure.
 
-At boot, `vfs::init` (`kernel/src/vfs.rs:446`) does this:
+## Tests
 
-1. Create node 0 for `/`.
-2. Load `ANGELDIR`, sort the records by the number of `/` in the path so
-   parents come first, and restore each one (`kernel/src/vfs.rs:317`).
-3. Load `ANGELFIL` and restore each file (`kernel/src/vfs.rs:334`).
-4. Ensure `/root`, `/home`, `/home/angel`, `/tmp`, `/etc`, `/bin`, `/dev`
-   (`ensure_dir`, `kernel/src/vfs.rs:305`).
-5. Set the cwd to `/root`.
-6. Persist both tables again, unconditionally, when the store is available.
-
-Step 6 means every boot rewrites the directory and file tables, even when
-nothing changed. It also means a table that failed to load is overwritten by
-the default tree on the first boot after the damage.
-
-`init` returns false only when a default directory could not be created, or
-when records were loaded but none of them restored. `main.rs` prints
-`root/owner/mode checks: PASS` or `FAIL` from that value
-(`kernel/src/main.rs:660`).
-
-## Inode numbers
-
-`ino` is `index as u64` (`kernel/src/vfs.rs:160`), and `parent` is the parent
-index. `vfs inodes` prints the live table. Numbers are stable only for one boot
-and are not stored on disk; persistence is path based. A restored tree assigns
-new indices in restore order, so inode numbers change across boots even when the
-paths are identical.
-
-## Self-test coverage
-
-`vfs::self_test` (`kernel/src/vfs.rs:780`) runs 40 checks and returns
-`(checks, failures)`. The shell prints them as
-`[vfs] self-test 40 checks, 0 failures: PASS` (`kernel/src/shell.rs:1118`).
-
-| Area | Checks | What is proven |
-| --- | --- | --- |
-| base tree | 4 | `/` is a directory, `/home/angel` uid 1000, `/root` 0700, `/tmp` 0777 |
-| create and duplicate | 3 | `mkdir` succeeds, a second create fails, a nested create succeeds |
-| resolution | 2 | `..` from a child, `list` returns only the live child |
-| permission denial | 4 | uid 1000 cannot `chdir` or create in `/root`, root cannot rmdir `/` or a non-empty `/tmp/vfs-selftest` |
-| ownership | 6 | owner creates and removes, a foreign uid cannot create inside, non-empty remove fails |
-| cleanup of the ownership probe | 2 | child and parent are removed in order |
-| home directories | 4 | `create_home` sets the owner, `remove_home` removes it, the path stats as `None` |
-| missing and bad paths | 3 | a missing path stats as `None`, an empty path and `/tmp/` are rejected |
-| file operations | 11 | create, duplicate, size, read, replace, list, unlink, stat |
-| file permission | 1 | owner writes and unlinks, a foreign uid is denied |
-
-The test mutates the live tree (it creates `/tmp/vfs-selftest`,
-`/tmp/vfs-owned`, `/tmp/vfs-filetest`, `/home/vfsprobe` and two files) and
-removes all of them again. `vfsprobe` and the files are also written to disk by
-`create_home` and `create_file`, so a test run leaves no nodes but does rewrite
-the persistent tables.
-
-## Shell commands
-
-`vfs` with no argument prints the tree. The subcommands are `info`, `test`,
-`format`, `inodes`, `ls`, `mkdir`, `rmdir`, `write`, `cat`, `rm`, `cd`, `pwd`
-(`kernel/src/shell.rs:1090`, usage string at `kernel/src/shell.rs:1156`).
-`ls`, `mkdir`, `rmdir`, `write`, `cat`, `rm`, `cd` and `pwd` also exist as
-top-level commands and call the same handlers (`kernel/src/shell.rs:944`).
-Every handler passes the shell account's uid and gid, so `su` changes what the
-filesystem lets the shell do.
-
-## Limits
-
-- 64 nodes per boot, dead nodes included; 16 files; 4096 bytes per file; 32
-  bytes per name; 160 bytes per path.
-- One lock for the whole tree. Every mutation takes it, and `persist` runs after
-  the lock is released but still synchronously, so a `mkdir` costs a 12 KiB
-  rewrite before the prompt returns.
-- No rename, no timestamps, no links, no chmod or chown, no truncate, no append.
-- No file descriptor table. Ring 3 cannot open, read or write files; `read` and
-  `write` syscalls are stdio only. Only the kernel shell touches this tree.
-- Permissions are checked against the arguments, not against a credential held
-  by the caller. The uid and gid are passed in by the shell or the syscall
-  layer; there is no per-thread identity in the VFS.
-- uid 0 bypasses every check, including execute on a directory, so the root path
-  is never exercised for the owner bits.
-- A directory and a file with the same name cannot coexist, because both look
-  the same way to the child match.
-
-## See also
-
-- [AngelFS](angelfs.md)
-- [Storage](storage.md)
-- [Syscalls](syscalls.md)
-- [Security](security.md)
-- [Process](process.md)
-- [Userland](userland.md)
-- [Test guide](../guides/test.md)
-- [Documentation index](../README.md)
+- `cargo test -p angel-fd --target x86_64-unknown-linux-gnu` runs the table tests
+  on the host: allocation, exhaustion with `EMFILE`, double close, close with a
+  second reference, seek then read, append mode, offset sharing between two
+  descriptors, inherited sharing, short reads and typed open errors.
+- `user/syscall_test.c` exercises the same layer from ring 3 and prints one line
+  per check; `scripts/test.sh` asserts those lines after a real boot.
