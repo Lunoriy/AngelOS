@@ -6,7 +6,7 @@ question: is this volume still the one the commit protocol promised?
 
 ## Build
 
-The tool is a small std package next to the library, with its own lockfile. The
+The tool is a small std package next to the library, in its own workspace. The
 kernel workspace builds for UEFI, so name the host target explicitly:
 
 ```
