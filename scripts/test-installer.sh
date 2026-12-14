@@ -11,6 +11,8 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 # shellcheck source=scripts/emulator-env.sh
 . "$ROOT/scripts/emulator-env.sh"
+# shellcheck source=scripts/login-input.sh
+. "$ROOT/scripts/login-input.sh"
 
 INSTALL_LOG="$ROOT/build/installer-test-install.log"
 BOOT_LOG="$ROOT/build/installer-test-boot.log"
@@ -64,6 +66,9 @@ check "[installer] install     disk 1: PASS" "$INSTALL_LOG.clean"
 # Boot the installed disk alone: there is no installer and no host image.
 (
     sleep 14
+    # A fresh install has no root password: the first boot sets it, then logs in.
+    angel_set_root_password
+    angel_login
     printf 'mkdir /home/angel/keep\r'
     sleep 2
     printf 'useradd bob\r'
@@ -91,6 +96,7 @@ check "[users] useradd   bob" "$BOOT_LOG.clean"
 # not merely in the first boot's RAM.
 (
     sleep 14
+    angel_login
     printf 'ls /home/angel\r'
     sleep 2
     printf 'vfs info\r'
