@@ -1,0 +1,9 @@
+[package]
+name = "angel-input"
+version = "0.1.0"
+edition = "2021"
+description = "AngelOS! input event model, bounded event queue and scancode/mouse decoders"
+publish = false
+
+[lib]
+path = "src/lib.rs"
