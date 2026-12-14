@@ -1,17 +1,19 @@
-branch=docs/handbook
-base=3a03f0ab534e02c3794254e0d497f7780ffa71ff
+branch=feat/persistent-log
+base=3ea3fca81e4a183b2c744c8d5b61e58ffbd8ae47
 reapply=false
-Switched to a new branch 'integrate/docs/handbook'
+Switched to a new branch 'integrate/feat/persistent-log'
 M	build/gates.txt
-branch 'integrate/docs/handbook' set up to track 'origin/main'.
+branch 'integrate/feat/persistent-log' set up to track 'origin/main'.
 checkout code=0
+Auto-merging CHANGELOG.md
+Auto-merging kernel/src/main.rs
 Automatic merge went well; stopped before committing as requested
 merge code=0
 unmerged: 
 main.rs: no conflict
 commit code=0
-head is now 233dada
-233dada docs: add the handbook
+head is now 77338f6
+77338f6 feat: add the persistent boot log
 stage gates
 gate check=0 build=0 docs=0 smoke=0
 stage record
