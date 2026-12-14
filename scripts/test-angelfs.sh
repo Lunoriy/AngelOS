@@ -21,6 +21,9 @@ if ! cargo test -p angelfs --target x86_64-unknown-linux-gnu; then
     exit 1
 fi
 
+# shellcheck source=scripts/login-input.sh
+. "$ROOT/scripts/login-input.sh"
+
 # shellcheck source=scripts/emulator-env.sh
 if ! . "$ROOT/scripts/emulator-env.sh" 2>/dev/null; then
     echo "[angelfs] QEMU/OVMF not available: in-kernel boot test skipped"
@@ -43,6 +46,8 @@ LOG="$ROOT/build/angelfs-boot.log"
 echo "[angelfs] booting QEMU for the in-kernel self-test"
 (
     sleep 9
+    angel_first_boot
+    sleep 2
     printf 'angelfs test\r'
     sleep 30
     printf 'angelfs format\r'
