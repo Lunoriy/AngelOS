@@ -1,9 +1,11 @@
-branch=feat/gfx-boot
-base=56066bb2dd3227c860c4293c6937216d90f7ee55
+branch=feat/gfx-terminal
+base=856f403c920da98bcfd59a5f52f02eff80edb450
 reapply=false
-Switched to a new branch 'integrate/feat/gfx-boot'
+From https://github.com/Lunoriy/AngelOS
+   32f4eea..67c6c24  feat/terminal-transparent -> origin/feat/terminal-transparent
+Switched to a new branch 'integrate/feat/gfx-terminal'
 M	build/gates.txt
-branch 'integrate/feat/gfx-boot' set up to track 'origin/main'.
+branch 'integrate/feat/gfx-terminal' set up to track 'origin/main'.
 checkout code=0
 Auto-merging kernel/src/main.rs
 CONFLICT (content): Merge conflict in kernel/src/main.rs
@@ -13,8 +15,8 @@ unmerged: kernel/src/main.rs
 main.rs added: 0 line(s)
 main.rs code=0
 commit code=0
-head is now 4391497
-4391497 feat: start the compositor at boot and present a frame
+head is now 7166869
+7166869 feat: draw the terminal in the compositor
 stage gates
 gate check=0 build=0 docs=0 smoke=0
 stage record
