@@ -1,27 +1,21 @@
 # Network
 
-Read from commit `e091c09`. Line numbers refer to that tree.
-
-There is no network stack in AngelOS. There is no network driver, no packet
-buffer, no address resolution, no transport protocol and no socket call. The
-shell says so itself, and the code search agrees with it: `kernel/src` contains
-no `e1000`, `virtio`, `eth`, `tcp`, `udp`, `arp` or socket code. The one
-exception is a comment in `kernel/src/pci.rs:12` that names Ethernet as future
-work.
-
-The rest of this page describes the two things that do exist on the network
-side - a read-only PCI inventory and a Bluetooth HCI transport - and then lists
-the layers that are missing.
+This page was written against commit `e091c09`, when the tree had no network
+stack. The network slice has landed since: `kernel/src/net/` brings up an Intel
+e1000 and speaks Ethernet, ARP, IPv4, ICMP echo, UDP and DNS, documented in
+[the network baseline](../NETWORK.md). Line numbers below still refer to
+`e091c09`, and the sections on the PCI inventory and the Bluetooth transport are
+unchanged.
 
 ## Status by layer
 
 | Layer | State | Evidence |
 | --- | --- | --- |
 | Network device discovery | partial | PCI class `0x02` functions are listed, nothing is bound to them (`kernel/src/shell.rs:1743`, `kernel/src/shell.rs:1823`) |
-| Device driver | missing | `[pm] boundary   no e1000/virtio driver, no RX/TX, no IP stack` (`kernel/src/shell.rs:1826`) |
-| Packet buffer, RX/TX ring | missing | no code; `kernel/src/dma.rs` provides a fixed DMA pool that no network code uses |
-| Link layer (Ethernet/ARP) | missing | no code |
-| IP, ICMP, UDP, TCP | missing | no code |
+| Device driver | present | Intel e1000 bring-up with 32 receive and 8 transmit descriptors (`docs/NETWORK.md`) |
+| Packet buffer, RX/TX ring | present | fixed buffers in the driver arena, copied into `kernel/src/net/packet.rs` |
+| Link layer (Ethernet/ARP) | present | `kernel/src/net/ethernet.rs`, `kernel/src/net/arp.rs` |
+| IP, ICMP, UDP, TCP | partial | IPv4, ICMP echo, UDP and the DNS client in `kernel/src/net/`; TCP is still missing |
 | Sockets and syscalls | missing | the syscall table has no socket or send/recv call |
 | Bluetooth HCI transport | partial | H4 framing over COM2 to a host-side test controller (`kernel/src/bluetooth.rs:1`) |
 
@@ -129,10 +123,68 @@ vector is allocated, so the transport cannot disturb the APIC routing.
 - The link is synchronous: one command in flight, one expected Command
   Complete.
 
+## Name resolution
+
+`kernel/src/net/dns.rs` turns a name into an address over UDP port 53. The wire
+format, the parser and the cache live in the `libs/angeldns` crate, so host tests
+can feed them captured packets; the kernel side owns the socket, the deadline and
+the retry. Neither half grows a second IP stack: the query leaves through
+`net::udp_send`, which builds Ethernet, IPv4 and UDP on top of the existing ARP
+cache and transmit path.
+
+| Piece | Where | What it does |
+| --- | --- | --- |
+| Datagram framing | `kernel/src/net/udp.rs` | UDP header and checksum over the IPv4 pseudo header; the parser keeps the length field inside the received bytes |
+| Query builder | `libs/angeldns/src/lib.rs` | one question, recursion desired, labels written out in full, never a pointer |
+| Response parser | `libs/angeldns/src/lib.rs` | answer section, backwards pointers, A, AAAA and CNAME |
+| Resolver | `kernel/src/net/dns.rs` | transaction, deadline, one retry, cache |
+| Cache | `libs/angeldns/src/lib.rs` | 32 entries, expiry from the record TTL |
+
+A caller uses `dns::resolve4(&str) -> Result<[u8; 4], DnsError>`, and
+`dns::cache_status()` reports occupancy and counters. A shell command would go
+into `kernel/src/shell.rs`: one entry in the command table, then `resolve4` and
+either `net::ip_text(address)` or `DnsError::as_str()`.
+
+| Error | Text | When |
+| --- | --- | --- |
+| `Timeout` | `timeout` | no answer inside the deadline |
+| `ServerFailure` | `server failure` | rcode 2, 4 or 5 from the server |
+| `NameNotFound` | `name not found` | rcode 3, the name does not exist |
+| `Malformed` | `malformed answer` | the packet does not decode, or it carries no record for the question |
+| `InvalidName` | `invalid name` | the name we were asked for cannot be encoded |
+| `Unavailable` | `network unavailable` | no adapter, no server address, or no ARP answer for the server |
+
+Limits and decisions:
+
+- One query is in flight. The identification is mixed from a counter and the TSC,
+  and a datagram with another identification, another port or another question is
+  dropped without ending the wait.
+- The wait is bounded: 400 ms per attempt, two attempts, then `timeout`. Nothing
+  polls in the background, so a dead server costs the caller under a second.
+- A pointer must point strictly backwards. That alone rules out a loop, and a
+  counter caps the chain. A name that does not decode is an error, never an index
+  out of bounds: every read is checked against the packet first.
+- CNAME chains are followed up to eight hops, in any record order; a ninth is
+  refused as malformed.
+- The cache holds 32 names, expires each one from its record TTL and evicts the
+  entry that expires first. A TTL of zero is not stored. Only A records are
+  cached; AAAA is parsed and returned but not stored.
+- A truncated answer (TC set) is refused. There is no TCP fallback and no search
+  list; the caller passes a fully qualified name.
+- The server address comes from `/etc/network.conf` (`dns=`), falling back to
+  `10.0.2.3`. There is no DHCP client in this tree, so the file is the only
+  source today.
+
+Host tests live in `libs/angeldns/tests/resolver.rs` and run on the host:
+`cargo test -p angeldns --target x86_64-unknown-linux-gnu`. They feed the parser
+real packets: a good A answer, a CNAME chain, a name that follows two pointers, a
+pointer that loops, a truncated packet, a wrong identification, SERVFAIL,
+NXDOMAIN, TTL expiry and the 32-entry limit.
+
 ## Limits
 
-- No IP stack, so no address, no route and no name resolution. A machine with
-  this kernel has no way to reach another machine.
+- No TCP and no IPv6, and no socket interface: user space cannot reach the
+  network. UDP exists for the DNS client only.
 - No Ethernet or Wi-Fi driver. Network-class PCI functions are printed and
   then ignored.
 - The Bluetooth path is a protocol test double. It needs a host harness on the

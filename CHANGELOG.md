@@ -32,6 +32,10 @@ a new `## [<version>] - <date>` section.
   suite and a real boot.
 - `scripts/test-storage.sh`: the descriptor plan as a host unit test plus a real
   boot that reads, writes and reads back through AHCI.
+- Name resolution: `kernel/src/net/udp.rs` frames datagrams,
+  `kernel/src/net/dns.rs` resolves a name over port 53 with a deadline and one
+  retry, and the `libs/angeldns` crate carries the query builder, the response
+  parser and a 32-entry TTL cache with host tests.
 
 ### Changed
 
