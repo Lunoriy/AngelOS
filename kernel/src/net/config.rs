@@ -11,7 +11,12 @@
 //! ```text
 //! address=10.0.2.15/24
 //! gateway=10.0.2.2
+//! dns=10.0.2.3
 //! ```
+//!
+//! `dns` is optional and is the only place a resolver address is stored. The
+//! DHCP client fills the same [`Config`] when the file is absent, so nothing
+//! reads a second configuration.
 
 use super::ipv4::{self, Ipv4};
 
@@ -25,6 +30,8 @@ pub struct Config {
     pub address: Ipv4,
     pub prefix: u8,
     pub gateway: Ipv4,
+    /// Resolver address, when one is known. `None` means no resolver is set.
+    pub dns: Option<Ipv4>,
     /// Where the values came from, printed in the boot log.
     pub source: &'static str,
 }
@@ -33,6 +40,7 @@ pub const DEFAULT: Config = Config {
     address: DEFAULT_ADDRESS,
     prefix: DEFAULT_PREFIX,
     gateway: DEFAULT_GATEWAY,
+    dns: None,
     source: "default",
 };
 
@@ -59,6 +67,7 @@ pub fn parse(text: &str) -> Option<Config> {
     let mut address = None;
     let mut prefix = DEFAULT_PREFIX;
     let mut gateway = None;
+    let mut dns = None;
     for line in text.lines() {
         let line = line.split('#').next().unwrap_or("");
         for token in line.split_whitespace() {
@@ -90,6 +99,11 @@ pub fn parse(text: &str) -> Option<Config> {
                         gateway = Some(ip);
                     }
                 }
+                "dns" => {
+                    if let Some(ip) = ipv4::parse_text(value) {
+                        dns = Some(ip);
+                    }
+                }
                 _ => {}
             }
         }
@@ -99,6 +113,7 @@ pub fn parse(text: &str) -> Option<Config> {
             address,
             prefix,
             gateway,
+            dns,
             source: PATH,
         }),
         _ => None,

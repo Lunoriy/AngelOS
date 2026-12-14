@@ -9,6 +9,7 @@ use super::packet::Packet;
 
 pub const HEADER_MIN: usize = 20;
 pub const PROTOC_ICMP: u8 = 1;
+pub const PROTOC_UDP: u8 = 17;
 /// Largest payload that still fits the 1500-byte Ethernet MTU.
 pub const PAYLOAD_MAX: usize = 1500 - HEADER_MIN;
 pub type Ipv4 = [u8; 4];
