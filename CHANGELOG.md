@@ -12,6 +12,9 @@ a new `## [<version>] - <date>` section.
 
 ### Added
 
+- Ed25519 release signing: the project public key in `docs/keys/`,
+  `scripts/sign-release.sh`, `scripts/verify-release.sh` and the procedure in
+  `docs/SIGNING.md`.
 - CI gates as GitHub Actions: `verify` (pinned toolchain, `cargo check
   --workspace`, `scripts/build.sh`, boot smoke test, serial log as an artifact),
   `docs` (relative links and a changelog section for the current version),
