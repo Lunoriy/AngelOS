@@ -1,22 +1,19 @@
-branch=feat/gfx-terminal
-base=856f403c920da98bcfd59a5f52f02eff80edb450
+branch=feat/shell-wiring
+base=5ed8d4baddddbffd2f11e79f887ab3dbb9a8cc51
 reapply=false
 From https://github.com/Lunoriy/AngelOS
-   32f4eea..67c6c24  feat/terminal-transparent -> origin/feat/terminal-transparent
-Switched to a new branch 'integrate/feat/gfx-terminal'
+   67c6c24..2994dac  feat/terminal-transparent -> origin/feat/terminal-transparent
+Switched to a new branch 'integrate/feat/shell-wiring'
 M	build/gates.txt
-branch 'integrate/feat/gfx-terminal' set up to track 'origin/main'.
+branch 'integrate/feat/shell-wiring' set up to track 'origin/main'.
 checkout code=0
-Auto-merging kernel/src/main.rs
-CONFLICT (content): Merge conflict in kernel/src/main.rs
-Automatic merge failed; fix conflicts and then commit the result.
-merge code=1
-unmerged: kernel/src/main.rs
-main.rs added: 0 line(s)
-main.rs code=0
+Automatic merge went well; stopped before committing as requested
+merge code=0
+unmerged: 
+main.rs: no conflict
 commit code=0
-head is now 7166869
-7166869 feat: draw the terminal in the compositor
+head is now af69c5b
+af69c5b feat: wire dns, dhcp, date, time, install, shutdown and reboot into the shell
 stage gates
 gate check=0 build=0 docs=0 smoke=0
 stage record
