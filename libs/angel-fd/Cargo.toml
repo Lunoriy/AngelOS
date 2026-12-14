@@ -1,0 +1,8 @@
+[package]
+name = "angel-fd"
+version = "0.1.0"
+edition = "2021"
+description = "ANGEL OS file descriptor table: per-process slots over reference-counted open file descriptions"
+publish = false
+
+[dependencies]
