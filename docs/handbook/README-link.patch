@@ -1,0 +1,20 @@
+The README change is one added paragraph. The write could not be committed as a
+file because the content exceeds the payload limit of the tool, so it is a
+patch. Apply it from the repository root:
+
+    patch -p1 < docs/handbook/README-link.patch
+
+On main the file is 7950 bytes and the patch adds 112 bytes.
+
+--- a/README.md
++++ b/README.md
+@@ -55,6 +55,9 @@
+ fifty allocator checks, `user run ush` starts the ring-3 shell. Write the
+ release image to a USB stick with `dd`; Secure Boot must be off.
+ 
++A complete walkthrough from a fresh machine to a running prompt is in the
++[handbook](docs/handbook/README.md).
++
+ ## Try it
+ 
+ `ush`, the ring-3 shell, after `user run ush`:
