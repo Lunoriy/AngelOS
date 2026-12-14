@@ -183,7 +183,10 @@ impl Thread {
             pinned: false,
             on_cpu: AtomicBool::new(false),
             queued: AtomicBool::new(false),
-            migratable: true,
+            // A thread built here owns per-CPU state: the idle thread is this
+            // CPU's fallback, the shell and the AP worker must stay on their
+            // CPU. `spawn` opts a pool thread in explicitly.
+            migratable: false,
             last_move: AtomicU32::new(0),
             migrations: AtomicU32::new(0),
             cpu_mask: AtomicU64::new(0),
