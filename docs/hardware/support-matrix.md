@@ -80,9 +80,9 @@ machine (`docs/HARDWARE.md`).
 
 | Item | Status | Evidence |
 | --- | --- | --- |
-| e1000 | `untested` | bring-up, rings and MAC in `kernel/src/net/e1000.rs`; `net::init()` runs at boot, no boot has used it |
+| e1000 | `works` | bring-up, rings and MAC in `kernel/src/net/e1000.rs`; three ICMP replies and 17 assertions in `scripts/test-net.sh`, recorded in `docs/NETWORK.md`; QEMU only |
 | virtio-net | `missing` | no driver |
-| Ethernet, ARP, IPv4, ICMP, UDP | `untested` | `kernel/src/net/`, with host tests; no boot has moved a packet |
+| Ethernet, ARP, IPv4, ICMP, UDP | `works` | `kernel/src/net/`; 66-check parser suite and echo replies in QEMU (`docs/NETWORK.md`); no hardware run |
 | TCP, sockets, DHCP, IPv6 | `missing` | no TCP, no socket call; the DHCP client is on `feat/dhcp` only |
 | Bluetooth HCI (H4 over COM2) | `partial` | real framing to a host test double, no radio (`kernel/src/bluetooth.rs:1`) |
 
@@ -108,8 +108,9 @@ machine (`docs/HARDWARE.md`).
 - The two AHCI rows describe the driver after the PRDT rewrite. The last
   recorded QEMU runs predate it, so the `works` word rests on the test the
   scripts define (`scripts/test-storage.sh`), not on a run quoted here.
-- The network and USB rows are `untested` on purpose: the code exists and has
-  host tests, but no boot has used a controller.
+- The USB rows are `untested` on purpose: the code exists and has host tests,
+  but no boot has used a controller. The network rows rest on the QEMU run that
+  `docs/NETWORK.md` records.
 
 ## See also
 
