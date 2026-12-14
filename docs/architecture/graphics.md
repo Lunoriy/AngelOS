@@ -1,206 +1,156 @@
-# Graphics: framebuffer and compositor
+# Graphics
 
-This page describes how AngelOS! puts pixels on the display. The kernel is the
-only writer; there is no user-space graphics server yet.
+Read from commit `e091c09`. Line numbers refer to that tree.
 
-Status of this page: the compositor below is implemented in
-`kernel/src/gfx/mod.rs` and covered by host tests in `tests/gfx.rs`. It has not
-been run on a booted machine in the environment that wrote this page; see
-"Verification" at the end.
+There is no graphics stack. There is a linear framebuffer, one bitmap font, a
+console that draws into it, and a boot image. Every pixel on screen comes from
+`kernel/src/splash.rs`.
 
-## The framebuffer
+## What exists
 
-Firmware hands over one GOP surface. Only its geometry survives
-`ExitBootServices`, and it travels across the `BootInfo` handoff as a `Screen`:
+| Piece | Implementation | Where |
+| --- | --- | --- |
+| GOP lookup | `LocateProtocol` for `9042A9DE-23DC-4A38-96FB-7ADED080516A` | `kernel/src/splash.rs:32`, `kernel/src/splash.rs:270` |
+| Mode capture | resolution, stride, pixel format, base, size into `Screen` | `kernel/src/splash.rs:79` |
+| Screen handoff | the loader copies geometry into `BootInfo.framebuffer` | `libs/angel-bootinfo/src/lib.rs:54` |
+| Framebuffer mapping | mapped read-write in the kernel page tables | `kernel/src/splash.rs:211` |
+| Splash image | build-time raw RGBA, `ANGLSRAW` header, 20 bytes | `kernel/src/splash.rs:14`, `kernel/src/splash.rs:22` |
+| Banner paint | after the handoff, from the mapped framebuffer | `kernel/src/splash.rs:238` |
+| Font | `assets/font/angel-13x15.fnt`, magic `ANGLFONT` | `kernel/src/splash.rs:26`, `kernel/src/splash.rs:549` |
+| Console | fixed cell grid below the banner | `kernel/src/splash.rs:670` |
+| Input | polled PS/2 and UART | `kernel/src/input.rs:238` |
 
-| field    | meaning                                              |
-| -------- | ---------------------------------------------------- |
-| `base`   | physical address of the first visible pixel          |
-| `width`  | visible width in pixels                              |
-| `height` | visible height in pixels                             |
-| `stride` | pixels per scan line, never smaller than `width`     |
-| `format` | GOP pixel format 0 (R, G, B in memory), 1 (B, G, R)  |
+The pixel formats accepted are RGB (0), BGR (1) and bitmask (2)
+(`libs/angel-bootinfo/src/lib.rs:47`). A 24-bit-per-pixel mode or a palette mode
+is not handled; the loader then reports no framebuffer and the kernel stays on
+serial (`docs/UEFI_BOOT.md`, "What is not proven").
 
-`kernel/src/splash.rs` still owns the surface for the boot phase: it clears it,
-paints the banner and mirrors the serial log as text. Everything the compositor
-draws goes through the back buffer instead.
+## The font
 
-## The back buffer
+| Property | Value | Where |
+| --- | --- | --- |
+| Cell | 13 x 15 pixels | `assets/font/angel-13x15.fnt` header bytes 8-9 |
+| First character | 32 (`0x20`) | header byte 10 |
+| Glyph count | 95 (`0x20`..`0x7E`) | header byte 11 |
+| Data | one alpha byte per pixel | `kernel/src/splash.rs:605` |
+| File size | 18 537 bytes = 12 + 95 x 13 x 15 | `kernel/src/splash.rs:560` |
 
-`gfx::Compositor::new(width, height, background)` allocates `width * height`
-32-bit pixels from the kernel heap. Each pixel is `0x00RRGGBB`; the buffer is
-opaque, so the alpha byte is not stored. A 1920x1080 frame therefore costs
-8.1 MiB of heap, which the slab allocator takes from the buddy allocator as one
-large block.
+`load_font` rejects the file unless the magic, the dimensions and the exact
+length agree (`kernel/src/splash.rs:549`). A glyph outside `0x20`..`0x7E` is
+drawn as nothing (`kernel/src/splash.rs:605`).
 
-No code writes the GOP buffer directly except `Compositor::present`. Present
-copies the damaged rectangles from the back buffer into the framebuffer, one
-32-bit volatile store per pixel, converting to the GOP memory layout on the way
-(`encode_pixel`). A full-screen frame is one large copy; an idle frame is no
-copy at all.
+Glyphs are greyscale: the alpha byte is used directly as a grey level from 0 to
+255 (`kernel/src/splash.rs:596`). There is no colour terminal, no bold and no
+italic. The only non-text pixel the console draws is a 1-pixel divider at grey
+40 above the text area (`kernel/src/splash.rs:573`).
 
-## Surfaces
+## Console geometry
 
-A surface is a pixel buffer plus the state that decides where and how it takes
-part in the frame:
+| Value | Rule | Where |
+| --- | --- | --- |
+| Left margin | 16 px | `kernel/src/splash.rs:29` |
+| Text top | banner bottom + 12, or 24 px with no banner | `kernel/src/splash.rs:670` |
+| Columns | `(width - 32) / 13`, at most 160 | `kernel/src/splash.rs:670` |
+| Rows | `(height - text_top - 8) / 15`, at most 32 | `kernel/src/splash.rs:670` |
+| Minimum | 20 columns and 2 rows, else the console stays off | `kernel/src/splash.rs:670` |
 
-| field     | meaning                                                    |
-| --------- | ---------------------------------------------------------- |
-| `x`, `y`  | position in screen space, may be partly off-screen          |
-| `width`, `height` | size in pixels                                      |
-| `z`       | z-order; higher is nearer the viewer                        |
-| `opacity` | 0..=255, multiplied into every pixel alpha                  |
-| `clip`    | screen-space rectangle the surface may never draw outside   |
-| `pixels`  | `0xAARRGGBB` with straight alpha                            |
-| `visible` | a hidden surface still exists and keeps its place in the list |
+At 1280x800 with the banner, that is 96 columns and 32 rows.
 
-The compositor keeps the surfaces in one vector and sorts it by `z` with a
-stable sort before each frame, so surfaces with the same z-order keep the order
-they were added in and a frame is reproducible.
+## Control characters and escape sequences
 
-A surface writes only inside `bounds ∩ clip ∩ damage`. That intersection is
-computed once per damaged rectangle and once per surface; there is no pixel-wise
-clip test.
+The console is a byte sink: `splash::console_byte` is called from the serial
+write path, so the same text appears on COM1 and on the display
+(`kernel/src/splash.rs:717`).
 
-## Blend model
+| Byte or sequence | Effect | Where |
+| --- | --- | --- |
+| `\r` | column 0 | `kernel/src/splash.rs:773` |
+| `\n` | next row; at the last row, clear the text area and go to row 0 | `kernel/src/splash.rs:775` |
+| `\b`, `0x7F` | erase the previous cell | `kernel/src/splash.rs:785` |
+| `\t` | advance to the next multiple of 4 | `kernel/src/splash.rs:795` |
+| `0x0C` | clear and home | `kernel/src/splash.rs:790` |
+| `ESC [ 2 J` | clear the text area | `kernel/src/splash.rs:747` |
+| `ESC [ H` | home | `kernel/src/splash.rs:752` |
+| `ESC [ K` | clear the row | `kernel/src/splash.rs:756` |
+| other CSI | consumed and ignored | `kernel/src/splash.rs:762` |
+| `ESC ] ... BEL` | consumed and ignored | `kernel/src/splash.rs:766` |
 
-Straight (non-premultiplied) alpha, 8 bits per channel, integer only:
+Scrolling is not a scroll: a wrap at the last row clears the whole text area and
+starts at the top (`kernel/src/splash.rs:775`). There is no scrollback, no
+selection and no copy.
 
-```
-out_c = div255(src_c * a + dst_c * (255 - a))
-div255(x) = round(x / 255)          for 0 <= x <= 65025
-```
+## When the screen is painted
 
-`div255` is the usual shift form, `let t = x + 128; (t + (t >> 8)) >> 8`, which
-is exact for every product a blend can produce; `tests/gfx.rs` compares it with
-the long division for all 65 026 inputs. The back buffer is opaque, so the result
-alpha is always 255 and is written as a constant.
+| Path | What happens | Where |
+| --- | --- | --- |
+| UEFI application (`efi_main`) | `splash::init` probes GOP, clears to black, paints the banner, starts the console | `kernel/src/main.rs:174`, `kernel/src/splash.rs:146` |
+| Split loader path | the loader only records geometry; the kernel restores it and paints after the handoff | `kernel/src/main.rs:290`, `kernel/src/splash.rs:238` |
+| No GOP | `Screen.valid = 0`, console off, serial only | `kernel/src/splash.rs:146` |
 
-Two fast paths carry most of the work:
+The UEFI-application path is a diagnostic entry point. The tested boot path is
+the loader plus `KERNEL.ELF` (`docs/UEFI_BOOT.md`).
 
-* a pixel with alpha 255 is a copy and a pixel with alpha 0 is skipped. An
-  opaque surface therefore costs one compare per pixel, not a multiply.
-* a surface with `opacity == 255` skips the opacity multiply entirely.
+## Input
 
-Surface opacity folds into the pixel alpha with `mul255(alpha, opacity)` before
-the blend, so a half-transparent panel is one pass, not two.
+| Device | State | Where |
+| --- | --- | --- |
+| COM1 UART | polled, 115200 8N1 | `kernel/src/serial.rs`, `kernel/src/input.rs:238` |
+| PS/2 keyboard | polled from the shell thread, no IRQ handler | `kernel/src/input.rs:1` |
+| Modifiers | Shift, Control, Caps Lock | `kernel/src/input.rs:173` |
+| Extended keys | arrows as `ESC [ A`..`ESC [ D`, keypad Enter, keypad `/` | `kernel/src/input.rs:190` |
+| Layout | US only; no dead keys, no compose | `kernel/src/input.rs:49` |
+| PS/2 mouse | not decoded; bit 5 of the status register is skipped | `kernel/src/input.rs:37` |
+| USB HID | no driver; `manager usb` reports 0 controllers | `kernel/src/shell.rs:1829` |
 
-Painting *into* a surface uses a different operator, `blend_over`, because a
-surface keeps its own transparency: a `0x803A6EA5` panel stays half-transparent
-after it is drawn onto an empty surface. That operator needs one integer
-division per channel, and only when a partly transparent pixel meets another
-one; the frame path never calls it.
+## What a user interface needs and does not have
 
-## Damage
+| Missing piece | Consequence |
+| --- | --- |
+| Window manager or compositor | one full-screen text console, no overlapping surfaces |
+| Double buffer or dirty rectangles | every glyph is written straight to the framebuffer |
+| Cursor drawing | the console tracks a cell position but draws no cursor |
+| Colour text | one grey scale, one background |
+| Font scaling | 13x15 only, no 2x, no anti-aliasing |
+| Image drawing after boot | the splash decoder is boot-time only, no runtime image path |
+| Pointing device | no mouse, no tablet, no touch |
+| GPU driver | no mode setting beyond the mode the firmware already picked |
+| Display hotplug | resolution is captured once |
+| VSync or page flip | pixels are written whenever the writer runs |
 
-Every surface reports what it changed:
+## Invariants
 
-* `invalidate(rect)` marks a surface-space rectangle as changed,
-* `invalidate_all()` marks the whole surface,
-* a move damages the rectangle the surface covered and the one it covers now.
-
-The compositor collects those rectangles into a frame damage list of at most
-eight entries. Two rectangles become one when their union costs no more pixels
-than keeping them apart, which is true for every overlapping or touching pair;
-far apart rectangles stay separate. When the list is full, the new rectangle is
-folded into the neighbour that grows the least, so damage is widened but never
-lost.
-
-Compose then repaints each damaged rectangle from the background colour up
-through the sorted surface list, and present copies exactly those rectangles.
-The frame counters report what that costs:
-
-```
-[gfx] stat         frames 1 | idle 0 | damage merges 0 | composed 786432 px | presented 0 px | rects 0
-[gfx] budget       compose 514 us | present 0 us | last frame 514 us | tsc 2400 MHz
-```
-
-A cursor moved by (4, 4) on a 1280x800 screen damages a 16x23 rectangle, 368
-pixels, 0.036 % of the frame; the host test asserts exactly that, and that the
-compose pass touches no other pixel.
-
-## Frame budget
-
-`Compositor::compose` and `Compositor::present` measure themselves with the TSC
-the kernel already calibrates (`bench::calibrate_tsc`, `cpu::info().tsc_hz`), so
-the numbers are hardware time, not an estimate. When the TSC frequency is
-unknown every reported time is zero rather than invented. `gfx stat` prints the
-last frame, the average over all composed frames and the raw counters.
-
-Samples from the host build with a fake 1024x768 framebuffer (optimised build,
-not a booted machine), rounded down to whole microseconds:
-
-| frame                     | compose | present |
-| ------------------------- | ------- | ------- |
-| first frame, full screen  | 514 us  | 1272 us |
-| cursor move, 20x27        | 0 us    | 0 us    |
+- The GOP protocol pointer is not touched after `ExitBootServices`; only the
+  captured `Screen` is used (`kernel/src/splash.rs:211`).
+- Console output is written by the boot or shell thread only; interrupt handlers
+  do not draw (`kernel/src/splash.rs:717`, comment at `:719`).
+- A glyph is only drawn if the whole cell fits inside the visible width and
+  height (`kernel/src/splash.rs:605`).
+- The console never writes into the row stride padding beyond the visible width
+  in `clear_console_cell`, and clears full `stride` rows when it clears a row
+  (`kernel/src/splash.rs:635`, `kernel/src/splash.rs:653`).
 
 ## Limits
 
-* Resolution: the back buffer is refused above 4096x2304 pixels
-  (`MAX_PIXELS`). It is 4 bytes per pixel, so 1920x1080 costs 8.1 MiB.
-* Surfaces: 16 (`MAX_SURFACES`). A surface past that is refused, never dropped
-  silently.
-* Damage: 8 rectangles per frame.
-* Pixel formats: x86-64 GOP formats 0 and 1. A bitmask mode (format 2) leaves
-  the compositor switched off and the boot console keeps the screen.
-* The cursor is one 12x19 surface with a fixed bitmap.
-* There is no synchronisation with the display refresh; present is a busy copy.
+- **No compositor, no windows.** This is a text console, not a display server.
+- **No colour.** Grey levels only, so an ANSI colour sequence is consumed and has
+  no effect.
+- **No scrollback.** A full screen clears.
+- **One resolution, captured at boot.** Changing mode requires a reboot.
+- **No screenshot in the OS.** `scripts/screenshot.sh` dumps the QEMU
+  framebuffer from the host.
+- **PS/2 polling costs CPU.** The shell thread polls between key presses; there
+  is no keyboard IRQ.
+- **The splash is a build artifact.** Without `build/splash/angelos.rgba` the
+  kernel clears to black and says so (`kernel/src/splash.rs:22`).
+- **No font fallback.** A character outside the 95 ASCII glyphs prints nothing
+  on screen even though it reaches the serial log.
 
-## Not there yet
+## See also
 
-The following are planned, not implemented:
-
-* blur, behind and around a surface;
-* a pointer driver: `input.rs` handles the PS/2 keyboard only, so the cursor is
-  moved by the `gfx move <dx> <dy>` test hook until a mouse driver exists;
-* the terminal as a surface. The boot console still writes to the framebuffer
-  directly through `splash.rs`, so a transparent terminal needs that text path
-  rewritten into a surface first;
-* a window manager, window decorations and per-window input routing;
-* occlusion culling: every visible surface is recomposed inside a damaged
-  rectangle, even when a nearer opaque surface covers it.
-
-## The shell command (planned)
-
-`gfx::shell` holds the whole command: `boot_line`, `stat` and a `run` that
-understands `info`, `stat`, `demo`, `move <dx> <dy>`, `pixel <x> <y>` and
-`selftest`. It writes to a `core::fmt::Write` sink, so the shell keeps its own
-output path. Nothing is registered in `kernel/src/shell.rs` yet; that file
-belongs to another change. Wiring it is three lines in that file:
-
-```rust
-// 1. the import list at the top of kernel/src/shell.rs
-use crate::{acpi, ahci, apic, bench, bluetooth, bootinfo, cpu, gfx, gpt, ...};
-
-// 2. the command table, so `help` lists it
-CommandHelp { name: "gfx", argument: Some("[info|stat|demo|move <dx> <dy>|pixel <x> <y>|selftest]"),
-              description: "compositor: back buffer, surfaces, damage tracking, frame budget" },
-
-// 3. the dispatch arm in the command match
-"gfx" => {
-    let mut sink = gfx::shell::Console;
-    let _ = gfx::shell::run(args, &mut sink);
-}
-```
-
-Until that exists, the counters are only reachable through the boot line and
-through `gfx::shell::stat` from kernel code.
-
-## Verification
-
-`tests/gfx.rs` compiles this module into a host binary and covers blending
-against known values, the `div255` identity, damage union and merge, clipping
-against the surface bounds, z-order sorting, rounded-corner coverage, the cursor
-damage counter and the GOP pixel layouts. The same `self_test` function is what
-`gfx selftest` runs in the kernel, so the two cannot drift apart.
-
-`scripts/test.sh` runs that host test before the emulator, then boots QEMU and
-requires the compositor boot line (`[ gfx ] compositor  back buffer ...`,
-`damage tracking on`), so a compositor that cannot start is a test failure and
-not a quiet log line.
-
-The pixel readback (`gfx pixel 40 40` must print `#25415F`, the middle of the
-half-transparent rounded panel over the desktop background) is planned with the
-shell command: until `gfx` is registered, the emulator has no way to ask for
-that pixel.
+- [Boot](boot.md) — where the framebuffer geometry is captured.
+- [Memory](memory.md) — how the framebuffer is mapped.
+- [Interrupts](interrupts.md) — why input is polled.
+- [Hardware support matrix](../hardware/support-matrix.md) — status of GOP and PS/2.
+- [Visual direction](../design/visual-direction.md) — the interface that is not built.
+- [Documentation index](../README.md)
+- [Build guide](../guides/build.md)

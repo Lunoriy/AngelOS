@@ -182,6 +182,28 @@ echo "[test] booting AngelOS! (headless, scripted shell input, $CPUS vCPUs)"
     sleep 1
     printf 'vfs inodes\r'
     sleep 1
+    # AngelFS: in-kernel self-test, format, mount, write below the mount point,
+    # offline check, unmount and remount with the file still there.
+    printf 'angelfs test\r'
+    sleep 25
+    printf 'angelfs format\r'
+    sleep 4
+    printf 'vfs mount /mnt\r'
+    sleep 3
+    printf 'mkdir /mnt/logs\r'
+    sleep 2
+    printf 'write /mnt/logs/boot ok\r'
+    sleep 2
+    printf 'angelfs fsck\r'
+    sleep 3
+    printf 'vfs unmount /mnt\r'
+    sleep 3
+    printf 'vfs mount /mnt\r'
+    sleep 3
+    printf 'cat /mnt/logs/boot\r'
+    sleep 2
+    printf 'vfs unmount /mnt\r'
+    sleep 3
     printf 'write /tmp/filecheck hello persistent file\r'
     sleep 2
     printf 'cat /tmp/filecheck\r'
@@ -332,20 +354,6 @@ fi
 CLEAN="$ROOT/build/serial-clean.log"
 sed 's/\x1b\[[0-9;]*m//g' "$LOG" >"$CLEAN"
 
-# Host test for the compositor core: blending, damage, clipping, z-order and
-# the cursor damage counter. It runs on the host first, so a regression in the
-# frame path fails here instead of only inside the emulator.
-echo "[test] compositor host test"
-RUSTC="$(command -v rustc)"
-[ -n "$RUSTC" ] || RUSTC="$HOME/.cargo/bin/rustc"
-if "$RUSTC" --edition 2021 --test "$ROOT/tests/gfx.rs" -o "$ROOT/build/gfx_test" \
-    >"$ROOT/build/gfx-host.log" 2>&1 && "$ROOT/build/gfx_test" >>"$ROOT/build/gfx-host.log" 2>&1; then
-    echo "[test] compositor host test: PASS"
-else
-    echo "  FAIL  compositor host test, see build/gfx-host.log"
-    FAILED_HOST=1
-fi
-
 # Independent host-side proof that the guest's NVMe Write/Flush reached the
 # backing image, not just a RAM buffer. LBA 1 carries the documented pattern.
 echo "[test] NVMe host readback"
@@ -413,9 +421,6 @@ expect "GlobalAlloc: Box, Vec"
 expect "[heap] self-test"
 expect "checks: PASS"
 expect "[splash] self-test    21 checks, 0 failures: PASS"
-expect "[test] compositor host test: PASS"
-expect "[ gfx ] compositor  back buffer"
-expect "damage tracking on"
 expect "MADT cpus=$CPUS"
 expect "ISA IRQ overrides"
 expect "[loader] file       KERNEL.ELF"
@@ -561,6 +566,14 @@ expect "hello persistent file"
 expect "[vfs] entry     filecheck"
 expect "[vfs] rm        /tmp/filecheck"
 expect "[vfs] error     cat /tmp/filecheck: file does not exist"
+expect "[angelfs] test      63 checks, 0 failures: PASS"
+expect "[angelfs] format    generation 1 slot 0 | 4096 blocks"
+expect "[angelfs] mount     /mnt | volume LBA"
+expect "[vfs] mkdir     /mnt/logs"
+expect "[vfs] write     /mnt/logs/boot (2 bytes"
+expect "[angelfs] fsck      result: PASS (0 issues)"
+expect "[angelfs] unmount   /mnt | volume flushed and detached"
+expect "[vfs] cat       /mnt/logs/boot (2 bytes)"
 expect "[vfs] entry     angel"
 expect "[vfs] mkdir     /tmp/dircheck"
 expect "[vfs] cwd       /tmp/dircheck"
