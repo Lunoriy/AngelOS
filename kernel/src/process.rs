@@ -4,6 +4,9 @@
 //! scheduler owns threads; this table owns the externally visible process
 //! lifecycle. Slots are released only after a parent has waited (or after a
 //! dedicated reaper in a later slice).
+//!
+//! The descriptor table of a process lives in `process::fd`.
+pub mod fd;
 
 use core::sync::atomic::{fence, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
@@ -26,7 +29,6 @@ pub struct Process {
     pub gid: AtomicU32,
     pub thread_id: AtomicU64,
     pub next_mmap: AtomicU64,
-    pub fds: AtomicU32,
     pub name: [u8; 16],
 }
 
@@ -42,7 +44,6 @@ impl Process {
             gid: AtomicU32::new(0),
             thread_id: AtomicU64::new(0),
             next_mmap: AtomicU64::new(MMAP_BASE),
-            fds: AtomicU32::new(0b111),
             name: [0; 16],
         }
     }
@@ -75,7 +76,6 @@ pub fn allocate(parent: u32, root: u64, name: &str, uid: u32, gid: u32) -> Optio
                 (*slot).gid.store(gid, Ordering::Release);
                 (*slot).thread_id.store(0, Ordering::Release);
                 (*slot).next_mmap.store(MMAP_BASE, Ordering::Release);
-                (*slot).fds.store(0b111, Ordering::Release);
                 (*slot).name = [0; 16];
                 let bytes = name.as_bytes();
                 let count = bytes.len().min(15);
@@ -84,6 +84,10 @@ pub fn allocate(parent: u32, root: u64, name: &str, uid: u32, gid: u32) -> Optio
                 }
             }
             fence(Ordering::SeqCst);
+            // The descriptor table exists before the first thread of this
+            // process can run a syscall. A child inherits the parent's open
+            // file descriptions, so both share the same offsets.
+            fd::init(index, index_for_pid(parent));
             return Some(index);
         }
     }
@@ -91,23 +95,20 @@ pub fn allocate(parent: u32, root: u64, name: &str, uid: u32, gid: u32) -> Optio
 }
 
 pub fn fd_open(index: usize, fd: u64) -> bool {
-    if index >= MAX_PROCESSES || fd > 2 {
+    if index >= MAX_PROCESSES {
         return false;
     }
-    PROCESSES[index].fds.load(Ordering::Acquire) & (1 << fd) != 0
+    fd::is_console(index, fd).unwrap_or(false)
 }
 
 pub fn close_fd(index: usize, fd: u64) -> bool {
-    if index >= MAX_PROCESSES || fd > 2 {
-        return false;
-    }
-    let bit = 1u32 << fd;
-    let previous = PROCESSES[index].fds.fetch_and(!bit, Ordering::AcqRel);
-    previous & bit != 0
+    fd::close(index, fd).is_ok()
 }
 
 pub fn release(index: usize) {
     if index < MAX_PROCESSES {
+        // Every descriptor is closed before the slot can be reused.
+        fd::close_all(index);
         PROCESSES[index].state.store(FREE, Ordering::Release);
     }
 }
@@ -125,6 +126,9 @@ pub fn mark_exit(index: usize, code: i32) {
     let process = &PROCESSES[index];
     if process.state.load(Ordering::Acquire) == RUNNING {
         process.exit_code.store(code, Ordering::Release);
+        // Exit closes the table, the way a Unix process drops its descriptors
+        // when it terminates. The reap closes it again if anything was left.
+        fd::close_all(index);
         process.state.store(ZOMBIE, Ordering::Release);
     }
 }
@@ -216,8 +220,12 @@ pub fn wait(parent_pid: u32, child_pid: u32) -> i32 {
         crate::interrupts::idle();
     }
     let code = exit_code(index);
-    // The scheduler's idle reaper owns the address space. The process slot can
-    // be released now; the pid cannot be observed by the parent after this.
+    // The scheduler's idle reaper owns the address space. The descriptor table
+    // is released here as well; the drain is idempotent, so an exit path that
+    // already closed it changes nothing.
+    fd::close_all(index);
+    // The process slot can be released now; the pid cannot be observed by the
+    // parent after this.
     PROCESSES[index].state.store(FREE, Ordering::Release);
     code
 }
