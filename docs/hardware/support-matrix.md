@@ -1,6 +1,7 @@
 # Hardware support matrix
 
-Read from commit `e091c09`. Line numbers refer to that tree.
+The line numbers are a snapshot of the tree at commit `e091c09`. The USB,
+compositor and network rows were updated later, when that code landed.
 
 Status words have one meaning each and are taken from the code, not from the
 README:
@@ -36,13 +37,13 @@ machine (`docs/HARDWARE.md`).
 | COM1 serial console | `works` | `kernel/src/serial.rs`; first call in both entry paths |
 | PS/2 keyboard | `partial` | polled, no IRQ, US layout only (`kernel/src/input.rs:238`) |
 | PS/2 mouse | `missing` | mouse bytes are skipped (`kernel/src/input.rs:37`) |
-| USB host controller | `missing` | `manager usb` reports 0 controllers, `driver: none` (`kernel/src/shell.rs:1805`) |
-| USB HID | `missing` | same row; no xHCI/EHCI/OHCI code |
+| USB host controller | `partial` | xHCI reset, command and event rings, one root port, one addressed device (`kernel/src/xhci.rs`); no controller was available to test it |
+| USB HID | `partial` | HID boot keyboard through one interrupt IN endpoint (`kernel/src/xhci.rs`); the decoder has a host test, the transfer has no run |
 | VGA text mode | `missing` | not used on the UEFI path (`docs/UEFI_BOOT.md`) |
 | GOP framebuffer | `works` | `kernel/src/splash.rs:270`; RGB, BGR, bitmask |
 | 24 bpp / palette modes | `missing` | only the three formats above, else no framebuffer (`kernel/src/splash.rs:523`) |
 | Display hotplug / mode change | `missing` | geometry captured once (`kernel/src/splash.rs:79`) |
-| GPU driver, compositor | `missing` | no window manager; see [graphics](../architecture/graphics.md) |
+| GPU driver, compositor | `partial` | compositor core with surfaces, alpha and damage in `kernel/src/gfx/mod.rs`, host test `tests/gfx.rs`; nothing starts it at boot, no window manager |
 
 ## Storage
 
@@ -53,7 +54,7 @@ machine (`docs/HARDWARE.md`).
 | AHCI descriptor plan | `partial` | pure arithmetic in `kernel/src/ahci_prdt.rs`, checked on the host by `tests/ahci_prdt.rs`; the QEMU half (`scripts/test-storage.sh:135`) has no recorded run for this commit |
 | NVMe | `works` | reset, admin queue, one I/O queue, read/write/flush (`kernel/src/nvme.rs`); a command that would leave the DMA page is refused and counted (`kernel/src/nvme.rs:411`) |
 | PATA / IDE | `missing` | no code anywhere in `kernel/src` |
-| USB mass storage | `missing` | no USB stack |
+| USB mass storage | `missing` | the xHCI driver carries one HID boot keyboard and no storage class |
 | 4K-native drives | `missing` | block layer refuses an NVMe LBA size other than 512 (`kernel/src/block.rs:110`) |
 | AHCI on NVMe-only machine | `partial` | only AHCI carries the store, so an NVMe-only box has no persistent store |
 | GPT read | `works` | header and entry CRC checked (`kernel/src/gpt.rs`) |
@@ -79,9 +80,10 @@ machine (`docs/HARDWARE.md`).
 
 | Item | Status | Evidence |
 | --- | --- | --- |
-| e1000 | `missing` | `[pm] boundary no e1000/virtio driver` (`kernel/src/shell.rs:1826`) |
-| virtio-net | `missing` | same line |
-| IP, TCP, UDP, sockets | `missing` | no network stack in the tree |
+| e1000 | `untested` | bring-up, rings and MAC in `kernel/src/net/e1000.rs`; `net::init()` runs at boot, no boot has used it |
+| virtio-net | `missing` | no driver |
+| Ethernet, ARP, IPv4, ICMP, UDP | `untested` | `kernel/src/net/`, with host tests; no boot has moved a packet |
+| TCP, sockets, DHCP, IPv6 | `missing` | no TCP, no socket call; the DHCP client is on `feat/dhcp` only |
 | Bluetooth HCI (H4 over COM2) | `partial` | real framing to a host test double, no radio (`kernel/src/bluetooth.rs:1`) |
 
 ## How to read this table
@@ -106,6 +108,8 @@ machine (`docs/HARDWARE.md`).
 - The two AHCI rows describe the driver after the PRDT rewrite. The last
   recorded QEMU runs predate it, so the `works` word rests on the test the
   scripts define (`scripts/test-storage.sh`), not on a run quoted here.
+- The network and USB rows are `untested` on purpose: the code exists and has
+  host tests, but no boot has used a controller.
 
 ## See also
 
@@ -113,6 +117,6 @@ machine (`docs/HARDWARE.md`).
 - [Interrupts](../architecture/interrupts.md) — the timer and vector tables.
 - [Storage](../architecture/storage.md) — AHCI, NVMe, GPT.
 - [Graphics](../architecture/graphics.md) — framebuffer and input.
-- [Network](../architecture/net.md) — what is missing.
+- [Network](../architecture/net.md) — the driver, the protocols and the gaps.
 - [Performance baseline](../performance/baseline.md)
 - [Documentation index](../README.md)
