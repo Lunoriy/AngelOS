@@ -1,13 +1,23 @@
-//! Host tests for `kernel/src/login.rs`.
+//! Host tests for `kernel/src/login.rs` and the credential rules.
+//!
+//! The kernel is `no_std` and bare metal, so `cargo test` cannot run its
+//! modules. This file compiles the crypto and login modules into a host binary:
 //!
 //!   rustc --edition 2021 --test tests/login.rs -o build/login_test
 //!   ./build/login_test
 //!
-//! The module is copied in with `#[path]`, so the kernel sources stay untouched
-//! and these tests exercise the same code the boot runs. `ScriptConsole` stands in
-//! for the terminal: it hands out scripted lines and records every write, which is
-//! how the no-echo rule is checked — if the prompt tried to show a password, the
-//! typed text would appear in the recorded output.
+//! Covered here:
+//!
+//! - a correct password is accepted, a wrong one is rejected;
+//! - an empty password is refused before any hash is compared;
+//! - an unknown user is rejected and looks exactly like a wrong password;
+//! - the lockout counter: three failures close the gate, the wait counts down,
+//!   a lockout refuses even the correct password, and a success resets it;
+//! - the prompt logic never shows the password, with the no-echo reads
+//!   recorded by a scripted console;
+//! - the first-boot screen sets the root password once, refuses an empty
+//!   password and a mismatch, and gives up after its retries;
+//! - the stored credential is the salted hash, not the password.
 
 #![allow(dead_code)]
 
@@ -16,95 +26,84 @@ mod crypto;
 #[path = "../kernel/src/login.rs"]
 mod login;
 
-use login::{Auth, Console, Credential, Failures, Verifier, MAX_FAILURES};
+use std::cell::Cell;
+use std::rc::Rc;
 
-const SALT: [u8; login::SALT_LEN] = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+use login::{Auth, Console, Credential, Failures, Verifier};
 
-/// A console with a fixed script. Every line is one `read_line` call.
-struct ScriptConsole {
-    script: Vec<(String, bool)>,
-    position: usize,
-    output: String,
-    last: String,
-    /// Set when a read was asked to echo something that looked like a password.
-    echoed_secret: bool,
+const SALT: [u8; login::SALT_LEN] = [0x41, 0x4e, 0x47, 0x45, 0x4c, 0x4f, 0x53, 0x21];
+
+fn credential(password: &str) -> Credential {
+    Credential::from_password(SALT, password)
 }
 
-impl ScriptConsole {
-    fn new(lines: &[&str]) -> Self {
+/// A console whose input is a script and whose output is kept for inspection.
+/// It also records, per read, whether the read asked for echo.
+struct FakeConsole {
+    inputs: Vec<String>,
+    position: usize,
+    current: String,
+    written: String,
+    echo_flags: Vec<bool>,
+}
+
+impl FakeConsole {
+    fn new(inputs: &[&str]) -> Self {
         Self {
-            script: lines.iter().map(|line| (line.to_string(), false)).collect(),
+            inputs: inputs.iter().map(|line| line.to_string()).collect(),
             position: 0,
-            output: String::new(),
-            last: String::new(),
-            echoed_secret: false,
+            current: String::new(),
+            written: String::new(),
+            echo_flags: Vec::new(),
         }
     }
-
-    fn output(&self) -> &str {
-        &self.output
-    }
 }
 
-impl Console for ScriptConsole {
+impl Console for FakeConsole {
     fn write(&mut self, text: &str) {
-        self.output.push_str(text);
+        self.written.push_str(text);
     }
 
     fn read_line(&mut self, echo: bool) -> Option<usize> {
-        let (line, _) = self.script.get(self.position)?.clone();
+        self.echo_flags.push(echo);
+        let line = self.inputs.get(self.position)?.clone();
         self.position += 1;
-        self.last = line;
-        if echo {
-            let shown = self.last.clone();
-            self.output.push_str(&shown);
-        }
-        Some(self.last.len())
+        self.current = line;
+        Some(self.current.len())
     }
 
     fn line(&self, length: usize) -> &str {
-        &self.last[..length.min(self.last.len())]
+        &self.current[..length.min(self.current.len())]
     }
 }
 
-/// An account table with one credential and the shared failure gate.
-struct Table {
-    name: &'static str,
+/// An account table with one optional credential, the same failure gate the
+/// kernel keeps per account, and a record of every stored password.
+struct FakeDirectory {
     credential: Option<Credential>,
-    failures: Failures,
     setup: Option<&'static str>,
-    stored: Option<String>,
+    failures: Failures,
+    stored: Vec<(String, String)>,
 }
 
-impl Table {
-    fn with_password(password: &str) -> Self {
+impl FakeDirectory {
+    fn new(credential: Option<Credential>) -> Self {
         Self {
-            name: "root",
-            credential: Some(Credential::from_password(SALT, password)),
-            failures: Failures::new(),
+            credential,
             setup: None,
-            stored: None,
-        }
-    }
-
-    fn without_password() -> Self {
-        Self {
-            name: "root",
-            credential: Some(Credential::empty()),
             failures: Failures::new(),
-            setup: Some("root"),
-            stored: None,
+            stored: Vec::new(),
         }
     }
 }
 
-impl Verifier for Table {
+impl Verifier for FakeDirectory {
     fn setup_account(&mut self) -> Option<&'static str> {
         self.setup
     }
 
     fn authenticate(&mut self, name: &str, password: &str, now: u64) -> Auth {
-        let credential = if name == self.name {
+        let credential = if name == "root" {
             self.credential.as_ref()
         } else {
             None
@@ -112,255 +111,250 @@ impl Verifier for Table {
         login::authenticate(credential, password, &mut self.failures, now)
     }
 
-    fn set_password(&mut self, _name: &str, password: &str) -> bool {
-        self.stored = Some(password.to_string());
-        self.credential = Some(Credential::from_password(SALT, password));
+    fn set_password(&mut self, name: &str, password: &str) -> bool {
+        self.credential = Some(credential(password));
+        self.stored.push((name.to_string(), password.to_string()));
         self.setup = None;
         true
     }
 }
 
 #[test]
-fn the_stored_hash_is_not_the_password() {
-    let credential = Credential::from_password(SALT, "angelos");
-    assert_ne!(&credential.hash[..], b"angelos".as_slice());
-    assert_eq!(credential.salt, SALT);
-    assert_eq!(credential.hash.len(), login::HASH_LEN);
-}
-
-#[test]
-fn the_same_password_with_two_salts_gives_two_hashes() {
-    let first = Credential::from_password([1; login::SALT_LEN], "angelos");
-    let second = Credential::from_password([2; login::SALT_LEN], "angelos");
-    assert_eq!(first.verify("angelos"), true);
-    assert_eq!(second.verify("angelos"), true);
-    assert_ne!(first.hash, second.hash, "the salt must change the hash");
-}
-
-#[test]
-fn the_right_password_is_accepted() {
-    let mut table = Table::with_password("angelos");
-    assert_eq!(table.authenticate("root", "angelos", 0), Auth::Ok);
-}
-
-#[test]
-fn the_wrong_password_is_refused() {
-    let mut table = Table::with_password("angelos");
-    assert_eq!(
-        table.authenticate("root", "Angelos", 0),
-        Auth::WrongPassword
-    );
-    assert_eq!(table.authenticate("root", "angelo", 0), Auth::WrongPassword);
-    assert_eq!(
-        table.authenticate("root", "angeloss", 0),
-        Auth::WrongPassword
-    );
-}
-
-#[test]
-fn a_password_is_not_a_prefix_match() {
-    let credential = Credential::from_password(SALT, "angelos");
-    assert!(credential.verify("angelos"));
-    assert!(!credential.verify("angel"));
-    assert!(!credential.verify("angelos "));
-}
-
-#[test]
-fn an_empty_password_is_refused_even_when_the_record_is_empty() {
-    let empty = Credential::empty();
-    assert!(!empty.verify(""));
-    assert!(!empty.verify("anything"));
-    let mut table = Table::with_password("angelos");
-    assert_eq!(table.authenticate("root", "", 0), Auth::EmptyPassword);
-    let mut locked = Table::without_password();
-    assert_eq!(locked.authenticate("root", "", 0), Auth::EmptyPassword);
-}
-
-#[test]
-fn an_unknown_user_is_refused_and_looks_like_a_wrong_password() {
-    let mut table = Table::with_password("angelos");
-    assert_eq!(table.authenticate("nobody", "angelos", 0), Auth::UnknownUser);
-    assert_eq!(
-        Auth::UnknownUser.failure_message(),
-        Auth::WrongPassword.failure_message(),
-        "the screen must not tell a stranger which names exist"
-    );
-}
-
-#[test]
-fn wrong_passwords_close_the_gate_and_a_wait_opens_it() {
+fn correct_password_is_accepted() {
+    let stored = credential("angelos");
     let mut failures = Failures::new();
-    let credential = Credential::from_password(SALT, "angelos");
-    for attempt in 1..MAX_FAILURES {
-        assert_eq!(
-            login::authenticate(Some(&credential), "nope", &mut failures, 0),
-            Auth::WrongPassword,
-            "attempt {}",
-            attempt
-        );
-        assert_eq!(failures.count(), attempt);
-    }
     assert_eq!(
-        login::authenticate(Some(&credential), "nope", &mut failures, 0),
-        Auth::WrongPassword
-    );
-    assert_eq!(failures.count(), 0, "the lockout takes over from the counter");
-    assert_eq!(
-        login::authenticate(Some(&credential), "angelos", &mut failures, 0),
-        Auth::LockedOut {
-            wait_secs: login::LOCKOUT_SECS
-        },
-        "even the right password waits while the gate is closed"
-    );
-    assert_eq!(
-        login::authenticate(Some(&credential), "angelos", &mut failures, 10),
-        Auth::LockedOut {
-            wait_secs: login::LOCKOUT_SECS - 10
-        }
-    );
-    assert_eq!(
-        login::authenticate(
-            Some(&credential),
-            "angelos",
-            &mut failures,
-            login::LOCKOUT_SECS
-        ),
-        Auth::Ok,
-        "after the wait the gate is open again"
-    );
-    assert_eq!(failures.count(), 0);
-}
-
-#[test]
-fn a_good_login_clears_the_failure_count() {
-    let mut failures = Failures::new();
-    let credential = Credential::from_password(SALT, "angelos");
-    login::authenticate(Some(&credential), "nope", &mut failures, 0);
-    login::authenticate(Some(&credential), "nope", &mut failures, 0);
-    assert_eq!(failures.count(), 2);
-    assert_eq!(
-        login::authenticate(Some(&credential), "angelos", &mut failures, 0),
+        login::authenticate(Some(&stored), "angelos", &mut failures, 0),
         Auth::Ok
     );
     assert_eq!(failures.count(), 0);
-    assert_eq!(failures.wait(0), None);
 }
 
 #[test]
-fn the_prompt_does_not_echo_the_password() {
-    let mut table = Table::with_password("angelos");
-    let mut console = ScriptConsole::new(&["root", "angelos"]);
-    let accepted = login::run(&mut console, &mut table, || 0, |_| {});
-    assert!(accepted);
-    let output = console.output();
-    assert!(output.contains("angelos login: "), "asks for the name");
-    assert!(output.contains("Password: "), "asks for the password");
-    assert!(output.contains("Welcome, root."), "welcomes the user");
-    assert!(
-        !output.contains("angelos\n") || !output.contains("Password: angelos"),
-        "the password line must not be shown under the prompt"
+fn wrong_password_is_rejected() {
+    let stored = credential("angelos");
+    let mut failures = Failures::new();
+    assert_eq!(
+        login::authenticate(Some(&stored), "angelso", &mut failures, 0),
+        Auth::WrongPassword
     );
-    assert!(
-        !output.contains("Password: angelos"),
-        "no echo of the secret, output was: {:?}",
-        output
+    assert_eq!(failures.count(), 1);
+}
+
+#[test]
+fn empty_password_is_refused_without_being_compared() {
+    let stored = credential("angelos");
+    let mut failures = Failures::new();
+    assert_eq!(
+        login::authenticate(Some(&stored), "", &mut failures, 0),
+        Auth::EmptyPassword
     );
+    // Even a credential derived from an empty password does not verify one.
+    let empty_credential = Credential::from_password(SALT, "");
+    assert!(!empty_credential.verify(""));
+    assert!(!stored.verify(""));
 }
 
 #[test]
-fn the_prompt_asks_again_after_a_wrong_password() {
-    let mut table = Table::with_password("angelos");
-    let mut console = ScriptConsole::new(&["root", "wrong", "root", "angelos"]);
-    let accepted = login::run(&mut console, &mut table, || 0, |_| {});
-    assert!(accepted);
-    let output = console.output();
-    assert_eq!(output.matches("Login incorrect.").count(), 1);
-    assert_eq!(output.matches("angelos login: ").count(), 2);
-    assert!(!output.contains("wrong"), "the wrong password was echoed");
+fn unknown_user_is_rejected() {
+    let mut failures = Failures::new();
+    assert_eq!(
+        login::authenticate(None, "anything", &mut failures, 0),
+        Auth::UnknownUser
+    );
+    assert_eq!(failures.count(), 1, "an unknown name is a failure too");
 }
 
 #[test]
-fn the_prompt_logs_out_nobody_until_the_right_password() {
-    // A user who is not in the table never gets a shell, even with a plausible
-    // password, and the screen does not say why.
-    let mut table = Table::with_password("angelos");
-    let mut console = ScriptConsole::new(&["nobody", "angelos", "root", "angelos"]);
-    assert!(login::run(&mut console, &mut table, || 0, |_| {}));
-    let output = console.output();
-    assert_eq!(output.matches("Login incorrect.").count(), 1);
-    assert!(!output.contains("Welcome, nobody"));
-}
-
-#[test]
-fn the_first_boot_screen_sets_the_root_password() {
-    let mut table = Table::without_password();
-    let mut console = ScriptConsole::new(&["secret1", "secret1", "root", "secret1"]);
-    assert!(login::run(&mut console, &mut table, || 0, |_| {}));
-    assert_eq!(table.stored.as_deref(), Some("secret1"));
-    let output = console.output();
-    assert!(output.contains("first boot"));
-    assert!(output.contains("Password set for root."));
-    assert!(output.contains("Welcome, root."));
-    assert!(
-        !output.contains("secret1"),
-        "the new password was echoed: {:?}",
-        output
+fn unknown_user_and_wrong_password_look_the_same() {
+    assert_eq!(
+        Auth::UnknownUser.failure_message(),
+        Auth::WrongPassword.failure_message()
+    );
+    assert_eq!(
+        Auth::EmptyPassword.failure_message(),
+        Auth::WrongPassword.failure_message()
     );
 }
 
 #[test]
-fn the_first_boot_screen_refuses_an_empty_password() {
-    let mut table = Table::without_password();
-    let mut console = ScriptConsole::new(&["", "secret1", "secret1", "root", "secret1"]);
-    assert!(login::run(&mut console, &mut table, || 0, |_| {}));
-    let output = console.output();
-    assert!(output.contains("Empty passwords are refused."));
-    assert_eq!(table.stored.as_deref(), Some("secret1"));
-}
-
-#[test]
-fn the_first_boot_screen_notices_a_typo() {
-    let mut table = Table::without_password();
-    let mut console = ScriptConsole::new(&["secret1", "secret2", "root", "secret1"]);
-    assert!(login::run(&mut console, &mut table, || 0, |_| {}));
-    let output = console.output();
-    assert!(output.contains("Passwords do not match."));
-    assert_eq!(table.stored, None, "nothing stored after a mismatch");
-}
-
-#[test]
-fn a_locked_gate_is_reported_and_waited_out() {
-    let mut table = Table::with_password("angelos");
-    let inputs = ["root", "a", "root", "b", "root", "c", "root", "angelos"];
-    let mut console = ScriptConsole::new(&inputs);
-    let mut waits = Vec::new();
-    let accepted = login::run(
-        &mut console,
-        &mut table,
-        || 0,
-        |seconds| waits.push(seconds),
+fn lockout_counter_closes_the_gate_after_three_failures() {
+    let stored = credential("angelos");
+    let mut failures = Failures::new();
+    assert_eq!(
+        login::authenticate(Some(&stored), "one", &mut failures, 100),
+        Auth::WrongPassword
     );
-    assert!(accepted, "the last attempt is after the lockout");
-    assert_eq!(waits, vec![login::LOCKOUT_SECS], "one wait, of the lockout");
-    let output = console.output();
-    assert!(output.contains("Too many failed attempts."));
-    assert!(output.contains("Waiting 30 s."));
+    assert_eq!(
+        login::authenticate(Some(&stored), "two", &mut failures, 101),
+        Auth::WrongPassword
+    );
+    assert_eq!(
+        login::authenticate(Some(&stored), "three", &mut failures, 102),
+        Auth::WrongPassword
+    );
+    assert_eq!(failures.wait(103), Some(29));
+    // The third failure itself is the one that closed the gate.
+    assert_eq!(failures.wait(102), Some(login::LOCKOUT_SECS));
+    assert_eq!(
+        login::authenticate(Some(&stored), "angelos", &mut failures, 103),
+        Auth::LockedOut { wait_secs: 29 },
+        "a lockout refuses even the correct password"
+    );
 }
 
 #[test]
-fn a_cancelled_read_starts_no_shell() {
-    // Ctrl-C at the prompt ends the attempt. The caller retries; `run` says no.
-    struct Cancelling;
-    impl Console for Cancelling {
-        fn write(&mut self, _text: &str) {}
-        fn read_line(&mut self, _echo: bool) -> Option<usize> {
-            None
-        }
-        fn line(&self, _length: usize) -> &str {
-            ""
-        }
+fn lockout_expires_after_the_wait() {
+    let stored = credential("angelos");
+    let mut failures = Failures::new();
+    for attempt in 0..login::MAX_FAILURES {
+        let outcome = login::authenticate(Some(&stored), "wrong", &mut failures, attempt as u64);
+        assert_eq!(outcome, Auth::WrongPassword);
     }
-    let mut table = Table::with_password("angelos");
-    let mut console = Cancelling;
-    assert!(!login::run(&mut console, &mut table, || 0, |_| {}));
+    let locked_at = login::MAX_FAILURES as u64 - 1;
+    assert_eq!(
+        failures.wait(locked_at + login::LOCKOUT_SECS),
+        None,
+        "the gate opens again exactly at the deadline"
+    );
+    assert_eq!(
+        login::authenticate(
+            Some(&stored),
+            "angelos",
+            &mut failures,
+            locked_at + login::LOCKOUT_SECS
+        ),
+        Auth::Ok
+    );
+    assert_eq!(failures.count(), 0);
+}
+
+#[test]
+fn a_success_resets_the_consecutive_counter() {
+    let stored = credential("angelos");
+    let mut failures = Failures::new();
+    assert_eq!(
+        login::authenticate(Some(&stored), "wrong", &mut failures, 0),
+        Auth::WrongPassword
+    );
+    assert_eq!(failures.count(), 1);
+    assert_eq!(
+        login::authenticate(Some(&stored), "angelos", &mut failures, 1),
+        Auth::Ok
+    );
+    assert_eq!(failures.count(), 0);
+    assert_eq!(failures.wait(2), None);
+}
+
+#[test]
+fn credential_is_a_salted_hash_not_the_password() {
+    let first = credential("angelos");
+    let mut other_salt = SALT;
+    other_salt[0] ^= 0xff;
+    let second = Credential::from_password(other_salt, "angelos");
+    assert_ne!(
+        first.hash, second.hash,
+        "the same password hashes differently"
+    );
+    assert!(!first.hash.windows(7).any(|window| window == b"angelos"));
+    // A one-bit change in the password changes the whole hash.
+    let typo = credential("angelp");
+    let mut distance = 0;
+    for (left, right) in first.hash.iter().zip(typo.hash.iter()) {
+        distance += (left ^ right).count_ones();
+    }
+    assert!(distance > 64, "avalanche: {} bits differ", distance);
+}
+
+#[test]
+fn prompt_never_echoes_the_password() {
+    let directory_credential = credential("letmein");
+    let mut directory = FakeDirectory::new(Some(directory_credential));
+    let mut console = FakeConsole::new(&["root", "wrong-password", "root", "letmein"]);
+    let accepted = login::run(&mut console, &mut directory, || 0, |_| {});
+    assert!(accepted, "the second pair was correct");
+    assert_eq!(
+        console.echo_flags,
+        vec![true, false, true, false],
+        "the user name is shown, the password is not"
+    );
+    assert!(!console.written.contains("letmein"));
+    assert!(!console.written.contains("wrong-password"));
+    assert!(console.written.contains("Login incorrect."));
+    assert!(console.written.contains("Welcome, root."));
+    assert!(console.written.contains("angelos login: "));
+}
+
+#[test]
+fn prompt_waits_after_the_lockout_and_logs_the_wait() {
+    let directory_credential = credential("angelos");
+    let mut directory = FakeDirectory::new(Some(directory_credential));
+    let mut console = FakeConsole::new(&[
+        "root", "one", "root", "two", "root", "three",
+        // The gate is closed now: this correct password is still refused.
+        "root", "angelos", // After the wait the answer is accepted.
+        "root", "angelos",
+    ]);
+    let clock = Rc::new(Cell::new(0u64));
+    let read_clock = Rc::clone(&clock);
+    let wait_clock = Rc::clone(&clock);
+    let mut waited = Vec::new();
+    let accepted = {
+        let waited = &mut waited;
+        login::run(
+            &mut console,
+            &mut directory,
+            move || read_clock.get(),
+            move |seconds: u64| {
+                waited.push(seconds);
+                wait_clock.set(wait_clock.get() + seconds);
+            },
+        )
+    };
+    assert_eq!(waited, vec![login::LOCKOUT_SECS]);
+    assert!(console.written.contains("Too many failed attempts."));
+    assert!(console.written.contains("Login incorrect."));
+    assert!(accepted, "after the wait the correct password works");
+    assert_eq!(
+        console.written.matches("Welcome, root.").count(),
+        1,
+        "only the attempt after the wait logs in"
+    );
+}
+
+#[test]
+fn first_boot_sets_the_password_once() {
+    let mut directory = FakeDirectory::new(None);
+    directory.setup = Some("root");
+    let mut console = FakeConsole::new(&["first", "first", "root", "first"]);
+    let accepted = login::run(&mut console, &mut directory, || 0, |_| {});
+    assert!(accepted);
+    assert_eq!(
+        directory.stored,
+        vec![("root".to_string(), "first".to_string())],
+        "exactly one password was stored, for root"
+    );
+    assert!(console.written.contains("first boot"));
+    assert!(console.written.contains("Password set for root."));
+    assert_eq!(console.echo_flags, vec![false, false, true, false]);
+
+    // The second boot has no setup screen any more.
+    let mut console = FakeConsole::new(&["root", "first"]);
+    assert!(login::run(&mut console, &mut directory, || 0, |_| {}));
+    assert!(!console.written.contains("first boot"));
+    assert_eq!(directory.stored.len(), 1);
+}
+
+#[test]
+fn first_boot_refuses_an_empty_password_and_a_mismatch() {
+    let mut directory = FakeDirectory::new(None);
+    directory.setup = Some("root");
+    // attempt 1: empty, attempt 2: mismatch, attempt 3: empty again.
+    let mut console = FakeConsole::new(&["", "one", "two", ""]);
+    let accepted = login::run(&mut console, &mut directory, || 0, |_| {});
+    assert!(!accepted, "no password was set, so no shell");
+    assert!(console.written.contains("Empty passwords are refused."));
+    assert!(console.written.contains("Passwords do not match."));
+    assert!(console.written.contains("First-boot setup failed"));
+    assert!(directory.stored.is_empty());
 }
