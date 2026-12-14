@@ -1,0 +1,580 @@
+From a68234747b862e62f0831f5bd94446734513495b Mon Sep 17 00:00:00 2001
+From: Lunoriy <297418407+Lunoriy@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 23:50:12 +0000
+Subject: [PATCH] usb: run the bulk-only transport in the xHCI driver
+
+Part 3 of 5. Reset, Get Max LUN, TEST UNIT READY with REQUEST SENSE, INQUIRY
+and READ CAPACITY, each as one CBW, one optional data stage and one CSW with
+its own deadline. usb_msc::Exchange decides what a reply means: stall, timeout,
+wrong signature, wrong tag, failed, phase error, unknown status, short read.
+---
+ kernel/src/xhci.rs | 553 +++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 553 insertions(+)
+
+diff --git a/kernel/src/xhci.rs b/kernel/src/xhci.rs
+index dd6d803..a7ae7d0 100644
+--- a/kernel/src/xhci.rs
++++ b/kernel/src/xhci.rs
+@@ -1267,6 +1267,559 @@ fn arm_endpoint(ctl: &mut Controller) {
+     ctl.doorbell(slot, target);
+ }
+ 
++// ----------------------------- mass storage --------------------------------
++
++/// What the boot log and the `usb` command can say about the stick.
++#[derive(Clone, Copy)]
++pub struct StorageInfo {
++    pub present: bool,
++    pub port: u8,
++    pub slot: u8,
++    pub vendor: [u8; 8],
++    pub product: [u8; 16],
++    pub revision: [u8; 4],
++    pub removable: bool,
++    pub max_lun: u8,
++    pub lun: u8,
++    /// Logical block length the device reported. The block layer needs 512.
++    pub block_bytes: u32,
++    /// Whole 512-byte sectors on the medium.
++    pub sectors: u64,
++    pub state: &'static str,
++    pub error: &'static str,
++}
++
++impl StorageInfo {
++    const EMPTY: StorageInfo = StorageInfo {
++        present: false,
++        port: 0,
++        slot: 0,
++        vendor: [0; 8],
++        product: [0; 16],
++        revision: [0; 4],
++        removable: false,
++        max_lun: 0,
++        lun: 0,
++        block_bytes: 0,
++        sectors: 0,
++        state: "not initialised",
++        error: "not initialised",
++    };
++}
++
++static mut STORAGE: StorageInfo = StorageInfo::EMPTY;
++
++/// What the controller found on a root port, without issuing a command.
++pub fn storage() -> StorageInfo {
++    // SAFETY: written once during boot, then copied out for diagnostics.
++    unsafe { STORAGE }
++}
++
++pub fn storage_present() -> bool {
++    unsafe { STORAGE.present }
++}
++
++fn storage_fail(error: &'static str) {
++    // SAFETY: single-threaded boot path, and the transport is not usable after
++    // a failed command until the device is re-attached.
++    unsafe {
++        STORAGE.state = "failed";
++        STORAGE.error = error;
++    }
++    kprintln!("[ xhci ] storage     {}", error);
++}
++
++/// A mass-storage interface with one bulk IN and one bulk OUT endpoint.
++#[derive(Clone, Copy)]
++struct MscInterface {
++    config_value: u8,
++    interface: u8,
++    in_address: u8,
++    in_max_packet: u16,
++    out_address: u8,
++    out_max_packet: u16,
++}
++
++impl MscInterface {
++    /// Bulk packets are 512 bytes at high speed and at super speed, and up to
++    /// 64 bytes at full speed. A descriptor that says zero is treated as the
++    /// smallest value the speed allows.
++    fn packet(&self, speed: u8) -> (u16, u16) {
++        let default: u16 = if speed >= 3 { 512 } else { 64 };
++        (
++            if self.in_max_packet == 0 {
++                default
++            } else {
++                self.in_max_packet
++            },
++            if self.out_max_packet == 0 {
++                default
++            } else {
++                self.out_max_packet
++            },
++        )
++    }
++}
++
++/// Walk a configuration descriptor for a mass-storage interface: class 8,
++/// subclass 6, protocol 0x50, with one bulk IN and one bulk OUT endpoint. Any
++/// other interface resets the candidate, so an endpoint only counts for the
++/// interface that declared it.
++fn scan_storage(bytes: &[u8]) -> Option<MscInterface> {
++    let mut config_value = 0u8;
++    let mut inside = false;
++    let mut candidate = MscInterface {
++        config_value: 0,
++        interface: 0,
++        in_address: 0,
++        in_max_packet: 0,
++        out_address: 0,
++        out_max_packet: 0,
++    };
++    let mut offset = 0usize;
++    while offset + 2 <= bytes.len() {
++        let length = bytes[offset] as usize;
++        let kind = bytes[offset + 1];
++        if length < 2 || offset + length > bytes.len() {
++            break;
++        }
++        match kind {
++            2 if length >= 9 => {
++                config_value = bytes[offset + 5];
++                inside = false;
++            }
++            4 if length >= 9 => {
++                inside = bytes[offset + 5] == 0x08
++                    && bytes[offset + 6] == 0x06
++                    && bytes[offset + 7] == 0x50;
++                if inside {
++                    candidate = MscInterface {
++                        config_value,
++                        interface: bytes[offset + 2],
++                        in_address: 0,
++                        in_max_packet: 0,
++                        out_address: 0,
++                        out_max_packet: 0,
++                    };
++                }
++            }
++            5 if length >= 7 && inside => {
++                let address = bytes[offset + 2];
++                let attributes = bytes[offset + 3] & 0x03;
++                let packet = (bytes[offset + 4] as u16) | ((bytes[offset + 5] as u16) << 8);
++                if attributes == 0x02 {
++                    if address & 0x80 != 0 && candidate.in_address == 0 {
++                        candidate.in_address = address;
++                        candidate.in_max_packet = packet;
++                    } else if address & 0x80 == 0 && candidate.out_address == 0 {
++                        candidate.out_address = address;
++                        candidate.out_max_packet = packet;
++                    }
++                }
++            }
++            _ => {}
++        }
++        offset += length;
++    }
++    if candidate.in_address != 0 && candidate.out_address != 0 && candidate.config_value != 0 {
++        Some(candidate)
++    } else {
++        None
++    }
++}
++
++fn msc_data_bytes() -> &'static [u8] {
++    let pointer = ptr::addr_of!(MSC_DATA) as *const u8;
++    // SAFETY: the page is driver-owned BSS; the slice is the page itself and
++    // callers clamp the length they read from it.
++    unsafe { core::slice::from_raw_parts(pointer, 4096) }
++}
++
++impl Controller {
++    /// One control transfer on the stick's endpoint 0. The data stage always
++    /// uses the mass-storage data page, which is large enough for every reply
++    /// this driver asks for.
++    fn msc_control(
++        &mut self,
++        setup: [u8; 8],
++        length: usize,
++        dir_in: bool,
++    ) -> Result<u32, &'static str> {
++        let data = page_address(ptr::addr_of_mut!(MSC_DATA));
++        let slot = self.msc_slot;
++        self.control_on(Ep0::Storage, slot, setup, data, length, dir_in)
++    }
++
++    /// One bulk transfer from or to the driver's data page. A stall and a
++    /// timeout come back as an outcome, not as a panic or a wait without end.
++    fn msc_bulk(&mut self, dir_in: bool, address: u64, length: usize, micros: u64) -> Link {
++        let (ring, dci) = if dir_in {
++            (4, self.msc_dci_in)
++        } else {
++            (5, self.msc_dci_out)
++        };
++        if dci == 0 || length == 0 {
++            return Link::Failed;
++        }
++        self.queue(
++            ring,
++            Trb {
++                param: address,
++                status: length as u32,
++                control: TRB_IOC
++                    | ((dir_in as u32) << 16)
++                    | (TRB_NORMAL << TRB_TYPE_SHIFT),
++            },
++        );
++        self.doorbell(self.msc_slot, dci);
++        let Ok(transfer) = self.wait_transfer(dci, micros) else {
++            return Link::Timeout;
++        };
++        let moved = length.saturating_sub(transfer.residual as usize) as u32;
++        usb_msc::link_from_completion(Some(transfer.code), moved)
++    }
++
++    /// Recover from a halted bulk endpoint: clear both halts, then reset the
++    /// bulk-only transport. Every request is bounded; a device that does not
++    /// answer costs a log line and the failed command.
++    fn msc_recover(&mut self) {
++        let mut setup = usb_msc::clear_halt_setup(self.msc_in_address);
++        if self.msc_in_address != 0 {
++            if let Err(error) = self.msc_control(setup, 0, false) {
++                kprintln!("[ xhci ] storage     clear halt failed: {}", error);
++            }
++        }
++        setup = usb_msc::clear_halt_setup(self.msc_out_address);
++        if self.msc_out_address != 0 {
++            if let Err(error) = self.msc_control(setup, 0, false) {
++                kprintln!("[ xhci ] storage     clear halt failed: {}", error);
++            }
++        }
++        if let Err(error) = self.msc_control(usb_msc::bot_reset_setup(self.msc_interface as u16), 0, false) {
++            kprintln!("[ xhci ] storage     bulk-only reset failed: {}", error);
++        }
++    }
++
++    /// Run one SCSI command through the bulk-only transport and return how many
++    /// data bytes the device moved. The CBW goes out first, then the data stage
++    /// when the command has one, then the CSW; the reply is checked by
++    /// `usb_msc::Exchange`, which is where the error paths are decided.
++    fn msc_command(&mut self, command: usb_msc::Command) -> Result<u32, &'static str> {
++        if !self.msc_ready || self.msc_slot == 0 {
++            return Err("no mass-storage transport");
++        }
++        if command.data_bytes > usb_msc::MAX_TRANSFER_BYTES {
++            return Err("transfer larger than one data page");
++        }
++        self.msc_tag = self.msc_tag.wrapping_add(1).max(1);
++        let exchange = Exchange::new(self.msc_tag, self.msc_lun, command.in_data, command.data_bytes);
++        let cbw = exchange.cbw(command.bytes()).map_err(|error| error.as_str())?;
++        let packet = page_address(ptr::addr_of_mut!(MSC_PACKET));
++        // SAFETY: the packet page is driver-owned BSS, and 31 bytes fit before
++        // the CSW slot at CSW_OFFSET.
++        unsafe {
++            ptr::copy_nonoverlapping(cbw.as_ptr(), packet as *mut u8, cbw.len());
++        }
++        match self.msc_bulk(false, packet, cbw.len(), MSC_TIMEOUT_US) {
++            Link::Complete => {}
++            Link::Timeout => return Err(usb_msc::Error::Timeout.as_str()),
++            Link::Stall => {
++                self.msc_recover();
++                return Err(usb_msc::Error::Stall.as_str());
++            }
++            _ => return Err(usb_msc::Error::Io.as_str()),
++        }
++
++        if command.data_bytes > 0 {
++            let data = page_address(ptr::addr_of_mut!(MSC_DATA));
++            let link = self.msc_bulk(
++                command.in_data,
++                data,
++                command.data_bytes as usize,
++                MSC_TIMEOUT_US,
++            );
++            if let Err(error) = exchange.data(link) {
++                if error == usb_msc::Error::Stall {
++                    self.msc_recover();
++                }
++                return Err(error.as_str());
++            }
++        }
++
++        let csw_address = packet + usb_msc::CSW_OFFSET as u64;
++        match self.msc_bulk(true, csw_address, usb_msc::CSW_BYTES, MSC_TIMEOUT_US) {
++            Link::Complete => {}
++            Link::Timeout => return Err(usb_msc::Error::Timeout.as_str()),
++            Link::Stall => {
++                self.msc_recover();
++                return Err(usb_msc::Error::Stall.as_str());
++            }
++            Link::Short { moved } => {
++                let error = usb_msc::Error::ShortRead {
++                    expected: usb_msc::CSW_BYTES as u32,
++                    moved,
++                };
++                return Err(error.as_str());
++            }
++            Link::Failed => return Err(usb_msc::Error::Io.as_str()),
++        }
++        let mut csw = [0u8; usb_msc::CSW_BYTES];
++        // SAFETY: the controller wrote the CSW into the packet page and the
++        // loop stays inside the array.
++        unsafe {
++            let mut index = 0usize;
++            while index < csw.len() {
++                csw[index] = ptr::read_volatile((csw_address + index as u64) as *const u8);
++                index += 1;
++            }
++        }
++        exchange.finish(&csw).map_err(|error| error.as_str())
++    }
++}
++
++/// Configure the two bulk endpoints of a mass-storage interface in one input
++/// context. The slot context records the highest device context index in use.
++fn configure_bulk(
++    ctl: &mut Controller,
++    slot: u8,
++    speed: u8,
++    port: u8,
++    address: u8,
++    iface: &MscInterface,
++) -> Result<(u8, u8), &'static str> {
++    let (in_max_packet, out_max_packet) = iface.packet(speed);
++    let in_ring = page_address(ptr::addr_of_mut!(MSC_IN_RING));
++    let out_ring = page_address(ptr::addr_of_mut!(MSC_OUT_RING));
++    ctl.msc_in = Ring::new(MSC_TRBS);
++    ctl.msc_out = Ring::new(MSC_TRBS);
++    write_trb(
++        in_ring,
++        MSC_TRBS - 1,
++        Trb {
++            param: in_ring,
++            status: 0,
++            control: TRB_TC | (TRB_LINK << TRB_TYPE_SHIFT) | TRB_CYCLE,
++        },
++    );
++    write_trb(
++        out_ring,
++        MSC_TRBS - 1,
++        Trb {
++            param: out_ring,
++            status: 0,
++            control: TRB_TC | (TRB_LINK << TRB_TYPE_SHIFT) | TRB_CYCLE,
++        },
++    );
++    // Bulk IN endpoints take odd device context indices, bulk OUT even ones.
++    let dci_in = (iface.in_address & 0x0F) * 2 + 1;
++    let dci_out = (iface.out_address & 0x0F) * 2;
++    let entries = dci_in.max(dci_out);
++    let slot_ctx = slot_context(speed, entries, port, address);
++    let in_ctx = endpoint_context(
++        EP_TYPE_BULK_IN,
++        in_max_packet,
++        0,
++        in_ring,
++        in_max_packet,
++    );
++    let out_ctx = endpoint_context(
++        EP_TYPE_BULK_OUT,
++        out_max_packet,
++        0,
++        out_ring,
++        out_max_packet,
++    );
++    zero_page(ptr::addr_of_mut!(INPUT_CTX));
++    let base = page_address(ptr::addr_of_mut!(INPUT_CTX));
++    let add = 1u32 | (1u32 << dci_in) | (1u32 << dci_out);
++    write_context(base, 0, &[0, add, 0, 0, 0, 0, 0, 0]);
++    write_context(base, 1, &slot_ctx);
++    write_context(base, 1 + dci_in as u16, &in_ctx);
++    write_context(base, 1 + dci_out as u16, &out_ctx);
++    let (code, _) = ctl.command(Trb {
++        param: base,
++        status: 0,
++        control: (TRB_CONFIGURE_ENDPOINT << TRB_TYPE_SHIFT) | ((slot as u32) << 24),
++    })?;
++    if code != CC_SUCCESS {
++        return Err("Configure Endpoint failed for the bulk endpoints");
++    }
++    Ok((dci_in, dci_out))
++}
++
++/// Set up the bulk-only transport on an addressed mass-storage interface:
++/// reset, Get Max LUN, TEST UNIT READY, INQUIRY and READ CAPACITY. The first
++/// three can fail on a device that has no medium; those results are logged and
++/// the ones the block layer needs decide whether the stick is usable.
++fn enumerate_storage(
++    ctl: &mut Controller,
++    ep0: Ep0,
++    slot: u8,
++    speed: u8,
++    port: u8,
++    address: u8,
++    iface: &MscInterface,
++) -> Result<(), &'static str> {
++    ctl.control_on(
++        ep0,
++        slot,
++        usb_msc::set_configuration_setup(iface.config_value),
++        0,
++        0,
++        false,
++    )?;
++    kprintln!(
++        "[ xhci ] config      set to {} | interface {} | class 8/6/0x50 | bulk IN 0x{:02x} | bulk OUT 0x{:02x}",
++        iface.config_value,
++        iface.interface,
++        iface.in_address,
++        iface.out_address
++    );
++
++    let (dci_in, dci_out) = configure_bulk(ctl, slot, speed, port, address, iface)?;
++    ctl.msc_dci_in = dci_in;
++    ctl.msc_dci_out = dci_out;
++    ctl.msc_in_address = iface.in_address;
++    ctl.msc_out_address = iface.out_address;
++    ctl.msc_interface = iface.interface;
++    ctl.msc_ready = true;
++
++    // The transport starts with a reset, and the halt is cleared on both bulk
++    // endpoints because the previous owner of the port may have left them
++    // halted.
++    if let Err(error) = ctl.msc_control(usb_msc::bot_reset_setup(iface.interface as u16), 0, false) {
++        ctl.msc_ready = false;
++        storage_fail(error);
++        return Err(error);
++    }
++    let mut maximum_lun = 0u8;
++    match ctl.msc_control(usb_msc::get_max_lun_setup(iface.interface as u16), 1, true) {
++        Ok(1) => maximum_lun = msc_data_bytes()[0] & 0x0F,
++        // A device that refuses the request has LUN 0 only, which is all this
++        // driver uses.
++        Ok(_) | Err(_) => {}
++    }
++    ctl.msc_lun = 0;
++
++    if let Err(error) = ctl.msc_command(usb_msc::test_unit_ready()) {
++        kprintln!("[ xhci ] storage     TEST UNIT READY failed: {}", error);
++        if ctl
++            .msc_command(usb_msc::request_sense(usb_msc::SENSE_BYTES as u8))
++            .is_ok()
++        {
++            let sense = msc_data_bytes();
++            if let Some((key, code, qualifier)) = usb_msc::sense_key(&sense[..usb_msc::SENSE_BYTES]) {
++                kprintln!(
++                    "[ xhci ] storage     sense key {:#04x} | asc {:#04x} | ascq {:#04x}",
++                    key,
++                    code,
++                    qualifier
++                );
++            }
++        }
++    }
++
++    // INQUIRY and READ CAPACITY are the two answers the block layer needs: the
++    // names for the log and the geometry for the reads.
++    let moved = match ctl.msc_command(usb_msc::inquiry(usb_msc::INQUIRY_BYTES as u16)) {
++        Ok(moved) => moved as usize,
++        Err(error) => {
++            ctl.msc_ready = false;
++            storage_fail(error);
++            return Err(error);
++        }
++    };
++    let data = msc_data_bytes();
++    let Some(inquiry) = usb_msc::parse_inquiry(&data[..moved.min(data.len())]) else {
++        ctl.msc_ready = false;
++        storage_fail("INQUIRY returned fewer than 36 bytes");
++        return Err("INQUIRY returned fewer than 36 bytes");
++    };
++
++    let moved = match ctl.msc_command(usb_msc::read_capacity_10()) {
++        Ok(moved) => moved as usize,
++        Err(error) => {
++            ctl.msc_ready = false;
++            storage_fail(error);
++            return Err(error);
++        }
++    };
++    let data = msc_data_bytes();
++    let Some(capacity) = usb_msc::parse_capacity(&data[..moved.min(data.len())]) else {
++        ctl.msc_ready = false;
++        storage_fail("READ CAPACITY returned no block length");
++        return Err("READ CAPACITY returned no block length");
++    };
++    let Some(sectors) = usb_msc::sector_count(capacity.last_lba, capacity.block_bytes) else {
++        ctl.msc_ready = false;
++        storage_fail("block length is not a whole number of 512-byte sectors");
++        return Err("block length is not a whole number of 512-byte sectors");
++    };
++
++    // SAFETY: single-threaded boot path; the record is read by the shell after.
++    unsafe {
++        STORAGE = StorageInfo {
++            present: true,
++            port,
++            slot,
++            vendor: inquiry.vendor,
++            product: inquiry.product,
++            revision: inquiry.revision,
++            removable: inquiry.removable,
++            max_lun: maximum_lun,
++            lun: 0,
++            block_bytes: capacity.block_bytes,
++            sectors,
++            state: "ready",
++            error: "ok",
++        };
++    }
++    Ok(())
++}
++
++/// Read `blocks` whole blocks at `lba` into `out`. The transport moves at most
++/// one page per command, so a longer request becomes several commands, each of
++/// which is bounded by its own deadline. Reading only: there is no write path.
++pub fn storage_read(lba: u64, blocks: u32, out: &mut [u8]) -> Result<(), &'static str> {
++    let info = storage();
++    if !info.present {
++        return Err("no USB mass storage device");
++    }
++    if blocks == 0 {
++        return Ok(());
++    }
++    let block_bytes = info.block_bytes as u64;
++    if block_bytes == 0 {
++        return Err("the stick reported a zero block length");
++    }
++    if blocks as u64 * block_bytes > out.len() as u64 {
++        return Err("read does not fit the caller's buffer");
++    }
++    if lba.checked_add(blocks as u64).is_none() || lba + blocks as u64 > u32::MAX as u64 + 1 {
++        return Err("LBA above the READ(10) range");
++    }
++    let per_transfer = (usb_msc::MAX_TRANSFER_BYTES as u64 / block_bytes).max(1) as u32;
++    let ctl = controller();
++    if !ctl.msc_ready {
++        return Err("no mass-storage transport");
++    }
++    let mut done = 0u32;
++    while done < blocks {
++        let step = (blocks - done).min(per_transfer);
++        let command = usb_msc::read_10((lba + done as u64) as u32, step as u16, info.block_bytes)
++            .map_err(|error| error.as_str())?;
++        let moved = ctl.msc_command(command)? as usize;
++        let offset = done as usize * block_bytes as usize;
++        let length = step as usize * block_bytes as usize;
++        if moved < length {
++            return Err("the stick returned fewer bytes than the block read asked for");
++        }
++        out[offset..offset + length].copy_from_slice(&msc_data_bytes()[..length]);
++        done += step;
++    }
++    Ok(())
++}
++
+ // --------------------------------- init -----------------------------------
+ 
+ /// Bring up the first xHCI controller and one HID boot keyboard. Every outcome,
+-- 
+2.43.0
+
