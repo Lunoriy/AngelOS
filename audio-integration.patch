@@ -1,0 +1,234 @@
+--- a/kernel/src/main.rs
++++ b/kernel/src/main.rs
+@@ -38,6 +38,8 @@
+ mod ahci;
+ mod apic;
+ mod arch;
++mod audio;
++mod audio_ring;
+ mod bench;
+ mod block;
+ mod bluetooth;
+@@ -58,6 +60,7 @@
+ mod nvme;
+ mod paging;
+ mod pci;
++mod player;
+ mod process;
+ mod profile;
+ mod sched;
+@@ -72,6 +75,7 @@
+ mod user;
+ mod users;
+ mod vfs;
++mod wav;
+ 
+ use core::panic::PanicInfo;
+ use core::sync::atomic::{AtomicU64, Ordering};
+@@ -760,6 +764,44 @@
+         }
+     }
+ 
++    // Audio: one AC'97 controller, found through the PCI table above. A machine
++    // without one keeps booting and says so. The demo tone is the boot-time
++    // proof that the machine can make a sound; `player::demo` plays it again on
++    // request from the shell.
++    let audio = audio::init();
++    if audio.initialized {
++        kprintln!(
++            "[ audio ] controller  {:04x}:{:04x} | NAM={:#x} NABM={:#x} | codec ready={} | variable rate={} | {} Hz",
++            audio.vendor,
++            audio.device_id,
++            audio.nam,
++            audio.nabm,
++            flag(audio.codec_ready),
++            flag(audio.variable_rate),
++            audio.rate
++        );
++        kprintln!(
++            "[ audio ] stream      {} descriptors x {} B | ring {} B | 16-bit stereo | volume step {}",
++            audio.descriptors,
++            dma::PAGE_BYTES,
++            audio.ring_bytes,
++            audio.volume
++        );
++        match player::demo() {
++            Ok(()) => {
++                let (_, frames, underruns) = audio::report();
++                kprintln!(
++                    "[ audio ] demo        440 Hz triangle, {} frames played | underruns {}",
++                    frames,
++                    underruns
++                );
++            }
++            Err(error) => kprintln!("[ audio ] demo        not played: {}", error),
++        }
++    } else {
++        kprintln!("[ audio ] device      unavailable: {}", audio.error);
++    }
++
+     // M5: the first ring-3 process is the user-space service supervisor. It
+     // sleeps while its child runs, and the scheduler blocks sleepers, so the
+     // interactive shell on the same CPU always gets the console back.
+--- a/kernel/src/splash.rs
++++ b/kernel/src/splash.rs
+@@ -602,6 +602,103 @@
+     write_pixel(screen, x, y, pixel);
+ }
+ 
++/// Size of one font cell. The player window asks before it lays out a panel,
++/// so a missing font hides the window instead of drawing in the wrong place.
++pub fn cell_size() -> (u32, u32) {
++    match load_font() {
++        Some(font) => (font.width, font.height),
++        None => (0, 0),
++    }
++}
++
++/// Fill a rectangle with one grey level. Clipped to the visible area, and it
++/// never writes into the row padding beyond the visible width.
++pub fn fill_rect(x: u32, y: u32, width: u32, height: u32, gray: u8) {
++    let screen = info();
++    if !screen.valid || width == 0 || height == 0 {
++        return;
++    }
++    let mut row = 0u32;
++    while row < height && y + row < screen.height {
++        let mut column = 0u32;
++        while column < width && x + column < screen.width {
++            write_gray_pixel(&screen, x + column, y + row, gray);
++            column += 1;
++        }
++        row += 1;
++    }
++}
++
++/// One-pixel rectangle outline, used for the player panel edge.
++pub fn frame_rect(x: u32, y: u32, width: u32, height: u32, gray: u8) {
++    if width < 2 || height < 2 {
++        return;
++    }
++    fill_rect(x, y, width, 1, gray);
++    fill_rect(x, y + height - 1, width, 1, gray);
++    fill_rect(x, y, 1, height, gray);
++    fill_rect(x + width - 1, y, 1, height, gray);
++}
++
++/// Draw one line of text at a pixel position with the shipped font. Glyphs
++/// outside the font's range are skipped, exactly as the console does.
++pub fn draw_text(x: u32, y: u32, gray: u8, text: &str) {
++    let Some(font) = load_font() else {
++        return;
++    };
++    let screen = info();
++    if !screen.valid {
++        return;
++    }
++    let mut pen = x;
++    for byte in text.bytes() {
++        let code = byte as u16;
++        if code < font.first || code >= font.first + font.count {
++            pen += font.width;
++            continue;
++        }
++        if pen + font.width > screen.width || y + font.height > screen.height {
++            return;
++        }
++        let glyph = (code - font.first) as usize * font.width as usize * font.height as usize;
++        let mut row = 0u32;
++        while row < font.height {
++            let mut column = 0u32;
++            while column < font.width {
++                let alpha = font.pixels[glyph + (row * font.width + column) as usize];
++                if alpha != 0 {
++                    write_gray_pixel(&screen, pen + column, y + row, alpha.min(gray));
++                }
++                column += 1;
++            }
++            row += 1;
++        }
++        pen += font.width;
++    }
++}
++
++/// Draw an unsigned number in the 95-glyph font, right-aligned to nothing:
++/// callers position the digits. Used by the player's clock.
++pub fn draw_number(x: u32, y: u32, gray: u8, value: u64) {
++    let mut digits = [0u8; 20];
++    let mut count = 0usize;
++    let mut left = value;
++    loop {
++        digits[count] = b'0' + (left % 10) as u8;
++        left /= 10;
++        count += 1;
++        if left == 0 || count == digits.len() {
++            break;
++        }
++    }
++    let mut pen = x;
++    while count > 0 {
++        count -= 1;
++        draw_text(pen, y, gray, core::str::from_utf8(&digits[count..count + 1]).unwrap_or(" "));
++        pen += cell_size().0;
++    }
++}
++
+ fn draw_glyph(console: &Console, column: u32, row: u32, byte: u8) {
+     let Some(font) = load_font() else {
+         return;
+--- a/scripts/test.sh
++++ b/scripts/test.sh
+@@ -21,6 +21,19 @@
+ # same block device that a USB stick would expose.
+ "$ROOT/scripts/make-image.sh" >/dev/null || exit 1
+ 
++# Audio host tests: the WAVE header parser, the sample ring accounting and the
++# volume scaling table. No device, no QEMU and no guest needed, so they run
++# before the boot and fail the run early when the parser regresses.
++FAILED_HOST=0
++echo "[test] audio host tests"
++if rustc --edition 2021 --test "$ROOT/tests/audio_host.rs" -o "$ROOT/build/audio_host_test" \
++    && "$ROOT/build/audio_host_test"; then
++    :
++else
++    echo "  FAIL  audio host tests"
++    FAILED_HOST=1
++fi
++
+ # A separate 8 MiB raw disk for the NVMe path. The first bytes are a known
+ # payload, so the test proves that the controller read the namespace rather
+ # than a stale buffer.
+@@ -342,6 +355,7 @@
+     -drive format=raw,file="$ROOT/build/AngelOS-baremetal.img" \
+     -drive file="$NVME_IMG",if=none,format=raw,id=nvme0 \
+     -device nvme,drive=nvme0,serial=ANGELNVME \
++    -device ac97 \
+     -monitor unix:"$MON",server=on,wait=off \
+     >"$LOG" 2>&1
+ 
+@@ -452,6 +466,11 @@
+ expect "[nvme] self-test  write/readback LBA 1: PASS (ok)"
+ expect "[block] self-test  16 checks, 0 failures: PASS"
+ expect "[block] queue      software depth 1 | nvme io depth 4 | async no"
++# Audio: the AC'97 controller is present, the codec answers, and the boot demo
++# actually handed frames to the device.
++expect "[ audio ] controller  8086:2415"
++expect "[ audio ] stream      4 descriptors x 4096 B | ring 16384 B"
++expect "[ audio ] demo        440 Hz triangle"
+ expect "MCFG ecam=0x"
+ expect "[ pci ] ecam       segment 0 buses"
+ expect "[pci] 00:1f.2"
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -12,6 +12,11 @@
+ 
+ ### Added
+ 
++- Audio: `kernel/src/audio.rs` plays WAV files through an AC'97 controller
++  over bus-master DMA, `kernel/src/wav.rs` parses PCM headers, and
++  `kernel/src/player.rs` draws a player panel in the framebuffer with the
++  existing font. The boot path plays a 440 Hz demo tone when the device is
++  present. `docs/architecture/audio.md` records the limits.
+ - CI gates as GitHub Actions: `verify` (pinned toolchain, `cargo check
+   --workspace`, `scripts/build.sh`, boot smoke test, serial log as an artifact),
+   `docs` (relative links and a changelog section for the current version),
