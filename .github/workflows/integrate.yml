@@ -65,6 +65,10 @@ jobs:
         timeout-minutes: 10
         run: |
           set +e
+          # Annotations are the only step output that can be read back later.
+          ann() {
+            echo "::error title=$1::$(printf '%s' "$2" | sed 's/%/%25/g' | paste -sd'|' - | cut -c1-600)"
+          }
           mkdir -p build
           echo 0 > /tmp/merged
           BASE=$(git rev-parse origin/main)
@@ -91,6 +95,7 @@ jobs:
             if [ "$rc" != "0" ]; then
               echo "revert conflict: $(git diff --name-only --diff-filter=U | paste -sd' ' -)" >> build/gates.txt
               other=$(git diff --name-only --diff-filter=U | grep -v '^kernel/src/main.rs$' | paste -sd' ' -)
+              ann revert-conflict "code=$rc other=$other"
               if [ -z "$other" ]; then
                 git show ":2:kernel/src/main.rs" > /tmp/ours.rs
                 git show ":3:kernel/src/main.rs" | grep -E '^[[:space:]]*(pub )?(mod|use) ' > /tmp/lines.txt
@@ -110,6 +115,7 @@ jobs:
               fi
             fi
             echo "head after revert $(git rev-parse --short HEAD)" >> build/gates.txt
+            ann revert-ok "head=$(git rev-parse --short HEAD)"
           fi
 
           echo "stage merge" >> build/gates.txt
@@ -161,6 +167,7 @@ jobs:
             echo 1 > /tmp/merged
           fi
           git log --oneline -1 >> build/gates.txt
+          ann merge "head=$(git rev-parse --short HEAD) base=$(git rev-parse --short $BASE)"
 
       # scripts/build.sh comes first: kernel/src uses include_bytes! on files in
       # build/, so cargo check cannot pass on a clean checkout.
@@ -195,6 +202,13 @@ jobs:
         timeout-minutes: 10
         run: |
           set +e
+          ann() {
+            echo "::error title=$1::$(printf '%s' "$2" | sed 's/%/%25/g' | paste -sd'|' - | cut -c1-600)"
+          }
+          ann gate "$(cat /tmp/gate.txt 2>/dev/null)"
+          ann build "$(grep -m3 -E '^error' /tmp/g-build.log | paste -sd' ' -)"
+          ann check "$(grep -m3 -E '^error' /tmp/g-check.log | paste -sd' ' -)"
+          ann smoke "$(grep -m3 -E 'FAIL|error' /tmp/g-smoke.log | paste -sd' ' -)"
           mkdir -p build
           touch build/gates.txt
           echo "stage record" >> build/gates.txt
@@ -212,7 +226,9 @@ jobs:
           # The integration branch is scratch: a plain force push keeps it in
           # step with this run, which fetched every branch above.
           git push --force origin "HEAD:refs/heads/integrate/$BRANCH" > /tmp/push.log 2>&1
-          echo "record push code=$?" >> build/gates.txt
+          prc=$?
+          echo "record push code=$prc" >> build/gates.txt
+          [ "$prc" = "0" ] || ann push-failed "$(tail -5 /tmp/push.log)"
           git ls-remote origin "refs/heads/integrate/$BRANCH" >> build/gates.txt 2>&1
 
           if [ "$(cat /tmp/gate.txt 2>/dev/null)" != "GATE check=0 build=0 docs=0 smoke=0" ]; then
