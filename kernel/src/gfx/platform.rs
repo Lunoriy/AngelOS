@@ -181,8 +181,13 @@ pub fn demo() -> bool {
     compositor.frame() > 0
 }
 
-/// Move the cursor and present the resulting damage. This is the test hook
-/// the shell drives until a pointer driver exists.
+/// Move the cursor and present the resulting damage.
+///
+/// `input.rs` calls this for the movement every mouse report adds up to; `gfx
+/// move` still drives it as a test hook. Nothing is presented before a frame
+/// has reached the screen, so a mouse that moves on a machine where the
+/// compositor never took the display cannot paint the desktop over the boot
+/// log.
 pub fn move_cursor(dx: i32, dy: i32) -> Option<(Rect, i64, i64)> {
     let compositor = compositor()?;
     if !compositor.move_cursor(dx, dy) {
@@ -190,8 +195,19 @@ pub fn move_cursor(dx: i32, dy: i32) -> Option<(Rect, i64, i64)> {
     }
     let damage = compositor.cursor_damage();
     let composed = compositor.compose();
-    let presented = if composed > 0 { compositor.present() } else { 0 };
+    let on_screen = compositor.stats().presented_pixels > 0;
+    let presented = if composed > 0 && on_screen {
+        compositor.present()
+    } else {
+        0
+    };
     Some((damage, composed, presented))
+}
+
+/// Cursor position in screen pixels, or `None` when the compositor never
+/// started. The click report uses it.
+pub fn cursor() -> Option<(i32, i32)> {
+    compositor().map(|compositor| compositor.cursor())
 }
 
 /// Rows of the 5x7 title font. Only the characters the title needs are here;
