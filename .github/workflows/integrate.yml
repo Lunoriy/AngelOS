@@ -6,6 +6,9 @@ name: integrate
 # integrate/<branch> and moves main only after a real merge with four zero gates.
 #
 # reapply=true first reverts 47a589a, so work that revert removed comes back.
+#
+# A push made with GITHUB_TOKEN starts no workflow run. workflow_dispatch is the
+# one event that token may cause, so verify is dispatched on main after the push.
 
 on:
   workflow_dispatch:
@@ -20,6 +23,7 @@ on:
 
 permissions:
   contents: write
+  actions: write
 
 concurrency:
   group: integrate
@@ -31,6 +35,7 @@ env:
   BRANCH: ${{ inputs.branch }}
   MESSAGE: ${{ inputs.message }}
   REAPPLY: ${{ inputs.reapply }}
+  GH_TOKEN: ${{ github.token }}
 
 jobs:
   integrate:
@@ -106,8 +111,6 @@ jobs:
           git add -f build/gates.txt
           git commit -q -m "ci: record the gate result"
           echo "record commit code=$?" >> build/gates.txt
-          # The integration branch is scratch: a plain force push keeps it in
-          # step with this run, which fetched every branch above.
           git push --force origin "HEAD:refs/heads/integrate/$BRANCH" > /tmp/push.log 2>&1
           prc=$?
           echo "record push code=$prc" >> build/gates.txt
@@ -123,3 +126,4 @@ jobs:
           fi
           git push origin "HEAD:refs/heads/main"
           echo "main is now $(git rev-parse HEAD)"
+          bash scripts/dispatch-verify.sh >> build/gates.txt 2>&1
