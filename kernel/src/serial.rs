@@ -132,7 +132,12 @@ pub fn write_byte(byte: u8) {
 /// without COM1 still boots with the screen log only.
 pub fn emit_byte(byte: u8, uart: bool, screen: bool) {
     if screen {
-        crate::splash::console_byte(byte);
+        // The terminal window owns the screen once it exists: the byte lands in
+        // a surface cell and nothing is written to the GOP buffer. Only when
+        // there is no window does the direct console run.
+        if !crate::terminal::platform::console_byte(byte) {
+            crate::splash::console_byte(byte);
+        }
     }
     if !uart || unsafe { !PRESENT } {
         return;
@@ -208,4 +213,8 @@ impl fmt::Write for SerialWriter {
 pub fn print_fmt(args: fmt::Arguments) {
     let mut writer = SerialWriter;
     let _ = fmt::Write::write_fmt(&mut writer, args);
+    // One formatted write is one batch of output: compose and present the
+    // damaged rectangle now, so scrolling and typing reach the window at once.
+    // Before the terminal exists this is a no-op.
+    let _ = crate::terminal::platform::flush();
 }
