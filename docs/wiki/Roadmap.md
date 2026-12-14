@@ -13,7 +13,7 @@ says so. This page is the summary; the architecture chapters carry the detail.
 | M3.5 | Kernel performance work | started |
 | M4 | Storage and filesystem | partial |
 | M5 | User environment | partial (M5.1) |
-| M6 | Network | first slice in the tree, no boot yet |
+| M6 | Network | first slice, QEMU only |
 | M7 | Graphics and terminal | code and host tests, not wired at boot |
 | M8 | Performance, hardware matrix, benchmarks | not started |
 
@@ -70,14 +70,15 @@ responsive.
 Open: user-space coreutils, pipes, redirection, scripting, a persistent root
 filesystem. M5 is blocked by M4.
 
-## M6 - first slice in the tree
+## M6 - first slice, QEMU only
 
 `kernel/src/net/` brings up an Intel e1000 and speaks Ethernet, ARP, IPv4, ICMP
-echo, UDP and DNS. The code runs at boot and has host tests, but no boot has
-moved a packet through it. `docs/NETWORK.md` describes the slice.
+echo, UDP and DNS. `scripts/test-net.sh` boots twice and `docs/NETWORK.md`
+records the result: three ICMP replies through QEMU's user-mode network, and a
+66-check parser suite with no failures.
 
-Open: a first boot that uses the interface, a socket call, TCP, and DHCP, which
-lives on the `feat/dhcp` branch.
+Open: sockets and TCP, DHCP (on `feat/dhcp`), IPv6, routing, and a run on
+physical hardware.
 
 ## M7 - graphics code, not on screen
 
