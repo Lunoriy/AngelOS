@@ -1,0 +1,213 @@
+From 279c532ac0b1098228e1531016403545e828b444 Mon Sep 17 00:00:00 2001
+From: Lunoriy <297418407+Lunoriy@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 23:50:12 +0000
+Subject: [PATCH] usb: test the first-partition helper and the directory walk
+
+Part 5 of 5. Two more installer tests cover the code the mount reuses: a GPT
+without an ESP, an empty table and a damaged table; and a directory listing
+that walks root, EFI and EFI/BOOT on a freshly formatted volume. The storage
+script runs the USB host test too, and the doc note that pointed at the patched
+wiring goes away because the wiring is now applied.
+---
+ docs/architecture/usb-storage.md |  14 -----
+ scripts/test-storage.sh          |  22 +++++++
+ tests/installer.rs               | 104 +++++++++++++++++++++++++++++--
+ 3 files changed, 121 insertions(+), 19 deletions(-)
+
+diff --git a/docs/architecture/usb-storage.md b/docs/architecture/usb-storage.md
+index 81c9ae3..b3babe5 100644
+--- a/docs/architecture/usb-storage.md
++++ b/docs/architecture/usb-storage.md
+@@ -6,20 +6,6 @@ deliberately does not do, and which part of it has actually run.
+ The short version: one stick per machine, read only, GPT and FAT32 only, mounted
+ at `/usb`. No hubs, no hot-plug, no writing.
+ 
+-Note on this branch: it carries the transport module, the block sink, the mount
+-and their host tests, but not the wiring. The wiring travels as four numbered
+-patches in `patches/`, applied in this order:
+-
+-    git am patches/0003-usb-storage.patch \
+-           patches/0004-usb-storage.patch \
+-           patches/0005-usb-storage.patch \
+-           patches/0006-usb-storage-tests.patch
+-
+-The first patch adds the block device, the GPT helper, the VFS hooks and the
+-shell commands; the next two carry the xHCI bulk transport; the last adds the
+-installer tests and the test script and removes this note. Until they are
+-applied, nothing in the kernel calls these modules.
+-
+ | File | Role |
+ | --- | --- |
+ | `kernel/src/xhci.rs` | finds the mass-storage interface, configures the two bulk endpoints, runs the transport, reads whole blocks |
+diff --git a/scripts/test-storage.sh b/scripts/test-storage.sh
+index a7e9c9c..6d643a3 100644
+--- a/scripts/test-storage.sh
++++ b/scripts/test-storage.sh
+@@ -64,6 +64,28 @@ else
+     echo "[storage] rustc not found; host installer test skipped"
+ fi
+ 
++# The USB stick's transport: CBW and CSW bytes, the SCSI commands and the
++# stall, signature, timeout and short-read paths. No stick is involved.
++USB_BIN="$ROOT/build/usb_storage_test"
++echo "[storage] host unit test: tests/usb_storage.rs"
++if command -v rustc >/dev/null 2>&1; then
++    if rustc --edition 2021 --test "$ROOT/tests/usb_storage.rs" -o "$USB_BIN" 2>"$ROOT/build/usb_storage_build.log"; then
++        if "$USB_BIN" >"$ROOT/build/usb_storage_test.log" 2>&1; then
++            RESULT="$(grep -E '^test result:' "$ROOT/build/usb_storage_test.log")"
++            echo "[storage] ${RESULT}"
++            pass "host USB storage test: ${RESULT}"
++        else
++            cat "$ROOT/build/usb_storage_test.log"
++            fail "host USB storage test reported failures"
++        fi
++    else
++        cat "$ROOT/build/usb_storage_build.log"
++        fail "host USB storage test did not compile"
++    fi
++else
++    echo "[storage] rustc not found; host USB storage test skipped"
++fi
++
+ # ---- 2. QEMU sector test -------------------------------------------------
+ # shellcheck source=scripts/emulator-env.sh
+ if ! . "$ROOT/scripts/emulator-env.sh"; then
+diff --git a/tests/installer.rs b/tests/installer.rs
+index f569774..c3bbac1 100644
+--- a/tests/installer.rs
++++ b/tests/installer.rs
+@@ -17,9 +17,10 @@ mod plan;
+ use std::collections::HashMap;
+ 
+ use plan::{
+-    check_range, confirmation_matches, crc32, disk_list, esp_partition, fat_plan, format_esp,
+-    gpt_entries, gpt_header, pick, plan, write_gpt, PickError, PlanError, PortReport, RangeError,
+-    SectorReader, SectorSink, SECTOR_BYTES,
++    check_range, confirmation_matches, crc32, disk_list, esp_partition, fat_plan, first_partition,
++    format_esp, gpt_entries, gpt_header, open_dir, pick, plan, read_dir, write_gpt, DirEntry,
++    GptError, PickError, PlanError, PortReport, RangeError, SectorReader, SectorSink,
++    FAT_BOOT_CLUSTER, FAT_EFI_CLUSTER, FAT_ROOT_CLUSTER, MAX_DIR_READ, SECTOR_BYTES,
+ };
+ 
+ /// Hand-written primary GPT header for a 128 MiB disk, disk GUID 00..0f, with
+@@ -97,7 +98,8 @@ impl SectorSink for Memory {
+         while offset < data.len() {
+             let mut sector = [0u8; SECTOR_BYTES];
+             sector.copy_from_slice(&data[offset..offset + SECTOR_BYTES]);
+-            self.sectors.insert(lba + (offset / SECTOR_BYTES) as u64, sector);
++            self.sectors
++                .insert(lba + (offset / SECTOR_BYTES) as u64, sector);
+             offset += SECTOR_BYTES;
+         }
+         true
+@@ -202,7 +204,9 @@ fn confirmation_requires_the_typed_word() {
+ fn formatted_esp_reads_both_files_back() {
+     let target = plan(128 * 1024 * 2).expect("128 MiB must plan");
+     let loader: Vec<u8> = (0..700u32).map(|index| (index % 251) as u8).collect();
+-    let kernel: Vec<u8> = (0..5000u32).map(|index| (index % 239) as u8 ^ 0x5a).collect();
++    let kernel: Vec<u8> = (0..5000u32)
++        .map(|index| (index % 239) as u8 ^ 0x5a)
++        .collect();
+     let fat = fat_plan(loader.len(), kernel.len()).expect("files must fit");
+     let mut memory = Memory::new();
+     write_gpt(&target, &GUID, &mut memory).expect("GPT must be written");
+@@ -262,6 +266,96 @@ fn gpt_entries_parse_back_to_the_esp() {
+     assert!(esp_partition(&header, &broken).is_err());
+ }
+ 
++#[test]
++fn first_partition_accepts_a_stick_without_an_esp() {
++    // A stick carries whatever the person formatting it chose. The installer
++    // insists on an ESP; `mount usb` takes the first entry that has a type.
++    let layout = plan(256 * 1024 * 2).expect("256 MiB must plan");
++    let mut entries = gpt_entries(&layout, &GUID);
++    // Slot 0 is the ESP. Clear its type GUID and keep both CRCs consistent.
++    for byte in entries[0..16].iter_mut() {
++        *byte = 0;
++    }
++    let header = gpt_header(&layout, &GUID, crc32(&entries), true);
++
++    assert_eq!(esp_partition(&header, &entries), Err(GptError::NoEsp));
++    let partition = first_partition(&header, &entries).expect("AngelData must parse");
++    assert_eq!(partition.first_lba, layout.data_start);
++    assert_eq!(partition.type_guid, plan::ANGELFS_TYPE_GUID);
++
++    // Every entry empty: nothing to mount, and the reason names that.
++    let mut empty = entries;
++    for byte in empty.iter_mut() {
++        *byte = 0;
++    }
++    let header = gpt_header(&layout, &GUID, crc32(&empty), true);
++    assert_eq!(first_partition(&header, &empty), Err(GptError::NoPartition));
++    assert_eq!(
++        GptError::NoPartition.reason(),
++        "the GPT holds no partition entry"
++    );
++
++    // The same header checks apply here: a damaged table is still refused.
++    let mut damaged = entries;
++    damaged[0] = 1;
++    assert_eq!(
++        first_partition(&header, &damaged),
++        Err(GptError::BadEntriesCrc)
++    );
++}
++
++#[test]
++fn directory_listing_walks_a_formatted_volume() {
++    let layout = plan(128 * 1024 * 2).expect("128 MiB must plan");
++    let fat = fat_plan(64, 64).expect("two small files must fit");
++    let mut memory = Memory::new();
++    write_gpt(&layout, &GUID, &mut memory).expect("GPT must be written");
++    format_esp(&fat, &mut memory, 0x1234_5678, &[0u8; 64], &[1u8; 64])
++        .expect("ESP must be written");
++    let volume = plan::parse_fat(&memory.sector(plan::ESP_START_LBA), plan::ESP_START_LBA)
++        .expect("the BPB must parse");
++
++    // The empty path names the root, and the root holds only EFI.
++    assert_eq!(open_dir(&volume, &mut memory, ""), Some(FAT_ROOT_CLUSTER));
++    assert_eq!(open_dir(&volume, &mut memory, "/"), Some(FAT_ROOT_CLUSTER));
++    let root = list_dir(&volume, &mut memory, FAT_ROOT_CLUSTER);
++    assert_eq!(root.len(), 1);
++    assert_eq!(&root[0].name, b"EFI        ");
++    assert_eq!(root[0].attr & 0x10, 0x10, "EFI is a directory");
++
++    // A path resolves through the tree, and a file is not a directory.
++    assert_eq!(open_dir(&volume, &mut memory, "EFI"), Some(FAT_EFI_CLUSTER));
++    assert_eq!(
++        open_dir(&volume, &mut memory, "EFI/BOOT"),
++        Some(FAT_BOOT_CLUSTER)
++    );
++    assert_eq!(open_dir(&volume, &mut memory, "EFI/BOOTX64.EFI"), None);
++    assert_eq!(open_dir(&volume, &mut memory, "EFI/MISSING"), None);
++    assert_eq!(open_dir(&volume, &mut memory, "EFI//BOOT"), None);
++
++    let boot = list_dir(&volume, &mut memory, FAT_BOOT_CLUSTER);
++    assert_eq!(boot.len(), 2);
++    assert_eq!(&boot[0].name, b"BOOTX64 EFI");
++    assert_eq!(boot[0].size, 64);
++    assert_eq!(&boot[1].name, b"KERNEL  ELF");
++}
++
++/// Fill a listing buffer and return the entries that were written.
++fn list_dir(
++    volume: &plan::FatVolume,
++    reader: &mut impl SectorReader,
++    cluster: u32,
++) -> Vec<DirEntry> {
++    let mut entries = [DirEntry {
++        name: [0; 11],
++        attr: 0,
++        cluster: 0,
++        size: 0,
++    }; MAX_DIR_READ];
++    let count = read_dir(volume, reader, cluster, &mut entries);
++    entries[..count].to_vec()
++}
++
+ #[test]
+ fn disk_list_skips_ports_without_a_device() {
+     let mut empty = PortReport::EMPTY;
+-- 
+2.43.0
+
