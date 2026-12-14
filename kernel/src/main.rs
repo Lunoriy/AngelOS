@@ -45,6 +45,7 @@ mod bootinfo;
 #[path = "rtc.rs"]
 mod clock;
 mod cpu;
+mod crypto;
 mod dma;
 mod fs_mount;
 mod gfx;
@@ -59,6 +60,7 @@ mod installer;
 mod interrupts;
 mod irq;
 mod log;
+mod login;
 mod memmap;
 mod net;
 mod nvme;
@@ -114,7 +116,7 @@ pub fn boot_time_ms() -> u64 {
 
 #[panic_handler]
 fn panic_handler(info: &PanicInfo) -> ! {
-    serial::print_fmt(format_args!("\n\x1b[38;5;203m[kernel] panic\x1b[0m {}\n", info));
+    serial::print_fmt(format_args!("\n\u001b[38;5;203m[kernel] panic\u001b[0m {}\n", info));
     interrupts::halt()
 }
 
@@ -128,7 +130,7 @@ fn flag(value: bool) -> &'static str {
 
 fn print_banner() {
     kprintln!();
-    kprintln!("\x1b[38;5;51m\x1b[1mAngelOS!\x1b[0m");
+    kprintln!("\u001b[38;5;51m\u001b[1mAngelOS!\u001b[0m");
     kprintln!("Built for Performance. Engineered for Control.");
     kprintln!("Version {} :: UEFI-native bring-up", VERSION);
     kprintln!();
@@ -714,6 +716,12 @@ fn kernel_main() -> usize {
     }
     users::init();
     kprintln!("[users] accounts   root uid=0 home=/root | angel uid=1000 home=/home/angel (persistent store when AngelData is available, real VFS directories)");
+    kprintln!(
+        "[login] gate       password prompt before the shell | PBKDF2-HMAC-SHA256, {} iterations, {} wrong tries then {} s | first boot asks for the root password",
+        login::PBKDF2_ITERATIONS,
+        login::MAX_FAILURES,
+        login::LOCKOUT_SECS
+    );
 
     // M6a: the first network slice. PCI discovery already ran; this brings one
     // supported NIC up, loads the static address from the store and leaves the
@@ -802,6 +810,21 @@ fn kernel_main() -> usize {
     // Keep the boot log: the buffered console lines go to /var/log/boot.log on
     // the mounted AngelFS volume, once, before the shell takes the console.
     log::init(interrupts::ticks());
+
+    // The login gate. Nothing below this line runs until somebody logs in: the
+    // shell thread is not started, and `sched::start_shell` is not called, until
+    // `login::run` returns true. A cancelled prompt (Ctrl-C) asks again instead
+    // of opening the shell.
+    let mut console = login::TerminalConsole::new();
+    let mut accounts = users::Session;
+    while !login::run(
+        &mut console,
+        &mut accounts,
+        users::now_secs,
+        |seconds| sched::sleep_ms(seconds.saturating_mul(1000)),
+    ) {
+        kprintln!("[login] cancelled; the shell stays closed");
+    }
 
     // Hand the BSP to the scheduler. The shell continues as a real kernel
     // thread; the shell thread is created here so the console is never idle.
