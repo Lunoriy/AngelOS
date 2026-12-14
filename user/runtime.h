@@ -24,6 +24,7 @@ typedef unsigned int u32;
 #define SYS_LSEEK 16
 #define SYS_STAT 17
 #define SYS_FSTAT 18
+#define SYS_DUP2 19
 
 /* open(2) flags. O_CREAT, O_TRUNC and O_APPEND use the octal values from
  * docs/api/syscalls.md so a guest of another Unix sees familiar numbers. */
@@ -148,6 +149,7 @@ static inline i64 user_spawn_args(const char *name, char *const argv[], i64 argc
 }
 static inline i64 user_wait(i64 pid) { return syscall2(SYS_WAIT, pid, 0); }
 static inline i64 user_close(int fd) { return syscall1(SYS_CLOSE, fd); }
+static inline i64 user_dup2(int fd, int target) { return syscall2(SYS_DUP2, fd, target); }
 static inline i64 user_open(const char *path, i64 flags) {
     return syscall2(SYS_OPEN, (i64)path, flags);
 }
