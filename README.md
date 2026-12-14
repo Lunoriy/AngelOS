@@ -55,6 +55,9 @@ At the prompt type `help`. `vfs test` runs forty filesystem checks, `heap test`
 fifty allocator checks, `user run ush` starts the ring-3 shell. Write the
 release image to a USB stick with `dd`; Secure Boot must be off.
 
+A complete walkthrough from a fresh machine to a running prompt is in the
+[handbook](docs/handbook/README.md).
+
 ## Try it
 
 `ush`, the ring-3 shell, after `user run ush`:
