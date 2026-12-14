@@ -5,11 +5,12 @@
 //! field under test and not on a packet that fails earlier.
 
 use super::arp::{self, Cache};
+use super::config;
 use super::ethernet::{self, Mac};
 use super::icmp;
 use super::ipv4;
 use super::packet::Packet;
-use super::config;
+use super::udp;
 
 const OUR_MAC: Mac = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
 const PEER_MAC: Mac = [0x52, 0x54, 0x00, 0x12, 0x34, 0x57];
@@ -416,6 +417,113 @@ pub fn run() -> (usize, usize) {
     report.check(
         cache.len(0) == arp::MAX_ENTRIES,
         "arp cache: stays bounded under pressure",
+    );
+
+    // --- UDP ----------------------------------------------------------------
+    let mut datagram = Packet::new();
+    report.check(
+        udp::write(&mut datagram, OUR_IP, PEER_IP, 53000, 53, b"ANGEL"),
+        "udp: datagram built",
+    );
+    report.check(
+        datagram.len() == udp::HEADER_LEN + 5,
+        "udp: header and payload written",
+    );
+    match udp::parse(datagram.as_slice(), OUR_IP, PEER_IP) {
+        Ok((parsed, body)) => {
+            report.check(
+                parsed.source_port == 53000 && parsed.destination_port == 53,
+                "udp: ports decoded",
+            );
+            report.check(
+                parsed.length as usize == udp::HEADER_LEN + 5 && parsed.payload_len == 5,
+                "udp: lengths decoded",
+            );
+            report.check(body == &b"ANGEL"[..], "udp: payload decoded");
+        }
+        Err(_) => report.check(false, "udp: valid datagram rejected"),
+    }
+    report.check(
+        udp::parse(&[], OUR_IP, PEER_IP).is_err(),
+        "udp: empty input rejected",
+    );
+    let mut bytes = [0u8; 32];
+    bytes[..datagram.len()].copy_from_slice(datagram.as_slice());
+    let written = datagram.len();
+    let mut short = bytes;
+    short[4] = 0;
+    short[5] = 4;
+    report.check(
+        udp::parse(&short[..written], OUR_IP, PEER_IP).is_err(),
+        "udp: length below the header rejected",
+    );
+    let mut long = bytes;
+    long[4] = 0;
+    long[5] = 200;
+    report.check(
+        udp::parse(&long[..written], OUR_IP, PEER_IP).is_err(),
+        "udp: length beyond the datagram rejected",
+    );
+    let mut corrupt = bytes;
+    corrupt[10] ^= 0xFF;
+    report.check(
+        udp::parse(&corrupt[..written], OUR_IP, PEER_IP).is_err(),
+        "udp: checksum mismatch rejected",
+    );
+    let mut unchecked = bytes;
+    unchecked[6] = 0;
+    unchecked[7] = 0;
+    report.check(
+        udp::parse(&unchecked[..written], OUR_IP, PEER_IP).is_ok(),
+        "udp: absent checksum accepted",
+    );
+    report.check(
+        udp::parse(&bytes[..written], [10, 0, 2, 99], PEER_IP).is_err(),
+        "udp: checksum covers the addresses",
+    );
+
+    // --- DNS ----------------------------------------------------------------
+    let mut query = [0u8; 64];
+    match angeldns::build_query("angel.example", angeldns::TYPE_A, 0x1234, &mut query) {
+        Ok(length) => {
+            report.check(
+                length == angeldns::HEADER_LEN + 19,
+                "dns: query length for a two-label name",
+            );
+            report.check(
+                angeldns::query_id(&query[..length]) == Some(0x1234),
+                "dns: identification kept",
+            );
+            report.check(query[2] == angeldns::FLAG_RD, "dns: recursion desired set");
+            report.check(
+                angeldns::parse_answer(&query[..12], 0x1234, angeldns::TYPE_A).is_err(),
+                "dns: a question is not an answer",
+            );
+        }
+        Err(_) => report.check(false, "dns: query built"),
+    }
+    report.check(
+        angeldns::parse_answer(&[], 1, angeldns::TYPE_A).is_err(),
+        "dns: empty answer rejected",
+    );
+    report.check(
+        angeldns::build_query("angel/example", angeldns::TYPE_A, 1, &mut query).is_err(),
+        "dns: unusable name refused",
+    );
+    report.check(
+        angeldns::DnsError::NameNotFound.as_str() == "name not found"
+            && angeldns::DnsError::Timeout.as_str() == "timeout",
+        "dns: error names are stable",
+    );
+    report.check(
+        super::dns::cache_status().capacity == angeldns::MAX_CACHE_ENTRIES,
+        "dns: cache is capped at 32 entries",
+    );
+    report.check(
+        config::parse("address=10.0.2.20/24\ngateway=10.0.2.2\ndns=10.0.2.9\n")
+            .map(|parsed| parsed.dns == [10, 0, 2, 9])
+            .unwrap_or(false),
+        "dns: server address read from the network config",
     );
 
     (report.checks, report.failures)
