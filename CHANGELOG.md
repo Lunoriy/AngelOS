@@ -12,6 +12,16 @@ a new `## [<version>] - <date>` section.
 
 ### Added
 
+- A terminal widget for the compositor, in `kernel/src/terminal/`: an embedded
+  8x16 bitmap font for ASCII 32..126, a text grid of character and attribute
+  cells with a deferred wrap at the right edge, line feed, carriage return,
+  backspace, tab and a scroll at the last row, a 512-line scrollback ring, an
+  88 % see-through background that the compositor's alpha path blends under
+  fully opaque text, 12 px corners clipped with the compositor's integer
+  coverage, a block or bar cursor whose blink damages one cell, an amber accent
+  for the cursor and the selection, and `push_key` as the call site for the
+  keyboard. Creating the widget at boot is still planned. Host tests are in
+  `tests/terminal.rs`, 22 cases.
 - A compositor over the GOP framebuffer: a back buffer with the screen
   geometry, surfaces with z-order, opacity and a clip rectangle, straight-alpha
   blending in integer math with an opaque copy path, damage tracking that
