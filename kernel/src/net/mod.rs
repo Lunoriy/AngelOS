@@ -1,8 +1,8 @@
 //! ANGEL NET — Ethernet, ARP, IPv4 and ICMP echo over one Intel e1000.
 //!
 //! Scope of this slice: find a NIC during PCI enumeration, bring it up, and
-//! speak Ethernet/ARP/IPv4/ICMP echo. There is no TCP, UDP, DHCP, IPv6, routing
-//! or socket layer yet.
+//! speak Ethernet/ARP/IPv4/ICMP echo, UDP and DNS. There is no TCP, DHCP, IPv6,
+//! routing or socket layer yet.
 //!
 //! Receive is polled. Interrupts stay masked in the controller (`IMS = 0`) and
 //! [`poll`] drains the ring on demand: the boot path is single-threaded, there is
@@ -14,11 +14,13 @@
 
 pub mod arp;
 pub mod config;
+pub mod dns;
 pub mod e1000;
 pub mod ethernet;
 pub mod icmp;
 pub mod ipv4;
 pub mod packet;
+pub mod udp;
 mod tests;
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -60,6 +62,10 @@ static ICMP_SENT: AtomicU64 = AtomicU64::new(0);
 static ICMP_REPLIES: AtomicU64 = AtomicU64::new(0);
 static ICMP_INVALID: AtomicU64 = AtomicU64::new(0);
 static ICMP_INVALID_REPLIES: AtomicU64 = AtomicU64::new(0);
+static UDP_SENT: AtomicU64 = AtomicU64::new(0);
+static UDP_RECEIVED: AtomicU64 = AtomicU64::new(0);
+static UDP_DELIVERED: AtomicU64 = AtomicU64::new(0);
+static UDP_INVALID: AtomicU64 = AtomicU64::new(0);
 static TX_FAILED: AtomicU64 = AtomicU64::new(0);
 static IDENTIFICATION: AtomicU32 = AtomicU32::new(1);
 
@@ -126,6 +132,10 @@ pub struct Counters {
     pub icmp_replies: u64,
     pub icmp_invalid: u64,
     pub icmp_invalid_replies: u64,
+    pub udp_sent: u64,
+    pub udp_received: u64,
+    pub udp_delivered: u64,
+    pub udp_invalid: u64,
     pub tx_failed: u64,
 }
 
@@ -150,6 +160,10 @@ pub fn counters() -> Counters {
         icmp_replies: ICMP_REPLIES.load(Ordering::Relaxed),
         icmp_invalid: ICMP_INVALID.load(Ordering::Relaxed),
         icmp_invalid_replies: ICMP_INVALID_REPLIES.load(Ordering::Relaxed),
+        udp_sent: UDP_SENT.load(Ordering::Relaxed),
+        udp_received: UDP_RECEIVED.load(Ordering::Relaxed),
+        udp_delivered: UDP_DELIVERED.load(Ordering::Relaxed),
+        udp_invalid: UDP_INVALID.load(Ordering::Relaxed),
         tx_failed: TX_FAILED.load(Ordering::Relaxed),
     }
 }
@@ -320,9 +334,16 @@ fn handle_ipv4(source_mac: Mac, payload: &[u8]) {
         IPV4_NOT_OURS.fetch_add(1, Ordering::Relaxed);
         return;
     }
-    if header.protocol != ipv4::PROTOC_ICMP {
-        IPV4_UNSUPPORTED.fetch_add(1, Ordering::Relaxed);
-        return;
+    match header.protocol {
+        ipv4::PROTOC_ICMP => {}
+        ipv4::PROTOC_UDP => {
+            handle_udp(header.source, body);
+            return;
+        }
+        _ => {
+            IPV4_UNSUPPORTED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
     }
     let echo = match icmp::parse(body) {
         Ok(echo) => echo,
@@ -363,6 +384,23 @@ fn handle_ipv4(source_mac: Mac, payload: &[u8]) {
     }
     if PING_SEQUENCE.load(Ordering::SeqCst) == echo.sequence as u32 {
         PING_SEEN.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// One received datagram. The DNS client is the only listener; a datagram for
+/// another port is counted and dropped.
+fn handle_udp(source: Ipv4, payload: &[u8]) {
+    let config = *CONFIG.lock();
+    match udp::parse(payload, source, config.address) {
+        Ok((datagram, body)) => {
+            UDP_RECEIVED.fetch_add(1, Ordering::Relaxed);
+            if dns::receive(source, datagram.destination_port, body) {
+                UDP_DELIVERED.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        Err(_) => {
+            UDP_INVALID.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -426,6 +464,55 @@ pub fn resolve(target: Ipv4, timeout_ms: u64) -> Option<Mac> {
         }
         core::hint::spin_loop();
     }
+}
+
+/// ARP budget for one datagram, the same as the boot probe's.
+pub const UDP_ARP_TIMEOUT_MS: u64 = 1500;
+
+/// Send one UDP datagram to `destination`. The frame is built here, not by the
+/// caller: Ethernet, IPv4 and UDP in one packet, then one transmit. Returns
+/// whether the frame left the controller; an address that does not resolve over
+/// ARP and a failed transmit both return `false`.
+pub fn udp_send(
+    destination: Ipv4,
+    destination_port: u16,
+    source_port: u16,
+    payload: &[u8],
+) -> bool {
+    if !e1000::is_ready() {
+        return false;
+    }
+    let Some(target) = resolve(destination, UDP_ARP_TIMEOUT_MS) else {
+        return false;
+    };
+    let config = *CONFIG.lock();
+    let mut frame = Packet::new();
+    let built = ethernet::write(
+        &mut frame,
+        target,
+        our_mac(),
+        ethernet::ETHERTYPE_IPV4,
+    ) && ipv4::write(
+        &mut frame,
+        config.address,
+        destination,
+        ipv4::PROTOC_UDP,
+        IP_TTL,
+        next_identification(),
+        udp::HEADER_LEN + payload.len(),
+    ) && udp::write(
+        &mut frame,
+        config.address,
+        destination,
+        source_port,
+        destination_port,
+        payload,
+    ) && frame.pad_to_min();
+    if !built {
+        return false;
+    }
+    UDP_SENT.fetch_add(1, Ordering::Relaxed);
+    send(frame.as_slice())
 }
 
 /// Send `count` echo requests and wait for the matching replies. Every wait is
