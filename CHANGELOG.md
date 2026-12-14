@@ -35,6 +35,8 @@ a new `## [<version>] - <date>` section.
 
 ### Changed
 
+- The boot tests wait for the shell prompt with a timeout instead of sleeping
+  a fixed time, so a slow emulator no longer turns a good boot red.
 - `scripts/test-storage.sh` boots the raw GPT/FAT image with an NVMe namespace
   instead of a vvfat ESP, so its block self-test runs all sixteen checks rather
   than the nine the device set left it.
