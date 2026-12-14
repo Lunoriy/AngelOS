@@ -1,0 +1,28 @@
+name: apply-shell-patch
+on:
+  push:
+    paths:
+      - ".github/workflows/apply-shell-patch.yml"
+permissions:
+  contents: write
+jobs:
+  apply:
+    if: "startsWith(github.event.head_commit.message, 'ci: apply the shell patch')"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: feat/shell-wiring
+      - name: Apply the patch as Lunoriy
+        env:
+          GIT_AUTHOR_NAME: Lunoriy
+          GIT_AUTHOR_EMAIL: 297418407+Lunoriy@users.noreply.github.com
+          GIT_COMMITTER_NAME: Lunoriy
+          GIT_COMMITTER_EMAIL: 297418407+Lunoriy@users.noreply.github.com
+        run: |
+          git apply .github/shell-wiring.patch
+          git rm -q .github/shell-wiring.patch
+          git rm -q .github/workflows/apply-shell-patch.yml
+          git add -A
+          git commit -m 'shell: make the finished modules reachable and stop the false driver lines' -m 'Adds dns <name>, dhcp, date, time and install, and makes shutdown and reboot require the word "now" before they reach ACPI S5 or the reset register. The date and time commands take a fresh reading from the CMOS clock.' -m 'The port manager claimed there was no e1000 or USB driver. It now names the e1000 and xHCI drivers and says what is still missing: TCP, IPv6 and sockets, USB hubs, hot-plug, HDMI/DP connector managers and a GPU driver.'
+          git push origin HEAD:feat/shell-wiring

@@ -1,0 +1,233 @@
+diff --git a/kernel/src/shell.rs b/kernel/src/shell.rs
+index c3106cf..b8f43b6 100644
+--- a/kernel/src/shell.rs
++++ b/kernel/src/shell.rs
+@@ -6,7 +6,7 @@
+ 
+ use alloc::string::String;
+ 
+-use crate::{acpi, ahci, apic, bench, bluetooth, bootinfo, cpu, fs_mount, gpt, heap, input, interrupts, irq, memmap, nvme, paging, pci, process, profile, sched, serial, smp, splash, user, users, vfs, CODENAME, VERSION};
++use crate::{acpi, ahci, apic, bench, bluetooth, bootinfo, clock, cpu, fs_mount, gpt, heap, input, installer, interrupts, irq, memmap, net, nvme, paging, pci, power, process, profile, sched, serial, smp, splash, user, users, vfs, xhci, CODENAME, VERSION};
+ 
+ pub const LINE_MAX: usize = 256;
+ const HISTORY_MAX: usize = 16;
+@@ -352,12 +352,17 @@ const COMMANDS: &[CommandHelp] = &[
+     CommandHelp { name: "heap", argument: Some("[info|test|trim|audit]"), description: "slab heap, GlobalAlloc (Box, Vec), invariants" },
+     CommandHelp { name: "profile", argument: Some("[max|latency|network|storage|balanced]"), description: "switch performance profile" },
+     CommandHelp { name: "bench", argument: Some("[tsc|mem|alu|alloc|all]"), description: "live measurements" },
++    CommandHelp { name: "date", argument: None, description: "calendar date from the CMOS real-time clock (UTC)" },
++    CommandHelp { name: "time", argument: None, description: "clock time from the CMOS real-time clock (UTC)" },
++    CommandHelp { name: "dns", argument: Some("<name>"), description: "resolve a name over UDP port 53" },
++    CommandHelp { name: "dhcp", argument: None, description: "request an address over DHCP and adopt the lease" },
++    CommandHelp { name: "install", argument: None, description: "copy the running boot payload to another AHCI disk (root)" },
+     CommandHelp { name: "uptime", argument: None, description: "time since boot" },
+     CommandHelp { name: "history", argument: None, description: "command history" },
+     CommandHelp { name: "version", argument: None, description: "kernel identification" },
+     CommandHelp { name: "clear", argument: None, description: "clear the terminal" },
+-    CommandHelp { name: "reboot", argument: None, description: "reset the machine" },
+-    CommandHelp { name: "shutdown", argument: None, description: "stop the kernel" },
++    CommandHelp { name: "reboot", argument: Some("now"), description: "reset the machine through ACPI (the word 'now' is required)" },
++    CommandHelp { name: "shutdown", argument: Some("now"), description: "power off through ACPI S5 (the word 'now' is required)" },
+ ];
+ 
+ fn print_help() {
+@@ -1948,8 +1953,9 @@ fn print_manager() {
+         pci_report.devices, pci_report.functions
+     );
+     crate::kprintln!(
+-        "[pm] network    {} controller | driver: none | packets: no",
+-        manager_count(0x02, None)
++        "[pm] network    {} controller | e1000 driver: {} | TCP/IPv6/sockets: no",
++        manager_count(0x02, None),
++        if net::ready() { "up" } else { "not ready" }
+     );
+     crate::kprintln!(
+         "[pm] bluetooth  HCI COM2 initialized={} | radio: no",
+@@ -1973,9 +1979,18 @@ fn print_manager() {
+     } else {
+         crate::kprintln!("[pm] nvme       unavailable | {}", nvme.error);
+     }
++    let usb = xhci::info();
+     crate::kprintln!(
+-        "[pm] usb        {} controller | driver: none | ports: not enumerated",
+-        manager_count(0x0C, Some(0x03))
++        "[pm] usb        {} controller | xHCI driver: {} | keyboard: {} | hubs/hot-plug: no",
++        manager_count(0x0C, Some(0x03)),
++        if usb.running {
++            "running"
++        } else if usb.found {
++            "found, not running"
++        } else {
++            "none found"
++        },
++        yes(usb.keyboard)
+     );
+     if screen.valid {
+         crate::kprintln!(
+@@ -1989,19 +2004,25 @@ fn print_manager() {
+         crate::kprintln!("[pm] display    GOP unavailable | GPU: none");
+     }
+     crate::kprintln!("[pm] hdmi/dp    no connector manager | no EDID | GOP framebuffer only");
+-    crate::kprintln!("[pm] boundary   inventory only; network/USB/HDMI/DP drivers are not implemented");
++    crate::kprintln!(
++        "[pm] boundary   e1000 and xHCI are implemented; missing: USB hubs and hot-plug, HDMI/DP connector managers, GPU driver"
++    );
+ }
+ 
+ fn manager_network() {
+     crate::kprintln!("\x1b[1mANGEL PORT MANAGER\x1b[0m — NETWORK");
+     manager_list(0x02, None, "network");
+-    crate::kprintln!("[pm] boundary   no e1000/virtio driver, no RX/TX, no IP stack");
++    crate::kprintln!(
++        "[pm] boundary   e1000 driver: RX/TX, ARP, IPv4, ICMP, UDP, DNS, DHCP | missing: TCP, IPv6, sockets"
++    );
+ }
+ 
+ fn manager_usb() {
+     crate::kprintln!("\x1b[1mANGEL PORT MANAGER\x1b[0m — USB");
+     manager_list(0x0C, Some(0x03), "usb");
+-    crate::kprintln!("[pm] boundary   no xHCI/EHCI driver, no port enumeration, no USB transfers");
++    crate::kprintln!(
++        "[pm] boundary   xHCI driver: one HID boot keyboard, polled | missing: USB hubs, hot-plug, other device classes"
++    );
+ }
+ 
+ fn manager_display() {
+@@ -2700,6 +2721,104 @@ fn parse_hex(text: &str, fallback: u64) -> u64 {
+     }
+ }
+ 
++fn command_date() {
++    match clock::read_rtc() {
++        Some(stamp) => {
++            let text = clock::format(stamp);
++            crate::kprintln!(
++                "[clock] date       {} UTC",
++                core::str::from_utf8(&text).unwrap_or("?")
++            );
++        }
++        None => crate::kprintln!("[clock] date       CMOS real-time clock did not answer"),
++    }
++}
++
++fn command_time() {
++    match clock::read_rtc() {
++        Some(stamp) => {
++            let text = clock::format(stamp);
++            let text = core::str::from_utf8(&text).unwrap_or("??????????????????");
++            crate::kprintln!("[clock] time       {} UTC", &text[11..19]);
++        }
++        None => crate::kprintln!("[clock] time        CMOS real-time clock did not answer"),
++    }
++}
++
++fn command_dns(args: &[&str]) {
++    let Some(name) = args.first() else {
++        crate::kprintln!("[dns] usage      dns <name>   (fully qualified, e.g. dns example.com)");
++        return;
++    };
++    let started = net::now_ms();
++    match net::dns::resolve4(name) {
++        Ok(address) => {
++            let cache = net::dns::cache_status();
++            crate::kprintln!(
++                "[dns] {}    {} | {} ms | cache {}/{} | hits {} misses {}",
++                name,
++                net::ip_text(address),
++                net::now_ms().saturating_sub(started),
++                cache.entries,
++                cache.capacity,
++                cache.hits,
++                cache.misses
++            );
++        }
++        Err(error) => {
++            let cache = net::dns::cache_status();
++            crate::kprintln!(
++                "[dns] {}    {} | {} ms | cache {}/{}",
++                name,
++                error.as_str(),
++                net::now_ms().saturating_sub(started),
++                cache.entries,
++                cache.capacity
++            );
++        }
++    }
++}
++
++fn command_dhcp() {
++    let report = net::dhcp::boot();
++    crate::kprintln!(
++        "[dhcp] command    {} attempt(s) | {} sent, {} received, {} ignored | {} ms | {}",
++        report.attempts,
++        report.sent,
++        report.received,
++        report.ignored,
++        report.waited_ms,
++        if report.error.is_empty() {
++            "lease adopted"
++        } else {
++            report.error
++        }
++    );
++}
++
++/// `shutdown` needs the word `now`: a bare word at the prompt must not switch
++/// the machine off by accident.
++fn command_shutdown(args: &[&str]) {
++    if args.first() != Some(&"now") {
++        crate::kprintln!("[angel] shutdown needs the word 'now': shutdown now");
++        return;
++    }
++    crate::kprintln!("[angel] shutting down through ACPI S5");
++    power::init();
++    power::shutdown()
++}
++
++/// Same guard for `reboot`.
++fn command_reboot(args: &[&str]) {
++    if args.first() != Some(&"now") {
++        crate::kprintln!("[angel] reboot needs the word 'now': reboot now");
++        return;
++    }
++    crate::kprintln!("[angel] resetting the machine");
++    power::init();
++    power::reboot()
++}
++
+ fn execute(text: &str) {
+     let mut args = [""; 8];
+     let mut count = 0usize;
+@@ -2718,7 +2837,8 @@ fn execute(text: &str) {
+     // the only elevation path here.
+     let root_only = matches!(
+         command,
+-        "useradd" | "userdel" | "reboot" | "shutdown" | "halt" | "poweroff" | "fault"
++        "useradd" | "userdel" | "reboot" | "shutdown" | "poweroff" | "halt" | "fault"
++            | "install"
+     );
+     if root_only && !users::shell_is_root() {
+         crate::kprintln!(
+@@ -2797,15 +2917,13 @@ fn execute(text: &str) {
+             }
+             serial::write_str("\n");
+         }
+-        "reboot" => {
+-            crate::kprintln!("\n[angel] resetting machine");
+-            interrupts::reboot()
+-        }
+-        "shutdown" | "halt" | "poweroff" => {
+-            interrupts::disable();
+-            crate::kprintln!("\n[angel] system halted - it is now safe to turn off the machine");
+-            interrupts::halt()
+-        }
++        "reboot" => command_reboot(args),
++        "shutdown" | "halt" | "poweroff" => command_shutdown(args),
++        "date" => command_date(),
++        "time" => command_time(),
++        "dns" => command_dns(args),
++        "dhcp" => command_dhcp(),
++        "install" => installer::run(),
+         other => {
+             crate::kprintln!("\x1b[38;5;203mangel: command not found: {}\x1b[0m", other);
+             crate::kprintln!("       type 'help' for the command list");
