@@ -14,7 +14,7 @@ from one stick and let it write another disk. Both produce the same layout.
 | a stick of 96 MiB or more | the default image is 96 MiB; the rest stays unused |
 | UEFI firmware with Secure Boot off | the loader is unsigned |
 | a GOP framebuffer | the screen is drawn through the firmware framebuffer |
-| a PS/2 keyboard or a serial terminal | USB keyboards are not implemented |
+| a PS/2 keyboard, a serial terminal, or a USB keyboard the xHCI path can drive | the USB keyboard code is written but has never run on a controller |
 
 The image is a complete GPT disk with a protective MBR. The stick stops being
 usable for files while the image is on it.
@@ -111,7 +111,7 @@ port, the same text arrives on COM1 at 115200 8N1.
 | Path | `BOOTX64.EFI` not under `\EFI\BOOT\`; the fallback path is literal |
 | Kernel file | `KERNEL.ELF` missing from the same volume |
 | Display mode | a 24-bit or palette framebuffer; only 32-bit direct colour is handled |
-| Keyboard | USB only; nothing can be typed and the boot looks frozen |
+| Keyboard | USB only, and the boot log never reaches `[ xhci ] keyboard`; attach a serial terminal |
 | Firmware quirk | the loader makes one `ExitBootServices` attempt |
 
 If the machine has COM1, attach a terminal before you conclude anything.
@@ -124,8 +124,9 @@ If the machine has COM1, attach a terminal before you conclude anything.
   scancode-set-1 mode.
 - The framebuffer is remapped uncached after the kernel switches page tables; a
   surface that is not an MMIO BAR has not been tested.
-- Only 512-byte logical sectors are supported, there is no USB stack, and there
-  is no Secure Boot support.
+- The USB keyboard path has no controller behind it in any recorded run.
+- Only 512-byte logical sectors are supported, there is no USB storage driver,
+  and there is no Secure Boot support.
 - An NVMe-only machine boots but keeps no persistent data.
 
 ## See also
