@@ -1,23 +1,17 @@
-branch=feat/usb-hid
-base=04a7b6f7835d624c983691242694c315198f1dfd
+branch=docs/handbook
+base=3d49cb06a266d6a8f0d793ae44ab830a2e87ea7b
 reapply=false
-From https://github.com/Lunoriy/AngelOS
-   97ae3be..23f8024  feat/dhcp  -> origin/feat/dhcp
-Switched to a new branch 'integrate/feat/usb-hid'
+Switched to a new branch 'integrate/docs/handbook'
 M	build/gates.txt
-branch 'integrate/feat/usb-hid' set up to track 'origin/main'.
+branch 'integrate/docs/handbook' set up to track 'origin/main'.
 checkout code=0
-Auto-merging CHANGELOG.md
-CONFLICT (content): Merge conflict in CHANGELOG.md
-Auto-merging kernel/src/main.rs
-Automatic merge failed; fix conflicts and then commit the result.
-merge code=1
-unmerged: CHANGELOG.md
+Already up to date.
+merge code=0
+unmerged: 
 main.rs: no conflict
-md union CHANGELOG.md code=0
-commit code=0
-head is now 51f8b32
-51f8b32 feat: add xHCI and a USB keyboard
+commit code=1
+nothing to merge: origin/docs/handbook is already in main
+3d49cb0 docs: link the handbook from the README
 stage gates
 gate check=0 build=0 docs=0 smoke=0
 stage record
