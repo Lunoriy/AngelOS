@@ -32,6 +32,12 @@ a new `## [<version>] - <date>` section.
   suite and a real boot.
 - `scripts/test-storage.sh`: the descriptor plan as a host unit test plus a real
   boot that reads, writes and reads back through AHCI.
+- A window layer on the framebuffer: `kernel/src/compositor.rs` stacks windows in
+  a list, focuses the window you click by drawing its title bar in the accent
+  colour, drags a window by its title bar without leaving the screen, closes it
+  from a 16x16 box, keeps the cursor on top, and paints a desktop layer whose
+  frames arrive through `Desktop::set_frame`; the pure parts are tested in
+  `tests/windows.rs`.
 
 ### Changed
 
@@ -44,8 +50,8 @@ a new `## [<version>] - <date>` section.
 - `scripts/check-docs.py` accepts wiki-style links without a file extension, so
   the pages under `docs/wiki/` resolve.
 - The AHCI driver wrote `PRDTL` into command-header DW1 instead of DW0 bits
-  31:16. The HBA read an entry count of zero, `prepare_buf` received -1 and QEMU
-  aborted the first DMA command with `ide_dma_cb: Assertion prep_size >= 0 &&
+  31:16. The HBA read an entry count of zero, `prepare_buf` received -1 and
+  QEMU aborted the first DMA command with `ide_dma_cb: Assertion prep_size >= 0 &&
   prep_size <= n * 512 failed`. DW0 now carries the real count, DW1 belongs to
   the HBA, and `PRDBC` is read from the spec layout and from QEMU's.
 
