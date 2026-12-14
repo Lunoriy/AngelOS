@@ -20,9 +20,6 @@ version = "0.1.0"
 [[package]]
 name = "angel-installer"
 version = "0.1.0"
-dependencies = [
- "angel-bootinfo",
-]
 
 [[package]]
 name = "angelos-kernel"
