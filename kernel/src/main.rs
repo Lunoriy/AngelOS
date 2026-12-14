@@ -734,6 +734,7 @@ fn kernel_main() -> usize {
     } else {
         kprintln!("[ net ] stack      unavailable: {}", net.error);
     }
+    net::dhcp::boot();
     // Device-independent parser and buffer suite. It runs on every boot, like
     // the other subsystem self-tests, and prints one stable line.
     let (net_checks, net_failures) = net::self_test();

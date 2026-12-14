@@ -18,7 +18,7 @@ name = "angel-installer"
 version = "0.1.0"
 
 [[package]]
-name = "angeldns"
+name = "angeldhcp"
 version = "0.1.0"
 
 [[package]]
@@ -30,6 +30,6 @@ name = "angelos-kernel"
 version = "0.1.0"
 dependencies = [
  "angel-bootinfo",
- "angeldns",
+ "angeldhcp",
  "angelfs",
 ]

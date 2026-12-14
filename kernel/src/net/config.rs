@@ -14,17 +14,15 @@
 //! dns=10.0.2.3
 //! ```
 //!
-//! `dns` is optional: without it the resolver uses [`DEFAULT_DNS`], the QEMU
-//! user-mode resolver. There is no DHCP client in this tree, so the file is the
-//! only source for a server address.
+//! `dns` is optional and is the only place a resolver address is stored. The
+//! DHCP client fills the same [`Config`] when the file is absent, so nothing
+//! reads a second configuration.
 
 use super::ipv4::{self, Ipv4};
 
 pub const DEFAULT_ADDRESS: Ipv4 = [10, 0, 2, 15];
 pub const DEFAULT_PREFIX: u8 = 24;
 pub const DEFAULT_GATEWAY: Ipv4 = [10, 0, 2, 2];
-/// QEMU's user-mode resolver, the only server a default image can reach.
-pub const DEFAULT_DNS: Ipv4 = [10, 0, 2, 3];
 pub const PATH: &str = "/etc/network.conf";
 
 #[derive(Clone, Copy)]
@@ -32,8 +30,8 @@ pub struct Config {
     pub address: Ipv4,
     pub prefix: u8,
     pub gateway: Ipv4,
-    /// Recursive resolver the DNS client asks; `0.0.0.0` disables it.
-    pub dns: Ipv4,
+    /// Resolver address, when one is known. `None` means no resolver is set.
+    pub dns: Option<Ipv4>,
     /// Where the values came from, printed in the boot log.
     pub source: &'static str,
 }
@@ -42,7 +40,7 @@ pub const DEFAULT: Config = Config {
     address: DEFAULT_ADDRESS,
     prefix: DEFAULT_PREFIX,
     gateway: DEFAULT_GATEWAY,
-    dns: DEFAULT_DNS,
+    dns: None,
     source: "default",
 };
 
@@ -115,7 +113,7 @@ pub fn parse(text: &str) -> Option<Config> {
             address,
             prefix,
             gateway,
-            dns: dns.unwrap_or(DEFAULT_DNS),
+            dns,
             source: PATH,
         }),
         _ => None,

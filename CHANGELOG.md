@@ -56,6 +56,9 @@ a new `## [<version>] - <date>` section.
   `kernel/src/net/dns.rs` resolves a name over port 53 with a deadline and one
   retry, and the `libs/angeldns` crate carries the query builder, the response
   parser and a 32-entry TTL cache with host tests.
+- A DHCP client: `libs/angeldhcp` carries the DISCOVER/OFFER/REQUEST/ACK codec
+  and its state machine with host tests, and the boot path runs it once to fill
+  the address, mask, gateway and DNS server in the network configuration.
 
 ### Changed
 
