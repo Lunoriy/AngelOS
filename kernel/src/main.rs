@@ -295,7 +295,7 @@ fn kernel_main() -> usize {
     }
     bootinfo::adopt_acpi_root();
     kprintln!(
-        "[ mem  ] bootinfo     validated | framebuffer {} | rsdp {:#x} | map {} bytes | kernel {} KiB",
+        "[ core ] bootinfo     validated | framebuffer {} | rsdp {:#x} | map {} bytes | kernel {} KiB",
         if handoff.framebuffer.valid { "yes" } else { "none" },
         handoff.rsdp,
         handoff.memory_map_bytes,
