@@ -186,12 +186,12 @@ def label(o, x, y, text, anchor="middle"):
     else:
         rx = x - width + 4
     o.append(
-        '<rect x="%.1f" y="%.1f" width="%.1f" height="14" rx="3" fill="%s"/>'
-        % (rx, y - 11, width, BG)
+        '<rect class="c" x="%.1f" y="%.1f" width="%.1f" height="14" rx="3"/>'
+        % (rx, y - 11, width)
     )
     o.append(
-        '<text x="%.1f" y="%.1f" fill="%s" font-size="10.5" text-anchor="%s">%s</text>'
-        % (x, y, MUTED, anchor, esc(text))
+        '<text class="l" x="%.1f" y="%.1f" text-anchor="%s">%s</text>'
+        % (x, y, anchor, esc(text))
     )
 
 
@@ -199,21 +199,21 @@ def vlabel(o, x, y, text):
     """Label running along a vertical segment, read bottom to top."""
     width = len(text) * 5.9 + 10
     o.append(
-        '<rect x="%.1f" y="%.1f" width="15" height="%.1f" rx="3" fill="%s"/>'
-        % (x - 12, y - width / 2, width, BG)
+        '<rect class="c" x="%.1f" y="%.1f" width="15" height="%.1f" rx="3"/>'
+        % (x - 12, y - width / 2, width)
     )
     o.append(
-        '<text x="%.1f" y="%.1f" fill="%s" font-size="10.5" text-anchor="middle" '
+        '<text class="l" x="%.1f" y="%.1f" text-anchor="middle" '
         'transform="rotate(-90 %.1f %.1f)">%s</text>'
-        % (x, y, MUTED, x, y, esc(text))
+        % (x, y, x, y, esc(text))
     )
 
 
 def path(o, points, marker=True):
     d = "M " + " L ".join("%.1f %.1f" % point for point in points)
     o.append(
-        '<path d="%s" fill="none" stroke="%s" stroke-width="1.3"%s/>'
-        % (d, EDGE, ' marker-end="url(#a)"' if marker else "")
+        '<path class="e" d="%s"%s/>'
+        % (d, ' marker-end="url(#a)"' if marker else "")
     )
 
 
@@ -244,6 +244,19 @@ def build():
         '<path d="M 0 0 L 10 5 L 0 10 z" fill="%s"/></marker></defs>' % EDGE
     )
     o.append(
+        '<style>'
+        '.b{fill:#1d232c;stroke:%s;stroke-opacity:.5}'
+        '.r{fill:%s;stroke:#242a33}'
+        '.e{fill:none;stroke:%s;stroke-width:1.3}'
+        '.c{fill:%s}'
+        '.t{fill:%s;font-size:16px;font-weight:600}'
+        '.s{fill:%s;font-size:10.5px}'
+        '.f{fill:%s;font-size:10px}'
+        '.l{fill:%s;font-size:10.5px}'
+        '.k{fill:%s;font-size:11px;letter-spacing:1.6px}'
+        '</style>' % (ACCENT, BAND_BG, EDGE, BG, FG, MUTED, FAINT, MUTED, MUTED)
+    )
+    o.append(
         '<text x="%d" y="54" fill="%s" font-size="27" font-weight="600">'
         'AngelOS: how the components connect</text>' % (MARGIN, FG)
     )
@@ -256,12 +269,12 @@ def build():
     for band, title in enumerate(BANDS):
         top = band_top(band)
         o.append(
-            '<rect x="%d" y="%d" width="%d" height="%d" rx="12" fill="%s" stroke="#242a33"/>'
-            % (MARGIN - 12, top, W - (MARGIN - 12) * 2, BAND_HEIGHT, BAND_BG)
+            '<rect class="r" x="%d" y="%d" width="%d" height="%d" rx="12"/>'
+            % (MARGIN - 12, top, W - (MARGIN - 12) * 2, BAND_HEIGHT)
         )
         o.append(
-            '<text x="%d" y="%d" fill="%s" font-size="11" letter-spacing="1.6">%s</text>'
-            % (MARGIN - 2, top + 22, MUTED, esc(title.upper()))
+            '<text class="k" x="%d" y="%d">%s</text>'
+            % (MARGIN - 2, top + 22, esc(title.upper()))
         )
 
     # Same-band neighbours: a straight line between the two boxes.
@@ -361,20 +374,20 @@ def build():
     for node, (band, col, title, what, file) in NODES.items():
         x, y = positions[node]
         o.append(
-            '<rect x="%.1f" y="%.1f" width="%d" height="%d" rx="8" fill="%s" '
-            'stroke="%s" stroke-opacity="0.5"/>' % (x, y, BOX_W, BOX_H, BOX_BG, ACCENT)
+            '<rect class="b" x="%.1f" y="%.1f" width="%d" height="%d" rx="8"/>'
+            % (x, y, BOX_W, BOX_H)
         )
         o.append(
-            '<text x="%.1f" y="%.1f" fill="%s" font-size="16" font-weight="600">%s</text>'
-            % (x + 13, y + 26, FG, esc(title))
+            '<text class="t" x="%.1f" y="%.1f">%s</text>'
+            % (x + 13, y + 26, esc(title))
         )
         o.append(
-            '<text x="%.1f" y="%.1f" fill="%s" font-size="10.5">%s</text>'
-            % (x + 13, y + 43, MUTED, esc(what))
+            '<text class="s" x="%.1f" y="%.1f">%s</text>'
+            % (x + 13, y + 43, esc(what))
         )
         o.append(
-            '<text x="%.1f" y="%.1f" fill="%s" font-size="10">%s</text>'
-            % (x + 13, y + 58, FAINT, esc(file))
+            '<text class="f" x="%.1f" y="%.1f">%s</text>'
+            % (x + 13, y + 58, esc(file))
         )
 
     o.append(
