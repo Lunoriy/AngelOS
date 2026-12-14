@@ -10,6 +10,9 @@ a new `## [<version>] - <date>` section.
 
 ## [Unreleased]
 
+- Shell file commands `ls`, `cat`, `cp`, `mv`, `rm`, `mkdir` and `rmdir` over
+  the descriptor layer, with `>`, `>>`, `<` and `2>` redirection, a two-stage
+  pipe with a 64-byte buffer and the `dup2` syscall.
 - Per-process file descriptor table: `open`, `lseek`, `stat` and `fstat` syscalls
   over reference-counted open file descriptions, with shared offsets on
   inheritance, real errno values and a close-everything exit path.
