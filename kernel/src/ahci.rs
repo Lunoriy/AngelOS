@@ -249,7 +249,7 @@ fn start_port(base: u64, port: u8, cmd_phys: u64, fis_phys: u64) -> bool {
 }
 
 fn clear_page(address: u64) {
-    unsafe { ptr::write_bytes(address as *mut u8, 0, 4096) };
+    unsafe { ptr::write_bytes(address as *mut u8, 0, 4096) }
 }
 
 /// Why a DMA command did not run or did not complete.
@@ -257,6 +257,12 @@ fn clear_page(address: u64) {
 pub enum TransferError {
     /// The LBA does not fit the 48-bit FIS field.
     BadLba,
+    /// The requested range is outside the capacity that IDENTIFY reported.
+    OutOfRange {
+        lba: u64,
+        count: u64,
+        capacity: u64,
+    },
     /// A length, an address or a descriptor count failed the plan checks.
     Plan(prdt::PlanError),
     /// The port was busy, or the task file reported an error before submission.
@@ -276,6 +282,7 @@ impl TransferError {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::BadLba => "LBA does not fit the 48-bit FIS field",
+            Self::OutOfRange { .. } => "LBA range is outside the disk capacity",
             Self::Plan(error) => error.as_str(),
             Self::NotReady => "port busy or task file error",
             Self::DmaUnavailable => "no free DMA page",
@@ -345,6 +352,7 @@ fn transfer(
     bytes: usize,
     write: bool,
     interrupt: bool,
+    command: u8,
 ) -> Result<u32, TransferError> {
     if lba > MAX_LBA {
         return Err(refuse(TransferError::BadLba));
@@ -404,8 +412,12 @@ fn transfer(
     unsafe {
         ptr::write_volatile((table + 0) as *mut u8, 0x27);
         ptr::write_volatile((table + 1) as *mut u8, 0x80);
-        ptr::write_volatile((table + 2) as *mut u8, if write { 0x35 } else { 0x25 });
-        ptr::write_volatile((table + 3) as *mut u8, count_low);
+        ptr::write_volatile((table + 2) as *mut u8, command);
+        // IDENTIFY DEVICE has no sector count; leave Features at zero.
+        ptr::write_volatile(
+            (table + 3) as *mut u8,
+            if command == 0xEC { 0 } else { count_low },
+        );
         ptr::write_volatile((table + 4) as *mut u8, lba as u8);
         ptr::write_volatile((table + 5) as *mut u8, (lba >> 8) as u8);
         ptr::write_volatile((table + 6) as *mut u8, (lba >> 16) as u8);
@@ -486,7 +498,7 @@ fn read_sector_raw(base: u64, port: u8, lba: u64, out: &mut [u8; 512], interrupt
     // Sentinel: unchanged after completion means the HBA did not perform DMA.
     // SAFETY: the lease is exclusive and these four bytes lie inside the page.
     unsafe { ptr::write_volatile(buffer.address() as *mut u32, DMA_SENTINEL) };
-    if transfer(base, port, lba, &mut buffer, out.len(), false, interrupt).is_err() {
+    if transfer(base, port, lba, &mut buffer, out.len(), false, interrupt, 0x25).is_err() {
         return false;
     }
     // SAFETY: the transfer wrote at most `out.len()` bytes into the leased page,
@@ -511,7 +523,7 @@ fn write_sector_raw(base: u64, port: u8, lba: u64, input: &[u8; 512]) -> bool {
     // Copy the payload before submitting the command; the HBA owns the page
     // until PxCI clears.
     buffer.as_mut_slice()[0..input.len()].copy_from_slice(input);
-    transfer(base, port, lba, &mut buffer, input.len(), true, false).is_ok()
+    transfer(base, port, lba, &mut buffer, input.len(), true, false, 0x35).is_ok()
 }
 
 /// Read `out.len()` whole sectors in one DMA command.
@@ -531,7 +543,7 @@ pub fn read_sectors(lba: u64, out: &mut [u8]) -> Result<usize, TransferError> {
     };
     buffer.zero();
     let bytes = out.len();
-    transfer(info.bar, info.port, lba, &mut buffer, bytes, false, false)?;
+    transfer(info.bar, info.port, lba, &mut buffer, bytes, false, false, 0x25)?;
     out.copy_from_slice(&buffer.as_slice()[..bytes]);
     Ok(bytes)
 }
@@ -552,7 +564,243 @@ pub fn write_sectors(lba: u64, input: &[u8]) -> Result<usize, TransferError> {
     buffer.zero();
     let bytes = input.len();
     buffer.as_mut_slice()[..bytes].copy_from_slice(input);
-    transfer(info.bar, info.port, lba, &mut buffer, bytes, true, false).map(|_| bytes)
+    transfer(info.bar, info.port, lba, &mut buffer, bytes, true, false, 0x35).map(|_| bytes)
+}
+
+/// One implemented SATA port with a device, as IDENTIFY DEVICE reports it.
+#[derive(Clone, Copy)]
+pub struct PortInfo {
+    pub port: u8,
+    pub present: bool,
+    pub model: [u8; 40],
+    pub model_len: usize,
+    pub sectors: u64,
+}
+
+impl PortInfo {
+    pub const EMPTY: PortInfo = PortInfo {
+        port: 0,
+        present: false,
+        model: [0; 40],
+        model_len: 0,
+        sectors: 0,
+    };
+}
+
+pub const MAX_INSTALL_PORTS: usize = 32;
+
+/// Capacity in 512-byte sectors, one slot per AHCI port. Zero means the port
+/// has no device or IDENTIFY did not answer, and every range is refused.
+static PORT_SECTORS: [AtomicU64; MAX_INSTALL_PORTS] =
+    [const { AtomicU64::new(0) }; MAX_INSTALL_PORTS];
+
+fn identify_word(data: &[u8; 512], index: usize) -> u16 {
+    u16::from_le_bytes([data[index * 2], data[index * 2 + 1]])
+}
+
+/// The IDENTIFY capacity of one port, in 512-byte sectors.
+pub fn port_capacity(port: u8) -> u64 {
+    let slot = port as usize;
+    if slot >= MAX_INSTALL_PORTS {
+        return 0;
+    }
+    PORT_SECTORS[slot].load(Ordering::Acquire)
+}
+
+fn range_error(lba: u64, count: u64, capacity: u64) -> TransferError {
+    crate::kprintln!(
+        "[ahci] refuse      LBA {} + {} past capacity {}",
+        lba,
+        count,
+        capacity
+    );
+    TransferError::OutOfRange {
+        lba,
+        count,
+        capacity,
+    }
+}
+
+fn check_port_range(port: u8, lba: u64, count: u64) -> Result<(), TransferError> {
+    let capacity = port_capacity(port);
+    if capacity == 0 {
+        return Err(TransferError::NotReady);
+    }
+    let Some(end) = lba.checked_add(count) else {
+        return Err(range_error(lba, count, capacity));
+    };
+    if lba >= capacity || end > capacity {
+        return Err(range_error(lba, count, capacity));
+    }
+    Ok(())
+}
+
+/// Send IDENTIFY DEVICE (0xEC) through the same DMA path every other command
+/// uses. The returned 512 bytes are the ATA identify block.
+fn identify_port(port: u8) -> Option<[u8; 512]> {
+    let info = unsafe { INFO };
+    if !info.found || info.bar == 0 {
+        return None;
+    }
+    let Some(mut buffer) = dma::Buffer::acquire() else {
+        refuse(TransferError::DmaUnavailable);
+        return None;
+    };
+    buffer.zero();
+    transfer(info.bar, port, 0, &mut buffer, 512, false, false, 0xEC).ok()?;
+    let mut data = [0u8; 512];
+    data.copy_from_slice(&buffer.as_slice()[..512]);
+    Some(data)
+}
+
+/// Enumerate every implemented AHCI port with an attached ATA device. The
+/// model string and the capacity come from the drive, not from a table.
+/// The loop is bounded by the controller's implemented-port count.
+pub fn ports() -> ([PortInfo; MAX_INSTALL_PORTS], usize) {
+    let mut list = [PortInfo::EMPTY; MAX_INSTALL_PORTS];
+    let info = unsafe { INFO };
+    if !info.found || info.bar == 0 {
+        return (list, 0);
+    }
+    let cap = mmio_read32(info.bar, HBA_CAP);
+    let implemented = mmio_read32(info.bar, HBA_PI);
+    let port_count = ((cap & 0x1F) + 1).min(MAX_INSTALL_PORTS as u32);
+    let cmd = page_address(ptr::addr_of!(CMD_LIST));
+    let fis = page_address(ptr::addr_of!(FIS));
+    let mut port = 0u8;
+    let mut count = 0usize;
+    while (port as u32) < port_count && count < MAX_INSTALL_PORTS {
+        if implemented & (1 << port) == 0 {
+            port += 1;
+            continue;
+        }
+        let ssts = mmio_read32(info.bar, port_offset(port) + PX_SSTS);
+        let signature = mmio_read32(info.bar, port_offset(port) + PX_SIG);
+        if ssts & 0xF != 3 || signature != SATA_SIG_ATA {
+            port += 1;
+            continue;
+        }
+        if !start_port(info.bar, port, cmd, fis) {
+            port += 1;
+            continue;
+        }
+        if let Some(data) = identify_port(port) {
+            let mut model = [0u8; 40];
+            let mut index = 0usize;
+            while index < 20 {
+                let unit = identify_word(&data, 27 + index);
+                model[index * 2] = (unit >> 8) as u8;
+                model[index * 2 + 1] = unit as u8;
+                index += 1;
+            }
+            let mut model_len = 40usize;
+            while model_len > 0 && (model[model_len - 1] == b' ' || model[model_len - 1] == 0) {
+                model_len -= 1;
+            }
+            let mut sectors = (identify_word(&data, 100) as u64)
+                | ((identify_word(&data, 101) as u64) << 16)
+                | ((identify_word(&data, 102) as u64) << 32)
+                | ((identify_word(&data, 103) as u64) << 48);
+            if sectors == 0 {
+                sectors = (identify_word(&data, 60) as u64)
+                    | ((identify_word(&data, 61) as u64) << 16);
+            }
+            PORT_SECTORS[port as usize].store(sectors, Ordering::Release);
+            list[count] = PortInfo {
+                port,
+                present: true,
+                model,
+                model_len,
+                sectors,
+            };
+            count += 1;
+        }
+        port += 1;
+    }
+    (list, count)
+}
+
+/// Read whole sectors from one explicit port, bounded by the capacity that
+/// IDENTIFY reported for that port. Used by the installer for the source and
+/// the target alike.
+pub fn read_port(port: u8, lba: u64, out: &mut [u8]) -> Result<usize, TransferError> {
+    let info = unsafe { INFO };
+    if !info.found || info.bar == 0 {
+        return Err(TransferError::NotReady);
+    }
+    if out.is_empty() || out.len() % 512 != 0 || out.len() > dma::PAGE_BYTES {
+        return Err(refuse(TransferError::Plan(prdt::PlanError::Overlong)));
+    }
+    check_port_range(port, lba, (out.len() / 512) as u64)?;
+    let Some(mut buffer) = dma::Buffer::acquire() else {
+        return Err(refuse(TransferError::DmaUnavailable));
+    };
+    buffer.zero();
+    let bytes = out.len();
+    transfer(info.bar, port, lba, &mut buffer, bytes, false, false, 0x25)?;
+    out.copy_from_slice(&buffer.as_slice()[..bytes]);
+    Ok(bytes)
+}
+
+/// Write whole sectors to one explicit port. The range check against the real
+/// capacity runs before a single byte reaches the controller.
+pub fn write_port(port: u8, lba: u64, input: &[u8]) -> Result<usize, TransferError> {
+    let info = unsafe { INFO };
+    if !info.found || info.bar == 0 {
+        return Err(TransferError::NotReady);
+    }
+    if input.is_empty() || input.len() % 512 != 0 || input.len() > dma::PAGE_BYTES {
+        return Err(refuse(TransferError::Plan(prdt::PlanError::Overlong)));
+    }
+    check_port_range(port, lba, (input.len() / 512) as u64)?;
+    let Some(mut buffer) = dma::Buffer::acquire() else {
+        return Err(refuse(TransferError::DmaUnavailable));
+    };
+    buffer.zero();
+    let bytes = input.len();
+    buffer.as_mut_slice()[..bytes].copy_from_slice(input);
+    transfer(info.bar, port, lba, &mut buffer, bytes, true, false, 0x35).map(|_| bytes)
+}
+
+/// FLUSH CACHE EXT on one explicit port.
+pub fn flush_port(port: u8) -> bool {
+    let info = unsafe { INFO };
+    if !info.found || info.bar == 0 {
+        return false;
+    }
+    let base = info.bar;
+    if !wait_port_ready(base, port) {
+        return false;
+    }
+    let pbase = port_offset(port);
+    let cmd = page_address(ptr::addr_of!(CMD_LIST));
+    let fis = page_address(ptr::addr_of!(FIS));
+    let table = page_address(ptr::addr_of!(TABLE));
+    clear_page(cmd);
+    clear_page(fis);
+    clear_page(table);
+    mmio_write32(base, pbase + PX_IS, 0xFFFF_FFFF);
+    mmio_write32(base, pbase + PX_SERR, 0xFFFF_FFFF);
+    unsafe {
+        ptr::write_volatile((cmd + 0) as *mut u32, CMD_CFL_DWORDS | CMD_CLEAR_BUSY);
+        ptr::write_volatile((cmd + 4) as *mut u32, 0);
+        ptr::write_volatile((cmd + 8) as *mut u32, table as u32);
+        ptr::write_volatile((cmd + 12) as *mut u32, (table >> 32) as u32);
+        ptr::write_volatile((table + 0) as *mut u8, 0x27);
+        ptr::write_volatile((table + 1) as *mut u8, 0x80);
+        ptr::write_volatile((table + 2) as *mut u8, 0xEA);
+        ptr::write_volatile((table + 3) as *mut u8, 0);
+    }
+    mmio_write32(base, pbase + PX_CI, 1);
+    for _ in 0..WAIT_SPINS {
+        if mmio_read32(base, pbase + PX_CI) & 1 == 0 {
+            let status = mmio_read32(base, pbase + PX_IS);
+            let tfd = mmio_read32(base, pbase + PX_TFD);
+            return status & IS_TFES == 0 && tfd & TFD_ERR == 0;
+        }
+        core::hint::spin_loop();
+    }
+    false
 }
 
 /// Report of the descriptor and sector test.
@@ -679,44 +927,7 @@ pub fn flush_cache() -> bool {
     if !info.found || info.port == 0xFF {
         return false;
     }
-    let base = info.bar;
-    let port = info.port;
-    if !wait_port_ready(base, port) {
-        return false;
-    }
-    let pbase = port_offset(port);
-    let cmd = page_address(ptr::addr_of!(CMD_LIST));
-    let fis = page_address(ptr::addr_of!(FIS));
-    let table = page_address(ptr::addr_of!(TABLE));
-    clear_page(cmd);
-    clear_page(fis);
-    clear_page(table);
-    mmio_write32(base, pbase + PX_IS, 0xFFFF_FFFF);
-    mmio_write32(base, pbase + PX_SERR, 0xFFFF_FFFF);
-    // FLUSH CACHE EXT carries no data: PRDTL is zero and no PRD entry is
-    // written, which is the only case where a zero entry count is correct.
-    // SAFETY: `cmd` is the page-aligned command list in BSS and only its first
-    // 16 bytes are written here.
-    unsafe {
-        ptr::write_volatile((cmd + 0) as *mut u32, CMD_CFL_DWORDS | CMD_CLEAR_BUSY);
-        ptr::write_volatile((cmd + 4) as *mut u32, 0);
-        ptr::write_volatile((cmd + 8) as *mut u32, table as u32);
-        ptr::write_volatile((cmd + 12) as *mut u32, (table >> 32) as u32);
-        ptr::write_volatile((table + 0) as *mut u8, 0x27);
-        ptr::write_volatile((table + 1) as *mut u8, 0x80);
-        ptr::write_volatile((table + 2) as *mut u8, 0xEA);
-        ptr::write_volatile((table + 3) as *mut u8, 0);
-    }
-    mmio_write32(base, pbase + PX_CI, 1);
-    for _ in 0..WAIT_SPINS {
-        if mmio_read32(base, pbase + PX_CI) & 1 == 0 {
-            let status = mmio_read32(base, pbase + PX_IS);
-            let tfd = mmio_read32(base, pbase + PX_TFD);
-            return status & IS_TFES == 0 && tfd & TFD_ERR == 0;
-        }
-        core::hint::spin_loop();
-    }
-    false
+    flush_port(info.port)
 }
 
 fn page_address(page: *const DmaPage) -> u64 {

@@ -76,6 +76,9 @@ a new `## [<version>] - <date>` section.
   `kernel/src/net/dns.rs` resolves a name over port 53 with a deadline and one
   retry, and the `libs/angeldns` crate carries the query builder, the response
   parser and a 32-entry TTL cache with host tests.
+- A kernel installer for one chosen AHCI disk: a host-tested disk picker, GPT
+  and FAT32 plan, a typed confirmation and a bounded copy of the running boot
+  loader and kernel with a CRC-32 readback; the hardware path is unverified.
 
 ### Changed
 

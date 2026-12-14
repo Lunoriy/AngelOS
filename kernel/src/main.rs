@@ -54,6 +54,7 @@ mod image;
 mod kimage;
 mod keymap;
 mod input;
+mod installer;
 mod interrupts;
 mod irq;
 mod log;

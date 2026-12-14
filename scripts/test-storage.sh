@@ -43,6 +43,27 @@ else
     echo "[storage] rustc not found; host unit test skipped"
 fi
 
+# The installer plan: disk picker, GPT and FAT32 bytes, checksum and bound.
+INSTALLER_BIN="$ROOT/build/installer_test"
+echo "[storage] host unit test: tests/installer.rs"
+if command -v rustc >/dev/null 2>&1; then
+    if rustc --edition 2021 --test "$ROOT/tests/installer.rs" -o "$INSTALLER_BIN" 2>"$ROOT/build/installer_build.log"; then
+        if "$INSTALLER_BIN" >"$ROOT/build/installer_test.log" 2>&1; then
+            RESULT="$(grep -E '^test result:' "$ROOT/build/installer_test.log")"
+            echo "[storage] ${RESULT}"
+            pass "host installer test: ${RESULT}"
+        else
+            cat "$ROOT/build/installer_test.log"
+            fail "host installer test reported failures"
+        fi
+    else
+        cat "$ROOT/build/installer_build.log"
+        fail "host installer test did not compile"
+    fi
+else
+    echo "[storage] rustc not found; host installer test skipped"
+fi
+
 # ---- 2. QEMU sector test -------------------------------------------------
 # shellcheck source=scripts/emulator-env.sh
 if ! . "$ROOT/scripts/emulator-env.sh"; then
