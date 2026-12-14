@@ -20,8 +20,14 @@ a new `## [<version>] - <date>` section.
   fully opaque text, 12 px corners clipped with the compositor's integer
   coverage, a block or bar cursor whose blink damages one cell, an amber accent
   for the cursor and the selection, and `push_key` as the call site for the
-  keyboard. Creating the widget at boot is still planned. Host tests are in
-  `tests/terminal.rs`, 22 cases.
+  keyboard. The widget is created at boot. Host tests are in `tests/terminal.rs`,
+  28 cases.
+- The shell writes into the terminal window: every command answer goes through
+  the shell's one print path, which feeds the widget and leaves the framebuffer
+  console quiet while the UART keeps the log, Return starts a new line, long
+  lines wrap at the window width, the 512-line scrollback is reachable with Page
+  Up and Page Down, and the window draws a 20 px title bar and a 1 px frame with
+  the compositor's own fills.
 - A compositor over the GOP framebuffer: a back buffer with the screen
   geometry, surfaces with z-order, opacity and a clip rectangle, straight-alpha
   blending in integer math with an opaque copy path, damage tracking that

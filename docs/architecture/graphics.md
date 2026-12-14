@@ -149,8 +149,8 @@ bytes per cell: one character code and one attribute byte. `ATTR_INVERSE` draws
 a cell as a solid block with the glyph cut out of it in the background colour;
 `ATTR_ACCENT` draws the glyph in the accent colour. `Terminal::for_surface`
 picks the largest grid that fits a surface: `(width - 16) / 8` columns by
-`(height - 16) / 16` rows, for the 8 px margin and the 8x16 cell. A 720x400
-surface is 88x24 cells.
+`(height - 36) / 16` rows, for the 8 px margin, the 20 px title bar and the 8x16
+cell. A 720x400 surface is 88x22 cells.
 
 Input is one function, `Terminal::feed(byte: u8)`, so the keyboard owner keeps
 its own scancode translation and the shell keeps its own line editing:
@@ -192,14 +192,12 @@ behind the surface, so the widget is see-through at the one opacity it was given
 and not by a second mechanism. Glyphs are written with alpha 255 on top of it,
 so text stays solid while the panel around it is not.
 
-The corners use `terminal::corner_coverage`, the same 4x4 sampling the
-compositor's own panels use: the sampled coverage multiplies into the background
-alpha, so a corner pixel is partly transparent rather than skipped or stepped.
-A 3x3 rectangle with radius 1 therefore has a coverage of 207/255 in each corner
-and 255 in the middle, which the host test pins. The widget carries its own copy
-of that sampling because `gfx/mod.rs` belongs to another change; the host test
-renders the same rectangle through both paths and requires every pixel to be
-equal, so a change on either side fails the suite.
+The corners use the compositor's own `Surface::fill_round_rect`, so the sampled
+coverage multiplies into the background alpha exactly as it does for a panel: a
+corner pixel is partly transparent rather than skipped or stepped. The widget
+keeps no copy of that sampling. `tests/terminal.rs` pins a partial alpha on the
+corner pixel and the full widget opacity inside it, so a change on either side
+fails the suite.
 
 `paint()` clears the pixels of the rectangle it repaints before it draws, so the
 background alpha is applied once per paint and never accumulates: painting the
@@ -241,28 +239,45 @@ mentions would cost 384 000 bytes of history alone, which is why the default is
 512: `DEFAULT_SCROLLBACK_LINES` is the one constant to change. `Terminal::bytes()`
 reports the real figure, and the host test asserts it against this table.
 
-### Wiring (PLANNED)
+### Window frame and title bar
 
-Nothing creates the widget at boot. `kernel/src/main.rs` declares the module and
-stops there, because the boot order, the keyboard routing and the shell command
-belong to other changes. The calls somebody has to make are in
-`kernel/src/terminal/platform.rs`:
+The window is drawn with the compositor's own fills and none of its own: the
+body is `Surface::fill_round_rect`, so the edge is the same integer corner
+coverage as a compositor panel, the title bar and the accent divider under it
+are `Surface::fill_rect`, and the frame is one hairline per side laid over the
+body and stopped at the corner radius. The widget keeps no copy of the coverage
+code. `TITLE_HEIGHT` is 20 px and `FRAME` is 1 px, and the grid starts below
+both, so `Terminal::for_surface` subtracts the bar before it counts rows.
 
-```rust
-// once, after gfx::platform::init() succeeded
-terminal::platform::init();
+### Routing, scrolling and the keys
 
-// from the keyboard path, one call per key, with the byte the key produces
-terminal::platform::push_key(byte);
+`serial::print_fmt` is the one function the shell prints through. After
+`serial::route_to_terminal(true)`, which `shell::run` calls once, that function
+feeds the text to the live widget and stops mirroring it to the framebuffer
+console, so the window shows the commands and their answers instead of the raw
+screen. The UART keeps writing every byte, because the boot test reads the log.
+With no widget, or before the shell starts, the console path is unchanged and
+the boot log keeps the screen.
 
-// from the timer, about once per second
-terminal::platform::blink();
-```
+The console sends a newline as a single line feed, so `platform::write_str`
+sends a carriage return first; `Terminal::feed` keeps meaning LF on its own.
 
-`push_key(byte: u8) -> bool` is the exact signature: it feeds one byte into the
-live terminal and presents the damage. It returns false when the widget does not
-exist or the byte changed nothing on screen. Until those three calls exist, the
-widget is only reachable from the host tests and from kernel code.
+When the cursor leaves the last row the grid scrolls one row and the top row
+goes into the scrollback ring. Page Up moves the view one screen back (every row
+but the last, which stays for context) and Page Down one screen forward; both
+stop at the ends, at the oldest kept line and at the live grid. `Terminal::view`
+is the number of rows the view is scrolled back, the cursor is not drawn while
+it is not zero, and a new byte of output or a key returns the view to the
+bottom. A wrapped line fills as many rows as it needs, each row that leaves the
+top is one line in the ring, and no blank line sits between its parts.
+
+The keys reach that view through the shell's escape handler, so a serial
+terminal's `ESC [ 5 ~` and `ESC [ 6 ~` work, and `input.rs` sends the same
+sequence for the PS/2 Page Up and Page Down keys.
+
+The shell side of the wiring lives in `patches/0001-shell-terminal.patch` and
+`patches/0003-shell-output.patch`, applied in that order with `git am`, because
+`kernel/src/shell.rs` is 114 KiB and does not go through the file API.
 
 ## Limits
 
@@ -283,11 +298,9 @@ The following are planned, not implemented:
 * blur, behind and around a surface;
 * a pointer driver: `input.rs` handles the PS/2 keyboard only, so the cursor is
   moved by the `gfx move <dx> <dy>` test hook until a mouse driver exists;
-* the terminal on screen. The widget exists as a surface
-  (`kernel/src/terminal/`), but nothing creates it at boot and the boot console
-  still writes the framebuffer directly through `splash.rs`, so the log and the
-  widget are two different display paths until that is wired;
-* a window manager, window decorations and per-window input routing;
+* a window manager, window decorations and per-window input routing: the widget
+  draws its own frame and title bar, and there is no focus model yet, so Page Up
+  and Page Down go to the only window there is;
 * occlusion culling: every visible surface is recomposed inside a damaged
   rectangle, even when a nearer opaque surface covers it.
 
@@ -326,7 +339,7 @@ damage counter and the GOP pixel layouts. The same `self_test` function is what
 `gfx selftest` runs in the kernel, so the two cannot drift apart.
 
 `scripts/test.sh` runs that host test before the emulator, then the terminal
-host test (`tests/terminal.rs`, 22 cases), then boots QEMU and requires the
+host test (`tests/terminal.rs`, 28 cases), then boots QEMU and requires the
 compositor boot line (`[ gfx ] compositor  back buffer ...`,
 `damage tracking on`), so a compositor that cannot start is a test failure and
 not a quiet log line.
