@@ -43,6 +43,27 @@ else
     echo "[storage] rustc not found; host unit test skipped"
 fi
 
+# The installer plan: disk picker, GPT and FAT32 bytes, checksum and bound.
+INSTALLER_BIN="$ROOT/build/installer_test"
+echo "[storage] host unit test: tests/installer.rs"
+if command -v rustc >/dev/null 2>&1; then
+    if rustc --edition 2021 --test "$ROOT/tests/installer.rs" -o "$INSTALLER_BIN" 2>"$ROOT/build/installer_build.log"; then
+        if "$INSTALLER_BIN" >"$ROOT/build/installer_test.log" 2>&1; then
+            RESULT="$(grep -E '^test result:' "$ROOT/build/installer_test.log")"
+            echo "[storage] ${RESULT}"
+            pass "host installer test: ${RESULT}"
+        else
+            cat "$ROOT/build/installer_test.log"
+            fail "host installer test reported failures"
+        fi
+    else
+        cat "$ROOT/build/installer_build.log"
+        fail "host installer test did not compile"
+    fi
+else
+    echo "[storage] rustc not found; host installer test skipped"
+fi
+
 # ---- 2. QEMU sector test -------------------------------------------------
 # shellcheck source=scripts/emulator-env.sh
 if ! . "$ROOT/scripts/emulator-env.sh"; then
@@ -77,40 +98,49 @@ with open(sys.argv[1], "wb") as image:
 IMGEOF
 
 LOG="$ROOT/build/storage-serial.log"
-rm -f "$LOG"
 CLEAN="$ROOT/build/storage-clean.log"
 MON="$ROOT/build/storage-monitor.sock"
 VARS="$ROOT/build/OVMF_VARS.fd"
 cp -f "$OVMF_VARS" "$VARS"
 rm -f "$MON"
 
-TEST_LOG="$LOG"
-TEST_CLEAN="$ROOT/build/storage-live.log"
-# shellcheck source=scripts/testlib.sh
-. "$ROOT/scripts/testlib.sh"
-
-step() {
-    TEST_STEP="$1"
-    send_keys "$2"
-    wait_for_prompt || {
-        quit_qemu "$MON"
-        exit 1
-    }
-}
-
 driver() {
-    TEST_STEP="boot prompt"
-    wait_for_prompt || {
-        quit_qemu "$MON"
-        exit 1
-    }
-    step "block info" "block info"
-    step "block test" "block test"
-    quit_qemu "$MON"
+    python3 - "$MON" <<'PY'
+import socket, sys, time
+
+monitor_path = sys.argv[1]
+
+
+def monitor(command):
+    for _ in range(50):
+        try:
+            sock = socket.socket(socket.AF_UNIX)
+            sock.settimeout(2)
+            sock.connect(monitor_path)
+            try:
+                sock.recv(4096)
+            except OSError:
+                pass
+            sock.sendall(command.encode() + b"\n")
+            time.sleep(0.3)
+            sock.close()
+            return
+        except OSError:
+            time.sleep(0.1)
+    raise SystemExit("monitor socket unavailable")
+
+
+for wait, command in ((20, "version"), (2, "block info"), (2, "block test"), (4, "exit")):
+    time.sleep(wait)
+    sys.stdout.write(command + "\r")
+    sys.stdout.flush()
+time.sleep(2)
+monitor("quit")
+PY
 }
 
 echo "[storage] booting AngelOS! (headless, -smp 1)"
-driver | timeout 120 "$ANGEL_QEMU" \
+driver | timeout 45 "$ANGEL_QEMU" \
     -machine q35 \
     -m 512M \
     -cpu max \

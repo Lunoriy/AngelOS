@@ -12,14 +12,6 @@ a new `## [<version>] - <date>` section.
 
 ### Added
 
-- A compositor over the GOP framebuffer: a back buffer with the screen
-  geometry, surfaces with z-order, opacity and a clip rectangle, straight-alpha
-  blending in integer math with an opaque copy path, damage tracking that
-  presents only changed rectangles, a cursor surface with a test hook, and a
-  frame budget counter measured with the TSC. The kernel starts it at boot and
-  prints one summary line. The `gfx` command that prints the counters is ready
-  in `gfx::shell` but not yet registered in the shell. Blur is not part of this
-  and stays planned.
 - CI gates as GitHub Actions: `verify` (pinned toolchain, `cargo check
   --workspace`, `scripts/build.sh`, boot smoke test, serial log as an artifact),
   `docs` (relative links and a changelog section for the current version),
@@ -40,11 +32,12 @@ a new `## [<version>] - <date>` section.
   suite and a real boot.
 - `scripts/test-storage.sh`: the descriptor plan as a host unit test plus a real
   boot that reads, writes and reads back through AHCI.
+- A kernel installer for one chosen AHCI disk: a host-tested disk picker, GPT
+  and FAT32 plan, a typed confirmation and a bounded copy of the running boot
+  loader and kernel with a CRC-32 readback; the hardware path is unverified.
 
 ### Changed
 
-- The boot tests wait for the shell prompt with a timeout instead of sleeping
-  a fixed time, so a slow emulator no longer turns a good boot red.
 - `scripts/test-storage.sh` boots the raw GPT/FAT image with an NVMe namespace
   instead of a vvfat ESP, so its block self-test runs all sixteen checks rather
   than the nine the device set left it.
@@ -53,6 +46,11 @@ a new `## [<version>] - <date>` section.
 
 - `scripts/check-docs.py` accepts wiki-style links without a file extension, so
   the pages under `docs/wiki/` resolve.
+- The AHCI driver wrote `PRDTL` into command-header DW1 instead of DW0 bits
+  31:16. The HBA read an entry count of zero, `prepare_buf` received -1 and QEMU
+  aborted the first DMA command with `ide_dma_cb: Assertion prep_size >= 0 &&
+  prep_size <= n * 512 failed`. DW0 now carries the real count, DW1 belongs to
+  the HBA, and `PRDBC` is read from the spec layout and from QEMU's.
 
 ### Removed
 
