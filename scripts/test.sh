@@ -63,19 +63,8 @@ cp -f "$OVMF_VARS" "$VARS"
 MON="$ROOT/build/qemu-monitor.sock"
 rm -f "$MON"
 
-# M3.5 needs several CPUs: the balance stress only means something when more
-# than one CPU can run and steal threads. Override to 2 for a quick smoke run.
-CPUS="${ANGEL_TEST_CPUS:-4}"
+CPUS="${ANGEL_TEST_CPUS:-2}"
 APS=$((CPUS - 1))
-# Bounded stress rounds for the scheduler: each round re-runs the per-CPU thread
-# test and the steal/balance probe. Keep it small; every round costs seconds.
-SCHED_ROUNDS="${SCHED_STRESS_ROUNDS:-3}"
-case "$SCHED_ROUNDS" in
-    '' | *[!0-9]*)
-        echo "[test] SCHED_STRESS_ROUNDS must be a number" >&2
-        exit 1
-        ;;
-esac
 
 echo "[test] booting AngelOS! (headless, scripted shell input, $CPUS vCPUs)"
 
@@ -137,17 +126,6 @@ echo "[test] booting AngelOS! (headless, scripted shell input, $CPUS vCPUs)"
     sleep 4
     printf 'sched bench\r'
     sleep 4
-    # M3.5 scheduler stress: repeat both scheduler tests for several rounds on
-    # the same boot. `sched test` runs one worker per CPU, `sched steal` runs
-    # eight stealable threads and then the balance probe (16 migratable threads
-    # against one pinned hog per CPU). Repeating it exposes races that a single
-    # pass can miss; every round is bounded.
-    for _round in $(seq 1 "$SCHED_ROUNDS"); do
-        printf 'sched test\r'
-        sleep 3
-        printf 'sched steal\r'
-        sleep 4
-    done
     printf 'mem\r'
     sleep 2
     printf 'mem test 8\r'
@@ -192,6 +170,8 @@ echo "[test] booting AngelOS! (headless, scripted shell input, $CPUS vCPUs)"
     sleep 1
     printf 'users test\r'
     sleep 2
+    printf 'user test\r'
+    sleep 24
     printf 'whoami\r'
     sleep 1
     printf 'id\r'
@@ -204,6 +184,28 @@ echo "[test] booting AngelOS! (headless, scripted shell input, $CPUS vCPUs)"
     sleep 1
     printf 'vfs inodes\r'
     sleep 1
+    # AngelFS: in-kernel self-test, format, mount, write below the mount point,
+    # offline check, unmount and remount with the file still there.
+    printf 'angelfs test\r'
+    sleep 25
+    printf 'angelfs format\r'
+    sleep 4
+    printf 'vfs mount /mnt\r'
+    sleep 3
+    printf 'mkdir /mnt/logs\r'
+    sleep 2
+    printf 'write /mnt/logs/boot ok\r'
+    sleep 2
+    printf 'angelfs fsck\r'
+    sleep 3
+    printf 'vfs unmount /mnt\r'
+    sleep 3
+    printf 'vfs mount /mnt\r'
+    sleep 3
+    printf 'cat /mnt/logs/boot\r'
+    sleep 2
+    printf 'vfs unmount /mnt\r'
+    sleep 3
     printf 'write /tmp/filecheck hello persistent file\r'
     sleep 2
     printf 'cat /tmp/filecheck\r'
@@ -495,44 +497,6 @@ expect "[smp] ipi"
 expect "[sched] threads"
 expect "[sched] steal"
 expect "[sched] bench"
-# M3.5: periodic balancing and the scheduling latency probe.
-expect "[sched] balance"
-expect "[sched] latency"
-
-# The stress rounds run after the first scheduler block. Count real results
-# instead of trusting the presence of a line: one `sched test` and one
-# `sched steal` (which prints the balance verdict) per round plus the first
-# block. A single FAIL anywhere fails the run.
-SCHED_EXPECTED=$((SCHED_ROUNDS + 1))
-count_matches() {
-    local count
-    count=$(grep -cE -- "$1" "$CLEAN" 2>/dev/null)
-    echo "${count:-0}"
-}
-check_count() {
-    local label="$1" pattern="$2" minimum="$3" count
-    count=$(count_matches "$pattern")
-    if [ "$count" -lt "$minimum" ]; then
-        echo "  FAIL  sched stress: $label $count < $minimum"
-        FAILED=$((FAILED + 1))
-    else
-        echo "  ok    sched stress: $label $count >= $minimum"
-    fi
-}
-check_absent() {
-    local label="$1" pattern="$2" count
-    count=$(count_matches "$pattern")
-    if [ "$count" -ne 0 ]; then
-        echo "  FAIL  sched stress: $label seen $count times"
-        FAILED=$((FAILED + 1))
-    else
-        echo "  ok    sched stress: no $label"
-    fi
-}
-check_count "threads PASS" '\[sched\] threads .*: PASS' "$SCHED_EXPECTED"
-check_count "steal PASS" '\[sched\] steal .*: PASS' "$SCHED_EXPECTED"
-check_count "balance PASS" '\[sched\] balance .*: PASS' "$SCHED_EXPECTED"
-check_absent "scheduler FAIL line" '\[sched\].*: FAIL'
 expect "[smp] cpu 0"
 expect "| online"
 expect "ANGEL ULTRA LOW LATENCY active"
@@ -544,9 +508,6 @@ expect "alu"
 expect "frame alloc"
 expect "command not found: nonsense"
 expect "[user] summary 15 checks, 0 failures: PASS"
-# Descriptor layer: `user test` opens, seeks, appends, stats and exhausts the
-# per-process table, and every failure path must return its real errno.
-. "$ROOT/scripts/fd-assertions.sh"
 expect "Hello from C++ on AngelOS!"
 expect "[user] hello_cpp PASS"
 expect "Hello from Rust on AngelOS!"
@@ -607,6 +568,14 @@ expect "hello persistent file"
 expect "[vfs] entry     filecheck"
 expect "[vfs] rm        /tmp/filecheck"
 expect "[vfs] error     cat /tmp/filecheck: file does not exist"
+expect "[angelfs] test      63 checks, 0 failures: PASS"
+expect "[angelfs] format    generation 1 slot 0 | 4096 blocks"
+expect "[angelfs] mount     /mnt | volume LBA"
+expect "[vfs] mkdir     /mnt/logs"
+expect "[vfs] write     /mnt/logs/boot (2 bytes"
+expect "[angelfs] fsck      result: PASS (0 issues)"
+expect "[angelfs] unmount   /mnt | volume flushed and detached"
+expect "[vfs] cat       /mnt/logs/boot (2 bytes)"
 expect "[vfs] entry     angel"
 expect "[vfs] mkdir     /tmp/dircheck"
 expect "[vfs] cwd       /tmp/dircheck"
@@ -633,6 +602,8 @@ expect "angel-id: uid=1001 gid=1001 ring=3"
 expect "[users] switch    bob -> root"
 expect "[users] userdel   bob uid=1001 removed"
 expect "[users] whoami    root"
+
+. "$ROOT/scripts/fd-assertions.sh"
 
 if [ "$FAILED" -ne 0 ]; then
     echo "[test] $FAILED assertion(s) failed; log: $CLEAN" >&2

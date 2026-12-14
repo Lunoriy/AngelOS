@@ -1,12 +1,6 @@
-[workspace]
+[workspace, "libs/angel-fd"]
 resolver = "2"
-members = [
-    "kernel",
-    "boot/angel-boot",
-    "boot/angel-installer",
-    "libs/angel-bootinfo",
-    "libs/angel-fd",
-]
+members = ["kernel", "boot/angel-boot", "boot/angel-installer", "libs/angel-bootinfo", "libs/angelfs"]
 
 [profile.dev]
 panic = "abort"

@@ -14,11 +14,11 @@ name = "angel-bootinfo"
 version = "0.1.0"
 
 [[package]]
-name = "angel-fd"
+name = "angel-installer"
 version = "0.1.0"
 
 [[package]]
-name = "angel-installer"
+name = "angelfs"
 version = "0.1.0"
 
 [[package]]
@@ -26,5 +26,5 @@ name = "angelos-kernel"
 version = "0.1.0"
 dependencies = [
  "angel-bootinfo",
- "angel-fd",
+ "angelfs",
 ]

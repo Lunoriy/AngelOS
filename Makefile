@@ -35,7 +35,7 @@ help:
 	@echo "  make check              cargo check --workspace for the whole tree"
 	@echo "  make run                boot in QEMU + OVMF (scripts/run.sh)"
 	@echo "  make smoke              fast headless boot test, about 30 seconds (scripts/smoke.sh)"
-	@echo "  make test               full end-to-end suite, 214 assertions (scripts/test.sh)"
+	@echo "  make test               full end-to-end suite, 193 assertions (scripts/test.sh)"
 	@echo "  make test-installer     installer image, install and two reboots"
 	@echo "  make test-persistence   file and account persistence over 4 boots"
 	@echo "  make test-recovery      superblock recovery over 2 boots"
