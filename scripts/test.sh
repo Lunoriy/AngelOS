@@ -336,11 +336,15 @@ sed 's/\x1b\[[0-9;]*m//g' "$LOG" >"$CLEAN"
 # the cursor damage counter. It runs on the host first, so a regression in the
 # frame path fails here instead of only inside the emulator.
 echo "[test] compositor host test"
+# The assertions below read one log, so the host results are collected here and
+# folded into the cleaned guest log once both host tests have run.
+HOST_LOG="$ROOT/build/host-tests.log"
+: >"$HOST_LOG"
 RUSTC="$(command -v rustc)"
 [ -n "$RUSTC" ] || RUSTC="$HOME/.cargo/bin/rustc"
 if "$RUSTC" --edition 2021 --test "$ROOT/tests/gfx.rs" -o "$ROOT/build/gfx_test" \
     >"$ROOT/build/gfx-host.log" 2>&1 && "$ROOT/build/gfx_test" >>"$ROOT/build/gfx-host.log" 2>&1; then
-    echo "[test] compositor host test: PASS"
+    echo "[test] compositor host test: PASS" | tee -a "$HOST_LOG"
 else
     echo "  FAIL  compositor host test, see build/gfx-host.log"
     FAILED_HOST=1
@@ -354,11 +358,12 @@ fi
 echo "[test] terminal host test"
 if "$RUSTC" --edition 2021 --test "$ROOT/tests/terminal.rs" -o "$ROOT/build/terminal_test" \
     >"$ROOT/build/terminal-host.log" 2>&1 && "$ROOT/build/terminal_test" >>"$ROOT/build/terminal-host.log" 2>&1; then
-    echo "[test] terminal host test: PASS"
+    echo "[test] terminal host test: PASS" | tee -a "$HOST_LOG"
 else
     echo "  FAIL  terminal host test, see build/terminal-host.log"
     FAILED_HOST=1
 fi
+cat "$HOST_LOG" >>"$CLEAN"
 
 # Independent host-side proof that the guest's NVMe Write/Flush reached the
 # backing image, not just a RAM buffer. LBA 1 carries the documented pattern.
