@@ -382,14 +382,14 @@ fn transfer(
 
     // Command header DW0: CFL 5 DWORDs for the 20-byte H2D Register FIS, C set
     // so BSY clears on R_OK, W for a device write, PMP zero.
-    // DW1 bits 15:0: PRDTL, the number of entries, never a byte count.
-    // DW1 bits 31:16 are PRDBC and belong to the HBA.
+    // DW0 bits 31:16 carry PRDTL: a count of 16-byte entries, never a byte count.
+    // DW1 is PRDBC and belongs to the HBA: zeroed here, read back on completion.
     let flags = CMD_CFL_DWORDS | CMD_CLEAR_BUSY | if write { CMD_WRITE } else { 0 };
     // SAFETY: `cmd` is the page-aligned command list in BSS; its first 32 bytes
     // are the slot-0 command header, and only 16 bytes are written here.
     unsafe {
-        ptr::write_volatile(cmd as *mut u32, flags);
-        ptr::write_volatile((cmd + 4) as *mut u32, prdtl as u32);
+        ptr::write_volatile(cmd as *mut u32, flags | ((prdtl as u32) << 16));
+        ptr::write_volatile((cmd + 4) as *mut u32, 0);
         ptr::write_volatile((cmd + 8) as *mut u32, table as u32);
         ptr::write_volatile((cmd + 12) as *mut u32, (table >> 32) as u32);
     }
@@ -449,8 +449,12 @@ fn transfer(
             // SAFETY: the slot-0 command header is still mapped and the HBA has
             // finished with command slot 0 (PxCI cleared).
             let word = unsafe { ptr::read_volatile((cmd + 4) as *const u32) };
-            let prdbc = word >> 16;
-            LAST_PRDTL.store(word & 0xFFFF, Ordering::Relaxed);
+            // AHCI 1.3.1 puts PRDBC in DW1 bits 31:16. QEMU stores the raw byte
+            // count in the whole DWORD, so both layouts are accepted here.
+            let prdbc_high = word >> 16;
+            let prdbc = if prdbc_high != 0 { prdbc_high } else { word & 0xFFFF };
+            let dw0 = unsafe { ptr::read_volatile(cmd as *const u32) };
+            LAST_PRDTL.store(dw0 >> 16, Ordering::Relaxed);
             LAST_PRDBC.store(prdbc, Ordering::Relaxed);
             LAST_TFD.store(tfd, Ordering::Relaxed);
             if status & IS_TFES != 0 || tfd & TFD_ERR != 0 {

@@ -12,8 +12,6 @@ a new `## [<version>] - <date>` section.
 
 ### Added
 
-- Ed25519 release signing: a project public key, `scripts/sign-release.sh`,
-  `scripts/verify-release.sh` and the procedure in `docs/SIGNING.md`.
 - CI gates as GitHub Actions: `verify` (pinned toolchain, `cargo check
   --workspace`, `scripts/build.sh`, boot smoke test, serial log as an artifact),
   `docs` (relative links and a changelog section for the current version),
@@ -25,11 +23,31 @@ a new `## [<version>] - <date>` section.
   `Cargo.toml`.
 - The README front page, the community files, the UEFI and hardware notes and
   the project audit are merged into `main`.
+- A base network stack: `kernel/src/net/` brings the e1000 up and moves Ethernet,
+  ARP, IPv4 and ICMP packets into an in-memory ring, with a config layer,
+  `docs/NETWORK.md` and `scripts/test-net.sh`.
+- AngelFS on disk: the `libs/angelfs` crate formats, allocates and checks an
+  image, `kernel/src/fs_mount.rs` mounts it through the VFS, `angelfs test` runs
+  the self-test inside the kernel and `scripts/test-angelfs.sh` runs the host
+  suite and a real boot.
+- `scripts/test-storage.sh`: the descriptor plan as a host unit test plus a real
+  boot that reads, writes and reads back through AHCI.
+
+### Changed
+
+- `scripts/test-storage.sh` boots the raw GPT/FAT image with an NVMe namespace
+  instead of a vvfat ESP, so its block self-test runs all sixteen checks rather
+  than the nine the device set left it.
 
 ### Fixed
 
 - `scripts/check-docs.py` accepts wiki-style links without a file extension, so
   the pages under `docs/wiki/` resolve.
+- The AHCI driver wrote `PRDTL` into command-header DW1 instead of DW0 bits
+  31:16. The HBA read an entry count of zero, `prepare_buf` received -1 and QEMU
+  aborted the first DMA command with `ide_dma_cb: Assertion prep_size >= 0 &&
+  prep_size <= n * 512 failed`. DW0 now carries the real count, DW1 belongs to
+  the HBA, and `PRDBC` is read from the spec layout and from QEMU's.
 
 ### Removed
 

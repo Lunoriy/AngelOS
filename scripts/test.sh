@@ -182,6 +182,28 @@ echo "[test] booting AngelOS! (headless, scripted shell input, $CPUS vCPUs)"
     sleep 1
     printf 'vfs inodes\r'
     sleep 1
+    # AngelFS: in-kernel self-test, format, mount, write below the mount point,
+    # offline check, unmount and remount with the file still there.
+    printf 'angelfs test\r'
+    sleep 25
+    printf 'angelfs format\r'
+    sleep 4
+    printf 'vfs mount /mnt\r'
+    sleep 3
+    printf 'mkdir /mnt/logs\r'
+    sleep 2
+    printf 'write /mnt/logs/boot ok\r'
+    sleep 2
+    printf 'angelfs fsck\r'
+    sleep 3
+    printf 'vfs unmount /mnt\r'
+    sleep 3
+    printf 'vfs mount /mnt\r'
+    sleep 3
+    printf 'cat /mnt/logs/boot\r'
+    sleep 2
+    printf 'vfs unmount /mnt\r'
+    sleep 3
     printf 'write /tmp/filecheck hello persistent file\r'
     sleep 2
     printf 'cat /tmp/filecheck\r'
@@ -544,6 +566,14 @@ expect "hello persistent file"
 expect "[vfs] entry     filecheck"
 expect "[vfs] rm        /tmp/filecheck"
 expect "[vfs] error     cat /tmp/filecheck: file does not exist"
+expect "[angelfs] test      63 checks, 0 failures: PASS"
+expect "[angelfs] format    generation 1 slot 0 | 4096 blocks"
+expect "[angelfs] mount     /mnt | volume LBA"
+expect "[vfs] mkdir     /mnt/logs"
+expect "[vfs] write     /mnt/logs/boot (2 bytes"
+expect "[angelfs] fsck      result: PASS (0 issues)"
+expect "[angelfs] unmount   /mnt | volume flushed and detached"
+expect "[vfs] cat       /mnt/logs/boot (2 bytes)"
 expect "[vfs] entry     angel"
 expect "[vfs] mkdir     /tmp/dircheck"
 expect "[vfs] cwd       /tmp/dircheck"

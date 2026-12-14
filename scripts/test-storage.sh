@@ -59,6 +59,23 @@ echo "[storage] build"
     exit 1
 }
 
+# Same device set as scripts/test.sh: boot from the real GPT/FAT image so the
+# AHCI write path runs on a raw disk, and give the block layer an NVMe
+# namespace so its self-test counts the two NVMe checks as well. A vvfat ESP
+# answers WRITE DMA EXT with ABRT, which made the write check fail for the
+# emulator's sake instead of the driver's.
+"$ROOT/scripts/make-image.sh" >/dev/null || {
+    echo "[storage] make-image failed" >&2
+    exit 1
+}
+NVME_IMG="$ROOT/build/nvme-storage.img"
+python3 - "$NVME_IMG" <<'IMGEOF'
+import sys
+
+with open(sys.argv[1], "wb") as image:
+    image.write(bytes(8 * 1024 * 1024))
+IMGEOF
+
 LOG="$ROOT/build/storage-serial.log"
 CLEAN="$ROOT/build/storage-clean.log"
 MON="$ROOT/build/storage-monitor.sock"
@@ -113,7 +130,9 @@ driver | timeout 45 "$ANGEL_QEMU" \
     -no-reboot \
     -drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE" \
     -drive if=pflash,format=raw,file="$VARS" \
-    -drive format=raw,file=fat:rw:"$ROOT/build/esp" \
+    -drive format=raw,file="$ROOT/build/AngelOS-baremetal.img" \
+    -drive file="$NVME_IMG",if=none,format=raw,id=nvme0 \
+    -device nvme,drive=nvme0,serial=ANGELNVME \
     -monitor unix:"$MON",server=on,wait=off \
     >"$LOG" 2>&1
 
@@ -133,6 +152,8 @@ expect "to shell prompt"
 # One sector and a whole DMA page through the fixed descriptor path: the entry
 # count is 1 and the HBA reports all 4096 bytes for the eight-sector transfer.
 expect "[ahci] transfer    8 sectors | prdtl 1 | prdbc 4096 | readback ok | refused 0 | plan rejects 0"
+# Six block checks, eight DMA-pool checks and the two NVMe checks of the
+# namespace above: the full set, not the reduced one a missing device leaves.
 expect "[block] self-test  16 checks, 0 failures: PASS"
 
 if [ "$FAILED" -ne 0 ]; then
