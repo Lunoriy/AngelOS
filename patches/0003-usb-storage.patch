@@ -1,37 +1,28 @@
-From eae2ed321a7ba7ad597abe27a79f49a950537723 Mon Sep 17 00:00:00 2001
+From c4c991c80beafd2064114a330d71d8a406ab3ad0 Mon Sep 17 00:00:00 2001
 From: Lunoriy <297418407+Lunoriy@users.noreply.github.com>
-Date: Mon, 14 Dec 2026 23:44:39 +0000
-Subject: [PATCH] usb: wire the stick into boot, block, VFS and shell
+Date: Mon, 14 Dec 2026 23:50:12 +0000
+Subject: [PATCH] usb: add Device::Usb, the GPT helper, the VFS hooks and the
+ shell commands
 
-Apply with `git am patches/0003-usb-storage.patch` on top of this commit. It
-wires the stick into boot, the block layer, the VFS and the shell, and it is
-the only commit needed to make USB storage usable.
+Part 1 of 5 of the wiring. Apply the series in order:
 
-The xHCI driver finds the class 8/6/0x50 interface, configures its two bulk
-endpoints, runs the bulk-only transport and reads whole blocks with a deadline
-on every stage. block gains Device::Usb whose writes and flushes are refused,
-so the GPT and FAT32 readers work on the stick unchanged. usb_storage publishes
-the geometry at boot, usb_mount publishes the first partition at /usb and the
-VFS and shell ask it first, which gives `usb`, `mount usb`, `ls /usb` and
-`cat`.
+    git am patches/0003-usb-storage.patch patches/0004-usb-storage.patch \
+           patches/0005-usb-storage.patch patches/0006-usb-storage.patch \
+           patches/0007-usb-storage-tests.patch
 
-installer_plan gains the helpers the mount reuses (first partition without an
-ESP, directory walk, readable GPT errors) with two more host tests. A machine
-without a stick gets one log line and boots on.
+block gets Device::Usb and Error::ReadOnly, installer_plan gains the helpers
+the mount reuses (first partition without an ESP, directory walk, readable GPT
+errors), vfs asks usb_mount first, and the shell gains `usb` and `mount usb`.
 ---
- docs/README.md                   |   1 +
- docs/architecture/usb-storage.md |   8 -
- docs/architecture/usb.md         |   8 +-
- kernel/src/block.rs              |  53 +-
- kernel/src/installer.rs          |   6 +-
- kernel/src/installer_plan.rs     | 195 ++++++-
- kernel/src/main.rs               |  10 +-
- kernel/src/shell.rs              |  85 ++-
- kernel/src/vfs.rs                |  17 +
- kernel/src/xhci.rs               | 931 ++++++++++++++++++++++++++++---
- scripts/test-storage.sh          |  22 +
- tests/installer.rs               | 104 +++-
- 12 files changed, 1316 insertions(+), 124 deletions(-)
+ docs/README.md               |   1 +
+ docs/architecture/usb.md     |   8 +-
+ kernel/src/block.rs          |  53 +++++++++-
+ kernel/src/installer.rs      |   6 +-
+ kernel/src/installer_plan.rs | 195 ++++++++++++++++++++++++++++++-----
+ kernel/src/main.rs           |  10 +-
+ kernel/src/shell.rs          |  85 ++++++++++++++-
+ kernel/src/vfs.rs            |  17 +++
+ 8 files changed, 340 insertions(+), 35 deletions(-)
 
 diff --git a/docs/README.md b/docs/README.md
 index 54222e0..97ef4c5 100644
@@ -45,25 +36,6 @@ index 54222e0..97ef4c5 100644
  | [Boot log](architecture/boot-log.md) | the ring, the marker, the size cap, reading a failed boot |
  | [Testing](architecture/testing.md) | how the boot tests wait for the log instead of sleeping |
  | [Network](architecture/net.md) | the e1000 driver, Ethernet/ARP/IPv4/ICMP/UDP, DNS, the Bluetooth test double |
-diff --git a/docs/architecture/usb-storage.md b/docs/architecture/usb-storage.md
-index 6ddf205..b3babe5 100644
---- a/docs/architecture/usb-storage.md
-+++ b/docs/architecture/usb-storage.md
-@@ -6,14 +6,6 @@ deliberately does not do, and which part of it has actually run.
- The short version: one stick per machine, read only, GPT and FAT32 only, mounted
- at `/usb`. No hubs, no hot-plug, no writing.
- 
--Note on this branch: it carries the transport module, the block sink, the mount
--and their host tests, but not the wiring. The wiring is one commit in this tree,
--`patches/0003-usb-storage.patch`. It adds the bulk endpoints to the xHCI driver,
--`block::Device::Usb`, the VFS hooks and the shell commands, and the two
--installer tests named below. Apply it with
--`git am patches/0003-usb-storage.patch`. Until then nothing in the kernel calls
--these modules.
--
- | File | Role |
- | --- | --- |
- | `kernel/src/xhci.rs` | finds the mass-storage interface, configures the two bulk endpoints, runs the transport, reads whole blocks |
 diff --git a/docs/architecture/usb.md b/docs/architecture/usb.md
 index 9d21c82..8fcc650 100644
 --- a/docs/architecture/usb.md
@@ -696,3 +668,6 @@ index df7b168..643d881 100644
      let state = TREE.lock();
      let index = resolve_in(&state, path).ok_or("file does not exist")?;
      if !live(&state, index) || state.nodes[index].is_dir {
+-- 
+2.43.0
+
