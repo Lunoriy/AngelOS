@@ -1,25 +1,18 @@
-branch=docs/public-cleanup
-base=1c409d50d1ecc6047c56fa96ff65591e01d19f2c
+branch=docs/architecture-diagram
+base=4723aebfab81e4a17521fbbb838731314f6398b3
 reapply=false
-From https://github.com/Lunoriy/AngelOS
-   35333c4..4a375ea  feat/dhcp-fix -> origin/feat/dhcp-fix
-Switched to a new branch 'integrate/docs/public-cleanup'
+Switched to a new branch 'integrate/docs/architecture-diagram'
 M	build/gates.txt
-branch 'integrate/docs/public-cleanup' set up to track 'origin/main'.
+branch 'integrate/docs/architecture-diagram' set up to track 'origin/main'.
 checkout code=0
-Auto-merging CHANGELOG.md
-Auto-merging docs/README.md
-Auto-merging docs/handbook/04-install-on-hardware.md
-CONFLICT (content): Merge conflict in docs/handbook/04-install-on-hardware.md
-Auto-merging docs/hardware/support-matrix.md
-Automatic merge failed; fix conflicts and then commit the result.
-merge code=1
-unmerged: docs/handbook/04-install-on-hardware.md
+Auto-merging README.md
+Automatic merge went well; stopped before committing as requested
+merge code=0
+unmerged: 
 main.rs: no conflict
-md union docs/handbook/04-install-on-hardware.md code=0
 commit code=0
-head is now 29339e1
-29339e1 docs: make the README tell the truth
+head is now 29cf532
+29cf532 docs: draw the architecture and generate it
 stage gates
 gate check=0 build=0 docs=0 smoke=0
 stage record
