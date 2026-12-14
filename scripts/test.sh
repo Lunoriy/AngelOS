@@ -208,13 +208,13 @@ echo "[test] booting AngelOS! (headless, scripted shell input, $CPUS vCPUs)"
     sleep 2
     printf 'cat /tmp/filecheck\r'
     sleep 2
-    printf 'ls /tmp\r'
+    printf 'ls -l /tmp\r'
     sleep 1
     printf 'rm /tmp/filecheck\r'
     sleep 2
     printf 'cat /tmp/filecheck\r'
     sleep 1
-    printf 'ls /home\r'
+    printf 'ls -l /home\r'
     sleep 1
     printf 'mkdir /tmp/dircheck\r'
     sleep 1
@@ -225,6 +225,40 @@ echo "[test] booting AngelOS! (headless, scripted shell input, $CPUS vCPUs)"
     printf 'cd /tmp\r'
     sleep 1
     printf 'rmdir /tmp/dircheck\r'
+    sleep 1
+    # M5a: the file commands, redirection and a two-stage pipe. The payload of
+    # the last pipe is longer than the engine's 64-byte buffer on purpose.
+    printf 'write /tmp/a one two three\r'
+    sleep 1
+    printf 'cat /tmp/a > /tmp/b\r'
+    sleep 1
+    printf 'cat /tmp/b\r'
+    sleep 1
+    printf 'echo appended >> /tmp/b\r'
+    sleep 1
+    printf 'cat /tmp/b\r'
+    sleep 1
+    printf 'cp /tmp/b /tmp/c\r'
+    sleep 1
+    printf 'mv /tmp/c /tmp/d\r'
+    sleep 1
+    printf 'rm /tmp/b\r'
+    sleep 1
+    printf 'ls /tmp\r'
+    sleep 1
+    printf 'cat /tmp/d\r'
+    sleep 1
+    printf 'ls /tmp | cat\r'
+    sleep 1
+    printf 'echo '
+    for _piece in $(seq 24); do printf 'abcdefgh'; done
+    printf ' | cat\r'
+    sleep 2
+    printf 'rm /tmp/a\r'
+    sleep 1
+    printf 'rm /tmp/d\r'
+    sleep 1
+    printf 'cat /tmp/nothing\r'
     sleep 1
     printf 'user run id\r'
     sleep 2
@@ -238,11 +272,11 @@ echo "[test] booting AngelOS! (headless, scripted shell input, $CPUS vCPUs)"
     sleep 1
     printf 'mkdir /root/denied\r'
     sleep 1
-    printf 'ls /root\r'
+    printf 'ls -l /root\r'
     sleep 1
     printf 'mkdir /home/angel/work\r'
     sleep 1
-    printf 'ls /home/angel\r'
+    printf 'ls -l /home/angel\r'
     sleep 1
     printf 'rmdir /home/angel/work\r'
     sleep 1
@@ -547,6 +581,10 @@ expect "[user] summary 15 checks, 0 failures: PASS"
 # Descriptor layer: `user test` opens, seeks, appends, stats and exhausts the
 # per-process table, and every failure path must return its real errno.
 . "$ROOT/scripts/fd-assertions.sh"
+# M5a: the file commands, redirection and pipes. The block above creates
+# /tmp/a, copies it through `>`, appends, copies, moves, lists, pipes and
+# removes it again.
+. "$ROOT/scripts/file-assertions.sh"
 expect "Hello from C++ on AngelOS!"
 expect "[user] hello_cpp PASS"
 expect "Hello from Rust on AngelOS!"
