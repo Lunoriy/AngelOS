@@ -1,0 +1,180 @@
+name: nightly boot
+
+# Nightly proof that the tree still builds and boots: toolchain, QEMU and OVMF,
+# the UEFI loader, the kernel, the GPT image, then a headless run with the
+# serial console in a file. scripts/test.sh makes the pass/fail decision.
+#
+# A red run is a result. Every step keeps its real error, the QEMU exit code is
+# recorded, and the end of the serial log is printed in the job output, so the
+# failure can be read without downloading the artifact.
+
+on:
+  schedule:
+    - cron: '43 2 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-boot
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  boot:
+    name: build and boot the kernel
+    runs-on: ubuntu-24.04
+    # The whole chain on a cold runner: toolchain, dependencies, build, one
+    # bare boot and the scripted suite.
+    timeout-minutes: 60
+    steps:
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 5
+        with:
+          fetch-depth: 1
+
+      - name: rust toolchain and pinned targets
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add x86_64-unknown-none x86_64-unknown-uefi
+          rustc --version
+          cargo --version
+
+      - name: qemu, ovmf and image tools
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-x86 ovmf mtools parted dosfstools \
+            python3 python3-pil gcc g++
+          qemu-system-x86_64 --version | head -n 1
+          # scripts/emulator-env.sh owns the firmware lookup. Print the pair it
+          # picked, so a changed layout on the runner is visible in the log.
+          . scripts/emulator-env.sh
+          echo "[deps] qemu  $ANGEL_QEMU"
+          echo "[deps] code  $OVMF_CODE"
+          echo "[deps] vars  $OVMF_VARS"
+
+      - name: build the loader and the kernel
+        timeout-minutes: 25
+        run: bash scripts/build.sh
+
+      - name: build the disk image
+        timeout-minutes: 10
+        run: bash scripts/make-image.sh
+
+      # One bare boot with no input: the machine reaches the shell prompt and
+      # waits there until the bound expires. The exit code alone proves nothing
+      # (124 is the normal end of a run that was still alive), so the boot
+      # markers in the serial log are checked here.
+      - name: boot the image with the serial log in a file
+        id: boot
+        timeout-minutes: 10
+        run: |
+          set -uo pipefail
+          . scripts/emulator-env.sh
+          cp -f "$OVMF_VARS" build/OVMF_VARS.fd
+          rm -f serial.log
+          timeout 180 "$ANGEL_QEMU" \
+            -machine q35 \
+            -m 512M \
+            -cpu max \
+            -smp 2 \
+            -display none \
+            -serial file:serial.log \
+            -no-reboot \
+            -drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE" \
+            -drive if=pflash,format=raw,file=build/OVMF_VARS.fd \
+            -drive format=raw,file=build/AngelOS-baremetal.img
+          code=$?
+          echo "$code" > qemu-exit-code.txt
+          echo "qemu_exit_code=$code" >> "$GITHUB_OUTPUT"
+          echo "[boot] qemu exit $code"
+          case "$code" in
+            0 | 124) ;;
+            *)
+              echo "[boot] qemu failed with status $code" >&2
+              exit 1
+              ;;
+          esac
+          # The kernel writes colour codes around its console text, so the
+          # markers are read from a copy with the escapes removed, as
+          # scripts/smoke.sh and scripts/test.sh do.
+          if [ -f serial.log ]; then
+            sed 's/\x1b\[[0-9;]*m//g' serial.log > serial-clean.log
+          else
+            : > serial-clean.log
+          fi
+          missing=0
+          for marker in "AngelOS! UEFI loader" "Kernel initialization successful." "to shell prompt"; do
+            if grep -qF -- "$marker" serial-clean.log; then
+              echo "  ok    $marker"
+            else
+              echo "  FAIL  missing: $marker"
+              missing=$((missing + 1))
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            echo "[boot] the serial log holds no complete boot" >&2
+            exit 1
+          fi
+
+      - name: full boot suite (scripts/test.sh decides)
+        id: suite
+        timeout-minutes: 25
+        run: |
+          set +e
+          bash scripts/test.sh
+          code=$?
+          echo "$code" > test-exit-code.txt
+          echo "test_exit_code=$code" >> "$GITHUB_OUTPUT"
+          exit "$code"
+
+      # Always runs: a failed build leaves no serial log, and the next line says
+      # so instead of showing an empty section.
+      - name: print the exit codes and the end of the serial log
+        if: always()
+        timeout-minutes: 5
+        run: |
+          set -uo pipefail
+          {
+            echo "### nightly boot"
+            echo
+            echo "| step | exit |"
+            echo "| --- | --- |"
+            echo "| qemu | ${{ steps.boot.outputs.qemu_exit_code }} |"
+            echo "| scripts/test.sh | ${{ steps.suite.outputs.test_exit_code }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for log in serial.log build/serial.log; do
+            if [ -f "$log" ]; then
+              echo "::group::$log (last 120 lines)"
+              tail -n 120 "$log"
+              echo "::endgroup::"
+            else
+              echo "$log was not written"
+            fi
+          done
+
+      - name: upload the serial log and the exit codes
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        timeout-minutes: 10
+        with:
+          name: nightly-boot
+          path: |
+            serial.log
+            serial-clean.log
+            qemu-exit-code.txt
+            test-exit-code.txt
+            build/serial.log
+            build/serial-clean.log
+          if-no-files-found: warn
+          retention-days: 14
