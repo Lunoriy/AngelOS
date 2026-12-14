@@ -12,6 +12,13 @@ a new `## [<version>] - <date>` section.
 
 ### Added
 
+- Power off and restart through the firmware's own tables: `power::shutdown()`
+  writes `SLP_TYP` for S5 into the FADT's PM1a/PM1b control blocks (or the reset
+  register on a hardware-reduced platform) and `power::reboot()` uses the ACPI
+  reset register before the keyboard controller, each with a bounded wait and a
+  documented triple-fault fallback. The RSDP is re-verified (both checksums) and
+  the FADT decoded by a checked parser in `kernel/src/power.rs`; `tests/power.rs`
+  proves the decoders, the SLP_TYP bits and the bounded wait on the host.
 - A compositor over the GOP framebuffer: a back buffer with the screen
   geometry, surfaces with z-order, opacity and a clip rectangle, straight-alpha
   blending in integer math with an opaque copy path, damage tracking that

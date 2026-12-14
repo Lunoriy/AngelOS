@@ -31,6 +31,7 @@ and line, the control flow, the invariants and the known limits.
 | [Scheduler](architecture/scheduler.md) | thread states, run queues, stealing, tick, migration |
 | [SMP](architecture/smp.md) | AP bring-up, trampoline, per-CPU data, IPIs, locking |
 | [Interrupts](architecture/interrupts.md) | IDT, vectors, exception reporting, APIC/PIC, timer |
+| [Power](architecture/power.md) | S5 soft off, the ACPI reset register, the keyboard reset, the triple fault |
 | [Storage](architecture/storage.md) | block layer, AHCI, NVMe, PCI, GPT, cache |
 | [AngelFS](architecture/angelfs.md) | on-disk tables, superblocks, commit order, recovery, limits |
 | [VFS](architecture/vfs.md) | nodes, paths, permissions, the store behind it |
