@@ -1,21 +1,25 @@
-branch=feat/shell-commands
-base=872a264a92c86b89320c585f81dc9806773bdd0b
+branch=docs/public-cleanup
+base=1c409d50d1ecc6047c56fa96ff65591e01d19f2c
 reapply=false
 From https://github.com/Lunoriy/AngelOS
-   f8de104..262801d  docs/architecture-diagram -> origin/docs/architecture-diagram
-   872a264..2432ae9  main       -> origin/main
-Switched to a new branch 'integrate/feat/shell-commands'
+   35333c4..4a375ea  feat/dhcp-fix -> origin/feat/dhcp-fix
+Switched to a new branch 'integrate/docs/public-cleanup'
 M	build/gates.txt
-branch 'integrate/feat/shell-commands' set up to track 'origin/main'.
+branch 'integrate/docs/public-cleanup' set up to track 'origin/main'.
 checkout code=0
 Auto-merging CHANGELOG.md
-Automatic merge went well; stopped before committing as requested
-merge code=0
-unmerged: 
+Auto-merging docs/README.md
+Auto-merging docs/handbook/04-install-on-hardware.md
+CONFLICT (content): Merge conflict in docs/handbook/04-install-on-hardware.md
+Auto-merging docs/hardware/support-matrix.md
+Automatic merge failed; fix conflicts and then commit the result.
+merge code=1
+unmerged: docs/handbook/04-install-on-hardware.md
 main.rs: no conflict
+md union docs/handbook/04-install-on-hardware.md code=0
 commit code=0
-head is now 3ce678f
-3ce678f docs: describe the shell commands
+head is now 29339e1
+29339e1 docs: make the README tell the truth
 stage gates
 gate check=0 build=0 docs=0 smoke=0
 stage record
