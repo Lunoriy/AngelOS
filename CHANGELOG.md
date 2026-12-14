@@ -37,6 +37,9 @@ a new `## [<version>] - <date>` section.
   USB keyboard only outranks PS/2 after it has delivered a key
   (`docs/architecture/usb.md`).
 
+- A wall clock: `kernel/src/rtc.rs` reads the CMOS RTC once at boot, keeps
+  time from the timer ticks, formats UTC and carries a settable local offset
+  (`docs/architecture/time.md`).
 - CI gates as GitHub Actions: `verify` (pinned toolchain, `cargo check
   --workspace`, `scripts/build.sh`, boot smoke test, serial log as an artifact),
   `docs` (relative links and a changelog section for the current version),

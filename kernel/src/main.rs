@@ -42,6 +42,8 @@ mod bench;
 mod block;
 mod bluetooth;
 mod bootinfo;
+#[path = "rtc.rs"]
+mod clock;
 mod cpu;
 mod dma;
 mod fs_mount;
@@ -603,6 +605,8 @@ fn kernel_main() -> usize {
     if !clock.ioapic_ready {
         kprintln!("[ core ] ioapic      not initialized: {}", clock.ioapic_error);
     }
+
+    clock::init();
 
     let smp = smp::init();
     kprintln!(
