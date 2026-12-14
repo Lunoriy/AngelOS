@@ -4,6 +4,12 @@
 //!   number in RAX, arguments in RDI, RSI, RDX, R10, R8, R9.
 //!   return in RAX, negative values are errors.
 //!
+//! Descriptor and file syscalls (`open`, `read`, `write`, `close`, `lseek`,
+//! `stat`, `fstat`) return the negated error number on failure: `EBADF` is -9,
+//! `EMFILE` is -24, `EINVAL` is -22, `ENOENT` is -2. The older calls that do not
+//! touch a file keep returning `-1` for a failure, as documented in
+//! `docs/api/syscalls.md`.
+//!
 //! The CPU switches from the user stack to the current thread's kernel stack
 //! before any Rust code runs. Every user pointer is checked against the current
 //! process page table before it is dereferenced.
@@ -13,7 +19,8 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::{arch, paging, process, sched, serial};
+use crate::process::fd;
+use crate::{arch, paging, process, sched, serial, vfs};
 
 pub const SYS_WRITE: u64 = 0;
 pub const SYS_READ: u64 = 1;
@@ -30,6 +37,10 @@ pub const SYS_SPAWN_ARGS: u64 = 11;
 pub const SYS_GETUID: u64 = 12;
 pub const SYS_GETGID: u64 = 13;
 pub const SYS_PROC_LIST: u64 = 14;
+pub const SYS_OPEN: u64 = 15;
+pub const SYS_LSEEK: u64 = 16;
+pub const SYS_STAT: u64 = 17;
+pub const SYS_FSTAT: u64 = 18;
 
 const PROT_WRITE: u64 = 2;
 const PROT_EXEC: u64 = 4;
@@ -268,6 +279,37 @@ fn delay_ms(milliseconds: u64) {
     crate::sched::sleep_ms(milliseconds);
 }
 
+/// Negated error number, the return value of every descriptor syscall.
+fn error(err: fd::Errno) -> u64 {
+    err.error() as u64
+}
+
+/// Copy a `Stat` result into the user buffer. Returns the syscall value.
+fn write_stat(root: u64, pointer: u64, info: &fd::Stat) -> u64 {
+    let size = core::mem::size_of::<fd::Stat>();
+    let Some(destination) = copy_user_bytes_mut(root, pointer, size as u64) else {
+        return error(fd::Errno::Fault);
+    };
+    // SAFETY: `Stat` is `repr(C)` and `Copy`; the pointer stays inside the
+    // kernel object for the duration of the copy.
+    let source = unsafe { core::slice::from_raw_parts(info as *const fd::Stat as *const u8, size) };
+    paging::user_access_begin();
+    destination.copy_from_slice(source);
+    paging::user_access_end();
+    0
+}
+
+/// Read a NUL-terminated path from user space into a kernel buffer.
+fn copy_user_path(root: u64, pointer: u64) -> Option<alloc::string::String> {
+    let mut path = [0u8; vfs::PATH_MAX];
+    paging::user_access_begin();
+    let length = copy_user_string(root, pointer, &mut path);
+    paging::user_access_end();
+    let length = length?;
+    let text = core::str::from_utf8(&path[..length]).ok()?;
+    Some(alloc::string::String::from(text))
+}
+
 fn write_serial(bytes: &[u8]) -> u64 {
     for byte in bytes {
         if *byte == b'\n' {
@@ -298,59 +340,79 @@ pub extern "C" fn angel_syscall_dispatch(frame: *mut SyscallFrame) -> u64 {
     match number {
         SYS_WRITE => {
             let Some(root) = current_root() else {
-                return ERROR;
+                return error(fd::Errno::BadF);
             };
-            let fd = rdi;
-            let Some(bytes) = copy_user_bytes(root, rsi, rdx, false) else {
-                return ERROR;
-            };
-            if fd != 1 && fd != 2 {
-                return ERROR;
-            }
             let Some(index) = process::current_index() else {
-                return ERROR;
+                return error(fd::Errno::BadF);
             };
-            if !process::fd_open(index, fd) {
-                return ERROR;
+            let descriptor = rdi;
+            let Ok(file) = fd::descriptor(index, descriptor) else {
+                return error(fd::Errno::BadF);
+            };
+            let Some(bytes) = copy_user_bytes(root, rsi, rdx, false) else {
+                return error(fd::Errno::Fault);
+            };
+            if !file.writable() {
+                return error(fd::Errno::BadF);
             }
+            // Both branches read the user buffer, so the AC flag has to stay
+            // set until the copy into the console or the VFS is done.
             paging::user_access_begin();
-            let written = write_serial(bytes);
+            let result = if file.is_console() {
+                Some(write_serial(bytes))
+            } else {
+                match fd::write(index, descriptor, bytes) {
+                    Ok(count) => Some(count as u64),
+                    Err(err) => {
+                        paging::user_access_end();
+                        return error(err);
+                    }
+                }
+            };
             paging::user_access_end();
-            written
+            result.unwrap_or(0)
         }
         SYS_READ => {
             let Some(root) = current_root() else {
-                return ERROR;
+                return error(fd::Errno::BadF);
             };
-            let fd = rdi;
-            let Some(buffer) = copy_user_bytes_mut(root, rsi, rdx) else {
-                return ERROR;
-            };
-            if fd != 0 {
-                return ERROR;
-            }
             let Some(index) = process::current_index() else {
-                return ERROR;
+                return error(fd::Errno::BadF);
             };
-            if !process::fd_open(index, fd) {
-                return ERROR;
+            let descriptor = rdi;
+            let Ok(file) = fd::descriptor(index, descriptor) else {
+                return error(fd::Errno::BadF);
+            };
+            let Some(buffer) = copy_user_bytes_mut(root, rsi, rdx) else {
+                return error(fd::Errno::Fault);
+            };
+            if !file.readable() {
+                return error(fd::Errno::BadF);
             }
-            let mut count = 0usize;
+            // The console fill and the VFS copy both write into the user
+            // buffer, so they run with AC set.
             paging::user_access_begin();
-            while count < buffer.len() {
-                match serial::try_read() {
-                    Some(byte) => {
-                        buffer[count] = byte;
-                        count += 1;
+            if file.is_console() {
+                // The console never blocks yet: with no byte buffered the call
+                // returns 0 and userland yields instead of spinning in ring 0.
+                let mut count = 0usize;
+                while count < buffer.len() {
+                    match serial::try_read() {
+                        Some(byte) => {
+                            buffer[count] = byte;
+                            count += 1;
+                        }
+                        None => break,
                     }
-                    None => break,
                 }
+                paging::user_access_end();
+                return count as u64;
             }
+            let result = fd::read(index, descriptor, buffer);
             paging::user_access_end();
-            if count == 0 {
-                ERROR
-            } else {
-                count as u64
+            match result {
+                Ok(count) => count as u64,
+                Err(err) => error(err),
             }
         }
         SYS_EXIT => {
@@ -492,12 +554,66 @@ pub extern "C" fn angel_syscall_dispatch(frame: *mut SyscallFrame) -> u64 {
         }
         SYS_CLOSE => {
             let Some(index) = process::current_index() else {
-                return ERROR;
+                return error(fd::Errno::BadF);
             };
-            if process::close_fd(index, rdi) {
-                0
-            } else {
-                ERROR
+            match fd::close(index, rdi) {
+                Ok(()) => 0,
+                Err(err) => error(err),
+            }
+        }
+        SYS_OPEN => {
+            let Some(root) = current_root() else {
+                return error(fd::Errno::BadF);
+            };
+            let Some(index) = process::current_index() else {
+                return error(fd::Errno::BadF);
+            };
+            let Some(path) = copy_user_path(root, rdi) else {
+                return error(fd::Errno::Inval);
+            };
+            let flags = u32::try_from(rsi).unwrap_or(u32::MAX);
+            match fd::open(index, &path, flags) {
+                Ok(descriptor) => descriptor,
+                Err(err) => error(err),
+            }
+        }
+        SYS_LSEEK => {
+            let Some(index) = process::current_index() else {
+                return error(fd::Errno::BadF);
+            };
+            let Some(whence) = fd::Whence::from_raw(rdx) else {
+                return error(fd::Errno::Inval);
+            };
+            match fd::seek(index, rdi, rsi as i64, whence) {
+                Ok(offset) => offset,
+                Err(err) => error(err),
+            }
+        }
+        SYS_STAT => {
+            let Some(root) = current_root() else {
+                return error(fd::Errno::BadF);
+            };
+            let Some(index) = process::current_index() else {
+                return error(fd::Errno::BadF);
+            };
+            let Some(path) = copy_user_path(root, rdi) else {
+                return error(fd::Errno::Inval);
+            };
+            match fd::stat_path(index, &path) {
+                Ok(info) => write_stat(root, rsi, &info),
+                Err(err) => error(err),
+            }
+        }
+        SYS_FSTAT => {
+            let Some(root) = current_root() else {
+                return error(fd::Errno::BadF);
+            };
+            let Some(index) = process::current_index() else {
+                return error(fd::Errno::BadF);
+            };
+            match fd::fstat(index, rdi) {
+                Ok(info) => write_stat(root, rsi, &info),
+                Err(err) => error(err),
             }
         }
         _ => ERROR,
