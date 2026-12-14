@@ -12,6 +12,10 @@ a new `## [<version>] - <date>` section.
 
 ### Added
 
+- The Files window: `kernel/src/files_ui.rs` lists the mounted AngelFS volume
+  with folders first and sizes, opens a file read-only in a side panel and
+  closes back to the shell. The pure part lives in `libs/files-view`, the keys
+  and the read-only rule in `docs/architecture/files-ui.md`.
 - CI gates as GitHub Actions: `verify` (pinned toolchain, `cargo check
   --workspace`, `scripts/build.sh`, boot smoke test, serial log as an artifact),
   `docs` (relative links and a changelog section for the current version),

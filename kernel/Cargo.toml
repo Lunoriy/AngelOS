@@ -21,3 +21,4 @@ legacy-pic = []
 [dependencies]
 angel-bootinfo = { path = "../libs/angel-bootinfo" }
 angelfs = { path = "../libs/angelfs" }
+files-view = { path = "../libs/files-view" }
