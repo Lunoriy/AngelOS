@@ -3,10 +3,9 @@
 //! `mod.rs` is the widget itself and has no kernel dependency. This module owns
 //! the single instance, its surface and the three calls that put it on screen.
 //!
-//! Status: PLANNED. Nothing calls this module yet. `kernel/src/main.rs` only
-//! declares it, because the boot order, the keyboard routing and the shell
-//! command belong to other changes. The exact calls somebody has to make are in
-//! `docs/architecture/graphics.md`, and they are:
+//! Status: wired. `kernel/src/main.rs` starts the widget right after the
+//! compositor, and the shell drives it through these three calls below. They are
+//! also described in `docs/architecture/graphics.md`.
 //!
 //! ```text
 //! terminal::platform::init()          once, after gfx::platform::init()
@@ -88,7 +87,7 @@ pub fn init() -> bool {
     widget.write_str(
         "angel terminal\n\
          grid 96x30 cells, 8x16 embedded font, 88 % background, 12 px corners\n\
-         keyboard and shell are not wired yet: push_key is the call site\n",
+         keyboard, prompt and cursor blink are wired; the console is the fallback\n",
     );
     let Some(id) = compositor.add_surface(widget.width(), widget.height()) else {
         set_error("terminal surface refused by the compositor");
@@ -144,6 +143,65 @@ pub fn push_key(byte: u8) -> bool {
     };
     widget.feed(byte);
     show()
+}
+
+/// Feed one byte from the output path and present the damage.
+///
+/// This is the text side of the same widget `push_key` drives: the shell prints
+/// its prompt and rewrites its input line through here, so the terminal is what
+/// the user sees. It returns false when the widget does not exist, which is the
+/// signal for the caller to keep its console path.
+pub fn write_byte(byte: u8) -> bool {
+    let Some(widget) = terminal() else {
+        return false;
+    };
+    widget.feed(byte);
+    show();
+    true
+}
+
+/// Feed every byte of `text`. Returns false when the widget does not exist.
+pub fn write_str(text: &str) -> bool {
+    let Some(widget) = terminal() else {
+        return false;
+    };
+    if text.is_empty() {
+        return true;
+    }
+    widget.write_str(text);
+    show();
+    true
+}
+
+/// Blank from the cursor to the end of its row and put the cursor back. The
+/// shell calls this before it rewrites its input line, instead of printing the
+/// `\x1b[2K` the console needs.
+pub fn clear_line_tail() -> bool {
+    let Some(widget) = terminal() else {
+        return false;
+    };
+    let columns = widget.columns();
+    let (_, column) = widget.cursor();
+    if column < columns {
+        for _ in column..columns {
+            widget.feed(b' ');
+        }
+        for _ in column..columns {
+            widget.feed(0x08);
+        }
+        show();
+    }
+    true
+}
+
+/// Blank the whole grid and home the cursor, as the `clear` command does.
+pub fn clear() -> bool {
+    let Some(widget) = terminal() else {
+        return false;
+    };
+    widget.clear();
+    show();
+    true
 }
 
 /// One cursor blink step: hide the cursor if it is shown, show it if it is
