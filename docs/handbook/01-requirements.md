@@ -81,7 +81,7 @@ of the image.
 
 | Device | Status |
 | --- | --- |
-| PS/2 keyboard, US layout | works in QEMU; polled, no interrupt |
+| PS/2 keyboard, US layout | partial: polled, no interrupt, US layout only |
 | COM1 serial terminal at 115200 8N1 | works in QEMU; first output of the kernel |
 | USB keyboard or mouse | missing; there is no USB stack |
 
