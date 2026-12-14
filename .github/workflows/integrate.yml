@@ -76,7 +76,7 @@ jobs:
 
           git config user.name "Lunoriy"
           git config user.email "297418407+Lunoriy@users.noreply.github.com"
-          git fetch origin
+          git fetch origin "+refs/heads/*:refs/remotes/origin/*" >> build/gates.txt 2>&1
 
           echo "stage checkout" >> build/gates.txt
           git checkout -B "integrate/$BRANCH" origin/main >> build/gates.txt 2>&1
@@ -85,17 +85,31 @@ jobs:
           # Revert of the revert: brings back what 47a589a removed.
           if [ "$REAPPLY" = "true" ]; then
             echo "stage revert 47a589a" >> build/gates.txt
-            git revert --no-edit 47a589a >> build/gates.txt 2>&1
+            GIT_EDITOR=true git revert --no-edit 47a589a >> build/gates.txt 2>&1
             rc=$?
             echo "revert code=$rc" >> build/gates.txt
             if [ "$rc" != "0" ]; then
               echo "revert conflict: $(git diff --name-only --diff-filter=U | paste -sd' ' -)" >> build/gates.txt
-              git revert --abort >> build/gates.txt 2>&1
-              echo "revert aborted, nothing forced" >> build/gates.txt
-              git log --oneline -1 >> build/gates.txt
-              exit 0
+              other=$(git diff --name-only --diff-filter=U | grep -v '^kernel/src/main.rs$' | paste -sd' ' -)
+              if [ -z "$other" ]; then
+                git show ":2:kernel/src/main.rs" > /tmp/ours.rs
+                git show ":3:kernel/src/main.rs" | grep -E '^[[:space:]]*(pub )?(mod|use) ' > /tmp/lines.txt
+                python3 scripts/main-rs-merge.py /tmp/ours.rs /tmp/lines.txt kernel/src/main.rs >> build/gates.txt 2>&1
+                git add kernel/src/main.rs >> build/gates.txt 2>&1
+                if ! GIT_EDITOR=true git revert --continue >> build/gates.txt 2>&1; then
+                  echo "revert continue failed, aborting" >> build/gates.txt
+                  git revert --abort >> build/gates.txt 2>&1
+                  exit 0
+                fi
+                echo "revert resolved on main.rs" >> build/gates.txt
+              else
+                git revert --abort >> build/gates.txt 2>&1
+                echo "revert aborted, nothing forced" >> build/gates.txt
+                git log --oneline -1 >> build/gates.txt
+                exit 0
+              fi
             fi
-            echo "revert commit $(git rev-parse --short HEAD)" >> build/gates.txt
+            echo "head after revert $(git rev-parse --short HEAD)" >> build/gates.txt
           fi
 
           echo "stage merge" >> build/gates.txt
@@ -195,8 +209,11 @@ jobs:
           git commit -q -m "ci: record the gate result"
           echo "record commit code=$?" >> build/gates.txt
 
-          git push origin "HEAD:refs/heads/integrate/$BRANCH" --force-with-lease
+          # The integration branch is scratch: a plain force push keeps it in
+          # step with this run, which fetched every branch above.
+          git push --force origin "HEAD:refs/heads/integrate/$BRANCH" > /tmp/push.log 2>&1
           echo "record push code=$?" >> build/gates.txt
+          git ls-remote origin "refs/heads/integrate/$BRANCH" >> build/gates.txt 2>&1
 
           if [ "$(cat /tmp/gate.txt 2>/dev/null)" != "GATE check=0 build=0 docs=0 smoke=0" ]; then
             echo "not green, main not touched"
