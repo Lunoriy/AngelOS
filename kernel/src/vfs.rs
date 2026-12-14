@@ -8,12 +8,17 @@
 //! tree remains RAM-only and reports that honestly.
 //!
 //! Files are real VFS nodes with owner/mode and up to 4 KiB of content. The
-//! persistent file table is independent of the directory table; a general
-//! block layer, extents and AngelFS are still later slices.
+//! persistent file table is independent of the directory table. When an
+//! AngelFS volume is mounted on a directory, that subtree is a mirror of the
+//! volume: mutations below the mount point are committed to AngelFS first and
+//! then applied to the tree, and the legacy store stops recording the mirrored
+//! nodes. Without a mount every path behaves exactly as before.
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use angelfs::EntryInfo;
+use crate::fs_mount;
 use crate::store::{self, FileRecord, Record};
 use crate::sync::SpinLock;
 
@@ -71,6 +76,8 @@ struct Node {
 struct State {
     nodes: Vec<Node>,
     cwd: usize,
+    /// Mount point of the mounted AngelFS volume, when one is mounted.
+    mount: Option<String>,
 }
 
 impl State {
@@ -78,8 +85,32 @@ impl State {
         Self {
             nodes: Vec::new(),
             cwd: 0,
+            mount: None,
         }
     }
+}
+
+/// True when `path` is `point` or lies below it.
+fn under_path(point: &str, path: &str) -> bool {
+    if path == point {
+        return true;
+    }
+    path.len() > point.len()
+        && path.starts_with(point)
+        && path.as_bytes()[point.len()] == b'/'
+}
+
+/// Path relative to the mount point. `None` means the path is outside the
+/// mounted volume or names the mount point itself.
+fn mount_relative(state: &State, path: &str) -> Option<String> {
+    let point = state.mount.as_ref()?;
+    if path.len() <= point.len() || !path.starts_with(point.as_str()) {
+        return None;
+    }
+    if path.as_bytes()[point.len()] != b'/' {
+        return None;
+    }
+    Some(String::from(&path[point.len()..]))
 }
 
 static TREE: SpinLock<State> = SpinLock::new(State::new());
@@ -393,6 +424,13 @@ fn snapshot() -> Vec<Record> {
         let Some(path) = path_of(&state, index) else {
             continue;
         };
+        // Mirrored nodes belong to the mounted volume; the legacy store must
+        // not duplicate them.
+        if let Some(point) = state.mount.as_ref() {
+            if under_path(point, &path) {
+                continue;
+            }
+        }
         records.push(Record {
             path,
             uid: state.nodes[index].uid,
@@ -414,6 +452,11 @@ fn snapshot_files() -> Vec<FileRecord> {
         let Some(path) = path_of(&state, index) else {
             continue;
         };
+        if let Some(point) = state.mount.as_ref() {
+            if under_path(point, &path) {
+                continue;
+            }
+        }
         records.push(FileRecord {
             path,
             uid: node.uid,
@@ -485,7 +528,8 @@ pub fn init() -> bool {
         && ensure_dir(&mut state, "/tmp", 0, 0, MODE_WORLD)
         && ensure_dir(&mut state, "/etc", 0, 0, MODE_DIR)
         && ensure_dir(&mut state, "/bin", 0, 0, MODE_DIR)
-        && ensure_dir(&mut state, "/dev", 0, 0, MODE_DIR);
+        && ensure_dir(&mut state, "/dev", 0, 0, MODE_DIR)
+        && ensure_dir(&mut state, "/mnt", 0, 0, MODE_DIR);
     if defaults {
         if let Some(root) = resolve_in(&state, "/root") {
             state.cwd = root;
@@ -581,23 +625,38 @@ pub fn list(path: &str, uid: u32, gid: u32) -> Result<Vec<Entry>, &'static str> 
 }
 
 pub fn mkdir(path: &str, uid: u32, gid: u32) -> Result<Entry, &'static str> {
+    let mut mirrored = false;
     let result = {
         let mut state = TREE.lock();
+        if let Some(relative) = mount_relative(&state, path) {
+            if state.nodes.len() >= MAX_NODES {
+                return Err("directory table full");
+            }
+            // The volume is authoritative for a mounted subtree, so the disk
+            // change happens before the mirror is touched.
+            fs_mount::mkdir(&relative, uid, gid, MODE_DIR)?;
+            mirrored = true;
+        }
         let index = mkdir_at(&mut state, path, uid, gid, MODE_DIR)?;
         entry(&state, index).ok_or("directory disappeared")
     };
-    if result.is_ok() {
+    if result.is_ok() && !mirrored {
         let _ = persist();
     }
     result
 }
 
 pub fn rmdir(path: &str, uid: u32, gid: u32) -> Result<(), &'static str> {
+    let mut mirrored = false;
     let result = {
         let mut state = TREE.lock();
+        if let Some(relative) = mount_relative(&state, path) {
+            fs_mount::rmdir(&relative)?;
+            mirrored = true;
+        }
         remove_at(&mut state, path, uid, gid)
     };
-    if result.is_ok() {
+    if result.is_ok() && !mirrored {
         let _ = persist();
     }
     result
@@ -609,6 +668,7 @@ pub fn create_file(
     uid: u32,
     gid: u32,
 ) -> Result<Entry, &'static str> {
+    let mut mirrored = false;
     let result = {
         let mut state = TREE.lock();
         let (parent_path, name) = split_parent(path)?;
@@ -626,10 +686,23 @@ pub fn create_file(
         {
             return Err("name already exists");
         }
+        if let Some(relative) = mount_relative(&state, path) {
+            if state.nodes.len() >= MAX_NODES {
+                return Err("VFS node table full");
+            }
+            if live_file_count(&state) >= store::MAX_FILES {
+                return Err("file table full");
+            }
+            fs_mount::create_file(&relative, uid, gid, MODE_FILE)?;
+            if !content.is_empty() {
+                fs_mount::write_file(&relative, content)?;
+            }
+            mirrored = true;
+        }
         let index = push_file(&mut state, parent, name, uid, gid, MODE_FILE, content)?;
         entry(&state, index).ok_or("file disappeared")
     };
-    if result.is_ok() {
+    if result.is_ok() && !mirrored {
         let _ = persist_files();
     }
     result
@@ -639,6 +712,7 @@ pub fn write_file(path: &str, content: &[u8], uid: u32, gid: u32) -> Result<Entr
     if content.len() > FILE_CONTENT_MAX {
         return Err("file content exceeds 4096 bytes");
     }
+    let mut mirrored = false;
     let result = {
         let mut state = TREE.lock();
         let index = resolve_in(&state, path).ok_or("file does not exist")?;
@@ -651,11 +725,15 @@ pub fn write_file(path: &str, content: &[u8], uid: u32, gid: u32) -> Result<Entr
         if !permitted(&state.nodes[index], uid, gid, ACCESS_WRITE) {
             return Err("permission denied");
         }
+        if let Some(relative) = mount_relative(&state, path) {
+            fs_mount::write_file(&relative, content)?;
+            mirrored = true;
+        }
         state.nodes[index].content.clear();
         state.nodes[index].content.extend_from_slice(content);
         entry(&state, index).ok_or("file disappeared")
     };
-    if result.is_ok() {
+    if result.is_ok() && !mirrored {
         let _ = persist_files();
     }
     result
@@ -674,6 +752,7 @@ pub fn read_file(path: &str, uid: u32, gid: u32) -> Result<Vec<u8>, &'static str
 }
 
 pub fn unlink(path: &str, uid: u32, gid: u32) -> Result<(), &'static str> {
+    let mut mirrored = false;
     let result = {
         let mut state = TREE.lock();
         let (parent_path, _name) = split_parent(path)?;
@@ -685,12 +764,16 @@ pub fn unlink(path: &str, uid: u32, gid: u32) -> Result<(), &'static str> {
         if !permitted(&state.nodes[parent], uid, gid, ACCESS_WRITE | ACCESS_EXEC) {
             return Err("permission denied");
         }
+        if let Some(relative) = mount_relative(&state, path) {
+            fs_mount::unlink(&relative)?;
+            mirrored = true;
+        }
         state.nodes[index].alive = false;
         state.nodes[index].content.clear();
         state.nodes[parent].children.retain(|child| *child != index);
         Ok(())
     };
-    if result.is_ok() {
+    if result.is_ok() && !mirrored {
         let _ = persist_files();
     }
     result
@@ -774,6 +857,163 @@ pub fn remove_home(name: &str) -> Result<(), &'static str> {
         return Ok(());
     }
     rmdir(&path, 0, 0)
+}
+
+/// Canonical mount point of the mounted volume, if any.
+pub fn mount_point() -> Option<String> {
+    TREE.lock().mount.clone()
+}
+
+/// True when a path lies inside the mounted volume.
+pub fn in_mount(path: &str) -> bool {
+    let state = TREE.lock();
+    match state.mount.as_ref() {
+        Some(point) => under_path(point, path),
+        None => false,
+    }
+}
+
+/// Import one node from a mounted volume into the mirror tree. Permission
+/// checks were done once for the mount point; every imported node keeps the
+/// owner and mode stored in the volume.
+fn import_node(state: &mut State, path: &str, info: &EntryInfo, content: &[u8]) -> bool {
+    let Ok((parent_path, name)) = split_parent(path) else {
+        return false;
+    };
+    let Some(parent) = resolve_in(state, parent_path) else {
+        return false;
+    };
+    if info.is_dir {
+        push_node(state, parent, name, info.uid, info.gid, info.mode).is_ok()
+    } else {
+        push_file(state, parent, name, info.uid, info.gid, info.mode, content).is_ok()
+    }
+}
+
+fn detach_subtree(state: &mut State, index: usize) {
+    let mut stack = Vec::new();
+    stack.push(index);
+    while let Some(node) = stack.pop() {
+        if let Some(item) = state.nodes.get(node) {
+            stack.extend(item.children.iter().copied());
+        }
+        if let Some(item) = state.nodes.get_mut(node) {
+            item.alive = false;
+            item.children.clear();
+            item.content.clear();
+        }
+    }
+}
+
+/// Mount an AngelFS volume on an empty directory of the VFS. The volume is
+/// read from the `AngelData` partition and mirrored into the tree; a damaged
+/// volume is refused with the reason the library reported.
+pub fn mount_angelfs(point: &str, uid: u32, gid: u32) -> Result<(), &'static str> {
+    let mut state = TREE.lock();
+    if state.mount.is_some() {
+        return Err("an AngelFS volume is already mounted");
+    }
+    let index = resolve_in(&state, point).ok_or("mount point does not exist")?;
+    if index == 0 {
+        return Err("cannot mount over the root directory");
+    }
+    if !state.nodes[index].is_dir {
+        return Err("mount point is not a directory");
+    }
+    if !permitted(&state.nodes[index], uid, gid, ACCESS_WRITE | ACCESS_EXEC) {
+        return Err("permission denied");
+    }
+    if state.nodes[index]
+        .children
+        .iter()
+        .any(|child| live(&state, *child))
+    {
+        return Err("mount point is not empty");
+    }
+    let canonical = match path_of(&state, index) {
+        Some(path) => path,
+        None => return Err("mount point has no path"),
+    };
+    if let Err(error) = fs_mount::mount() {
+        return Err(error);
+    }
+    let mut entries = match fs_mount::tree() {
+        Ok(entries) => entries,
+        Err(error) => {
+            let _ = fs_mount::unmount();
+            return Err(error);
+        }
+    };
+    let dirs = entries.iter().filter(|(_, info)| info.is_dir).count();
+    let files = entries.iter().filter(|(_, info)| !info.is_dir).count();
+    let alive = state.nodes.iter().filter(|node| node.alive).count();
+    if alive + dirs + files > MAX_NODES {
+        let _ = fs_mount::unmount();
+        return Err("volume holds more nodes than the VFS mirror can hold");
+    }
+    if files > store::MAX_FILES {
+        let _ = fs_mount::unmount();
+        return Err("volume holds more files than the VFS mirror supports");
+    }
+    if entries.iter().any(|(_, info)| info.size as usize > FILE_CONTENT_MAX) {
+        let _ = fs_mount::unmount();
+        return Err("volume holds a file larger than the 4096-byte VFS mirror");
+    }
+
+    let baseline = state.nodes.len();
+    let point_children = state.nodes[index].children.clone();
+    entries.sort_by_key(|(path, _)| path.matches('/').count());
+    let mut imported = true;
+    for (relative, info) in &entries {
+        let path = alloc::format!("{}{}", canonical, relative);
+        let content = if info.is_dir {
+            Vec::new()
+        } else {
+            match fs_mount::read_file(relative) {
+                Ok(content) => content,
+                Err(_) => Vec::new(),
+            }
+        };
+        if !import_node(&mut state, &path, info, &content) {
+            imported = false;
+            break;
+        }
+    }
+    if !imported {
+        state.nodes.truncate(baseline);
+        state.nodes[index].children = point_children;
+        let _ = fs_mount::unmount();
+        return Err("could not mirror the volume into the VFS");
+    }
+    state.mount = Some(canonical);
+    Ok(())
+}
+
+/// Unmount the volume at `point`: flush it, drop it, and remove the mirrored
+/// nodes from the tree. The mount point directory stays, empty.
+pub fn unmount_angelfs(point: &str) -> Result<(), &'static str> {
+    let mut state = TREE.lock();
+    let Some(mount) = state.mount.clone() else {
+        return Err("no AngelFS volume is mounted");
+    };
+    let index = resolve_in(&state, point).ok_or("mount point does not exist")?;
+    let canonical = path_of(&state, index).ok_or("mount point has no path")?;
+    if canonical != mount {
+        return Err("that directory is not the mount point");
+    }
+    if let Some(cwd) = path_of(&state, state.cwd) {
+        if cwd != mount && under_path(&mount, &cwd) {
+            return Err("the current directory is inside the mounted volume");
+        }
+    }
+    fs_mount::unmount()?;
+    let children = state.nodes[index].children.clone();
+    for child in children {
+        detach_subtree(&mut state, child);
+    }
+    state.nodes[index].children.clear();
+    state.mount = None;
+    Ok(())
 }
 
 /// Deterministic directory-tree checks used by `vfs test`.
