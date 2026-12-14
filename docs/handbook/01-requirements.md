@@ -83,10 +83,11 @@ of the image.
 | --- | --- |
 | PS/2 keyboard, US layout | partial: polled, no interrupt, US layout only |
 | COM1 serial terminal at 115200 8N1 | works in QEMU; first output of the kernel |
-| USB keyboard or mouse | missing; there is no USB stack |
+| USB keyboard | partial: xHCI bring-up and one HID boot keyboard in `kernel/src/xhci.rs`; no controller was available, so it is unverified |
+| USB mouse | missing: the HID path accepts a boot keyboard only |
 
-A machine without COM1 and without a PS/2 keyboard has no way to type a
-command, even if it boots.
+A machine with no COM1, no PS/2 port and a USB keyboard the xHCI path cannot
+drive has no way to type a command, even if it boots.
 
 ## What is proven, and what is not
 
@@ -96,6 +97,7 @@ command, even if it boots.
 | the loader hands off to a separate `KERNEL.ELF` | `scripts/test.sh` asserts the loader lines |
 | the shell answers commands | `scripts/test.sh` drives input and asserts output |
 | the AHCI and NVMe drivers read and write | `scripts/test-storage.sh`, NVMe host readback in `scripts/test.sh` |
+| the e1000 answers three ICMP echoes | `scripts/test-net.sh`, recorded in `docs/NETWORK.md` |
 | boots on a physical machine | not proven; no run exists |
 | works with 24-bit or palette framebuffer modes | not proven; the code rejects them |
 | works without SMEP/SMAP | not proven; no measurement |

@@ -1,11 +1,8 @@
 # Roadmap
 
-A milestone counts as done only when its acceptance criteria are met and the
-evidence is written down in `docs/STATUS.md`. For most milestones the evidence
-is QEMU/OVMF, and that is named as such.
-
-This is the summary. `docs/ROADMAP.md` has the criteria, the deliverables and
-what is still open for each milestone.
+A milestone counts as done only when its acceptance criteria are met and a run
+behind it exists. For most milestones that run is QEMU with OVMF, and the table
+says so. This page is the summary; the architecture chapters carry the detail.
 
 | Milestone | Subject | State |
 | --- | --- | --- |
@@ -16,8 +13,8 @@ what is still open for each milestone.
 | M3.5 | Kernel performance work | started |
 | M4 | Storage and filesystem | partial |
 | M5 | User environment | partial (M5.1) |
-| M6 | Network | not started |
-| M7 | Graphics and terminal | partial precursor |
+| M6 | Network | first slice, QEMU only |
+| M7 | Graphics and terminal | code and host tests, not wired at boot |
 | M8 | Performance, hardware matrix, benchmarks | not started |
 
 ## M0 - done
@@ -73,15 +70,24 @@ responsive.
 Open: user-space coreutils, pipes, redirection, scripting, a persistent root
 filesystem. M5 is blocked by M4.
 
-## M6 - not started
+## M6 - first slice, QEMU only
 
-No network driver, no stack, no protocol code. `docs/NETWORK_ARCHITECTURE.md` is
-a design note only.
+`kernel/src/net/` brings up an Intel e1000 and speaks Ethernet, ARP, IPv4, ICMP
+echo, UDP and DNS. `scripts/test-net.sh` boots twice and `docs/NETWORK.md`
+records the result: three ICMP replies through QEMU's user-mode network, and a
+66-check parser suite with no failures.
 
-## M7 - partial precursor
+Open: sockets and TCP, DHCP (on `feat/dhcp`), IPv6, routing, and a run on
+physical hardware.
+
+## M7 - graphics code, not on screen
 
 GOP banner, framebuffer boot and shell console, bitmap font, PS/2 polling input.
-Open: compositor, USB HID, modesetting, any GPU driver.
+
+A compositor is implemented in `kernel/src/gfx/` and a terminal widget in
+`kernel/src/terminal/`, both with host tests. Nothing starts them at boot and
+`gfx` is not a shell command, so the console is still the only thing on screen.
+Open: wiring both at boot, USB HID on real hardware, modesetting, any GPU driver.
 
 ## M8 - not started
 

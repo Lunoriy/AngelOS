@@ -18,6 +18,7 @@ manual route is the fallback and the way to produce the stick you boot first.
 | UEFI firmware with Secure Boot off | the loader is unsigned |
 | a GOP framebuffer | the screen is drawn through the firmware framebuffer |
 | a PS/2 keyboard, and a serial terminal for the installer | USB keyboards are not implemented, and the installer reads its commands from COM1 |
+| a PS/2 keyboard, a serial terminal, or a USB keyboard the xHCI path can drive | the USB keyboard code is written but has never run on a controller |
 
 The image is a complete GPT disk with a protective MBR. The stick stops being
 usable for files while the image is on it.
@@ -153,7 +154,7 @@ console. Its commands and its confirmation are read from COM1 only.
 | Path | `BOOTX64.EFI` not under `\EFI\BOOT\`; the fallback path is literal |
 | Kernel file | `KERNEL.ELF` missing from the same volume |
 | Display mode | a 24-bit or palette framebuffer; only 32-bit direct colour is handled |
-| Keyboard | USB only; nothing can be typed and the boot looks frozen |
+| Keyboard | USB only, and the boot log never reaches `[ xhci ] keyboard`; attach a serial terminal |
 | Firmware quirk | the loader makes one `ExitBootServices` attempt |
 
 If the machine has COM1, attach a terminal before you conclude anything.
@@ -174,6 +175,10 @@ If the machine has COM1, attach a terminal before you conclude anything.
   is no Secure Boot support.
 - An NVMe-only machine boots but keeps no persistent data, and the installer
   does not offer an NVMe target.
+- The USB keyboard path has no controller behind it in any recorded run.
+- Only 512-byte logical sectors are supported, there is no USB storage driver,
+  and there is no Secure Boot support.
+- An NVMe-only machine boots but keeps no persistent data.
 
 ## See also
 

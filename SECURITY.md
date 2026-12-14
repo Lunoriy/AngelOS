@@ -38,8 +38,8 @@ is no paid response time, no bounty and no CVE process.
 
 - Bugs in QEMU, OVMF or other firmware. Report those upstream.
 - Missing features that are documented as missing: no Secure Boot, no ASLR, no
-  signature check, no network stack, no USB HID, no 4K-native disks, no
-  protection against an attacker with physical access.
+  signature check, no socket layer or TCP, no USB storage, no mouse driver, no
+  4K-native disks, no protection against an attacker with physical access.
 - A crash, panic or fault that needs no privilege and gives no memory access:
   send it as a normal bug report.
 - Anything that needs a modified build, a debugger attached or a modified
