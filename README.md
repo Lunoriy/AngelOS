@@ -133,6 +133,47 @@ uses the same system calls as everything else.
 shows the boundary is usable from plain freestanding C: no libc, no firmware
 services, no kernel-private shortcuts.
 
+## How the components connect
+
+`main.rs` takes the machine over from the loader and runs the stages in order: its own page tables and heap, ACPI and interrupts, PCI and the storage drivers, the block layer, GPT, AngelFS and the VFS, then the first ring-3 process and the shell. Each box in the picture is one module or file group, and every arrow is a call or a data path that exists in the code today. The long version of the boot path is in [docs/architecture/boot.md](docs/architecture/boot.md).
+
+![AngelOS wiring](docs/images/architecture-wiring.svg)
+
+| From | To | What travels |
+| --- | --- | --- |
+| UEFI firmware | angel-boot | loads the EFI app |
+| angel-boot | BootInfo v2 | fills the block |
+| BootInfo v2 | main | adopt(handoff) |
+| acpi | apic | MADT, MCFG |
+| apic | irq | redirection entries |
+| irq | interrupts | installs the gates |
+| pci | ahci | BAR5 |
+| pci | nvme | BAR0 |
+| pci | net | e1000 BAR0 |
+| pci | xhci | BAR0 |
+| dma | ahci | command buffers |
+| dma | nvme | queue pages |
+| ahci | block | sectors |
+| nvme | block | sectors |
+| block | gpt | LBA reads |
+| gpt | fs_mount | AngelData extent |
+| gpt | store | AngelData extent |
+| block | store | record sectors |
+| log | fs_mount | /var/log/boot.log |
+| store | vfs | records |
+| vfs | users | home dirs |
+| shell | vfs | paths, files |
+| shell | sched | worker threads |
+| ush (ring 3) | syscall | SYSCALL instruction |
+| syscall | user | spawn |
+| user | elf | load |
+| syscall | process | pid, fds |
+| input | keymap | make code |
+| input | shell | key bytes |
+| xhci | input | HID key bytes |
+| shell | user | run, spawn |
+| shell | interrupts | reboot, halt |
+
 ## Limitations
 
 - **SMP is tested from the boot CPU.** The shell drives SMP bring-up, IPIs and
