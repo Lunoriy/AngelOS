@@ -3,7 +3,8 @@ name: integrate
 # Integration of one branch into main, on a runner with full git history.
 # Every stage writes its own result into build/gates.txt. The last step runs
 # even when an earlier step failed: it commits that file, pushes it to
-# integrate/<branch>, and moves main only when all four gates are zero.
+# integrate/<branch>, and moves main only after a real merge with four zero
+# gates.
 
 on:
   workflow_dispatch:
@@ -58,6 +59,7 @@ jobs:
         run: |
           set +e
           mkdir -p build
+          echo 0 > /tmp/merged
           {
             echo "branch=$BRANCH"
             echo "base=$(git rev-parse origin/main)"
@@ -113,8 +115,16 @@ jobs:
           echo "stage commit" >> build/gates.txt
           git commit -q -m "$MESSAGE"
           echo "commit code=$?" >> build/gates.txt
+          if [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ]; then
+            echo "nothing to merge: origin/$BRANCH is already in main" >> build/gates.txt
+          else
+            echo "merge commit $(git rev-parse --short HEAD)" >> build/gates.txt
+            echo 1 > /tmp/merged
+          fi
           git log --oneline -1 >> build/gates.txt
 
+      # scripts/build.sh comes first: kernel/src uses include_bytes! on files in
+      # build/, so cargo check cannot pass on a clean checkout.
       - name: gates
         timeout-minutes: 45
         run: |
@@ -122,8 +132,8 @@ jobs:
           touch build/gates.txt
           echo "stage gates" >> build/gates.txt
 
-          cargo check --workspace > /tmp/g-check.log 2>&1; c=$?
           bash scripts/build.sh > /tmp/g-build.log 2>&1; b=$?
+          cargo check --workspace > /tmp/g-check.log 2>&1; c=$?
           python3 scripts/check-docs.py > /tmp/g-docs.log 2>&1; d=$?
           bash scripts/smoke.sh > /tmp/g-smoke.log 2>&1; s=$?
 
@@ -153,6 +163,7 @@ jobs:
           if git ls-files -u | grep -q .; then
             echo "index still unmerged: recording on origin/main" >> build/gates.txt
             git reset -q --hard origin/main
+            echo 0 > /tmp/merged
           fi
 
           git add -f build/gates.txt
@@ -164,6 +175,10 @@ jobs:
 
           if [ "$(cat /tmp/gate.txt 2>/dev/null)" != "GATE check=0 build=0 docs=0 smoke=0" ]; then
             echo "not green, main not touched"
+            exit 1
+          fi
+          if [ "$(cat /tmp/merged 2>/dev/null)" != "1" ]; then
+            echo "nothing merged, main not touched"
             exit 1
           fi
 
