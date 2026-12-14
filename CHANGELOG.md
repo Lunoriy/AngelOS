@@ -32,6 +32,12 @@ a new `## [<version>] - <date>` section.
   suite and a real boot.
 - `scripts/test-storage.sh`: the descriptor plan as a host unit test plus a real
   boot that reads, writes and reads back through AHCI.
+- A browser, stage 1: `kernel/src/browser/` paints one window on the GOP
+  framebuffer with the splash font, decides between a URL and a DuckDuckGo
+  search, sends one plain `GET` over a minimal TCP client of its own and shows
+  the answer as stripped, wrapped text with a scroll position. No CSS, images,
+  JavaScript or TLS; `docs/architecture/browser.md` lists what is missing and
+  why.
 
 ### Changed
 
