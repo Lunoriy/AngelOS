@@ -76,6 +76,7 @@ mod vfs;
 
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicU64, Ordering};
+mod gfx;
 
 /// Kernel heap: slab allocator in front of the buddy frame allocator.
 #[global_allocator]
