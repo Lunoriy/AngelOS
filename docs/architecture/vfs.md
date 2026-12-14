@@ -102,6 +102,19 @@ existing file intact.
   on every operation, so `unlink` between operations turns the next read into
   `ENOENT`.
 
+## Descriptors over a mount point
+
+The descriptor layer never touches a disk itself. It calls the VFS by path, so a
+path below a mount point reaches the AngelFS volume through
+`kernel/src/fs_mount.rs` and everything else stays in the in-memory tree. One
+operation holds the volume lock for its whole length, so two writers cannot
+interleave inside one write.
+
+A failure from the volume arrives as a message from the VFS and `fd.rs`
+translates it once, like every other VFS error. A block device that refuses a
+sector reaches the caller as `EIO`. New data goes to free blocks before the inode
+names them, so a failed write leaves the previous content reachable.
+
 ## Error values
 
 Descriptor syscalls return the negated error number, never `-1`:

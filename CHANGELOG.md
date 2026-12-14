@@ -12,6 +12,9 @@ a new `## [<version>] - <date>` section.
 
 ### Added
 
+- The descriptor layer sits on top of the mounted volume: `open`, `read`,
+  `write`, `lseek`, `stat` and `fstat` resolve a path through the mount
+  table, so ring 3 reaches a file below `/mnt` by descriptor.
 - CI gates as GitHub Actions: `verify` (pinned toolchain, `cargo check
   --workspace`, `scripts/build.sh`, boot smoke test, serial log as an artifact),
   `docs` (relative links and a changelog section for the current version),
