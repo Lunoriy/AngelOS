@@ -1,4 +1,4 @@
-[workspace, "libs/angel-fd"]
+[workspace]
 resolver = "2"
 members = ["kernel", "boot/angel-boot", "boot/angel-installer", "libs/angel-bootinfo", "libs/angelfs"]
 
