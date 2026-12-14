@@ -1,15 +1,17 @@
 //! ANGEL TERM platform — the live terminal widget on the compositor.
 //!
 //! `mod.rs` is the widget itself and has no kernel dependency. This module owns
-//! the single instance, its surface and the three calls that put it on screen.
+//! the single instance, its surface and the calls that put it on screen.
 //!
 //! Status: wired. `kernel/src/main.rs` starts the widget right after the
-//! compositor, and the shell drives it through these three calls below. They are
+//! compositor, and the shell drives it through these calls below. They are
 //! also described in `docs/architecture/graphics.md`.
 //!
 //! ```text
 //! terminal::platform::init()          once, after gfx::platform::init()
 //! terminal::platform::push_key(byte)  from the keyboard path, one byte per key
+//! terminal::platform::page_up()       Page Up, one screen back into history
+//! terminal::platform::page_down()     Page Down, one screen towards the shell
 //! terminal::platform::blink()         once per cursor blink period, about 1 Hz
 //! ```
 //!
@@ -87,7 +89,8 @@ pub fn init() -> bool {
     widget.write_str(
         "angel terminal\n\
          grid 96x30 cells, 8x16 embedded font, 88 % background, 12 px corners\n\
-         keyboard, prompt and cursor blink are wired; the console is the fallback\n",
+         keyboard, prompt and cursor blink are wired; Page Up and Page Down read\n\
+         the scrollback, the console is the fallback\n",
     );
     let Some(id) = compositor.add_surface(widget.width(), widget.height()) else {
         set_error("terminal surface refused by the compositor");
@@ -161,6 +164,10 @@ pub fn write_byte(byte: u8) -> bool {
 }
 
 /// Feed every byte of `text`. Returns false when the widget does not exist.
+///
+/// A newline is a carriage return and a line feed, because the console this text
+/// comes from sends only the line feed and expects the terminal to start the next
+/// line at the left edge.
 pub fn write_str(text: &str) -> bool {
     let Some(widget) = terminal() else {
         return false;
@@ -168,7 +175,12 @@ pub fn write_str(text: &str) -> bool {
     if text.is_empty() {
         return true;
     }
-    widget.write_str(text);
+    for byte in text.bytes() {
+        if byte == b'\n' {
+            widget.feed(b'\r');
+        }
+        widget.feed(byte);
+    }
     show();
     true
 }
@@ -212,6 +224,35 @@ pub fn blink() -> bool {
     };
     widget.toggle_cursor();
     show()
+}
+
+/// One page back into the scrollback ring, as Page Up does. Returns false when
+/// there is no widget or the view is already at the oldest kept line.
+pub fn page_up() -> bool {
+    let Some(widget) = terminal() else {
+        return false;
+    };
+    if !widget.page_up() {
+        return false;
+    }
+    show()
+}
+
+/// One page towards the live grid, as Page Down does. Returns false when there
+/// is no widget or the view is already live.
+pub fn page_down() -> bool {
+    let Some(widget) = terminal() else {
+        return false;
+    };
+    if !widget.page_down() {
+        return false;
+    }
+    show()
+}
+
+/// Rows the live view is scrolled back from the bottom, `0` when live.
+pub fn view() -> u16 {
+    terminal().map(|widget| widget.view()).unwrap_or(0)
 }
 
 /// Damage the widget reports right now, in its own surface space. Used by a
