@@ -44,7 +44,11 @@ and line, the control flow, the invariants and the known limits.
 | [Testing](architecture/testing.md) | how the boot tests wait for the log instead of sleeping |
 | [Network](architecture/net.md) | the e1000 driver, Ethernet/ARP/IPv4/ICMP/UDP, DNS, the Bluetooth test double |
 | [Graphics](architecture/graphics.md) | framebuffer console, compositor, terminal widget, what is wired |
-| [Security](architecture/security.md) | W^X, NX, SMEP/SMAP, pointer checks, accounts, prototypes |
+| [Security](architecture/security.md) | W^X, NX, SMEP/SMAP, pointer checks, accounts |
+
+One page sits outside that set because it follows one path through the system
+rather than one subsystem: [the login](LOGIN.md) describes the prompt before the
+shell, where the password hashes live, the lockout and what is still weak.
 
 ## Decisions
 
