@@ -395,6 +395,49 @@ pub fn run() -> (usize, usize) {
         "config: empty file keeps the default",
     );
 
+    // --- DHCP ---------------------------------------------------------------
+    // The exchange itself is proven by the host tests in `libs/angeldhcp`. These
+    // checks prove that the kernel links that crate and drives its two entry
+    // points, so a regression in the wiring cannot hide behind green host tests.
+    let mut discover = [0u8; angeldhcp::MIN_MESSAGE];
+    match angeldhcp::write_discover(&mut discover, OUR_MAC, 0x3D2A_4F11, Some("angel")) {
+        Ok(len) => {
+            report.check(
+                len == angeldhcp::MIN_MESSAGE,
+                "dhcp: DISCOVER is the minimum 300 octets",
+            );
+            report.check(
+                discover[240] == angeldhcp::OPTION_MESSAGE_TYPE && discover[242] == 1,
+                "dhcp: DISCOVER carries message type 1",
+            );
+            report.check(
+                discover[236..240] == angeldhcp::MAGIC_COOKIE,
+                "dhcp: magic cookie sits at offset 236",
+            );
+        }
+        Err(_) => report.check(false, "dhcp: DISCOVER refused a 300-byte buffer"),
+    }
+    report.check(
+        angeldhcp::parse(&[0u8; 12]).is_err(),
+        "dhcp: reply shorter than the header rejected",
+    );
+    let mut client = angeldhcp::Client::new(0x3D2A_4F11);
+    let _ = client.begin();
+    report.check(
+        matches!(
+            client.on_deadline(),
+            angeldhcp::Step::Failed(angeldhcp::Error::Timeout)
+        ),
+        "dhcp: a deadline ends the exchange in timeout",
+    );
+    report.check(
+        matches!(
+            client.retry(),
+            angeldhcp::Step::SendDiscover { retry: true, .. }
+        ),
+        "dhcp: the retry asks for a fresh DISCOVER",
+    );
+
     // --- ARP cache ----------------------------------------------------------
     let mut cache = Cache::new();
     cache.insert(PEER_IP, PEER_MAC, 1_000);

@@ -349,6 +349,14 @@ pub fn init() {
     }
 }
 
+/// One fresh reading from the CMOS clock, for the `date` and `time` commands.
+/// No anchor and no log line: the caller prints what it gets, and a failed read
+/// is reported as `None` instead of a made-up time.
+#[cfg(any(target_os = "none", target_os = "uefi"))]
+pub fn read_rtc() -> Option<Timestamp> {
+    read_fields().map(fields_to_unix)
+}
+
 /// Seconds since the epoch, advanced from the timer ticks. Never reads the RTC.
 #[cfg(any(target_os = "none", target_os = "uefi"))]
 pub fn now() -> Timestamp {

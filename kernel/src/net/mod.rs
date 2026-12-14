@@ -1,8 +1,8 @@
 //! ANGEL NET — Ethernet, ARP, IPv4 and ICMP echo over one Intel e1000.
 //!
 //! Scope of this slice: find a NIC during PCI enumeration, bring it up, and
-//! speak Ethernet/ARP/IPv4/ICMP echo, UDP and DNS. There is no TCP, DHCP, IPv6,
-//! routing or socket layer yet.
+//! speak Ethernet/ARP/IPv4/ICMP echo, UDP, DNS and a DHCP client. There is no
+//! TCP, IPv6, routing or socket layer yet.
 //!
 //! Receive is polled. Interrupts stay masked in the controller (`IMS = 0`) and
 //! [`poll`] drains the ring on demand: the boot path is single-threaded, there is
@@ -14,6 +14,7 @@
 
 pub mod arp;
 pub mod config;
+pub mod dhcp;
 pub mod dns;
 pub mod e1000;
 pub mod ethernet;
@@ -217,6 +218,15 @@ pub fn configuration() -> Config {
     *CONFIG.lock()
 }
 
+/// Adopt a configuration that did not come from `/etc/network.conf`, which in
+/// this slice means a DHCP lease. One entry point, one store: ARP, IPv4 and the
+/// boot probe read the address through [`configuration`] either way.
+pub fn adopt(config: Config) -> Config {
+    *CONFIG.lock() = config;
+    CACHE.lock().clear();
+    config
+}
+
 pub fn ready() -> bool {
     e1000::is_ready()
 }
@@ -329,21 +339,20 @@ fn handle_ipv4(source_mac: Mac, payload: &[u8]) {
         }
     };
     IPV4_FRAMES.fetch_add(1, Ordering::Relaxed);
+    if header.protocol == ipv4::PROTOC_UDP {
+        // A DHCP reply arrives as a broadcast until the machine owns an
+        // address, so UDP is handed over before the destination check.
+        handle_udp(header.source, header.destination, body);
+        return;
+    }
     let config = *CONFIG.lock();
     if header.destination != config.address {
         IPV4_NOT_OURS.fetch_add(1, Ordering::Relaxed);
         return;
     }
-    match header.protocol {
-        ipv4::PROTOC_ICMP => {}
-        ipv4::PROTOC_UDP => {
-            handle_udp(header.source, body);
-            return;
-        }
-        _ => {
-            IPV4_UNSUPPORTED.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
+    if header.protocol != ipv4::PROTOC_ICMP {
+        IPV4_UNSUPPORTED.fetch_add(1, Ordering::Relaxed);
+        return;
     }
     let echo = match icmp::parse(body) {
         Ok(echo) => echo,
@@ -387,11 +396,17 @@ fn handle_ipv4(source_mac: Mac, payload: &[u8]) {
     }
 }
 
-/// One received datagram. The DNS client is the only listener; a datagram for
-/// another port is counted and dropped.
-fn handle_udp(source: Ipv4, payload: &[u8]) {
-    let config = *CONFIG.lock();
-    match udp::parse(payload, source, config.address) {
+/// One received datagram. The DHCP client wants the whole segment, the DNS
+/// client the payload of its own port; everything else is counted and dropped.
+fn handle_udp(source: Ipv4, destination: Ipv4, payload: &[u8]) {
+    if payload.len() >= udp::HEADER_LEN {
+        let destination_port = u16::from_be_bytes([payload[2], payload[3]]);
+        if destination_port == angeldhcp::CLIENT_PORT {
+            dhcp::handle_datagram(payload, source, destination);
+            return;
+        }
+    }
+    match udp::parse(payload, source, destination) {
         Ok((datagram, body)) => {
             UDP_RECEIVED.fetch_add(1, Ordering::Relaxed);
             if dns::receive(source, datagram.destination_port, body) {
