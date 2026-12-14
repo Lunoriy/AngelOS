@@ -2,8 +2,8 @@
 name = "angel-shell"
 version = "0.1.0"
 edition = "2021"
-description = "The command engine behind the AngelOS shell file commands"
-license = "MIT"
+description = "ANGEL OS shell command engine: file commands, redirection and pipes over the descriptor layer"
+publish = false
 
 [dependencies]
 angel-fd = { path = "../angel-fd" }
