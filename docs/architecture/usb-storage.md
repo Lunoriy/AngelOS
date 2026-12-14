@@ -7,10 +7,12 @@ The short version: one stick per machine, read only, GPT and FAT32 only, mounted
 at `/usb`. No hubs, no hot-plug, no writing.
 
 Note on this branch: it carries the transport module, the block sink, the mount
-and their host tests, but not the wiring. The commit that adds the bulk
-endpoints to the xHCI driver, `block::Device::Usb`, the VFS hooks and the shell
-commands is still to come, and the two installer tests named below land with it.
-Until then nothing in the kernel calls these modules.
+and their host tests, but not the wiring. The wiring is one commit in this tree,
+`patches/0003-usb-storage.patch`. It adds the bulk endpoints to the xHCI driver,
+`block::Device::Usb`, the VFS hooks and the shell commands, and the two
+installer tests named below. Apply it with
+`git am patches/0003-usb-storage.patch`. Until then nothing in the kernel calls
+these modules.
 
 | File | Role |
 | --- | --- |
