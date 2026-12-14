@@ -32,35 +32,47 @@ jobs:
           python3 - <<'PY'
           import pathlib, sys
 
-          def swap(text, old, new, label):
-              if old not in text:
-                  sys.exit("patch target missing: " + label)
-              return text.replace(old, new, 1)
+          def lines_of(path):
+              return pathlib.Path(path).read_text().split("\n")
+
+          def at(lines, needle):
+              for i, line in enumerate(lines):
+                  if line.strip() == needle:
+                      return i
+              sys.exit("patch target missing: " + needle)
 
           a = pathlib.Path("kernel/src/ahci.rs")
-          s = a.read_text()
-          s = swap(s, """    // Command header DW0: CFL 5 DWORDs for the 20-byte H2D Register FIS, C set
-              // so BSY clears on R_OK, W for a device write, PMP zero.
-              // DW1 bits 15:0: PRDTL, the number of entries, never a byte count.
-              // DW1 bits 31:16 are PRDBC and belong to the HBA.
-              let flags = CMD_CFL_DWORDS | CMD_CLEAR_BUSY | if write { CMD_WRITE } else { 0 };
-              // SAFETY: `cmd` is the page-aligned command list in BSS; its first 32 bytes
-              // are the slot-0 command header, and only 16 bytes are written here.
-              unsafe {
-                  ptr::write_volatile(cmd as *mut u32, flags);
-                  ptr::write_volatile((cmd + 4) as *mut u32, prdtl as u32);""".replace("\n    ", "\n").replace("\n          ", "\n"), """    // Command header DW0: CFL 5 DWORDs for the 20-byte H2D Register FIS, C set
-              // so BSY clears on R_OK, W for a device write, PMP zero, and PRDTL in bits
-              // 31:16 (AHCI 1.3.1 \u00a74.2.2). PRDTL is a count of 16-byte entries in the
-              // *upper* half of the first DWORD, never a byte count and never DW1.
-              // DW1 is PRDBC in bits 31:16 and belongs to the HBA: it is zeroed here and
-              // read back after completion.
-              let flags = CMD_CFL_DWORDS | CMD_CLEAR_BUSY | if write { CMD_WRITE } else { 0 };
-              // SAFETY: `cmd` is the page-aligned command list in BSS; its first 32 bytes
-              // are the slot-0 command header, and only 16 bytes are written here.
-              unsafe {
-                  ptr::write_volatile(cmd as *mut u32, flags | ((prdtl as u32) << 16));
-                  ptr::write_volatile((cmd + 4) as *mut u32, 0);""".replace("\n    ", "\n").replace("\n          ", "\n"), "header")
-          a.write_text(s)
+          src = lines_of("kernel/src/ahci.rs")
+          src[at(src, "ptr::write_volatile(cmd as *mut u32, flags);")] = "        ptr::write_volatile(cmd as *mut u32, flags | ((prdtl as u32) << 16));"
+          src[at(src, "ptr::write_volatile((cmd + 4) as *mut u32, prdtl as u32);")] = "        ptr::write_volatile((cmd + 4) as *mut u32, 0);"
+          src[at(src, "// DW1 bits 15:0: PRDTL, the number of entries, never a byte count.")] = "    // DW0 bits 31:16 carry PRDTL: a count of 16-byte entries, never a byte count."
+          src[at(src, "// DW1 bits 31:16 are PRDBC and belong to the HBA.")] = "    // DW1 is PRDBC and belongs to the HBA: zeroed here, read back on completion."
+          j = at(src, "let prdbc = word >> 16;")
+          src[j] = "\n".join([
+              "            // AHCI 1.3.1 puts PRDBC in DW1 bits 31:16. QEMU stores the raw byte",
+              "            // count in the whole DWORD, so both layouts are accepted here.",
+              "            let prdbc_high = word >> 16;",
+              "            let prdbc = if prdbc_high != 0 { prdbc_high } else { word & 0xFFFF };",
+          ])
+          k = at(src, "LAST_PRDTL.store(word & 0xFFFF, Ordering::Relaxed);")
+          src[k] = "\n".join([
+              "            let dw0 = unsafe { ptr::read_volatile(cmd as *const u32) };",
+              "            LAST_PRDTL.store(dw0 >> 16, Ordering::Relaxed);",
+          ])
+          a.write_text("\n".join(src))
+
+          b = pathlib.Path("kernel/src/ahci_prdt.rs")
+          doc = lines_of("kernel/src/ahci_prdt.rs")
+          d = at(doc, "//! Length in DWORDs; DW1 bits 15:0 are `PRDTL`, the length of the scatter/gather")
+          doc[d:d + 4] = [
+              "//! Length in DWORDs, and DW0 bits 31:16 are `PRDTL`, the length of the",
+              "//! scatter/gather descriptor table *in entries*. DW1 bits 31:16 are `PRDBC`,",
+              "//! the byte count the HBA reports; they belong to the HBA, not to the driver.",
+              "//! `PRDTL` is a count of 16-byte entries, never a byte length.",
+          ]
+          doc[at(doc, "/// Value for command-header DW1 bits 15:0.")] = "/// Value for command-header DW0 bits 31:16."
+          doc[at(doc, "/// DW1 bits 15:0.")] = "/// DW0 bits 31:16."
+          b.write_text("\n".join(doc))
           print("patched")
           PY
 
