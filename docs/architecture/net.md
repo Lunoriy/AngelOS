@@ -13,6 +13,52 @@ The rest of this page describes the two things that do exist on the network
 side - a read-only PCI inventory and a Bluetooth HCI transport - and then lists
 the layers that are missing.
 
+> The layers below are out of date for `kernel/src/net/`: that directory now has
+> an e1000 driver, Ethernet, ARP, IPv4 and ICMP echo, and the boot path can
+> obtain an address over DHCP. `kernel/src/net/` is the reference; the missing
+> layers named further down still hold for everything it does not list (TCP,
+> IPv6, sockets, a routing table).
+
+## Obtaining an address
+
+Nobody types an address. When the adapter is up and `/etc/network.conf` holds no
+static configuration, the boot path runs one DHCP exchange. The packet codec and
+the exchange state machine live in `libs/angeldhcp`, where host tests prove them;
+`kernel/src/net/dhcp.rs` owns the device side.
+
+One transaction id covers the whole exchange:
+
+| Step | Message | Direction |
+| --- | --- | --- |
+| 1 | DISCOVER, option 53 = 1, option 55 asks for mask/router/DNS/lease | client broadcast, UDP 68 -> 67 |
+| 2 | OFFER, option 53 = 2, with option 54, 51, 1, 3, 6 | server -> client |
+| 3 | REQUEST, option 53 = 3, option 50 = offered address, option 54 from the OFFER | client broadcast |
+| 4 | ACK, option 53 = 5 | server -> client |
+
+The ACK's `yiaddr`, option 1 (subnet mask), option 3 (router) and option 6
+domain name server go into the one configuration store in
+`kernel/src/net/config.rs`, `source` becomes `dhcp`, and ARP, IPv4 and the boot
+probe read them back through `net::configuration()`. A missing option 1 is
+replaced by the class default mask of the offered address and the boot line says
+`mask class default`, so the stack never runs with a zero mask.
+
+Waiting is bounded. Each step waits 1000 ms; after the first timeout the client
+spends one retry with the same transaction id and 2000 ms per step, then prints
+one `[dhcp] address    none | <reason> | ...` line and boot continues. The worst
+case on a network that is not there is six seconds.
+
+Out of scope in this slice:
+
+- no renewal, no release and no decline: the lease is used for the session and no
+  timer is armed, so it expires without the stack noticing;
+- no static fallback beyond `/etc/network.conf` and the documented QEMU default,
+  and no DHCP when a static address is configured;
+- no IPv6 and no DHCPv6, no relay agent, and only the first address of a
+  multi-address option list is kept;
+- no UDP socket layer: the DHCP client is the only UDP user and builds its own
+  datagram. The UDP checksum is verified when the server sets one; a zero
+  checksum means the sender did not compute it, which IPv4 allows.
+
 ## Status by layer
 
 | Layer | State | Evidence |

@@ -32,6 +32,9 @@ a new `## [<version>] - <date>` section.
   suite and a real boot.
 - `scripts/test-storage.sh`: the descriptor plan as a host unit test plus a real
   boot that reads, writes and reads back through AHCI.
+- A DHCP client: `libs/angeldhcp` carries the DISCOVER/OFFER/REQUEST/ACK codec
+  and its state machine with host tests, and the boot path runs it once to fill
+  the address, mask, gateway and DNS server in the network configuration.
 
 ### Changed
 
