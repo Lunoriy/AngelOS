@@ -12,6 +12,10 @@ a new `## [<version>] - <date>` section.
 
 ### Added
 
+- The Files window can copy, rename and delete. Delete asks `y/n` first, F2 and
+  F5 open a name line, and one status line reports done or the error. Copy and
+  rename are a host-tested tree walk over the calls AngelFS already has; the
+  window itself still needs a real boot.
 - A terminal widget for the compositor, in `kernel/src/terminal/`: an embedded
   8x16 bitmap font for ASCII 32..126, a text grid of character and attribute
   cells with a deferred wrap at the right edge, line feed, carriage return,
@@ -151,8 +155,8 @@ machine before the release.
 
 ### Removed
 
-- The separate status, blocker, queue and architecture documents that had drifted
-  apart. Their content lives in the README now.
+The separate status, blocker, queue and architecture documents that had drifted
+apart. Their content lives in the README now.
 
 ### Known limitations
 
