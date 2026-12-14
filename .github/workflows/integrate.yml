@@ -96,26 +96,37 @@ jobs:
               echo "revert conflict: $(git diff --name-only --diff-filter=U | paste -sd' ' -)" >> build/gates.txt
               other=$(git diff --name-only --diff-filter=U | grep -v '^kernel/src/main.rs$' | paste -sd' ' -)
               ann revert-conflict "code=$rc other=$other"
-              if [ -z "$other" ]; then
-                git show ":2:kernel/src/main.rs" > /tmp/ours.rs
-                git show ":3:kernel/src/main.rs" | grep -E '^[[:space:]]*(pub )?(mod|use) ' > /tmp/lines.txt
-                python3 scripts/main-rs-merge.py /tmp/ours.rs /tmp/lines.txt kernel/src/main.rs >> build/gates.txt 2>&1
-                git add kernel/src/main.rs >> build/gates.txt 2>&1
-                if ! GIT_EDITOR=true git revert --continue >> build/gates.txt 2>&1; then
-                  echo "revert continue failed, aborting" >> build/gates.txt
-                  git revert --abort >> build/gates.txt 2>&1
-                  exit 0
-                fi
-                echo "revert resolved on main.rs" >> build/gates.txt
-              else
+              if [ -n "$other" ]; then
                 git revert --abort >> build/gates.txt 2>&1
                 echo "revert aborted, nothing forced" >> build/gates.txt
                 git log --oneline -1 >> build/gates.txt
                 exit 0
               fi
+              git show "origin/main:kernel/src/main.rs" > /tmp/ours.rs
+              git show ":3:kernel/src/main.rs" | grep -E '^[[:space:]]*(pub )?(mod|use) ' > /tmp/lines.txt
+              python3 scripts/main-rs-merge.py /tmp/ours.rs /tmp/lines.txt kernel/src/main.rs >> build/gates.txt 2>&1
+              git add kernel/src/main.rs >> build/gates.txt 2>&1
+              if ! GIT_EDITOR=true git revert --continue >> build/gates.txt 2>&1; then
+                echo "revert continue failed, aborting" >> build/gates.txt
+                git revert --abort >> build/gates.txt 2>&1
+                exit 0
+              fi
             fi
-            echo "head after revert $(git rev-parse --short HEAD)" >> build/gates.txt
-            ann revert-ok "head=$(git rev-parse --short HEAD)"
+
+            # main's kernel/src/main.rs stays: only the mod and use lines of the
+            # reverted tree are added, the same rule as for a merge.
+            git show "origin/main:kernel/src/main.rs" > /tmp/ours.rs
+            git show "HEAD:kernel/src/main.rs" | grep -E '^[[:space:]]*(pub )?(mod|use) ' > /tmp/lines.txt
+            python3 scripts/main-rs-merge.py /tmp/ours.rs /tmp/lines.txt kernel/src/main.rs >> build/gates.txt 2>&1
+            git add kernel/src/main.rs >> build/gates.txt 2>&1
+
+            # Keep main's helper workflows: a push that changes a file under
+            # .github/workflows needs the workflows scope, which GITHUB_TOKEN
+            # does not have.
+            git checkout origin/main -- .github/workflows >> build/gates.txt 2>&1
+            git commit --amend --no-edit >> build/gates.txt 2>&1
+            echo "revert commit $(git rev-parse --short HEAD)" >> build/gates.txt
+            ann revert-ok "head=$(git rev-parse --short HEAD) files=$(git show --name-only --pretty=format: HEAD | paste -sd, - | cut -c1-300)"
           fi
 
           echo "stage merge" >> build/gates.txt
