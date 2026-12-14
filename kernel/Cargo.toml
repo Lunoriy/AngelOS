@@ -23,3 +23,5 @@ angel-bootinfo = { path = "../libs/angel-bootinfo" }
 # Descriptor slots, open file descriptions and the offset rules. Kept in a
 # library so the table has host tests; the kernel supplies the VFS behind it.
 angel-fd = { path = "../libs/angel-fd" }
+# The shell command engine: parsing, redirection and pipes over angel-fd.
+angel-shell = { path = "../libs/angel-shell" }

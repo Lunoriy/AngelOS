@@ -6,6 +6,7 @@ members = [
     "boot/angel-installer",
     "libs/angel-bootinfo",
     "libs/angel-fd",
+    "libs/angel-shell",
 ]
 
 [profile.dev]
