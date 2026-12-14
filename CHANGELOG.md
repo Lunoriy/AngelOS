@@ -82,6 +82,11 @@ a new `## [<version>] - <date>` section.
 
 ### Changed
 
+- `reboot`, `shutdown`, `halt` and `poweroff` in the kernel shell need the word
+  `now` after the command name, so a stray line cannot reset or halt the
+  machine.
+- `manager usb` reports the xHCI controller state and the HID boot keyboard
+  instead of claiming that no USB driver exists.
 - The boot tests wait for the shell prompt with a timeout instead of sleeping
   a fixed time, so a slow emulator no longer turns a good boot red.
 - `scripts/test-storage.sh` boots the raw GPT/FAT image with an NVMe namespace

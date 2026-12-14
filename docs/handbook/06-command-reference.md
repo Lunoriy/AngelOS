@@ -96,8 +96,8 @@ Root-only: `useradd`, `userdel`, `reboot`, `shutdown`, `halt`, `poweroff` and
 | --- | --- | --- |
 | `user` | `user run ush` | ring-3 processes; `run <name>`, `test`, `badelf` |
 | `ps` | `ps` | process listing |
-| `reboot` | `reboot` | reset through the ACPI reset register |
-| `shutdown` | `shutdown` | stop the kernel; `halt`, `poweroff` are aliases |
+| `reboot` | `reboot now` | reset through the ACPI reset register; needs `now` |
+| `shutdown` | `shutdown now` | stop the kernel; `halt`, `poweroff` are aliases; needs `now` |
 | `fault` | `fault` | breakpoint to test exception entry; halts |
 | `echo` | `echo hello` | print the arguments |
 
@@ -124,6 +124,11 @@ hello world
 
 - `help` prints 51 entries. `sched` and `echo` are implemented and are not in
   that list.
+- `reboot`, `shutdown`, `halt` and `poweroff` do nothing without the word `now`
+  after the command name; a bare name prints one line and leaves the machine
+  running.
+- `manager usb` also prints the xHCI controller state and the HID boot keyboard
+  state.
 - Aliases the match accepts and `help` does not show: `?`, `info`, `cpu`,
   `ports`, `perf`, `halt`, `poweroff`.
 - An unknown command prints `angel: command not found: <word>`.
