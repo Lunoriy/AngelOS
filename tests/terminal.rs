@@ -26,6 +26,9 @@ mod gfx;
 #[path = "../kernel/src/terminal/mod.rs"]
 mod terminal;
 
+#[path = "../kernel/src/console_router.rs"]
+mod console_router;
+
 use gfx::{blend, blend_over, Compositor, Rect};
 use terminal::{
     corner_coverage, font8x16, Cursor, Selection, Style, Terminal, ATTR_INVERSE, DEFAULT_ACCENT,
@@ -528,4 +531,48 @@ fn render_a_preview_image() {
     }
     assert!(compositor.compose() > 0);
     write_ppm(&compositor, "build/terminal-preview.ppm");
+}
+
+// ---------------------------------------------------------------------------
+// Output routing and the console fallback
+// ---------------------------------------------------------------------------
+
+/// Console stand-in for the router: it records what a machine without a
+/// compositor would print.
+struct RecordingConsole {
+    text: alloc::string::String,
+}
+
+impl console_router::Console for RecordingConsole {
+    fn write_str(&mut self, text: &str) {
+        self.text.push_str(text);
+    }
+}
+
+/// No widget: the text lands on the console and the call does not panic. This
+/// is the path a failed `terminal::platform::init` leaves the shell on, so the
+/// screen is never left black.
+#[test]
+fn no_widget_keeps_the_console_path() {
+    let mut console = RecordingConsole {
+        text: alloc::string::String::new(),
+    };
+    let mut none: Option<Terminal> = None;
+    let routed = console_router::route(none.as_mut(), &mut console, "angelos:/# ls\n");
+    assert!(!routed, "the router must report the console path");
+    assert_eq!(console.text, "angelos:/# ls\n");
+}
+
+/// A widget takes the text and the console stays empty.
+#[test]
+fn a_widget_takes_the_output_before_the_console() {
+    let mut terminal = widget(16, 4);
+    let mut console = RecordingConsole {
+        text: alloc::string::String::new(),
+    };
+    let routed = console_router::route(Some(&mut terminal), &mut console, "ok");
+    assert!(routed, "the router must report the widget path");
+    assert!(console.text.is_empty());
+    assert_eq!(terminal.row_text(0), "ok");
+    assert_eq!(terminal.cursor(), (0, 2));
 }
