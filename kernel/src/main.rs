@@ -50,6 +50,7 @@ mod gpt;
 mod heap;
 mod image;
 mod kimage;
+mod keymap;
 mod input;
 mod interrupts;
 mod irq;
@@ -73,6 +74,8 @@ mod uefi;
 mod user;
 mod users;
 mod vfs;
+mod xhci;
+mod xhci_core;
 
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -568,6 +571,10 @@ fn kernel_main() -> usize {
     let phase_tsc = unsafe { core::arch::x86_64::_rdtsc() };
     cpu::set_tsc_hz(tsc_hz);
     kprintln!("[ bench] tsc          {} MHz | measured against the PIT", tsc_hz / 1_000_000);
+
+    // USB HID: one xHCI controller and one boot keyboard. The driver prints its
+    // own report lines; a missing controller is a log line, not a boot failure.
+    xhci::init();
 
     let clock = apic::init(tick_hz);
     let phase_apic = unsafe { core::arch::x86_64::_rdtsc() };

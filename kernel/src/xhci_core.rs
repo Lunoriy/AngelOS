@@ -1,0 +1,402 @@
+//! ANGEL xHCI CORE — the parts of the USB path that need no controller.
+//!
+//! Three pieces live here because they can be checked on a host:
+//!
+//! * ring pointer arithmetic, including the wrap that flips the cycle state and
+//!   the Link TRB the producer has to write when it wraps;
+//! * the bounded wait helpers, so no register poll can spin forever;
+//! * the HID boot-report decoder, which turns eight report bytes into the same
+//!   key bytes `input.rs` produces for PS/2.
+//!
+//! `kernel/src/xhci.rs` drives real hardware on top of these types, and
+//! `tests/xhci_hid.rs` compiles this file into a host binary unchanged.
+
+use crate::keymap;
+
+// ---------------------------------------------------------------------------
+// Bounded waits
+// ---------------------------------------------------------------------------
+
+/// A point in time, expressed on the TSC. A wait is a comparison against it,
+/// never a loop over an open-ended condition.
+#[derive(Clone, Copy)]
+pub struct Deadline {
+    start: u64,
+    ticks: u64,
+}
+
+impl Deadline {
+    /// Build a deadline `micros` in the future from `start`. A zero frequency
+    /// (the TSC was not calibrated yet) makes one tick equal one microsecond,
+    /// so the wait is still bounded; callers only use that fallback before
+    /// `bench::calibrate_tsc` has run.
+    pub fn after(start: u64, tsc_hz: u64, micros: u64) -> Self {
+        let hz = if tsc_hz == 0 { 1_000_000 } else { tsc_hz };
+        let ticks = (micros as u128 * hz as u128 / 1_000_000) as u64;
+        Deadline {
+            start,
+            ticks: ticks.max(1),
+        }
+    }
+
+    /// True once the bound has passed. Wrapping arithmetic keeps a counter
+    /// wrap from turning into a missed timeout.
+    pub fn reached(&self, now: u64) -> bool {
+        now.wrapping_sub(self.start) >= self.ticks
+    }
+
+    pub fn ticks(&self) -> u64 {
+        self.ticks
+    }
+}
+
+/// A count of attempts for waits that have no clock (register reads on a
+/// controller that may not answer at all).
+#[derive(Clone, Copy)]
+pub struct SpinBudget {
+    left: u32,
+}
+
+impl SpinBudget {
+    pub fn new(limit: u32) -> Self {
+        SpinBudget { left: limit }
+    }
+
+    /// Consume one attempt. `false` means the budget is gone.
+    pub fn take(&mut self) -> bool {
+        if self.left == 0 {
+            return false;
+        }
+        self.left -= 1;
+        true
+    }
+
+    pub fn left(&self) -> u32 {
+        self.left
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ring pointers
+// ---------------------------------------------------------------------------
+
+/// Producer side of a transfer or command ring.
+///
+/// The last slot of the ring holds a Link TRB, so `usable` slots carry work.
+/// When the producer steps past the last usable slot it wraps to zero, flips
+/// the producer cycle state and reports the Link TRB it has to write with the
+/// cycle bit of the pass that just ended.
+#[derive(Clone, Copy)]
+pub struct Ring {
+    size: u16,
+    usable: u16,
+    index: u16,
+    cycle: bool,
+}
+
+impl Ring {
+    pub const fn new(size: u16) -> Self {
+        let size = if size < 2 { 2 } else { size };
+        Ring {
+            size,
+            usable: size - 1,
+            index: 0,
+            cycle: true,
+        }
+    }
+
+    pub fn slot(&self) -> (u16, bool) {
+        (self.index, self.cycle)
+    }
+
+    pub fn index(&self) -> u16 {
+        self.index
+    }
+
+    pub fn cycle(&self) -> bool {
+        self.cycle
+    }
+
+    pub fn size(&self) -> u16 {
+        self.size
+    }
+
+    pub fn usable(&self) -> u16 {
+        self.usable
+    }
+
+    /// Move to the next slot. `Some((index, cycle))` means the ring wrapped:
+    /// the caller writes the Link TRB at that index with that cycle bit before
+    /// it uses the new slot.
+    pub fn advance(&mut self) -> Option<(u16, bool)> {
+        let finished = self.cycle;
+        self.index += 1;
+        if self.index >= self.usable {
+            self.index = 0;
+            self.cycle = !self.cycle;
+            return Some((self.usable, finished));
+        }
+        None
+    }
+}
+
+/// Consumer side of the event ring. The event ring has no Link TRB: it is a
+/// plain circular array of `size` TRBs, and its consumer cycle state flips on
+/// every wrap.
+#[derive(Clone, Copy)]
+pub struct Consumer {
+    size: u16,
+    index: u16,
+    cycle: bool,
+}
+
+impl Consumer {
+    pub const fn new(size: u16) -> Self {
+        Consumer {
+            size: if size < 1 { 1 } else { size },
+            index: 0,
+            cycle: true,
+        }
+    }
+
+    pub fn slot(&self) -> (u16, bool) {
+        (self.index, self.cycle)
+    }
+
+    pub fn cycle(&self) -> bool {
+        self.cycle
+    }
+
+    /// Step to the next event slot; `true` when the pointer wrapped.
+    pub fn advance(&mut self) -> bool {
+        self.index += 1;
+        if self.index >= self.size {
+            self.index = 0;
+            self.cycle = !self.cycle;
+            return true;
+        }
+        false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HID boot keyboard
+// ---------------------------------------------------------------------------
+
+pub const REPORT_BYTES: usize = 8;
+/// USB HID usage IDs, keyboard page 0x07, that this driver names.
+pub const USAGE_ROLLOVER: u8 = 0x01;
+pub const USAGE_CAPS_LOCK: u8 = 0x39;
+pub const USAGE_RIGHT: u8 = 0x4F;
+pub const USAGE_LEFT: u8 = 0x50;
+pub const USAGE_DOWN: u8 = 0x51;
+pub const USAGE_UP: u8 = 0x52;
+
+/// Translate a boot-keyboard usage ID into the set-1 make code that
+/// `keymap.rs` understands. Keys without a set-1 equivalent return `None` and
+/// produce no byte, exactly like an unmapped PS/2 scancode.
+pub fn usage_to_make(usage: u8) -> Option<u8> {
+    Some(match usage {
+        0x04 => 0x1E, // a
+        0x05 => 0x30, // b
+        0x06 => 0x2E, // c
+        0x07 => 0x20, // d
+        0x08 => 0x12, // e
+        0x09 => 0x21, // f
+        0x0A => 0x22, // g
+        0x0B => 0x23, // h
+        0x0C => 0x17, // i
+        0x0D => 0x24, // j
+        0x0E => 0x25, // k
+        0x0F => 0x26, // l
+        0x10 => 0x32, // m
+        0x11 => 0x31, // n
+        0x12 => 0x18, // o
+        0x13 => 0x19, // p
+        0x14 => 0x10, // q
+        0x15 => 0x13, // r
+        0x16 => 0x1F, // s
+        0x17 => 0x14, // t
+        0x18 => 0x16, // u
+        0x19 => 0x2F, // v
+        0x1A => 0x11, // w
+        0x1B => 0x2D, // x
+        0x1C => 0x15, // y
+        0x1D => 0x2C, // z
+        0x1E => 0x02, // 1
+        0x1F => 0x03, // 2
+        0x20 => 0x04, // 3
+        0x21 => 0x05, // 4
+        0x22 => 0x06, // 5
+        0x23 => 0x07, // 6
+        0x24 => 0x08, // 7
+        0x25 => 0x09, // 8
+        0x26 => 0x0A, // 9
+        0x27 => 0x0B, // 0
+        0x28 => 0x1C, // Enter
+        0x29 => 0x01, // Escape, present in the PS/2 table but not translated
+        0x2A => 0x0E, // Backspace
+        0x2B => 0x0F, // Tab
+        0x2C => 0x39, // Space
+        0x2D => 0x0C, // -
+        0x2E => 0x0D, // =
+        0x2F => 0x1A, // [
+        0x30 => 0x1B, // ]
+        0x31 => 0x2B, // backslash
+        0x33 => 0x27, // ;
+        0x34 => 0x28, // '
+        0x35 => 0x29, // `
+        0x36 => 0x33, // ,
+        0x37 => 0x34, // .
+        0x38 => 0x35, // /
+        0x39 => 0x3A, // Caps Lock
+        _ => return None,
+    })
+}
+
+/// Keyboard state decoded from a stream of eight-byte boot reports.
+///
+/// The report is a snapshot of the keys held down, not a list of events, so a
+/// byte is produced only for a key that was not in the previous report. That
+/// also suppresses the typematic repeats a held key would otherwise generate.
+#[derive(Clone, Copy)]
+pub struct Decoder {
+    shift: bool,
+    control: bool,
+    caps: bool,
+    previous: [u8; 6],
+    queue: [u8; 8],
+    head: u8,
+    len: u8,
+    rollovers: u32,
+    events: u32,
+}
+
+impl Decoder {
+    pub const fn new() -> Self {
+        Decoder {
+            shift: false,
+            control: false,
+            caps: false,
+            previous: [0; 6],
+            queue: [0; 8],
+            head: 0,
+            len: 0,
+            rollovers: 0,
+            events: 0,
+        }
+    }
+
+    pub fn shift(&self) -> bool {
+        self.shift
+    }
+
+    pub fn control(&self) -> bool {
+        self.control
+    }
+
+    pub fn caps(&self) -> bool {
+        self.caps
+    }
+
+    pub fn rollovers(&self) -> u32 {
+        self.rollovers
+    }
+
+    pub fn events(&self) -> u32 {
+        self.events
+    }
+
+    fn push(&mut self, byte: u8) {
+        let tail = (self.head as usize + self.len as usize) % self.queue.len();
+        if self.len as usize == self.queue.len() {
+            return;
+        }
+        self.queue[tail] = byte;
+        self.len += 1;
+        self.events += 1;
+    }
+
+    /// Take one byte the decoder produced. `None` when nothing is pending.
+    pub fn pop(&mut self) -> Option<u8> {
+        if self.len == 0 {
+            return None;
+        }
+        let byte = self.queue[self.head as usize];
+        self.head = (self.head + 1) % self.queue.len() as u8;
+        self.len -= 1;
+        Some(byte)
+    }
+
+    pub fn pending(&self) -> usize {
+        self.len as usize
+    }
+
+    /// Decode one report. Returns how many bytes it queued. A rollover report
+    /// queues nothing: the host cannot tell which keys were hit, and inventing
+    /// one is worse than dropping the report.
+    pub fn feed(&mut self, report: &[u8; REPORT_BYTES]) -> usize {
+        let modifiers = report[0];
+        self.shift = modifiers & 0x22 != 0;
+        self.control = modifiers & 0x11 != 0;
+
+        let mut keys = [0u8; 6];
+        keys.copy_from_slice(&report[2..8]);
+
+        let mut rollover = false;
+        for key in keys.iter() {
+            if *key == USAGE_ROLLOVER {
+                rollover = true;
+            }
+        }
+        if rollover {
+            self.rollovers += 1;
+            self.previous = [0; 6];
+            return 0;
+        }
+
+        let before = self.len;
+        for key in keys.iter().copied() {
+            if key == 0 || self.previous.contains(&key) {
+                continue;
+            }
+            if key == USAGE_CAPS_LOCK {
+                self.caps = !self.caps;
+                continue;
+            }
+            match key {
+                USAGE_UP => {
+                    self.push(0x1B);
+                    self.push(b'[');
+                    self.push(b'A');
+                }
+                USAGE_DOWN => {
+                    self.push(0x1B);
+                    self.push(b'[');
+                    self.push(b'B');
+                }
+                USAGE_RIGHT => {
+                    self.push(0x1B);
+                    self.push(b'[');
+                    self.push(b'C');
+                }
+                USAGE_LEFT => {
+                    self.push(0x1B);
+                    self.push(b'[');
+                    self.push(b'D');
+                }
+                _ => {
+                    if let Some(make) = usage_to_make(key) {
+                        if let Some(byte) =
+                            keymap::byte_for_make(make, self.shift, self.caps, self.control)
+                        {
+                            self.push(byte);
+                        }
+                    }
+                }
+            }
+        }
+        self.previous = keys;
+        self.len as usize - before as usize
+    }
+}
