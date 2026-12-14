@@ -109,8 +109,9 @@ the process ends, the kernel does not.
 | Identity | uid and gid per account, first non-root uid from `FIRST_UID` | `kernel/src/users.rs:28`, `kernel/src/users.rs:82` |
 | Permission check | owner, then group, then other mode bits | `kernel/src/vfs.rs:91` |
 | Root | uid 0 passes every check | `kernel/src/vfs.rs:92` |
-| Elevation | `su` switches the shell identity, `fly` authenticates and runs one command as root | `kernel/src/shell.rs:344`, `kernel/src/shell.rs:345` |
-| Lock | a locked account cannot authenticate, root included | `kernel/src/users.rs:332` |
+| Elevation | `su` switches the shell identity, `fly` authenticates and runs one command as root | `kernel/src/shell.rs`, `command_su`, `command_elevate` |
+| Lock | a locked account cannot authenticate, root included | `kernel/src/users.rs`, `authenticate_at` |
+| Login gate | the boot asks for a user name and a password before the shell starts | `kernel/src/login.rs`, `run` |
 
 There is no setuid bit and no per-process credential: the identity belongs to
 the shell session, and a program started from that session inherits it. The
@@ -118,32 +119,36 @@ mode is fixed when the object is created, 0755 for a new directory
 (`kernel/src/vfs.rs:25`) and 0644 for a new file (`kernel/src/vfs.rs:28`). There
 is no ACL, no sticky bit and no capability model.
 
-## Credentials are a prototype
+## Credentials
 
-Passwords are not stored in clear. Each account keeps a 64-bit salt and a
-64-bit tag, and the tag is FNV-1a over the salt bytes followed by the password
-bytes:
+Passwords are not stored in clear. Each account keeps an 8-byte salt and a
+32-byte PBKDF2-HMAC-SHA256 hash, and the comparison is constant time:
 
 ```
-kernel/src/users.rs:119  Prototype credential tag: salted FNV-1a.
-kernel/src/users.rs:122  fn credential_tag(salt: u64, password: &str) -> u64
-kernel/src/users.rs:332  pub fn authenticate(name: &str, password: &str) -> bool
+kernel/src/login.rs    pub const PBKDF2_ITERATIONS: u32 = 50_000;
+kernel/src/login.rs    pub fn authenticate(credential: Option<&Credential>, password: &str, failures: &mut Failures, now: u64) -> Auth
+kernel/src/crypto.rs   pub fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32, output: &mut [u8])
 ```
 
-The record on disk carries the salt, the tag and a flags byte with the locked
-and password-set bits (`kernel/src/store.rs:723`). The module comment calls it
-what it is: "a prototype credential check, not a hardened password hash"
-(`kernel/src/users.rs:6`).
+The record on disk carries the salt, the hash and a flags byte with the locked
+and password-set bits (`kernel/src/store.rs`, `AccountRecord`, format version
+2). The salt is a per-account counter mixed with SplitMix64, not a random
+number, because the kernel has no entropy pool yet.
 
 Consequences that follow from the code:
 
-- FNV-1a is fast and not memory-hard. Anyone who can read the `AngelData`
-  partition can test candidate passwords offline at a very high rate.
-- The salt is 64 bits and drawn from a fixed seed advanced by a constant
-  (`kernel/src/users.rs:83`). It is not random.
-- The tag is 64 bits, so a collision is cheap to find.
+- PBKDF2-HMAC-SHA256 is not memory hard. 50 000 iterations is twelve times below
+  OWASP's current guidance, so an attacker who reads the `AngelData` partition
+  can test candidate passwords offline at a cost the boot path could afford.
+- The salt is unique per account but predictable. `docs/LOGIN.md` lists this as
+  the largest remaining gap.
+- Three wrong passwords in a row lock the account for 30 seconds, and every
+  refusal is logged (`kernel/src/login.rs`, `MAX_FAILURES`, `LOCKOUT_SECS`).
+  The counter lives in memory, so a reboot clears it.
 - The credential is checked by the kernel shell only. A ring-3 program cannot
   authenticate, and it cannot read the account table.
+- A fresh system ships no default password: the first boot asks for the root
+  password before the shell starts (`docs/LOGIN.md`).
 
 ## What is a prototype, not a defence
 
@@ -165,7 +170,8 @@ Consequences that follow from the code:
   `stackoverflow` image exists to show that the guard page catches a runaway
   stack, not to prove overflow detection.
 - No signature check and no Secure Boot. The loader is unsigned.
-- No audit log, no login throttle and no account lockout after failed attempts.
+- No audit log on disk. Login refusals and lockouts are printed to the console
+  and the serial log, but nothing is written to the filesystem.
 - No encryption at rest and no key management.
 - No user-namespace, sandbox or seccomp-like filter. A process gets the whole
   syscall table.
@@ -177,9 +183,9 @@ Consequences that follow from the code:
 
 ## Limits
 
-- The password scheme must not be reused outside this prototype. A real one
-  would use a memory-hard KDF, a random salt from a real entropy source, and a
-  longer tag.
+- The password scheme must not be reused outside this system. A real one would
+  use a memory-hard KDF, a random salt from a real entropy source, and more
+  iterations; `docs/LOGIN.md` states the measured cost and what is missing.
 - The kernel cannot protect itself from a process that is allowed to halt the
   machine through a documented syscall; that is listed as out of scope in
   `SECURITY.md`.
