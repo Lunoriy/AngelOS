@@ -1,130 +1,138 @@
 #ifndef ANGEL_USER_RUNTIME_H
 #define ANGEL_USER_RUNTIME_H
 
-typedef unsigned long u64;
-typedef long i64;
-typedef unsigned int u32;
+#include <stdint.h>
+#include <stddef.h>
 
-#define SYS_WRITE 0
-#define SYS_READ 1
-#define SYS_EXIT 2
-#define SYS_GETPID 3
-#define SYS_YIELD 4
-#define SYS_SLEEP 5
-#define SYS_MMAP 6
-#define SYS_MUNMAP 7
-#define SYS_SPAWN 8
-#define SYS_WAIT 9
-#define SYS_CLOSE 10
-#define SYS_SPAWN_ARGS 11
-#define SYS_GETUID 12
-#define SYS_GETGID 13
-#define SYS_PROC_LIST 14
-
-#define PROT_READ 1
-#define PROT_WRITE 2
-#define PROT_EXEC 4
-
-static inline i64 syscall0(i64 number) {
-    i64 result;
-    __asm__ volatile("syscall" : "=a"(result) : "a"(number) : "rcx", "r11", "memory");
-    return result;
+static inline long angel_syscall6(uint64_t number, uint64_t a, uint64_t b, uint64_t c,
+                                  uint64_t d, uint64_t e, uint64_t f) {
+    register uint64_t r10 __asm__("r10") = d;
+    register uint64_t r8 __asm__("r8") = e;
+    register uint64_t r9 __asm__("r9") = f;
+    register uint64_t rax __asm__("rax") = number;
+    register uint64_t rdi __asm__("rdi") = a;
+    register uint64_t rsi __asm__("rsi") = b;
+    register uint64_t rdx __asm__("rdx") = c;
+    __asm__ volatile ("syscall"
+        : "+r"(rax)
+        : "r"(rdi), "r"(rsi), "r"(rdx), "r"(r10), "r"(r8), "r"(r9)
+        : "rcx", "r11", "memory");
+    return (long)rax;
 }
 
-static inline i64 syscall1(i64 number, i64 a) {
-    i64 result;
-    __asm__ volatile("syscall" : "=a"(result) : "a"(number), "D"(a) : "rcx", "r11", "memory");
-    return result;
+static inline long angel_syscall4(uint64_t number, uint64_t a, uint64_t b, uint64_t c,
+                                  uint64_t d) {
+    return angel_syscall6(number, a, b, c, d, 0, 0);
 }
 
-static inline i64 syscall2(i64 number, i64 a, i64 b) {
-    i64 result;
-    __asm__ volatile("syscall" : "=a"(result) : "a"(number), "D"(a), "S"(b) : "rcx", "r11", "memory");
-    return result;
+static inline long angel_write(long fd, const void *buffer, size_t length) {
+    return angel_syscall4(0, (uint64_t)fd, (uint64_t)buffer, length, 0);
 }
 
-static inline i64 syscall3(i64 number, i64 a, i64 b, i64 c) {
-    i64 result;
-    __asm__ volatile("syscall"
-                     : "=a"(result)
-                     : "a"(number), "D"(a), "S"(b), "d"(c)
-                     : "rcx", "r11", "memory");
-    return result;
+static inline long angel_read(long fd, void *buffer, size_t length) {
+    return angel_syscall4(1, (uint64_t)fd, (uint64_t)buffer, length, 0);
 }
 
-static inline i64 syscall5(i64 number, i64 a, i64 b, i64 c, i64 d, i64 e) {
-    register i64 r10 __asm__("r10") = c;
-    register i64 r8 __asm__("r8") = d;
-    register i64 r9 __asm__("r9") = e;
-    i64 result;
-    __asm__ volatile("syscall"
-                     : "=a"(result)
-                     : "a"(number), "D"(a), "S"(b), "r"(r10), "r"(r8), "r"(r9)
-                     : "rcx", "r11", "memory");
-    return result;
+static inline long angel_exit(int code) {
+    return angel_syscall4(2, (uint64_t)(int64_t)code, 0, 0, 0);
 }
 
-static inline i64 syscall4(i64 number, i64 a, i64 b, i64 c, i64 d) {
-    register i64 r10 __asm__("r10") = c;
-    register i64 r8 __asm__("r8") = d;
-    i64 result;
-    __asm__ volatile("syscall"
-                     : "=a"(result)
-                     : "a"(number), "D"(a), "S"(b), "r"(r10), "r"(r8)
-                     : "rcx", "r11", "memory");
-    return result;
+static inline long angel_getpid(void) {
+    return angel_syscall4(3, 0, 0, 0, 0);
 }
 
-static inline void user_exit(int code) {
-    syscall1(SYS_EXIT, code);
-    for (;;) {
+static inline long angel_yield(void) {
+    return angel_syscall4(4, 0, 0, 0, 0);
+}
+
+static inline long angel_sleep(uint64_t milliseconds) {
+    return angel_syscall4(5, milliseconds, 0, 0, 0);
+}
+
+static inline long angel_spawn(const char *path) {
+    return angel_syscall4(8, (uint64_t)path, 0, 0, 0);
+}
+
+static inline long angel_close(long fd) {
+    return angel_syscall4(10, (uint64_t)fd, 0, 0, 0);
+}
+
+static inline long angel_getuid(void) {
+    return angel_syscall4(12, 0, 0, 0, 0);
+}
+
+static inline long angel_getgid(void) {
+    return angel_syscall4(13, 0, 0, 0, 0);
+}
+
+static inline long angel_proc_list(void *buffer, size_t count) {
+    return angel_syscall4(14, (uint64_t)buffer, count, 0, 0);
+}
+
+static inline long angel_open(const char *path, uint64_t flags) {
+    return angel_syscall4(15, (uint64_t)path, flags, 0, 0);
+}
+
+static inline long angel_lseek(long fd, int64_t offset, uint64_t whence) {
+    return angel_syscall4(16, (uint64_t)fd, (uint64_t)offset, whence, 0);
+}
+
+/* Access flags, same values as the kernel and the host library. */
+#define ANGEL_O_RDONLY 0
+#define ANGEL_O_WRONLY 1
+#define ANGEL_O_RDWR 2
+#define ANGEL_O_CREAT 0100
+#define ANGEL_O_TRUNC 01000
+#define ANGEL_O_APPEND 02000
+
+/* Result of stat/fstat. Layout shared with the kernel, do not reorder. */
+struct angel_stat {
+    uint64_t ino;
+    uint64_t size;
+    uint32_t mode;
+    uint32_t uid;
+    uint32_t gid;
+    uint32_t kind;
+};
+
+#define ANGEL_KIND_FILE 0
+#define ANGEL_KIND_DIR 1
+#define ANGEL_KIND_CONSOLE 2
+
+static inline long angel_stat(const char *path, struct angel_stat *out) {
+    return angel_syscall4(17, (uint64_t)path, (uint64_t)out, 0, 0);
+}
+
+static inline long angel_fstat(long fd, struct angel_stat *out) {
+    return angel_syscall4(18, (uint64_t)fd, (uint64_t)out, 0, 0);
+}
+
+static inline size_t angel_strlen(const char *text) {
+    size_t length = 0;
+    while (text[length] != 0) length++;
+    return length;
+}
+
+static inline void angel_print(const char *text) {
+    angel_write(1, text, angel_strlen(text));
+}
+
+static inline void angel_print_int(long value) {
+    char buffer[24];
+    int index = 0;
+    if (value < 0) {
+        buffer[index++] = '-';
+        value = -value;
     }
+    char digits[20];
+    int count = 0;
+    if (value == 0) digits[count++] = '0';
+    while (value > 0) {
+        digits[count++] = (char)('0' + (value % 10));
+        value /= 10;
+    }
+    while (count > 0) buffer[index++] = digits[--count];
+    angel_write(1, buffer, (size_t)index);
 }
-
-static inline i64 user_write(int fd, const void *buffer, u64 length) {
-    return syscall3(SYS_WRITE, fd, (i64)buffer, (i64)length);
-}
-
-static inline i64 user_read(int fd, void *buffer, u64 length) {
-    return syscall3(SYS_READ, fd, (i64)buffer, (i64)length);
-}
-
-static inline i64 user_getpid(void) { return syscall0(SYS_GETPID); }
-static inline i64 user_getuid(void) { return syscall0(SYS_GETUID); }
-static inline i64 user_getgid(void) { return syscall0(SYS_GETGID); }
-static inline i64 user_yield(void) { return syscall0(SYS_YIELD); }
-static inline i64 user_sleep(u64 milliseconds) { return syscall1(SYS_SLEEP, (i64)milliseconds); }
-static inline void *user_mmap(u64 length, i64 prot) {
-    return (void *)syscall2(SYS_MMAP, (i64)length, prot);
-}
-static inline i64 user_munmap(void *address, u64 length) {
-    return syscall2(SYS_MUNMAP, (i64)address, (i64)length);
-}
-static inline i64 user_spawn(const char *name) { return syscall1(SYS_SPAWN, (i64)name); }
-static inline i64 user_spawn_args(const char *name, char *const argv[], i64 argc,
-                                  char *const envp[], i64 envc) {
-    return syscall5(SYS_SPAWN_ARGS, (i64)name, (i64)argv, argc, (i64)envp, envc);
-}
-static inline i64 user_wait(i64 pid) { return syscall2(SYS_WAIT, pid, 0); }
-static inline i64 user_close(int fd) { return syscall1(SYS_CLOSE, fd); }
-
-#ifdef ANGEL_MAIN_ARGS
-int main(int argc, char **argv, char **envp);
-#else
-int main(void);
-#endif
-
-#ifdef __cplusplus
-extern "C" {
-#endif
-void puts(const char *text);
-void put_u64(u64 value);
-void put_i64(i64 value);
-u64 strlen(const char *text);
-void *memcpy(void *destination, const void *source, u64 length);
-void *memset(void *destination, int value, u64 length);
-#ifdef __cplusplus
-}
-#endif
 
 #endif
