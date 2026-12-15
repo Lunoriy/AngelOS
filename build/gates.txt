@@ -1,27 +1,17 @@
-branch=feat/editor
-base=3fe976fb26c5322271c5e45aceb076167d29687a
+branch=ci/installer-boot
+base=11bd7f5d55b5cdc30d85dcadc04a8ebe71989c9f
 reapply=false
-Switched to a new branch 'integrate/feat/editor'
+Switched to a new branch 'integrate/ci/installer-boot'
 M	build/gates.txt
-branch 'integrate/feat/editor' set up to track 'origin/main'.
+branch 'integrate/ci/installer-boot' set up to track 'origin/main'.
 checkout code=0
-Auto-merging kernel/src/input.rs
-CONFLICT (content): Merge conflict in kernel/src/input.rs
-Auto-merging kernel/src/main.rs
-CONFLICT (content): Merge conflict in kernel/src/main.rs
-Auto-merging kernel/src/terminal/platform.rs
-Auto-merging scripts/test.sh
-Automatic merge failed; fix conflicts and then commit the result.
-merge code=1
-unmerged: kernel/src/input.rs kernel/src/main.rs
-main.rs added: 1 line(s)
-  mod editor;
-main.rs code=0
-Updated 1 path from the index
-theirs kernel/src/input.rs code=0
+Automatic merge went well; stopped before committing as requested
+merge code=0
+unmerged: 
+main.rs: no conflict
 commit code=0
-head is now 807ad87
-807ad87 feat: add the shell editor
+head is now 55918ae
+55918ae ci: boot the installer in the nightly
 stage gates
 gate check=0 build=0 docs=0 smoke=0
 stage record
