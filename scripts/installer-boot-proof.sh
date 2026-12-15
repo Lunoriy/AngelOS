@@ -75,7 +75,7 @@ write_proof() {
         for name in 01-refuse-boot-disk 02-refuse-no-erase 03-install 04-boot-installed; do
             echo "== ${name}"
             if [ -f "$OUT/${name}.log" ]; then
-                sed -e 's/\x1b\[[0-9;]*m//g' -e 's/\r$//' "$OUT/${name}.log" |
+                sed -e 's/\x1b\[[0-9;]*m//g' -e 's/\r*$//' "$OUT/${name}.log" |
                     grep -E \
                         '^\[installer\] (disks|disk [0-9]|confirm|error|aborted|write|verify|install|next)|^\[loader\]|^\[ boot \] ready|^\[ vfs \] store|^\[ pm *\] power|^root@angelos' ||
                     true
@@ -129,7 +129,7 @@ send() {
 # Serial output is coloured and ends its lines with CR, so every match and
 # every stored copy runs through strip_to.
 strip_to() { # $1 destination file
-    sed -e 's/\x1b\[[0-9;]*m//g' -e 's/\r$//' "$LOG" >"$1"
+    sed -e 's/\x1b\[[0-9;]*m//g' -e 's/\r*$//' "$LOG" >"$1"
 }
 
 wait_for() { # $1 extended regex, $2 timeout in seconds, $3 what it proves
