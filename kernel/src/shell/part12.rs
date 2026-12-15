@@ -230,6 +230,7 @@ fn execute(text: &str) {
         "mem" => command_mem(args),
         "heap" => command_heap(args),
         "vm" => command_vm(args),
+        "layout" => command_layout(args),
         "profile" => command_profile(args),
         "bench" | "perf" => command_bench(args),
         "uptime" => print_uptime(),
@@ -260,6 +261,7 @@ fn execute(text: &str) {
 }
 
 pub fn run() -> ! {
+    let _ = crate::keymap::restore();
     print_welcome();
     loop {
         print_prompt();
