@@ -1,22 +1,32 @@
-branch=feat/rtc
-base=2da8add79bf18df858caa374993519b5940536c5
+branch=feat/login-screen
+base=1a88090278968558e8ea91a484a26c0ec875996c
 reapply=false
-Switched to a new branch 'integrate/feat/rtc'
+Switched to a new branch 'integrate/feat/login-screen'
 M	build/gates.txt
-branch 'integrate/feat/rtc' set up to track 'origin/main'.
+branch 'integrate/feat/login-screen' set up to track 'origin/main'.
 checkout code=0
 Auto-merging CHANGELOG.md
 CONFLICT (content): Merge conflict in CHANGELOG.md
-Auto-merging kernel/src/shell/part02.rs
-Auto-merging kernel/src/shell/part12.rs
+Auto-merging docs/README.md
+CONFLICT (content): Merge conflict in docs/README.md
+Auto-merging kernel/src/login.rs
+Auto-merging kernel/src/main.rs
+CONFLICT (content): Merge conflict in kernel/src/main.rs
+Auto-merging scripts/test.sh
+CONFLICT (content): Merge conflict in scripts/test.sh
 Automatic merge failed; fix conflicts and then commit the result.
 merge code=1
-unmerged: CHANGELOG.md
-main.rs: no conflict
+unmerged: CHANGELOG.md docs/README.md kernel/src/main.rs scripts/test.sh
+main.rs added: 1 line(s)
+  mod login_screen;
+main.rs code=0
 md union CHANGELOG.md code=0
+md union docs/README.md code=0
+Updated 1 path from the index
+theirs scripts/test.sh code=0
 commit code=0
-head is now 1932e0c
-1932e0c feat: add the RTC wall clock
+head is now d354c17
+d354c17 feat: add the login screen
 stage gates
 gate check=0 build=0 docs=0 smoke=0
 stage record
