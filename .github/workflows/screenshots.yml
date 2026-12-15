@@ -1,0 +1,162 @@
+name: screenshots
+
+# Boots the system once in QEMU, takes one picture of each named screen from the
+# real framebuffer and uploads the set as the `screenshots` artifact. Every
+# picture goes through scripts/check-screen.py: it must not be blank, must not
+# be one colour and must show the word that screen has to contain. A picture
+# that fails the check fails the job, so a black frame cannot be published.
+#
+# The settings screens and the editor screen need the window that shows them.
+# They sit behind a flag and are skipped, with a message, when the branch does
+# not have that window.
+
+on:
+  workflow_dispatch:
+    inputs:
+      settings:
+        description: "also take the two settings screens (needs the settings window)"
+        type: boolean
+        default: false
+      editor:
+        description: "also take the editor screen (needs the editor)"
+        type: boolean
+        default: false
+  schedule:
+    - cron: '47 3 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: screenshots
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  screens:
+    name: one boot, one picture per screen
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 5
+        with:
+          fetch-depth: 1
+
+      - name: rust toolchain and pinned targets
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          rustup show active-toolchain || rustup toolchain install
+          targeted="x86_64-unknown-none x86_64-unknown-uefi"
+          if [ -f rust-toolchain.toml ]; then
+            pinned="$(python3 -c 'import tomllib;print(" ".join(tomllib.load(open("rust-toolchain.toml","rb"))["toolchain"].get("targets",[])))' 2>/dev/null || true)"
+            targeted="$targeted $pinned"
+          fi
+          # shellcheck disable=SC2086
+          rustup target add $targeted
+          rustc --version
+
+      - name: cache cargo registry and target dir
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e432d2d1c52a9 # v6.1.0
+        timeout-minutes: 5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-screens-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml', 'Cargo.toml', 'kernel/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: host build and emulator dependencies
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            python3-pil gcc g++ qemu-system-x86 ovmf
+
+      - name: build
+        timeout-minutes: 30
+        run: bash scripts/build.sh
+
+      - name: capture the screens from one boot
+        id: capture
+        timeout-minutes: 20
+        env:
+          ANGEL_SCREENS_SKIP_BUILD: "1"
+          ANGEL_SCREENS_SETTINGS: ${{ inputs.settings && '1' || '0' }}
+          ANGEL_SCREENS_EDITOR: ${{ inputs.editor && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          bash scripts/screenshots.sh
+
+      - name: check the set before the upload
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          cd build/screenshots
+          for name in 01-boot 02-files 03-shell-sysinfo 04-shell-help; do
+            test -s "$name.png" || { echo "missing $name.png"; exit 1; }
+          done
+          big="$(find . -maxdepth 1 -name '*.png' -size +1024k -print)"
+          if [ -n "$big" ]; then
+            echo "these pictures are 1 MiB or more:"
+            echo "$big"
+            exit 1
+          fi
+          ls -l *.png
+
+      - name: upload the screenshots
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        timeout-minutes: 10
+        with:
+          name: screenshots
+          path: build/screenshots/*.png
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: summary
+        if: success()
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          {
+            echo "### screenshots"
+            echo
+            echo '```'
+            cat build/screenshots-report.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: upload the serial log when a screen fails
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        timeout-minutes: 10
+        with:
+          name: screenshots-failure-log
+          path: |
+            build/screenshots-serial.log
+            build/screenshots-report.txt
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: failure summary
+        if: failure()
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          {
+            echo "### screenshots failed"
+            echo
+            echo "No picture was published for the screen that failed its check."
+            echo
+            echo '```'
+            tail -n 40 build/screenshots-report.txt 2>/dev/null || echo "no report"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
