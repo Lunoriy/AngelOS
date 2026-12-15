@@ -120,8 +120,10 @@ step() {
 }
 
 driver() {
-    TEST_STEP="boot prompt"
-    wait_for_prompt || {
+    # The image is fresh, so the one-time root password screen comes first and
+    # the login prompt after it. Only then does the shell answer.
+    TEST_STEP="root password and login"
+    first_boot_login || {
         quit_qemu "$MON"
         exit 1
     }

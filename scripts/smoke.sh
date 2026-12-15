@@ -53,9 +53,12 @@ def monitor(command):
     raise SystemExit("monitor socket unavailable")
 
 
-for wait, command in ((20, "version"), (2, "vfs test"), (2, "heap test"),
-                      (2, "ls /tmp"), (2, "user run ush"), (3, "hello"),
-                      (2, "exit")):
+# The first boot asks for a root password on the one-time setup screen, then
+# for the login. `angelos` is the test value, not a shipped default.
+for wait, command in ((20, "angelos"), (2, "angelos"), (2, "root"),
+                      (2, "angelos"), (3, "version"), (2, "vfs test"),
+                      (2, "heap test"), (2, "ls /tmp"), (2, "user run ush"),
+                      (3, "hello"), (2, "exit")):
     time.sleep(wait)
     sys.stdout.write(command + "\r")
     sys.stdout.flush()
@@ -65,7 +68,7 @@ PY
 }
 
 echo "[smoke] booting AngelOS! (headless, -smp 1)"
-driver | timeout 45 "$ANGEL_QEMU" \
+driver | timeout 60 "$ANGEL_QEMU" \
     -machine q35 \
     -m 512M \
     -cpu max \
@@ -109,6 +112,9 @@ expect "firmware released"
 expect "Kernel initialization successful."
 expect "to shell prompt"
 expect "AngelOS! 0.1.0"
+expect "Password set for root."
+expect "Welcome, root."
+expect "angelos login: "
 expect_re "\\[vfs\\] self-test +40 checks, 0 failures: PASS"
 expect_re "\\[heap\\] self-test +50 checks: PASS"
 expect_re "\\[vfs\\] list +/tmp"

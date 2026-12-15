@@ -8,6 +8,8 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=scripts/emulator-env.sh
 . "$ROOT/scripts/emulator-env.sh"
+# shellcheck source=scripts/login-input.sh
+. "$ROOT/scripts/login-input.sh"
 IMAGE="$ROOT/build/recovery.img"
 VARS="$ROOT/build/OVMF_VARS-recovery.fd"
 LOG1="$ROOT/build/recovery-1.log"
@@ -21,7 +23,7 @@ cp -f "$OVMF_VARS" "$VARS"
 boot() {
     local log="$1"
     local actions="$2"
-    (eval "$actions") | timeout 45 "$ANGEL_QEMU" \
+    (eval "$actions") | timeout 75 "$ANGEL_QEMU" \
         -machine q35 -m 512M -cpu max -smp 2 -display none \
         -chardev stdio,id=con,mux=off \
         -device isa-serial,iobase=0x3f8,irq=4,chardev=con \
@@ -32,7 +34,7 @@ boot() {
         -monitor none >"$log" 2>&1
 }
 
-boot "$LOG1" "sleep 9; printf 'mkdir /home/angel/recover\\r'; sleep 2; printf 'write /home/angel/recover/note hello recovery\\r'; sleep 2; printf 'cat /home/angel/recover/note\\r'; sleep 1; printf 'vfs info\\r'; sleep 1; printf 'shutdown\\r'; sleep 2"
+boot "$LOG1" "sleep 9; angel_set_root_password; angel_login; printf 'mkdir /home/angel/recover\\r'; sleep 2; printf 'write /home/angel/recover/note hello recovery\\r'; sleep 2; printf 'cat /home/angel/recover/note\\r'; sleep 1; printf 'vfs info\\r'; sleep 1; printf 'shutdown\\r'; sleep 2"
 
 BASE="$(python3 - "$IMAGE" <<'PY'
 import struct
@@ -73,8 +75,8 @@ with open(path, 'r+b') as image:
     image.flush()
 PY
 
-boot "$LOG2" "sleep 9; printf 'cat /home/angel/recover/note\\r'; sleep 2; printf 'vfs info\\r'; sleep 1; printf 'shutdown\\r'; sleep 2"
-boot "$LOG3" "sleep 9; printf 'cat /home/angel/recover/note\\r'; sleep 2; printf 'vfs info\\r'; sleep 1; printf 'shutdown\\r'; sleep 2"
+boot "$LOG2" "sleep 9; angel_login; printf 'cat /home/angel/recover/note\\r'; sleep 2; printf 'vfs info\\r'; sleep 1; printf 'shutdown\\r'; sleep 2"
+boot "$LOG3" "sleep 9; angel_login; printf 'cat /home/angel/recover/note\\r'; sleep 2; printf 'vfs info\\r'; sleep 1; printf 'shutdown\\r'; sleep 2"
 
 clean() { sed 's/\x1b\[[0-9;]*m//g' "$1"; }
 clean "$LOG1" >"$ROOT/build/recovery-1-clean.log"

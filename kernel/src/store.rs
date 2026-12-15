@@ -33,7 +33,11 @@ const SUPER_SECTOR: u64 = 0;
 const SUPER_BACKUP_SECTOR: u64 = 1;
 
 const ACCOUNT_MAGIC: &[u8; 8] = b"ANGELUSR";
-const ACCOUNT_VERSION: u32 = 1;
+/// Version 2 stores a per-account salt and a PBKDF2-HMAC-SHA256 hash. Version 1
+/// held the prototype salted tag; it is refused, and the system falls back to the
+/// built-in accounts with the first-boot password screen instead of reading a
+/// credential it cannot verify.
+const ACCOUNT_VERSION: u32 = 2;
 pub const ACCOUNT_FORMAT_VERSION: u32 = ACCOUNT_VERSION;
 const ACCOUNT_SECTOR: u64 = 26;
 const ACCOUNT_BACKUP_SECTOR: u64 = 27;
@@ -112,7 +116,9 @@ pub struct Record {
 }
 
 /// Serialized account data. The users module owns validation and converts
-/// between this fixed-width form and its live `Account` structure.
+/// between this fixed-width form and its live `Account` structure. The salt and
+/// the hash are the only credential bytes that reach the disk; there is no plain
+/// text field and no password to recover from this record.
 #[derive(Clone)]
 pub struct AccountRecord {
     pub name: String,
@@ -120,8 +126,8 @@ pub struct AccountRecord {
     pub gid: u32,
     pub home: String,
     pub shell: String,
-    pub salt: u64,
-    pub tag: u64,
+    pub salt: [u8; crate::login::SALT_LEN],
+    pub hash: [u8; crate::login::HASH_LEN],
     pub locked: bool,
     pub password_set: bool,
 }
@@ -666,16 +672,19 @@ pub fn load_accounts() -> Option<Vec<AccountRecord>> {
             gid: u32::from_le_bytes([record[20], record[21], record[22], record[23]]),
             home: String::from(home),
             shell: String::from(shell),
-            salt: u64::from_le_bytes([
-                record[80], record[81], record[82], record[83], record[84], record[85],
-                record[86], record[87],
-            ]),
-            tag: u64::from_le_bytes([
-                record[88], record[89], record[90], record[91], record[92], record[93],
-                record[94], record[95],
-            ]),
-            locked: record[96] & 1 != 0,
-            password_set: record[96] & 2 != 0,
+            salt: [
+                record[80], record[81], record[82], record[83], record[84], record[85], record[86],
+                record[87],
+            ],
+            hash: [
+                record[88], record[89], record[90], record[91], record[92], record[93], record[94],
+                record[95], record[96], record[97], record[98], record[99], record[100], record[101],
+                record[102], record[103], record[104], record[105], record[106], record[107],
+                record[108], record[109], record[110], record[111], record[112], record[113],
+                record[114], record[115], record[116], record[117], record[118], record[119],
+            ],
+            locked: record[120] & 1 != 0,
+            password_set: record[120] & 2 != 0,
         });
     }
     Some(result)
@@ -718,9 +727,9 @@ pub fn save_accounts(records: &[AccountRecord]) -> bool {
         row[20..24].copy_from_slice(&record.gid.to_le_bytes());
         row[24..24 + record.home.len()].copy_from_slice(record.home.as_bytes());
         row[60..60 + record.shell.len()].copy_from_slice(record.shell.as_bytes());
-        row[80..88].copy_from_slice(&record.salt.to_le_bytes());
-        row[88..96].copy_from_slice(&record.tag.to_le_bytes());
-        row[96] = (record.locked as u8) | ((record.password_set as u8) << 1);
+        row[80..88].copy_from_slice(&record.salt);
+        row[88..120].copy_from_slice(&record.hash);
+        row[120] = (record.locked as u8) | ((record.password_set as u8) << 1);
     }
     let base = state.base_lba;
     if !write_account_records(base, buffer) {

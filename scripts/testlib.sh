@@ -55,6 +55,35 @@ wait_for_prompt() {
     wait_for "$TEST_PROMPT_PATTERN" "$TEST_PROMPT_TIMEOUT"
 }
 
+# Seconds to wait for the login screen; the first boot does a password hash.
+TEST_LOGIN_TIMEOUT="${TEST_LOGIN_TIMEOUT:-180}"
+
+# Wait for the login prompt the kernel prints in front of the shell.
+wait_for_login() {
+    wait_for 'angelos login: ' "$TEST_LOGIN_TIMEOUT"
+}
+
+# Type the user name and the password at the login prompt, then wait for the
+# shell prompt. The value is the test password from scripts/login-input.sh.
+login_root() {
+    wait_for_login || return 1
+    send_keys "root"
+    wait_for 'Password: ' 60 || return 1
+    send_keys "angelos"
+    wait_for_prompt
+}
+
+# A fresh image has no root password, so it prints the one-time setup screen
+# before the login. Set the password there, then log in with it.
+first_boot_login() {
+    wait_for 'New password: ' "$TEST_LOGIN_TIMEOUT" || return 1
+    send_keys "angelos"
+    wait_for 'Retype new password: ' 60 || return 1
+    send_keys "angelos"
+    wait_for 'Password set for root.' 120 || return 1
+    login_root
+}
+
 # Type one line at the serial console; the carriage return is added here.
 send_keys() {
     printf '%s\r' "$1"

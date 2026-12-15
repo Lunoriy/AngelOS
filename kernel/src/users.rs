@@ -3,13 +3,21 @@
 //! This is deliberately a small foundation, not a hardened Linux account
 //! database. Accounts are committed to the `AngelUSR` area on `AngelData` and
 //! restored at boot; their homes are real VFS directories backed by the
-//! persistent directory store. Passwords are kept as a salted tag and are a
-//! prototype credential check, not a hardened password hash.
+//! persistent directory store.
+//!
+//! Passwords are stored as a per-account salt plus a PBKDF2-HMAC-SHA256 hash
+//! (`crate::login`), never as plain text. The salt and the hash are the only
+//! credential bytes that reach the disk. The login prompt, the retry delay and
+//! the stored form are described in `docs/LOGIN.md`.
+//!
+//! A fresh system has no root password: the first boot asks for one before the
+//! shell starts (`login::run`). Nothing here ships a default password.
 
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::login::{self, Auth, Credential};
 use crate::store::{self, AccountRecord};
 use crate::sync::SpinLock;
 use crate::vfs;
@@ -29,10 +37,12 @@ pub struct Account {
     pub gid: u32,
     home: [u8; HOME_MAX],
     shell: [u8; SHELL_MAX],
-    salt: u64,
-    tag: u64,
+    pub salt: [u8; login::SALT_LEN],
+    pub hash: [u8; login::HASH_LEN],
     pub locked: bool,
     pub password_set: bool,
+    /// Wrong passwords in a row and the lockout deadline for this account.
+    failures: login::Failures,
 }
 
 impl Account {
@@ -43,10 +53,11 @@ impl Account {
             gid: 0,
             home: [0; HOME_MAX],
             shell: [0; SHELL_MAX],
-            salt: 0,
-            tag: 0,
+            salt: [0; login::SALT_LEN],
+            hash: [0; login::HASH_LEN],
             locked: true,
             password_set: false,
+            failures: login::Failures::new(),
         }
     }
 
@@ -86,6 +97,10 @@ impl State {
 }
 
 static ACCOUNTS: SpinLock<State> = SpinLock::new(State::new());
+/// Failure gate for names that do not exist. Guessing account names is slowed
+/// down exactly like guessing passwords, so the prompt cannot be used to find
+/// out which accounts a machine has.
+static UNKNOWN_GATE: SpinLock<login::Failures> = SpinLock::new(login::Failures::new());
 /// Account index of the current kernel-shell login. Processes get their own
 /// credentials; this is only the shell's identity across commands.
 static SHELL_INDEX: AtomicUsize = AtomicUsize::new(ROOT_INDEX);
@@ -116,31 +131,19 @@ fn valid_name(name: &str) -> bool {
         })
 }
 
-/// Prototype credential tag: salted FNV-1a. It avoids storing plaintext but is
-/// not a memory-hard password hash and must not be presented as production
-/// authentication.
-fn credential_tag(salt: u64, password: &str) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for byte in salt.to_le_bytes() {
-        hash ^= byte as u64;
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    for byte in password.bytes() {
-        hash ^= byte as u64;
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
-}
-
-fn tag_equal(left: u64, right: u64) -> bool {
-    let mut difference = left ^ right;
-    difference |= difference >> 32;
-    difference |= difference >> 16;
-    difference |= difference >> 8;
-    difference |= difference >> 4;
-    difference |= difference >> 2;
-    difference |= difference >> 1;
-    difference & 1 == 0
+/// Salt for one account. The account counter is unique and never reused, and the
+/// SplitMix64 finaliser spreads its bits so two neighbouring accounts do not
+/// share a salt prefix. A salt does not have to be secret, only different per
+/// account; `docs/LOGIN.md` says why that is enough here and what it does not
+/// protect against.
+fn salt_bytes(counter: u64) -> [u8; login::SALT_LEN] {
+    let mut value = counter.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    value ^= value >> 30;
+    value = value.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    value ^= value >> 27;
+    value = value.wrapping_mul(0x94d0_49bb_1331_11eb);
+    value ^= value >> 31;
+    value.to_le_bytes()
 }
 
 fn find(state: &State, name: &str) -> Option<usize> {
@@ -178,9 +181,14 @@ fn insert(
     account.gid = gid;
     write_text(&mut account.home, home);
     write_text(&mut account.shell, shell);
-    account.salt = state.next_salt;
+    account.salt = salt_bytes(state.next_salt);
     state.next_salt = state.next_salt.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    account.tag = credential_tag(account.salt, password);
+    account.failures = login::Failures::new();
+    account.hash = if password.is_empty() {
+        [0; login::HASH_LEN]
+    } else {
+        Credential::from_password(account.salt, password).hash
+    };
     account.locked = locked;
     account.password_set = !password.is_empty();
     state.accounts[state.count] = account;
@@ -196,7 +204,7 @@ fn record_for(account: &Account) -> AccountRecord {
         home: String::from(account.home()),
         shell: String::from(account.shell()),
         salt: account.salt,
-        tag: account.tag,
+        hash: account.hash,
         locked: account.locked,
         password_set: account.password_set,
     }
@@ -217,9 +225,12 @@ fn record_to_account(record: &AccountRecord) -> Option<Account> {
     account.uid = record.uid;
     account.gid = record.gid;
     account.salt = record.salt;
-    account.tag = record.tag;
+    account.hash = record.hash;
     account.locked = record.locked;
     account.password_set = record.password_set;
+    // A credential restored from disk starts with a clean failure counter: a
+    // lockout is a property of this boot, not of the stored account.
+    account.failures = login::Failures::new();
     Some(account)
 }
 
@@ -241,6 +252,9 @@ fn persist_accounts() -> bool {
 /// Initialize the account table. A valid `AngelUSR` table on `AngelData` is
 /// restored instead of resetting accounts on every boot; without it the built-in
 /// root/angel accounts are installed and committed if the store is available.
+///
+/// The installed root account has **no password**. The first boot asks for one
+/// through the setup screen in `login::run`; nothing here ships a default.
 pub fn init() {
     let loaded = store::load_accounts();
     let mut state = ACCOUNTS.lock();
@@ -270,7 +284,11 @@ pub fn init() {
     }
     if !restored || find(&state, "root").is_none() {
         *state = State::new();
-        insert(&mut state, "root", 0, 0, "/root", "/bin/angel", "angelos", false);
+        // No root password: the first-boot screen in `login` sets it.
+        insert(&mut state, "root", 0, 0, "/root", "/bin/angel", "", false);
+        // The demo account keeps its documented password for the account tests
+        // and for `su`/`sudo` demonstrations. `docs/LOGIN.md` lists it as a
+        // weakness that must go before AngelOS ships.
         insert(&mut state, "angel", 1000, 1000, "/home/angel", "/bin/ush", "angel", false);
         fallback = true;
     }
@@ -279,8 +297,7 @@ pub fn init() {
     for index in 0..state.count {
         next_uid = next_uid.max(state.accounts[index].uid.wrapping_add(1));
         next_salt = next_salt.wrapping_add(
-            state.accounts[index]
-                .salt
+            u64::from_le_bytes(state.accounts[index].salt)
                 .wrapping_mul(0x9e37_79b9_7f4a_7c15),
         );
     }
@@ -328,36 +345,149 @@ pub fn root() -> Option<Account> {
 }
 
 /// Verify a password. Locked accounts never authenticate, including root if a
-/// future account policy locks it.
+/// future account policy locks it. The failure counter and the lockout live in
+/// the account and are shared by the boot prompt, `su` and `sudo`, so a wrong
+/// password costs the same everywhere: `su` and `sudo` keep their old `bool`
+/// call, and the boot prompt gets the detail through [`authenticate_at`].
 pub fn authenticate(name: &str, password: &str) -> bool {
-    let state = ACCOUNTS.lock();
-    let Some(index) = find(&state, name) else {
-        return false;
+    authenticate_at(name, password, now_secs()).accepted()
+}
+
+/// Seconds since the epoch for the lockout clock. `rtc::now` returns zero before
+/// the clock is anchored, which only makes the wait shorter, never longer.
+pub fn now_secs() -> u64 {
+    let unix = crate::clock::now().unix();
+    if unix <= 0 {
+        0
+    } else {
+        unix as u64
+    }
+}
+
+/// One authentication attempt at a known time. `login::authenticate` owns the
+/// decision; this function owns the account lookup and the log line.
+///
+/// The password check costs one PBKDF2 derivation, so it never runs while the
+/// account lock is held: a 50 ms spinlock would stall the other CPU for no
+/// reason. The account is looked up, copied, checked without the lock, and the
+/// failure counter is written back only if the name is still in the table.
+pub fn authenticate_at(name: &str, password: &str, now: u64) -> Auth {
+    let account = {
+        let state = ACCOUNTS.lock();
+        find(&state, name).map(|index| state.accounts[index])
     };
-    let account = &state.accounts[index];
-    !account.locked
-        && account.password_set
-        && tag_equal(account.tag, credential_tag(account.salt, password))
+    let Some(account) = account else {
+        let mut gate = UNKNOWN_GATE.lock();
+        let outcome = login::authenticate(None, password, &mut gate, now);
+        drop(gate);
+        match outcome {
+            Auth::LockedOut { wait_secs } => crate::kprintln!(
+                "[login] lockout   unknown account after {} failures, next try in {} s",
+                login::MAX_FAILURES,
+                wait_secs
+            ),
+            _ => crate::kprintln!("[login] failure   unknown account (no password check)"),
+        }
+        return outcome;
+    };
+    if account.locked {
+        crate::kprintln!("[login] failure   {} is locked by the administrator", name);
+        return Auth::Disabled;
+    }
+    if !account.password_set {
+        crate::kprintln!("[login] failure   {} has no password yet", name);
+        return Auth::NoPassword;
+    }
+    let credential = Credential {
+        salt: account.salt,
+        hash: account.hash,
+    };
+    let mut gate = account.failures;
+    let outcome = login::authenticate(Some(&credential), password, &mut gate, now);
+    {
+        let mut state = ACCOUNTS.lock();
+        if let Some(index) = find(&state, name) {
+            state.accounts[index].failures = gate;
+        }
+    }
+    match outcome {
+        Auth::Ok => {}
+        Auth::LockedOut { wait_secs } => crate::kprintln!(
+            "[login] lockout   {} after {} wrong passwords, next try in {} s",
+            name,
+            login::MAX_FAILURES,
+            wait_secs
+        ),
+        Auth::WrongPassword | Auth::EmptyPassword => crate::kprintln!(
+            "[login] failure   {} wrong password ({}/{})",
+            name,
+            gate.count(),
+            login::MAX_FAILURES
+        ),
+        Auth::UnknownUser | Auth::NoPassword | Auth::Disabled => {}
+    }
+    outcome
+}
+
+/// The account that still needs its first password, for the first-boot screen.
+pub fn needs_setup() -> Option<&'static str> {
+    let state = ACCOUNTS.lock();
+    let index = find(&state, "root")?;
+    if state.accounts[index].password_set {
+        None
+    } else {
+        Some("root")
+    }
+}
+
+/// The account table as `login::Verifier` sees it. The kernel passes this to the
+/// boot prompt; `su`, `sudo` and `passwd` call the same functions through it.
+pub struct Session;
+
+impl login::Verifier for Session {
+    fn setup_account(&mut self) -> Option<&'static str> {
+        needs_setup()
+    }
+
+    fn authenticate(&mut self, name: &str, password: &str, now: u64) -> Auth {
+        authenticate_at(name, password, now)
+    }
+
+    fn set_password(&mut self, name: &str, password: &str) -> bool {
+        set_password(name, password)
+    }
 }
 
 /// Set a password and unlock the account. Returns false for unknown accounts.
+/// The hash is derived outside the account lock, then stored.
 pub fn set_password(name: &str, password: &str) -> bool {
     if password.is_empty() {
         return false;
     }
+    let salt = {
+        let mut state = ACCOUNTS.lock();
+        if find(&state, name).is_none() {
+            return false;
+        }
+        let salt = salt_bytes(state.next_salt);
+        state.next_salt = state.next_salt.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        salt
+    };
+    let hash = Credential::from_password(salt, password).hash;
     let changed = {
         let mut state = ACCOUNTS.lock();
-        let Some(index) = find(&state, name) else {
-            return false;
-        };
-        let salt = state.next_salt;
-        state.next_salt = salt.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let account = &mut state.accounts[index];
-        account.salt = salt;
-        account.tag = credential_tag(salt, password);
-        account.locked = false;
-        account.password_set = true;
-        true
+        match find(&state, name) {
+            Some(index) => {
+                let account = &mut state.accounts[index];
+                account.salt = salt;
+                account.hash = hash;
+                account.locked = false;
+                account.password_set = true;
+                account.failures.reset();
+                true
+            }
+            None => false,
+        }
     };
     if changed {
         let _ = persist_accounts();
@@ -533,6 +663,20 @@ pub fn self_test() -> (usize, usize) {
     check(set_password("probe", "probe-pass"));
     check(authenticate("probe", "probe-pass"));
     check(!authenticate("probe", "wrong"));
+    check(authenticate_at("probe", "", now_secs()) == Auth::EmptyPassword);
+    check(authenticate_at("nobody", "probe-pass", now_secs()) == Auth::UnknownUser);
+    let credential = Credential::from_password([7u8; login::SALT_LEN], "probe-pass");
+    let mut gate = login::Failures::new();
+    check(login::authenticate(Some(&credential), "probe-pass", &mut gate, 0) == Auth::Ok);
+    check(login::authenticate(Some(&credential), "wrong", &mut gate, 0) == Auth::WrongPassword);
+    check(login::authenticate(Some(&credential), "wrong", &mut gate, 0) == Auth::WrongPassword);
+    check(login::authenticate(Some(&credential), "wrong", &mut gate, 0) == Auth::WrongPassword);
+    check(
+        login::authenticate(Some(&credential), "probe-pass", &mut gate, 1)
+            == Auth::LockedOut {
+                wait_secs: login::LOCKOUT_SECS - 1,
+            },
+    );
     check(set_locked("probe", true));
     check(!authenticate("probe", "probe-pass"));
     check(set_locked("probe", false));

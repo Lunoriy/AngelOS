@@ -16,6 +16,8 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=scripts/emulator-env.sh
 . "$ROOT/scripts/emulator-env.sh"
+# shellcheck source=scripts/login-input.sh
+. "$ROOT/scripts/login-input.sh"
 
 LOG="$ROOT/build/fault.log"
 CLEAN="$ROOT/build/fault-clean.log"
@@ -35,6 +37,8 @@ echo "[fault] booting AngelOS! (headless, $CPUS vCPUs, $MEM)"
 
 (
     sleep 25
+    angel_set_root_password
+    angel_login
     printf 'arch\r'
     sleep 3
     printf 'user run fault\r'

@@ -9,6 +9,8 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=scripts/emulator-env.sh
 . "$ROOT/scripts/emulator-env.sh"
+# shellcheck source=scripts/login-input.sh
+. "$ROOT/scripts/login-input.sh"
 IMAGE="$ROOT/build/persistence.img"
 VARS="$ROOT/build/OVMF_VARS-persistence.fd"
 LOG1="$ROOT/build/persistence-1.log"
@@ -24,7 +26,7 @@ boot() {
     local actions="$2"
     (
         eval "$actions"
-    ) | timeout 45 "$ANGEL_QEMU" \
+    ) | timeout 75 "$ANGEL_QEMU" \
         -machine q35 -m 512M -cpu max -smp 2 -display none \
         -chardev stdio,id=con,mux=off \
         -device isa-serial,iobase=0x3f8,irq=4,chardev=con \
@@ -35,10 +37,10 @@ boot() {
         -monitor none >"$log" 2>&1
 }
 
-boot "$LOG1" "sleep 9; printf 'mkdir /home/angel/keep\r'; sleep 2; printf 'write /home/angel/keep/note hello angel\r'; sleep 2; printf 'cat /home/angel/keep/note\r'; sleep 1; printf 'ls /home/angel/keep\r'; sleep 1; printf 'ls /home/angel\r'; sleep 1; printf 'vfs info\r'; sleep 1; printf 'useradd bob\r'; sleep 2; printf 'passwd bob\r'; sleep 2; printf 'secret\r'; sleep 1; printf 'secret\r'; sleep 2; printf 'passwd -s bob\r'; sleep 1; printf 'shutdown\r'; sleep 2"
-boot "$LOG2" "sleep 9; printf 'cat /home/angel/keep/note\r'; sleep 2; printf 'ls /home/angel/keep\r'; sleep 1; printf 'rm /home/angel/keep/note\r'; sleep 2; printf 'cat /home/angel/keep/note\r'; sleep 1; printf 'ls /home/angel/keep\r'; sleep 1; printf 'ls /home/angel\r'; sleep 2; printf 'vfs info\r'; sleep 1; printf 'passwd -s bob\r'; sleep 2; printf 'users\r'; sleep 1; printf 'shutdown\r'; sleep 2"
-boot "$LOG3" "sleep 9; printf 'rmdir /home/angel/keep\r'; sleep 2; printf 'ls /home/angel\r'; sleep 1; printf 'vfs info\r'; sleep 1; printf 'userdel bob\r'; sleep 2; printf 'ls /home\r'; sleep 1; printf 'shutdown\r'; sleep 2"
-boot "$LOG4" "sleep 9; printf 'cat /home/angel/keep/note\r'; sleep 2; printf 'ls /home/angel\r'; sleep 2; printf 'vfs info\r'; sleep 1; printf 'users\r'; sleep 1; printf 'shutdown\r'; sleep 2"
+boot "$LOG1" "sleep 9; angel_set_root_password; angel_login; printf 'mkdir /home/angel/keep\r'; sleep 2; printf 'write /home/angel/keep/note hello angel\r'; sleep 2; printf 'cat /home/angel/keep/note\r'; sleep 1; printf 'ls /home/angel/keep\r'; sleep 1; printf 'ls /home/angel\r'; sleep 1; printf 'vfs info\r'; sleep 1; printf 'useradd bob\r'; sleep 2; printf 'passwd bob\r'; sleep 2; printf 'secret\r'; sleep 1; printf 'secret\r'; sleep 2; printf 'passwd -s bob\r'; sleep 1; printf 'shutdown\r'; sleep 2"
+boot "$LOG2" "sleep 9; angel_login; printf 'cat /home/angel/keep/note\r'; sleep 2; printf 'ls /home/angel/keep\r'; sleep 1; printf 'rm /home/angel/keep/note\r'; sleep 2; printf 'cat /home/angel/keep/note\r'; sleep 1; printf 'ls /home/angel/keep\r'; sleep 1; printf 'ls /home/angel\r'; sleep 2; printf 'vfs info\r'; sleep 1; printf 'passwd -s bob\r'; sleep 2; printf 'users\r'; sleep 1; printf 'shutdown\r'; sleep 2"
+boot "$LOG3" "sleep 9; angel_login; printf 'rmdir /home/angel/keep\r'; sleep 2; printf 'ls /home/angel\r'; sleep 1; printf 'vfs info\r'; sleep 1; printf 'userdel bob\r'; sleep 2; printf 'ls /home\r'; sleep 1; printf 'shutdown\r'; sleep 2"
+boot "$LOG4" "sleep 9; angel_login; printf 'cat /home/angel/keep/note\r'; sleep 2; printf 'ls /home/angel\r'; sleep 2; printf 'vfs info\r'; sleep 1; printf 'users\r'; sleep 1; printf 'shutdown\r'; sleep 2"
 
 clean() { sed 's/\x1b\[[0-9;]*m//g' "$1"; }
 clean "$LOG1" >"$ROOT/build/persistence-1-clean.log"

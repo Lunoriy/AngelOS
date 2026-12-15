@@ -62,6 +62,14 @@ SESSIONS = {
     ],
 }
 
+# The image is fresh on every run, so each session starts with the one-time
+# root password screen and then the login. `angelos` is the test password from
+# scripts/login-input.sh, not a shipped default.
+LOGIN = [("cmd", "angelos"), ("wait", 2), ("cmd", "angelos"), ("wait", 2),
+         ("cmd", "root"), ("wait", 1), ("cmd", "angelos"), ("wait", 3)]
+for name in list(SESSIONS):
+    SESSIONS[name] = SESSIONS[name][:1] + LOGIN + SESSIONS[name][1:]
+
 
 def monitor(command):
     for _ in range(50):
@@ -97,7 +105,7 @@ PY
 for session in shell vfs tests ush; do
     rm -f "$MON"
     echo "[shot ] session $session"
-    driver "$session" | timeout 45 "$ANGEL_QEMU" \
+    driver "$session" | timeout 70 "$ANGEL_QEMU" \
         -machine q35 \
         -m 512M \
         -cpu max \

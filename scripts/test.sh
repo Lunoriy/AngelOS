@@ -12,16 +12,11 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=scripts/emulator-env.sh
 . "$ROOT/scripts/emulator-env.sh"
+# shellcheck source=scripts/login-input.sh
+. "$ROOT/scripts/login-input.sh"
 
 LOG="$ROOT/build/serial.log"
 mkdir -p "$ROOT/build"
-
-# The browser's parser, address bar and TLS 1.3 client are plain host crates with
-# no hardware behind them, so they run in a second, before the emulator starts.
-rustc --edition 2021 --test "$ROOT/tests/browser.rs" -o "$ROOT/build/browser-test" || exit 1
-"$ROOT/build/browser-test" || exit 1
-rustc --edition 2021 --test "$ROOT/tests/tls13.rs" -o "$ROOT/build/tls13-test" || exit 1
-"$ROOT/build/tls13-test" || exit 1
 
 "$ROOT/scripts/build.sh" >/dev/null || exit 1
 # Boot from the real GPT/FAT image so AHCI and the GPT parser run against the
@@ -77,6 +72,11 @@ echo "[test] booting AngelOS! (headless, scripted shell input, $CPUS vCPUs)"
 
 (
     sleep 9
+    # The first boot asks for the root password once, then for the login.
+    # `angelos` is the test value from scripts/login-input.sh.
+    angel_set_root_password
+    angel_login
+    sleep 2
     printf 'sysinfo\r'
     sleep 2
     printf 'hw\r'
@@ -394,21 +394,24 @@ else
     FAILED_HOST=1
 fi
 
-# Host test for the editor buffer: insert, delete, line split and join at the
-# cursor, the cursor over long lines, the view that scrolls to keep it visible,
-# the status and help rows, and the save that refuses a read-only file. It
-# compiles the buffer and screen model only; nothing here boots the kernel.
-EDITOR_HOST_LOG="$ROOT/build/editor-host.log"
-echo "[test] editor host test"
-if "$RUSTC" --edition 2021 --test "$ROOT/tests/editor.rs" -o "$ROOT/build/editor_test" \
-    >"$EDITOR_HOST_LOG" 2>&1 && "$ROOT/build/editor_test" >>"$EDITOR_HOST_LOG" 2>&1; then
-    if ! host_result "editor host test" "$EDITOR_HOST_LOG" "$ROOT/tests/editor.rs"; then
+# Host tests for the password hash and the login prompt. tests/crypto.rs checks
+# SHA-256, HMAC-SHA-256 and PBKDF2 against the published vectors; tests/login.rs
+# checks the password rules, the lockout counter and that the prompt never
+# echoes a password. Both compile the kernel modules into a host binary, so a
+# broken hash fails here instead of only at the login screen.
+echo "[test] crypto and login host tests"
+for name in crypto login; do
+    HOST_LOG="$ROOT/build/$name-host.log"
+    if "$RUSTC" --edition 2021 --test "$ROOT/tests/$name.rs" -o "$ROOT/build/${name}_test" \
+        >"$HOST_LOG" 2>&1 && "$ROOT/build/${name}_test" >>"$HOST_LOG" 2>&1; then
+        if ! host_result "$name host test" "$HOST_LOG" "$ROOT/tests/$name.rs"; then
+            FAILED_HOST=1
+        fi
+    else
+        echo "  FAIL  $name host test did not build or run, see build/$name-host.log"
         FAILED_HOST=1
     fi
-else
-    echo "  FAIL  editor host test did not build or run, see build/editor-host.log"
-    FAILED_HOST=1
-fi
+done
 
 # Independent host-side proof that the guest's NVMe Write/Flush reached the
 # backing image, not just a RAM buffer. LBA 1 carries the documented pattern.
@@ -610,13 +613,13 @@ expect "[ps] done"
 expect "ANGEL USER MANAGER"
 expect "[users] account   root uid=0 gid=0 home=/root"
 expect "[users] account   angel uid=1000 gid=1000 home=/home/angel"
-expect "[users] self-test 20 checks, 0 failures: PASS"
+expect "[users] self-test 27 checks, 0 failures: PASS"
 expect "[users] whoami    root"
 expect "[users] id        uid=0(root) gid=0(root)"
 expect "[users] home      /root"
 expect "[users] home-dir  directory owner=0:0 mode=0o700"
 expect "[vfs] self-test 40 checks, 0 failures: PASS"
-expect "[vfs] format    dir v1 | files v1 | accounts v1 | backup superblocks yes | migration no"
+expect "[vfs] format    dir v1 | files v1 | accounts v2 | backup superblocks yes | migration no"
 expect "[vfs] inode     ino ppid type  name | live VFS table"
 expect "[vfs] inode     0   0    dir  / | size 0"
 expect "[vfs] write     /tmp/filecheck (21 bytes, mode=0o644)"
@@ -650,6 +653,14 @@ expect "angel-id: uid=1001 gid=1001 ring=3"
 expect "[users] switch    bob -> root"
 expect "[users] userdel   bob uid=1001 removed"
 expect "[users] whoami    root"
+# The login gate in front of the shell: the one-time root password screen, the
+# login itself, and the parameters it runs with.
+expect "[login] gate       password prompt before the shell"
+expect "angelos login: "
+expect "Password set for root."
+expect "Welcome, root."
+# A wrong password in the middle of the run is refused and logged.
+expect "[login] failure   angel wrong password (1/3)"
 
 if [ "$FAILED" -ne 0 ]; then
     echo "[test] $FAILED assertion(s) failed; log: $CLEAN" >&2

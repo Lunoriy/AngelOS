@@ -46,6 +46,11 @@ and line, the control flow, the invariants and the known limits.
 | [Graphics](architecture/graphics.md) | framebuffer console, compositor, terminal widget, what is wired |
 | [Editor](architecture/editor.md) | `edit <file>`: the buffer, the keys, the save path, what it cannot do yet |
 | [Security](architecture/security.md) | W^X, NX, SMEP/SMAP, pointer checks, accounts, prototypes |
+| [Security](architecture/security.md) | W^X, NX, SMEP/SMAP, pointer checks, accounts |
+
+One page sits outside that set because it follows one path through the system
+rather than one subsystem: [the login](LOGIN.md) describes the prompt before the
+shell, where the password hashes live, the lockout and what is still weak.
 
 ## Decisions
 

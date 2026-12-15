@@ -1,0 +1,186 @@
+# The AngelOS login
+
+AngelOS asks who is there before it gives a shell. This page describes what the
+user sees, how a password becomes a stored hash, where that hash lives, and what
+is still weak. The code is in `kernel/src/login.rs` (prompt, policy, lockout),
+`kernel/src/crypto.rs` (SHA-256, HMAC-SHA-256, PBKDF2), `kernel/src/users.rs`
+(account table) and `kernel/src/store.rs` (on-disk format).
+
+## What the user sees
+
+**First boot.** A fresh image has no account table that holds a password, so the
+boot ends with a one-time setup screen instead of a shell:
+
+```
+  AngelOS! first boot. No password is set for root.
+  Set one now; the shell starts after the next login.
+New password:
+Retype new password:
+  Password set for root.
+
+angelos login:
+```
+
+**Every boot.** After the setup screen (first boot only) the login prompt asks
+for the user name, then for the password:
+
+```
+angelos login: root
+Password:
+Welcome, root.
+```
+
+The password is not echoed. No asterisk, no dot, no character count is printed;
+the cursor stays where it is and the screen shows the newline only after the
+line ends. A wrong password prints `Login incorrect.` and the prompt asks again.
+An unknown user prints exactly the same line, so the screen does not tell a
+stranger which accounts exist.
+
+The setup screen is the first-boot choice from the two that were available: the
+system ships **no default password at all**. The alternative, a documented
+default such as `root`/`angelos`, was rejected because a default password is a
+password that works on every machine that forgot to change it, and the tests
+would keep working with it long after a real user would not.
+
+## The hash
+
+| Part | Value |
+| --- | --- |
+| Key derivation | PBKDF2-HMAC-SHA256 (RFC 8018) with HMAC-SHA-256 (RFC 2104) |
+| Iterations | 50 000 (`kernel/src/login.rs`, `PBKDF2_ITERATIONS`) |
+| Salt | 8 bytes, one per account, stored next to the hash |
+| Output | 32 bytes (one SHA-256 block) |
+| Comparison | constant time over the whole 32 bytes |
+
+One derivation costs about 50 ms on the development host at the kernel's
+`opt-level = 1` (measured with `rustc -C opt-level=1`, 50 000 iterations,
+`cargo check` toolchain 1.100.1). The same work inside QEMU with TCG is slower;
+it was **not measured here**, and the boot test's fixed sleeps are set with
+room for it. OWASP's current guidance for PBKDF2-HMAC-SHA256 is 600 000
+iterations, so this number is deliberately twelve times smaller. That is a
+documented trade-off, not a mistake: the login runs in the boot path on a
+single-threaded kernel debug build, and a prompt that freezes for ten seconds on
+a slow machine pushes users towards turning the prompt off. Raising the number
+is one constant, and the host test would still pass.
+
+The salt is not secret and does not have to be. It is derived from a per-account
+counter mixed with SplitMix64 (`users::salt_bytes`), not from a hardware random
+source, because AngelOS has no entropy pool yet. That gives every account a
+different salt and nothing more; see the weak points below.
+
+## Where the bytes live
+
+There is no `/etc/shadow` file yet, and there is no `passwd`/`shadow` split. The
+credential lives in the account table of the persistent store on the `AngelData`
+partition:
+
+| Sector | Content |
+| --- | --- |
+| 26 | `ANGELUSR` superblock: magic, version 2, record count, CRC32 of the records |
+| 27 | backup copy of the same superblock |
+| 28-29 | eight 128-byte account records |
+
+One record (`store.rs`, `AccountRecord`) is laid out as:
+
+```
+0..16    name                80..88   salt (8 bytes)
+16..20   uid                 88..120  PBKDF2-HMAC-SHA256 hash (32 bytes)
+20..24   gid                 120      flags: bit 0 locked, bit 1 password set
+24..60   home                121..128  reserved, zero
+60..80   shell
+```
+
+Only the salt and the hash reach the disk. The plain password exists in the
+kernel's line buffer for the length of one verification and is overwritten by
+the next read; it is never written anywhere, never logged, and never copied into
+the shell history.
+
+The table is written with the same order as the rest of the store: records
+first, superblock second, primary and backup, then flush. A torn write fails the
+CRC32 and the next boot treats the table as missing, which means the setup screen
+runs again instead of a login with a half-written credential.
+
+The record version is **2**. A version 1 table from the prototype (64-bit FNV
+tag) is refused: those tags cannot be converted without the password, so the
+system falls back to the built-in accounts and asks for a new root password.
+
+## The failure lockout
+
+- Three wrong passwords in a row close the account for 30 seconds
+  (`MAX_FAILURES`, `LOCKOUT_SECS`).
+- While the account is closed, even the correct password is refused; otherwise
+  the lockout would be a hint that the last guess was right.
+- The boot prompt waits the remaining seconds before it reads again. `su` and
+  `sudo` do not sleep: they refuse with the line they always used and return to
+  the prompt, so a locked account cannot freeze the interactive shell. The
+  console log says how long the lockout has left.
+- Every refusal is logged on the console and in the serial log:
+  `[login] failure   root wrong password (2/3)` and
+  `[login] lockout   root after 3 wrong passwords, next try in 30 s`.
+- Unknown user names have their own counter and their own lockout, so guessing
+  account names is not cheaper than guessing passwords.
+- A success, or `passwd` setting a new password, resets the counter.
+- The counter lives in memory. A reboot clears it; see below.
+
+## `su`, `sudo` and `passwd` use the same check
+
+There is one `users::authenticate` path. The boot prompt, `su`, `sudo`/`fly` and
+the current-password question of `passwd` all call it, so they share the salt,
+the iteration count, the constant-time comparison and the lockout counter.
+`passwd` derives a new salt and a new hash and stores them; it never stores the
+previous password, and an empty new password is refused.
+
+## Tests
+
+| Test | Covers |
+| --- | --- |
+| `tests/crypto.rs` (host, 16 tests) | SHA-256 against the NIST examples (empty, one block, two blocks, one million `a`, every streaming split), HMAC-SHA-256 against RFC 4231 cases 1, 2, 3, 6 and 7, PBKDF2-HMAC-SHA256 against RFC 7914 section 11 and the `password`/`salt` vectors at 1, 2 and 4096 iterations |
+| `tests/login.rs` (host, 13 tests) | correct and wrong password, empty password refused, unknown user, the lockout counter and its expiry, the prompt never showing a password, the first-boot screen, and that the stored credential is a hash |
+| `users test` (in the kernel) | 27 checks, including an unknown user and the gate closing on the third failure |
+
+Run the host tests directly:
+
+```
+rustc --edition 2021 --test tests/crypto.rs -o build/crypto_test && ./build/crypto_test
+rustc --edition 2021 --test tests/login.rs  -o build/login_test  && ./build/login_test
+```
+
+`scripts/test.sh` runs both, then boots the kernel and logs in with the test
+password from `scripts/login-input.sh`.
+
+## What is still weak
+
+- **No entropy source.** The salt comes from a counter, not from a random
+  number generator. It is unique per account, but an attacker who knows the
+  counter range can build one dictionary of the likely values; a real random
+  salt removes that. This is the largest gap.
+- **50 000 iterations is below current guidance.** Twelve times cheaper than
+  OWASP's 600 000 for PBKDF2-HMAC-SHA256, and PBKDF2 is not memory hard at all.
+  GPU and ASIC attackers are not slowed by memory cost here.
+- **Physical access wins.** `AngelData` is unencrypted and unsigned. Anyone who
+  can write the partition can replace the hash, and anyone who can read it can
+  attack it offline. There is no secure boot and no disk encryption.
+- **The lockout is per boot.** The counter is not stored, so a reboot clears it
+  and an attacker with console access can reboot between guesses. It slows a
+  person typing, not a script with a reset button.
+- **`su`, `sudo` and `passwd` still show a `*` per typed character.** They use
+  the shell's older secret reader, which is not the one the boot prompt uses.
+  The login prompt itself is fully silent; the shell prompts still reveal the
+  length of a password. Wiring them to `login::TerminalConsole` is the next
+  small step and belongs with the shell refactor, not this change.
+- **No password rules.** Only an empty password is refused. Length, a minimum
+  length, a dictionary check and a reuse check do not exist.
+- **A demo account ships with a known password.** `angel` has the password
+  `angel`, so the account tests have something to switch to. It must be removed
+  or locked before AngelOS is handed to anyone.
+- **No session record and no idle timeout.** There is no `lastlog`, no `w`-style
+  list of sessions, no automatic lock after inactivity and no way to log out and
+  return to the prompt; the shell runs until the machine is reset.
+- **The prompt is text only.** It runs on the serial line and the framebuffer
+  terminal. There is no graphical greeter, and on a machine with neither
+  keyboard nor serial there is no way to log in.
+- **Not tested on hardware.** Every test above was a host test or a QEMU run.
+  The first real boot with a real keyboard is still to be done.
+- **`su` and `sudo` keep their old behaviour otherwise.** `su` still does not
+  ask the target account for a password when the caller is root, and `sudo`
+  still asks for the caller's password, not the target's.
