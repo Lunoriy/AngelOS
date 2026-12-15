@@ -10,6 +10,7 @@ a new `## [<version>] - <date>` section.
 
 ## [Unreleased]
 
+- Linux syscall layer (part 1): an ELF with OSABI 3 uses a separate Linux x86-64 table for read, write, brk, getpid, exit, exit_group and arch_prctl (`-ENOSYS`), with negative errno results, a console fd table and validated user pointers; native syscalls are unchanged; host tests in `tests/linux_syscall.rs`.
 - Design: specify the native monochrome glass desktop, tiling, browser, login, shell, ORBITAL and low-resource fallback; documentation only (docs/design/desktop-glass-spec.md).
 
 ### Added

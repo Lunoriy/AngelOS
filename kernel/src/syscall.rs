@@ -13,7 +13,7 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::{arch, paging, process, sched, serial};
+use crate::{arch, linux_syscall, paging, process, sched, serial};
 
 pub const SYS_WRITE: u64 = 0;
 pub const SYS_READ: u64 = 1;
@@ -278,6 +278,81 @@ fn write_serial(bytes: &[u8]) -> u64 {
     bytes.len() as u64
 }
 
+/// Kernel services behind the Linux syscall table.
+struct LinuxServices {
+    index: usize,
+    root: u64,
+}
+
+impl linux_syscall::Services for LinuxServices {
+    fn mapped_user_range(&mut self, address: u64, length: u64, writable: bool) -> bool {
+        paging::user_range_ok(self.root, address, length, writable, false)
+    }
+
+    fn console_write(&mut self, address: u64, length: u64) -> Result<u64, i64> {
+        let Some(bytes) = copy_user_bytes(self.root, address, length, false) else {
+            return Err(linux_syscall::EFAULT);
+        };
+        paging::user_access_begin();
+        let written = write_serial(bytes);
+        paging::user_access_end();
+        Ok(written)
+    }
+
+    fn console_read(&mut self, address: u64, length: u64) -> Result<u64, i64> {
+        let Some(buffer) = copy_user_bytes_mut(self.root, address, length) else {
+            return Err(linux_syscall::EFAULT);
+        };
+        let mut count = 0usize;
+        paging::user_access_begin();
+        while count < buffer.len() {
+            match serial::try_read() {
+                Some(byte) => {
+                    buffer[count] = byte;
+                    count += 1;
+                }
+                None => break,
+            }
+        }
+        paging::user_access_end();
+        if count == 0 {
+            Err(linux_syscall::EAGAIN)
+        } else {
+            Ok(count as u64)
+        }
+    }
+
+    fn fd_kind(&mut self, fd: u64) -> linux_syscall::FdKind {
+        process::linux_fd(self.index, fd)
+    }
+
+    fn getpid(&mut self) -> u64 {
+        process::current_pid() as u64
+    }
+
+    fn brk(&mut self, requested: u64) -> u64 {
+        process::brk(self.index, requested)
+    }
+}
+
+fn dispatch_linux(number: u64, args: [u64; 6]) -> u64 {
+    let Some(index) = process::current_index() else {
+        return (-linux_syscall::ENOSYS) as u64;
+    };
+    let Some(root) = current_root() else {
+        return (-linux_syscall::EFAULT) as u64;
+    };
+    let bounds = linux_syscall::UserBounds {
+        base: paging::USER_BASE,
+        limit: paging::USER_LIMIT,
+    };
+    let mut services = LinuxServices { index, root };
+    match linux_syscall::dispatch(number, args, bounds, &mut services) {
+        linux_syscall::Outcome::Return(value) => value as u64,
+        linux_syscall::Outcome::Exit(code) => sched::exit_code(code),
+    }
+}
+
 /// Rust syscall dispatcher. The assembly stub has already switched stacks and
 /// saved the complete user register frame.
 #[no_mangle]
@@ -295,7 +370,13 @@ pub extern "C" fn angel_syscall_dispatch(frame: *mut SyscallFrame) -> u64 {
     let r8 = unsafe { (*frame).r8 };
     let r9 = unsafe { (*frame).r9 };
 
-    match number {
+    let abi = match process::current_index() {
+        Some(index) if process::uses_linux(index) => linux_syscall::Abi::Linux,
+        _ => linux_syscall::Abi::Native,
+    };
+    linux_syscall::route(
+        abi,
+        || match number {
         SYS_WRITE => {
             let Some(root) = current_root() else {
                 return ERROR;
@@ -501,5 +582,7 @@ pub extern "C" fn angel_syscall_dispatch(frame: *mut SyscallFrame) -> u64 {
             }
         }
         _ => ERROR,
-    }
+    },
+        || dispatch_linux(number, [rdi, rsi, rdx, r10, r8, r9]),
+    )
 }

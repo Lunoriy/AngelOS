@@ -286,6 +286,7 @@ fn spawn_bytes_priority_affinity(
             return None;
         }
     };
+    process::set_linux_abi(index, crate::linux_syscall::Abi::from_elf(bytes).is_linux());
     let pid = process::pid(index);
     let Some(thread_id) = sched::spawn_user_affinity(
         cpu,

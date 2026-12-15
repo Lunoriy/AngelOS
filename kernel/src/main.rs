@@ -56,6 +56,7 @@ mod heap;
 mod image;
 mod kimage;
 mod keymap;
+mod linux_syscall;
 mod input;
 mod installer;
 mod interrupts;
