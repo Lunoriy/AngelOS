@@ -62,6 +62,9 @@ pub struct Entry {
     pub children: usize,
     pub size: usize,
     pub is_dir: bool,
+    pub atime: i64,
+    pub mtime: i64,
+    pub ctime: i64,
 }
 
 impl Entry {
@@ -87,6 +90,14 @@ struct Node {
     /// the content itself stays on disk and is read block-wise.
     size: usize,
     content: Vec<u8>,
+    /// Second-resolution inode timestamps from the kernel clock.
+    atime: i64,
+    mtime: i64,
+    ctime: i64,
+}
+
+fn now_seconds() -> i64 {
+    crate::clock::now().unix()
 }
 
 struct State {
@@ -219,6 +230,9 @@ fn entry(state: &State, index: usize) -> Option<Entry> {
         children: node.children.iter().filter(|child| live(state, **child)).count(),
         size: node.size,
         is_dir: node.is_dir,
+        atime: node.atime,
+        mtime: node.mtime,
+        ctime: node.ctime,
     })
 }
 
@@ -234,6 +248,7 @@ fn push_node(
         return Err("directory table full");
     }
     let index = state.nodes.len();
+    let stamp = now_seconds();
     state.nodes.push(Node {
         name: String::from(name),
         parent,
@@ -245,6 +260,9 @@ fn push_node(
         is_dir: true,
         size: 0,
         content: Vec::new(),
+        atime: stamp,
+        mtime: stamp,
+        ctime: stamp,
     });
     state.nodes[parent].children.push(index);
     Ok(index)
@@ -279,6 +297,7 @@ fn push_file_node(
         return Err("file content exceeds 262144 bytes");
     }
     let index = state.nodes.len();
+    let stamp = now_seconds();
     state.nodes.push(Node {
         name: String::from(name),
         parent,
@@ -290,6 +309,9 @@ fn push_file_node(
         is_dir: false,
         size,
         content: if mirrored { Vec::new() } else { content.to_vec() },
+        atime: stamp,
+        mtime: stamp,
+        ctime: stamp,
     });
     state.nodes[parent].children.push(index);
     Ok(index)
@@ -544,6 +566,7 @@ pub fn init() -> bool {
     if !state.nodes.is_empty() {
         return true;
     }
+    let stamp = now_seconds();
     state.nodes.push(Node {
         name: String::from("/"),
         parent: 0,
@@ -555,6 +578,9 @@ pub fn init() -> bool {
         is_dir: true,
         size: 0,
         content: Vec::new(),
+        atime: stamp,
+        mtime: stamp,
+        ctime: stamp,
     });
     if let Some(mut records) = loaded {
         if !records.is_empty() {
@@ -686,6 +712,13 @@ pub fn list(path: &str, uid: u32, gid: u32) -> Result<Vec<Entry>, &'static str> 
 }
 
 pub fn mkdir(path: &str, uid: u32, gid: u32) -> Result<Entry, &'static str> {
+    mkdir_mode(path, uid, gid, MODE_DIR)
+}
+
+/// Create a directory with the given permission bits (already masked to
+/// 0o777 by the caller).
+pub fn mkdir_mode(path: &str, uid: u32, gid: u32, mode: u16) -> Result<Entry, &'static str> {
+    let mode = mode & 0o777;
     let mut mirrored = false;
     let result = {
         let mut state = TREE.lock();
@@ -695,10 +728,10 @@ pub fn mkdir(path: &str, uid: u32, gid: u32) -> Result<Entry, &'static str> {
             }
             // The volume is authoritative for a mounted subtree, so the disk
             // change happens before the mirror is touched.
-            fs_mount::mkdir(&relative, uid, gid, MODE_DIR)?;
+            fs_mount::mkdir(&relative, uid, gid, mode)?;
             mirrored = true;
         }
-        let index = mkdir_at(&mut state, path, uid, gid, MODE_DIR)?;
+        let index = mkdir_at(&mut state, path, uid, gid, mode)?;
         entry(&state, index).ok_or("directory disappeared")
     };
     if result.is_ok() && !mirrored {
@@ -795,6 +828,18 @@ pub fn create_file(
     uid: u32,
     gid: u32,
 ) -> Result<Entry, &'static str> {
+    create_file_mode(path, content, uid, gid, MODE_FILE)
+}
+
+/// Create a file with the given permission bits (already masked to 0o777).
+pub fn create_file_mode(
+    path: &str,
+    content: &[u8],
+    uid: u32,
+    gid: u32,
+    mode: u16,
+) -> Result<Entry, &'static str> {
+    let mode = mode & 0o777;
     let mut mirrored = false;
     let result = {
         let mut state = TREE.lock();
@@ -820,16 +865,16 @@ pub fn create_file(
             if live_file_count(&state) >= MAX_FILES {
                 return Err("file table full");
             }
-            fs_mount::create_file(&relative, uid, gid, MODE_FILE)?;
+            fs_mount::create_file(&relative, uid, gid, mode)?;
             if !content.is_empty() {
                 fs_mount::write_file(&relative, content)?;
             }
             mirrored = true;
         }
         let index = if mirrored {
-            push_mirrored_file(&mut state, parent, name, uid, gid, MODE_FILE, content.len())?
+            push_mirrored_file(&mut state, parent, name, uid, gid, mode, content.len())?
         } else {
-            push_file(&mut state, parent, name, uid, gid, MODE_FILE, content)?
+            push_file(&mut state, parent, name, uid, gid, mode, content)?
         };
         entry(&state, index).ok_or("file disappeared")
     };
@@ -844,11 +889,12 @@ pub fn write_file(path: &str, content: &[u8], uid: u32, gid: u32) -> Result<Entr
         return Err("file content exceeds 262144 bytes");
     }
     let mut mirrored = false;
+    let stamp = now_seconds();
     let result = {
         let mut state = TREE.lock();
         let index = resolve_in(&state, path).ok_or("file does not exist")?;
         if !live(&state, index) {
-            return Err("file is gone");
+            return Err("file does not exist");
         }
         if state.nodes[index].is_dir {
             return Err("not a regular file");
@@ -860,13 +906,119 @@ pub fn write_file(path: &str, content: &[u8], uid: u32, gid: u32) -> Result<Entr
             fs_mount::write_file(&relative, content)?;
             state.nodes[index].content.clear();
             state.nodes[index].size = content.len();
+            state.nodes[index].mtime = stamp;
+            state.nodes[index].ctime = stamp;
             mirrored = true;
         } else {
             state.nodes[index].content.clear();
             state.nodes[index].content.extend_from_slice(content);
             state.nodes[index].size = content.len();
+            state.nodes[index].mtime = stamp;
+            state.nodes[index].ctime = stamp;
         }
         entry(&state, index).ok_or("file disappeared")
+    };
+    if result.is_ok() && !mirrored {
+        let _ = persist_files();
+    }
+    result
+}
+
+/// Write `data` at `offset` without changing bytes outside the range. A gap
+/// between the old end and the offset is zero-filled. Works on RAM-backed
+/// files and on the mounted AngelFS volume.
+pub fn write_at(
+    path: &str,
+    offset: usize,
+    data: &[u8],
+    uid: u32,
+    gid: u32,
+) -> Result<usize, &'static str> {
+    let end = offset
+        .checked_add(data.len())
+        .ok_or("file content exceeds 262144 bytes")?;
+    if end > FILE_CONTENT_MAX {
+        return Err("file content exceeds 262144 bytes");
+    }
+    let mut mirrored = false;
+    let stamp = now_seconds();
+    let result = {
+        let mut state = TREE.lock();
+        let index = resolve_in(&state, path).ok_or("file does not exist")?;
+        if !live(&state, index) {
+            return Err("file does not exist");
+        }
+        if state.nodes[index].is_dir {
+            return Err("not a regular file");
+        }
+        if !permitted(&state.nodes[index], uid, gid, ACCESS_WRITE) {
+            return Err("permission denied");
+        }
+        if let Some(relative) = mount_relative(&state, path) {
+            fs_mount::write_at(&relative, offset, data)?;
+            let node = &mut state.nodes[index];
+            node.size = node.size.max(end);
+            node.mtime = stamp;
+            node.ctime = stamp;
+            mirrored = true;
+        } else {
+            let node = &mut state.nodes[index];
+            if node.content.len() < offset {
+                node.content.resize(offset, 0);
+            }
+            if node.content.len() < end {
+                node.content.resize(end, 0);
+            }
+            node.content[offset..end].copy_from_slice(data);
+            node.size = node.content.len();
+            node.mtime = stamp;
+            node.ctime = stamp;
+        }
+        Ok(data.len())
+    };
+    if result.is_ok() && !mirrored {
+        let _ = persist_files();
+    }
+    result
+}
+
+/// Set the length of a regular file. Growing zero-fills, shrinking drops the
+/// tail; the inode size and times are updated.
+pub fn truncate(path: &str, length: usize, uid: u32, gid: u32) -> Result<(), &'static str> {
+    if length > FILE_CONTENT_MAX {
+        return Err("file content exceeds 262144 bytes");
+    }
+    let mut mirrored = false;
+    let stamp = now_seconds();
+    let result = {
+        let mut state = TREE.lock();
+        let index = resolve_in(&state, path).ok_or("file does not exist")?;
+        if !live(&state, index) {
+            return Err("file does not exist");
+        }
+        if state.nodes[index].is_dir {
+            return Err("not a regular file");
+        }
+        if !permitted(&state.nodes[index], uid, gid, ACCESS_WRITE) {
+            return Err("permission denied");
+        }
+        if let Some(relative) = mount_relative(&state, path) {
+            let mut content = fs_mount::read_file(&relative)?;
+            content.resize(length, 0);
+            fs_mount::write_file(&relative, &content)?;
+            let node = &mut state.nodes[index];
+            node.size = length;
+            node.mtime = stamp;
+            node.ctime = stamp;
+            mirrored = true;
+        } else {
+            let node = &mut state.nodes[index];
+            node.content.resize(length, 0);
+            node.size = length;
+            node.mtime = stamp;
+            node.ctime = stamp;
+        }
+        Ok(())
     };
     if result.is_ok() && !mirrored {
         let _ = persist_files();
@@ -895,7 +1047,7 @@ pub fn read_file(path: &str, uid: u32, gid: u32) -> Result<Vec<u8>, &'static str
     if let Some(result) = crate::xhci::usb_mount::read_file(path) {
         return result;
     }
-    let state = TREE.lock();
+    let mut state = TREE.lock();
     let index = resolve_in(&state, path).ok_or("file does not exist")?;
     if !live(&state, index) || state.nodes[index].is_dir {
         return Err("not a regular file");
@@ -904,10 +1056,13 @@ pub fn read_file(path: &str, uid: u32, gid: u32) -> Result<Vec<u8>, &'static str
         return Err("permission denied");
     }
     if let Some(relative) = mount_relative(&state, path) {
+        state.nodes[index].atime = now_seconds();
         drop(state);
         return fs_mount::read_file(&relative);
     }
-    Ok(state.nodes[index].content.clone())
+    let content = state.nodes[index].content.clone();
+    state.nodes[index].atime = now_seconds();
+    Ok(content)
 }
 
 /// Read up to `out.len()` bytes starting at `offset`. Files in a mounted
@@ -921,7 +1076,7 @@ pub fn read_at(
     uid: u32,
     gid: u32,
 ) -> Result<usize, &'static str> {
-    let state = TREE.lock();
+    let mut state = TREE.lock();
     let index = resolve_in(&state, path).ok_or("file does not exist")?;
     if !live(&state, index) || state.nodes[index].is_dir {
         return Err("not a regular file");
@@ -930,6 +1085,7 @@ pub fn read_at(
         return Err("permission denied");
     }
     if let Some(relative) = mount_relative(&state, path) {
+        state.nodes[index].atime = now_seconds();
         drop(state);
         return fs_mount::read_at(&relative, offset, out);
     }
@@ -939,6 +1095,7 @@ pub fn read_at(
     }
     let amount = out.len().min(content.len() - offset);
     out[..amount].copy_from_slice(&content[offset..offset + amount]);
+    state.nodes[index].atime = now_seconds();
     Ok(amount)
 }
 
@@ -959,10 +1116,13 @@ pub fn unlink(path: &str, uid: u32, gid: u32) -> Result<(), &'static str> {
             fs_mount::unlink(&relative)?;
             mirrored = true;
         }
+        let stamp = now_seconds();
         state.nodes[index].alive = false;
         state.nodes[index].size = 0;
         state.nodes[index].content.clear();
         state.nodes[parent].children.retain(|child| *child != index);
+        state.nodes[parent].mtime = stamp;
+        state.nodes[parent].ctime = stamp;
         Ok(())
     };
     if result.is_ok() && !mirrored {

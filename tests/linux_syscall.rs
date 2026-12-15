@@ -10,26 +10,33 @@
 //!
 //! Covered here:
 //!
-//! - dispatch of read, write, brk, getpid, exit and exit_group, with the
-//!   Linux x86-64 numbers and argument order;
-//! - negative errno results: EBADF, EAGAIN, EFAULT, EINVAL and ENOSYS;
-//! - pointer validation rejects kernel addresses, low addresses, overflowed
-//!   ranges and unmapped user pages before any service sees the buffer;
-//! - unsupported numbers and arch_prctl return -ENOSYS;
-//! - the per-process fd table maps 0 to console input and 1/2 to console output;
-//! - ABI selection keeps native processes on the native dispatcher.
+//! - part 1: read, write, brk, getpid, exit, exit_group, negative errno,
+//!   pointer validation, -ENOSYS for unsupported numbers and arch_prctl, the
+//!   console descriptor table and ABI selection;
+//! - part 2: open flags and creation, close and fd reuse in the 32-entry table,
+//!   pread64/pwrite64, lseek, fstat byte layout, newfstatat, unlink, mkdir,
+//!   getdents64 record parsing, path copying and length limit, mmap flags,
+//!   alignment and exhaustion, munmap full/partial ranges, clock_gettime and
+//!   nanosleep.
 
 #![allow(dead_code)]
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 #[path = "../kernel/src/linux_syscall.rs"]
 mod linux_syscall;
 
 use linux_syscall::{
-    Abi, FdKind, FdTable, Outcome, Services, UserBounds, EAGAIN, EBADF, EFAULT, EINVAL, ENOSYS,
-    MAX_IO_BYTES, SYS_ARCH_PRCTL, SYS_BRK, SYS_EXIT, SYS_EXIT_GROUP, SYS_GETPID, SYS_READ,
-    SYS_WRITE,
+    Abi, FdKind, FdTable, Outcome, Services, Stat, TimeSpec, UserBounds, AT_FDCWD,
+    AT_SYMLINK_NOFOLLOW, CLOCK_MONOTONIC, CLOCK_REALTIME, DIRENT64_HEADER, DT_DIR, DT_REG,
+    EAGAIN, EBADF, EEXIST, EFAULT, EFBIG, EINVAL, EISDIR, EMFILE, ENAMETOOLONG, ENOMEM,
+    ENOENT, ENOSYS, ENOTDIR, ESPIPE, MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED,
+    MAX_FDS, MAX_IO_BYTES, O_APPEND, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, PATH_MAX,
+    PROT_EXEC, PROT_READ, PROT_WRITE, SEEK_CUR, SEEK_END, SEEK_SET, S_IFCHR, S_IFDIR, S_IFMT,
+    S_IFREG, STAT_SIZE, SYS_ARCH_PRCTL, SYS_BRK, SYS_CLOCK_GETTIME, SYS_CLOSE, SYS_EXIT,
+    SYS_EXIT_GROUP, SYS_FSTAT, SYS_GETDENTS64, SYS_GETPID, SYS_LSEEK, SYS_MKDIR, SYS_MMAP,
+    SYS_MPROTECT, SYS_MUNMAP, SYS_NANOSLEEP, SYS_NEWFSTATAT, SYS_OPEN, SYS_PREAD64, SYS_PWRITE64,
+    SYS_READ, SYS_UNLINK, SYS_WRITE,
 };
 
 /// The user window constants from `kernel/src/paging.rs`; the kernel passes its
@@ -39,9 +46,28 @@ const USER_LIMIT: u64 = USER_BASE + (1 << 30);
 
 const HEAP_BASE: u64 = USER_BASE + 0x1100_0000;
 const HEAP_LIMIT: u64 = USER_BASE + 0x1200_0000;
+const MMAP_BASE: u64 = USER_BASE + 0x2000_0000;
 
-/// Fake kernel: one page of simulated user memory, console queues, an fd table
-/// and a simple brk cursor. Every method records what the dispatcher asked for.
+const PATH_OFFSET: usize = 64;
+const STAT_OFFSET: usize = 512;
+const DATA_OFFSET: usize = 1024;
+const DIRENTS_OFFSET: usize = 512;
+const DIRENTS_COUNT: usize = 1024;
+
+#[derive(Clone)]
+struct FakeNode {
+    data: Vec<u8>,
+    mode: u32,
+    ino: u64,
+    is_dir: bool,
+    parent: u64,
+    atime: i64,
+    mtime: i64,
+    ctime: i64,
+}
+
+/// Fake kernel: one page of simulated user memory, console queues, an fd table,
+/// an in-memory VFS, a simple brk cursor, a small mmap region and a fake clock.
 struct Fake {
     bounds: UserBounds,
     memory_base: u64,
@@ -53,10 +79,54 @@ struct Fake {
     brk: u64,
     mapped_calls: usize,
     writable_flags: Vec<bool>,
+    files: HashMap<String, FakeNode>,
+    open_paths: HashMap<u64, (String, bool)>,
+    next_ino: u64,
+    realtime: TimeSpec,
+    monotonic: TimeSpec,
+    sleeps: Vec<(u64, u64)>,
+    mmap_next: u64,
+    mmap_limit: u64,
+    mappings: Vec<(u64, u64)>,
+}
+
+fn normalized(path: &str) -> String {
+    if path.is_empty() || path == "/" {
+        return String::from("/");
+    }
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        String::from("/")
+    } else {
+        String::from(trimmed)
+    }
+}
+
+fn parent_of(path: &str) -> String {
+    let trimmed = path.trim_end_matches('/');
+    match trimmed.rfind('/') {
+        Some(0) | None => String::from("/"),
+        Some(index) => String::from(&trimmed[..index]),
+    }
 }
 
 impl Fake {
     fn new() -> Self {
+        let stamp = 1_700_000_000i64;
+        let mut files = HashMap::new();
+        files.insert(
+            String::from("/"),
+            FakeNode {
+                data: Vec::new(),
+                mode: 0o755,
+                ino: 1,
+                is_dir: true,
+                parent: 1,
+                atime: stamp,
+                mtime: stamp,
+                ctime: stamp,
+            },
+        );
         Self {
             bounds: UserBounds {
                 base: USER_BASE,
@@ -71,6 +141,21 @@ impl Fake {
             brk: HEAP_BASE,
             mapped_calls: 0,
             writable_flags: Vec::new(),
+            files,
+            open_paths: HashMap::new(),
+            next_ino: 2,
+            realtime: TimeSpec {
+                seconds: 1_765_000_000,
+                nanoseconds: 123_456_789,
+            },
+            monotonic: TimeSpec {
+                seconds: 12,
+                nanoseconds: 500_000_000,
+            },
+            sleeps: Vec::new(),
+            mmap_next: MMAP_BASE,
+            mmap_limit: MMAP_BASE + 0x1_0000,
+            mappings: Vec::new(),
         }
     }
 
@@ -86,8 +171,83 @@ impl Fake {
         self.memory_base + 64
     }
 
+    fn address(&self, offset: usize) -> u64 {
+        self.memory_base + offset as u64
+    }
+
     fn call(&mut self, number: u64, args: [u64; 6]) -> Outcome {
         linux_syscall::dispatch(number, args, self.bounds, self)
+    }
+
+    fn add_node(&mut self, path: &str, data: &[u8], mode: u32, is_dir: bool) -> u64 {
+        let key = normalized(path);
+        let parent_key = parent_of(&key);
+        let parent = self
+            .files
+            .get(&parent_key)
+            .map(|node| node.ino)
+            .unwrap_or(1);
+        let ino = self.next_ino;
+        self.next_ino += 1;
+        let stamp = self.realtime.seconds;
+        self.files.insert(
+            key,
+            FakeNode {
+                data: data.to_vec(),
+                mode,
+                ino,
+                is_dir,
+                parent,
+                atime: stamp,
+                mtime: stamp,
+                ctime: stamp,
+            },
+        );
+        ino
+    }
+
+    fn add_file(&mut self, path: &str, data: &[u8], mode: u32) -> u64 {
+        self.add_node(path, data, mode, false)
+    }
+
+    fn add_dir(&mut self, path: &str, mode: u32) -> u64 {
+        self.add_node(path, &[], mode, true)
+    }
+
+    fn open_entry(&self, fd: u64) -> Result<(String, bool), i64> {
+        if self.fds.kind(fd) != FdKind::File {
+            return Err(EBADF);
+        }
+        self.open_paths.get(&fd).cloned().ok_or(EBADF)
+    }
+
+    fn stat_node(&self, node: &FakeNode) -> Stat {
+        let kind = if node.is_dir { S_IFDIR } else { S_IFREG };
+        let size = if node.is_dir { 0 } else { node.data.len() as i64 };
+        Stat {
+            dev: 0,
+            ino: node.ino,
+            nlink: if node.is_dir { 2 } else { 1 },
+            mode: kind | (node.mode & 0o7777),
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            size,
+            blksize: 4096,
+            blocks: (size + 511) / 512,
+            atime_sec: node.atime,
+            atime_nsec: 0,
+            mtime_sec: node.mtime,
+            mtime_nsec: 0,
+            ctime_sec: node.ctime,
+            ctime_nsec: 0,
+        }
+    }
+
+    fn stat_key(&self, key: &str) -> Result<Stat, i64> {
+        let key = normalized(key);
+        let node = self.files.get(&key).ok_or(ENOENT)?;
+        Ok(self.stat_node(node))
     }
 }
 
@@ -100,6 +260,36 @@ impl Services for Fake {
         };
         let memory_end = self.memory_base + self.memory.len() as u64;
         address >= self.memory_base && end <= memory_end
+    }
+
+    fn read_user_bytes(&mut self, address: u64, out: &mut [u8]) -> bool {
+        let Some(offset) = address.checked_sub(self.memory_base) else {
+            return false;
+        };
+        let offset = offset as usize;
+        let Some(end) = offset.checked_add(out.len()) else {
+            return false;
+        };
+        let Some(bytes) = self.memory.get(offset..end) else {
+            return false;
+        };
+        out.copy_from_slice(bytes);
+        true
+    }
+
+    fn write_user_bytes(&mut self, address: u64, input: &[u8]) -> bool {
+        let Some(offset) = address.checked_sub(self.memory_base) else {
+            return false;
+        };
+        let offset = offset as usize;
+        let Some(end) = offset.checked_add(input.len()) else {
+            return false;
+        };
+        if end > self.memory.len() {
+            return false;
+        }
+        self.memory[offset..end].copy_from_slice(input);
+        true
     }
 
     fn console_write(&mut self, address: u64, length: u64) -> Result<u64, i64> {
@@ -134,6 +324,381 @@ impl Services for Fake {
         self.fds.kind(fd)
     }
 
+    fn fd_flags(&mut self, fd: u64) -> u32 {
+        self.fds.flags(fd)
+    }
+
+    fn fd_offset(&mut self, fd: u64) -> u64 {
+        self.fds.offset(fd)
+    }
+
+    fn fd_set_offset(&mut self, fd: u64, offset: u64) -> bool {
+        self.fds.set_offset(fd, offset)
+    }
+
+    fn open_file(&mut self, path: &str, flags: u32, mode: u32) -> Result<u64, i64> {
+        if path.is_empty() {
+            return Err(ENOENT);
+        }
+        let key = normalized(path);
+        let existing = self.files.get(&key).cloned();
+        let mut is_dir = false;
+        match &existing {
+            Some(node) => {
+                if node.is_dir {
+                    if flags & (O_WRONLY | O_TRUNC | O_APPEND | O_CREAT) != 0 {
+                        return Err(EISDIR);
+                    }
+                    is_dir = true;
+                }
+            }
+            None => {
+                if flags & O_CREAT == 0 {
+                    return Err(ENOENT);
+                }
+                let parent = self.files.get(&parent_of(&key)).cloned();
+                let Some(parent) = parent else {
+                    return Err(ENOENT);
+                };
+                if !parent.is_dir {
+                    return Err(ENOTDIR);
+                }
+            }
+        }
+        let fd = self.fds.allocate(flags).ok_or(EMFILE)?;
+        if existing.is_some() {
+            if !is_dir && flags & O_TRUNC != 0 && flags & O_WRONLY != 0 {
+                let stamp = self.realtime.seconds;
+                if let Some(node) = self.files.get_mut(&key) {
+                    node.data.clear();
+                    node.mtime = stamp;
+                    node.ctime = stamp;
+                }
+            }
+        } else {
+            let parent = self.files.get(&parent_of(&key)).map(|node| node.ino).unwrap_or(1);
+            let ino = self.next_ino;
+            self.next_ino += 1;
+            let stamp = self.realtime.seconds;
+            self.files.insert(
+                key.clone(),
+                FakeNode {
+                    data: Vec::new(),
+                    mode: mode & 0o777,
+                    ino,
+                    is_dir: false,
+                    parent,
+                    atime: stamp,
+                    mtime: stamp,
+                    ctime: stamp,
+                },
+            );
+        }
+        self.open_paths.insert(fd, (key, is_dir));
+        Ok(fd)
+    }
+
+    fn close_fd(&mut self, fd: u64) -> bool {
+        if self.fds.close(fd) {
+            self.open_paths.remove(&fd);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn file_read(
+        &mut self,
+        fd: u64,
+        offset: u64,
+        address: u64,
+        count: u64,
+    ) -> Result<u64, i64> {
+        let (path, is_dir) = self.open_entry(fd)?;
+        if is_dir {
+            return Err(EISDIR);
+        }
+        let offset = offset as usize;
+        let data = {
+            let Some(node) = self.files.get(&path) else {
+                return Err(ENOENT);
+            };
+            if offset >= node.data.len() {
+                return Ok(0);
+            }
+            let amount = node.data.len().saturating_sub(offset).min(count as usize);
+            node.data[offset..offset + amount].to_vec()
+        };
+        if !self.write_user_bytes(address, &data) {
+            return Err(EFAULT);
+        }
+        Ok(data.len() as u64)
+    }
+
+    fn file_write(
+        &mut self,
+        fd: u64,
+        offset: u64,
+        address: u64,
+        count: u64,
+    ) -> Result<u64, i64> {
+        let (path, is_dir) = self.open_entry(fd)?;
+        if is_dir {
+            return Err(EISDIR);
+        }
+        let offset = offset as usize;
+        let mut bytes = vec![0u8; count as usize];
+        if !self.read_user_bytes(address, &mut bytes) {
+            return Err(EFAULT);
+        }
+        let end = offset.checked_add(bytes.len()).ok_or(EFBIG)?;
+        if end > 262_144 {
+            return Err(EFBIG);
+        }
+        let stamp = self.realtime.seconds;
+        let Some(node) = self.files.get_mut(&path) else {
+            return Err(ENOENT);
+        };
+        if node.data.len() < offset {
+            node.data.resize(offset, 0);
+        }
+        if node.data.len() < end {
+            node.data.resize(end, 0);
+        }
+        node.data[offset..end].copy_from_slice(&bytes);
+        node.mtime = stamp;
+        node.ctime = stamp;
+        Ok(bytes.len() as u64)
+    }
+
+    fn file_size(&mut self, fd: u64) -> Result<u64, i64> {
+        let (path, _) = self.open_entry(fd)?;
+        let node = self.files.get(&path).ok_or(ENOENT)?;
+        Ok(node.data.len() as u64)
+    }
+
+    fn fstat(&mut self, fd: u64) -> Result<Stat, i64> {
+        match self.fds.kind(fd) {
+            FdKind::Closed => Err(EBADF),
+            FdKind::ConsoleIn | FdKind::ConsoleOut => Ok(Stat {
+                nlink: 1,
+                mode: S_IFCHR | 0o600,
+                blksize: 4096,
+                atime_sec: self.realtime.seconds,
+                mtime_sec: self.realtime.seconds,
+                ctime_sec: self.realtime.seconds,
+                ..Stat::default()
+            }),
+            FdKind::File => {
+                let (path, _) = self.open_entry(fd)?;
+                self.stat_key(&path)
+            }
+        }
+    }
+
+    fn stat_at(&mut self, dirfd: u64, path: &str, _flags: u32) -> Result<Stat, i64> {
+        let key = if path.starts_with('/') || dirfd == AT_FDCWD {
+            if path.is_empty() {
+                return Err(ENOENT);
+            }
+            if path.starts_with('/') {
+                normalized(path)
+            } else {
+                normalized(&format!("/{}", path))
+            }
+        } else {
+            let (base, is_dir) = self.open_entry(dirfd)?;
+            if !is_dir {
+                return Err(ENOTDIR);
+            }
+            if path.is_empty() {
+                return Err(ENOENT);
+            }
+            let joined = format!("{}/{}", base.trim_end_matches('/'), path);
+            if joined.len() > PATH_MAX {
+                return Err(ENAMETOOLONG);
+            }
+            normalized(&joined)
+        };
+        self.stat_key(&key)
+    }
+
+    fn unlink_path(&mut self, path: &str) -> Result<(), i64> {
+        let key = normalized(path);
+        let Some(node) = self.files.get(&key) else {
+            return Err(ENOENT);
+        };
+        if node.is_dir {
+            return Err(EISDIR);
+        }
+        self.files.remove(&key);
+        Ok(())
+    }
+
+    fn mkdir_path(&mut self, path: &str, mode: u32) -> Result<(), i64> {
+        if path.is_empty() {
+            return Err(ENOENT);
+        }
+        let key = normalized(path);
+        if key == "/" || self.files.contains_key(&key) {
+            return Err(EEXIST);
+        }
+        let parent_key = parent_of(&key);
+        let Some(parent) = self.files.get(&parent_key) else {
+            return Err(ENOENT);
+        };
+        if !parent.is_dir {
+            return Err(ENOTDIR);
+        }
+        let parent_ino = parent.ino;
+        let ino = self.next_ino;
+        self.next_ino += 1;
+        let stamp = self.realtime.seconds;
+        self.files.insert(
+            key,
+            FakeNode {
+                data: Vec::new(),
+                mode: mode & 0o777,
+                ino,
+                is_dir: true,
+                parent: parent_ino,
+                atime: stamp,
+                mtime: stamp,
+                ctime: stamp,
+            },
+        );
+        Ok(())
+    }
+
+    fn getdents64(&mut self, fd: u64, address: u64, count: u64) -> Result<u64, i64> {
+        let (path, is_dir) = self.open_entry(fd)?;
+        if !is_dir {
+            return Err(ENOTDIR);
+        }
+        let directory = self.files.get(&path).cloned().ok_or(ENOENT)?;
+        if !directory.is_dir {
+            return Err(ENOTDIR);
+        }
+        let mut children: Vec<(String, u64, bool)> = self
+            .files
+            .iter()
+            .filter(|(key, node)| node.parent == directory.ino && key.as_str() != path)
+            .map(|(key, node)| {
+                let name = key
+                    .trim_end_matches('/')
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(key.as_str())
+                    .to_string();
+                (name, node.ino, node.is_dir)
+            })
+            .collect();
+        children.sort_by(|left, right| left.0.cmp(&right.0));
+        let mut entries: Vec<(u64, u8, String, u64)> = vec![
+            (directory.ino, DT_DIR, String::from("."), 1),
+            (directory.parent, DT_DIR, String::from(".."), 2),
+        ];
+        for (index, (name, ino, child_dir)) in children.into_iter().enumerate() {
+            entries.push((
+                ino,
+                if child_dir { DT_DIR } else { DT_REG },
+                name,
+                (index + 3) as u64,
+            ));
+        }
+        let mut index = self.fds.offset(fd) as usize;
+        if index >= entries.len() {
+            return Ok(0);
+        }
+        let mut written = 0u64;
+        let mut record = [0u8; 64];
+        while index < entries.len() {
+            let (ino, kind, name, next) = &entries[index];
+            let length = linux_syscall::dirent64_len(name.len());
+            if written + length as u64 > count {
+                self.fds.set_offset(fd, index as u64);
+                if written == 0 {
+                    return Err(EINVAL);
+                }
+                break;
+            }
+            let Some(amount) =
+                linux_syscall::write_dirent64(&mut record, *ino, *next, *kind, name)
+            else {
+                return Err(EFBIG);
+            };
+            if !self.write_user_bytes(address + written, &record[..amount]) {
+                self.fds.set_offset(fd, index as u64);
+                if written == 0 {
+                    return Err(EFAULT);
+                }
+                break;
+            }
+            written += amount as u64;
+            index += 1;
+        }
+        self.fds.set_offset(fd, index as u64);
+        Ok(written)
+    }
+
+    fn mmap(&mut self, length: u64, prot: u64) -> Result<u64, i64> {
+        if prot & !(PROT_READ | PROT_WRITE | PROT_EXEC) != 0 {
+            return Err(EINVAL);
+        }
+        if prot & PROT_WRITE != 0 && prot & PROT_EXEC != 0 {
+            return Err(EINVAL);
+        }
+        if length == 0 {
+            return Err(EINVAL);
+        }
+        let size = length
+            .checked_add(linux_syscall::PAGE_SIZE - 1)
+            .map(|value| value & !(linux_syscall::PAGE_SIZE - 1))
+            .ok_or(ENOMEM)?;
+        let start = self.mmap_next;
+        let end = start.checked_add(size).ok_or(ENOMEM)?;
+        if end > self.mmap_limit || end < start {
+            return Err(ENOMEM);
+        }
+        self.mmap_next = end;
+        self.mappings.push((start, end));
+        Ok(start)
+    }
+
+    fn munmap(&mut self, address: u64, length: u64) -> Result<(), i64> {
+        let Some(size) = length
+            .checked_add(linux_syscall::PAGE_SIZE - 1)
+            .map(|value| value & !(linux_syscall::PAGE_SIZE - 1))
+        else {
+            return Err(EINVAL);
+        };
+        let Some(end) = address.checked_add(size) else {
+            return Err(EINVAL);
+        };
+        let Some(index) = self
+            .mappings
+            .iter()
+            .position(|(start, map_end)| *start == address && *map_end == end)
+        else {
+            return Err(EINVAL);
+        };
+        self.mappings.remove(index);
+        Ok(())
+    }
+
+    fn clock_gettime(&mut self, clock: u8) -> Result<TimeSpec, i64> {
+        match clock {
+            CLOCK_REALTIME => Ok(self.realtime),
+            CLOCK_MONOTONIC => Ok(self.monotonic),
+            _ => Err(EINVAL),
+        }
+    }
+
+    fn nanosleep(&mut self, seconds: u64, nanoseconds: u64) -> Result<(), i64> {
+        self.sleeps.push((seconds, nanoseconds));
+        Ok(())
+    }
+
     fn getpid(&mut self) -> u64 {
         self.pid
     }
@@ -152,7 +717,78 @@ impl Services for Fake {
 }
 
 // ---------------------------------------------------------------------------
-// Dispatch and argument conversion
+// Test helpers
+// ---------------------------------------------------------------------------
+
+fn put_cstr(fake: &mut Fake, offset: usize, text: &str) {
+    let mut bytes = text.as_bytes().to_vec();
+    bytes.push(0);
+    fake.write_memory(offset, &bytes);
+}
+
+fn open_call(fake: &mut Fake, path: &str, flags: u64, mode: u64) -> Outcome {
+    put_cstr(fake, PATH_OFFSET, path);
+    let path_address = fake.address(PATH_OFFSET);
+    fake.call(SYS_OPEN, [path_address, flags, mode, 0, 0, 0])
+}
+
+fn close_call(fake: &mut Fake, fd: u64) -> Outcome {
+    fake.call(SYS_CLOSE, [fd, 0, 0, 0, 0, 0])
+}
+
+fn lseek_call(fake: &mut Fake, fd: u64, offset: i64, whence: u32) -> Outcome {
+    fake.call(SYS_LSEEK, [fd, offset as u64, whence as u64, 0, 0, 0])
+}
+
+fn read_u64(bytes: &[u8], offset: usize) -> u64 {
+    let mut value = [0u8; 8];
+    value.copy_from_slice(&bytes[offset..offset + 8]);
+    u64::from_le_bytes(value)
+}
+
+fn read_i64(bytes: &[u8], offset: usize) -> i64 {
+    read_u64(bytes, offset) as i64
+}
+
+fn read_u32(bytes: &[u8], offset: usize) -> u32 {
+    let mut value = [0u8; 4];
+    value.copy_from_slice(&bytes[offset..offset + 4]);
+    u32::from_le_bytes(value)
+}
+
+fn parse_dirents(bytes: &[u8]) -> Vec<(u64, u64, u8, String)> {
+    let mut result = Vec::new();
+    let mut position = 0usize;
+    while position < bytes.len() {
+        assert!(position + DIRENT64_HEADER <= bytes.len(), "truncated header");
+        let ino = read_u64(bytes, position);
+        let off = read_u64(bytes, position + 8);
+        let reclen = u16::from_le_bytes([bytes[position + 16], bytes[position + 17]]) as usize;
+        let kind = bytes[position + 18];
+        assert!(reclen >= DIRENT64_HEADER + 1, "record too short");
+        assert_eq!(reclen % 8, 0, "record length must be 8-byte aligned");
+        assert!(position + reclen <= bytes.len(), "record crosses buffer end");
+        let name_start = position + 19;
+        let nul = bytes[name_start..position + reclen]
+            .iter()
+            .position(|byte| *byte == 0)
+            .expect("dirent name must be NUL-terminated");
+        assert!(
+            bytes[name_start + nul + 1..position + reclen]
+                .iter()
+                .all(|byte| *byte == 0),
+            "padding after the name must be zero"
+        );
+        let name = String::from_utf8(bytes[name_start..name_start + nul].to_vec()).unwrap();
+        result.push((ino, off, kind, name));
+        position += reclen;
+    }
+    assert_eq!(position, bytes.len());
+    result
+}
+
+// ---------------------------------------------------------------------------
+// Part 1: dispatch, errno, pointer validation, ABI
 // ---------------------------------------------------------------------------
 
 /// write is Linux number 1 with (fd, buffer, count) in RDI, RSI, RDX. A newline
@@ -209,10 +845,7 @@ fn read_uses_linux_number_zero_and_fills_the_user_buffer() {
 fn getpid_returns_the_process_id() {
     let mut fake = Fake::new();
     fake.pid = 12;
-    assert_eq!(
-        fake.call(SYS_GETPID, [0; 6]),
-        Outcome::Return(12)
-    );
+    assert_eq!(fake.call(SYS_GETPID, [0; 6]), Outcome::Return(12));
 }
 
 /// brk is Linux number 12. It returns the new break, returns the old break for
@@ -220,7 +853,10 @@ fn getpid_returns_the_process_id() {
 #[test]
 fn brk_moves_and_reports_the_user_heap_break() {
     let mut fake = Fake::new();
-    assert_eq!(fake.call(SYS_BRK, [0, 0, 0, 0, 0, 0]), Outcome::Return(HEAP_BASE as i64));
+    assert_eq!(
+        fake.call(SYS_BRK, [0, 0, 0, 0, 0, 0]),
+        Outcome::Return(HEAP_BASE as i64)
+    );
 
     let grown = HEAP_BASE + 0x3000;
     assert_eq!(
@@ -264,10 +900,6 @@ fn exit_and_exit_group_report_the_process_status() {
     );
     assert!(fake.console_out.is_empty());
 }
-
-// ---------------------------------------------------------------------------
-// Errno conversion
-// ---------------------------------------------------------------------------
 
 /// Failures are negative errno values in -1..-4095, never `u64::MAX`.
 #[test]
@@ -321,10 +953,6 @@ fn zero_length_io_returns_zero_without_touching_the_buffer() {
     assert!(fake.console_out.is_empty());
 }
 
-// ---------------------------------------------------------------------------
-// Pointer validation
-// ---------------------------------------------------------------------------
-
 /// Every user pointer is checked against the user window before any
 /// dereference. Kernel addresses, low addresses, overflowed ranges and
 /// unmapped user pages fail with -EFAULT and never reach the console.
@@ -367,7 +995,10 @@ fn pointer_validation_rejects_kernel_low_overflowed_and_unmapped_ranges() {
     // overflowed addresses: the window check rejects them first. Only the
     // unmapped in-window address reached the page check, once for write and
     // once for read.
-    assert_eq!(fake.mapped_calls, 2, "only the unmapped in-window address reached the page check");
+    assert_eq!(
+        fake.mapped_calls, 2,
+        "only the unmapped in-window address reached the page check"
+    );
 }
 
 /// A valid buffer that reaches the edge of the user window is accepted when
@@ -388,27 +1019,21 @@ fn pointer_range_must_fit_inside_the_user_window() {
     assert!(bounds.covers(u64::MAX, 0));
 }
 
-// ---------------------------------------------------------------------------
-// Unsupported calls
-// ---------------------------------------------------------------------------
-
-/// Everything not implemented yet returns -ENOSYS, including arch_prctl: the
-/// kernel has no per-process FS base storage, so setting FS is not supported.
+/// Everything not implemented returns -ENOSYS, including arch_prctl and
+/// mprotect: the kernel has no per-process FS base store, and mprotect is
+/// optional in this slice.
 #[test]
 fn unsupported_syscalls_and_arch_prctl_return_enosys() {
     let mut fake = Fake::new();
     let address = fake.buffer_address();
     let unsupported = [
-        2,   // open
-        3,   // close
-        9,   // mmap
-        16,  // ioctl
-        21,  // access
-        59,  // execve
-        63,  // uname
-        102, // getuid
-        202, // futex
-        318, // getrandom
+        16,   // ioctl
+        21,   // access
+        59,   // execve
+        63,   // uname
+        102,  // getuid
+        202,  // futex
+        318,  // getrandom
         SYS_ARCH_PRCTL,
         0x1002, // ARCH_SET_FS passed as a call number would still be unknown
         0x7FFF_FFFF,
@@ -419,6 +1044,10 @@ fn unsupported_syscalls_and_arch_prctl_return_enosys() {
         assert_eq!(result.value(), -38);
         assert!(linux_syscall::is_error(result.value()));
     }
+    assert_eq!(
+        fake.call(SYS_MPROTECT, [USER_BASE + 0x1000, 4096, PROT_READ, 0, 0, 0]),
+        Outcome::Return(-ENOSYS)
+    );
 }
 
 /// arch_prctl returns -ENOSYS for both known op codes because AngelOS has no
@@ -434,12 +1063,8 @@ fn arch_prctl_is_recognised_but_not_supported() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Per-process ABI and descriptor table
-// ---------------------------------------------------------------------------
-
 /// The fd table maps 0 to console input, 1 and 2 to console output, and
-/// rejects descriptors above 2.
+/// rejects descriptors above 2 until a file is opened.
 #[test]
 fn fd_table_maps_the_three_standard_descriptors_to_the_console() {
     let fds = FdTable::console();
@@ -456,71 +1081,7 @@ fn fd_table_maps_the_three_standard_descriptors_to_the_console() {
 
     fds.reset_console();
     assert_eq!(fds.kind(2), FdKind::ConsoleOut);
+    assert_eq!(fds.kind(3), FdKind::Closed);
 }
 
-/// Native is the default ABI: native ELF images (OSABI 0) stay on the existing
-/// native dispatcher, and only an ELF with OSABI 3 selects the Linux table.
-#[test]
-fn native_processes_keep_the_native_dispatcher() {
-    let mut native_elf = vec![0u8; 64];
-    native_elf[0..4].copy_from_slice(b"\x7fELF");
-    native_elf[4] = 2;
-    native_elf[5] = 1;
-    native_elf[7] = 0; // System V, the OSABI of every native AngelOS image
-
-    let mut linux_elf = native_elf.clone();
-    linux_elf[7] = 3; // ELFOSABI_LINUX
-
-    assert_eq!(Abi::from_elf(&native_elf), Abi::Native);
-    assert_eq!(Abi::from_elf(&linux_elf), Abi::Linux);
-    assert_eq!(Abi::from_elf(b""), Abi::Native);
-    assert_eq!(Abi::from_elf(b"not an elf"), Abi::Native);
-    assert!(!Abi::from_elf(&native_elf).is_linux());
-    assert!(Abi::from_elf(&linux_elf).is_linux());
-
-    // Routing keeps the native closure in charge for a native process and
-    // never runs the Linux closure there.
-    let (result, ran) = linux_syscall::route(
-        Abi::from_elf(&native_elf),
-        || (0xFFFF_FFFF_FFFF_FFFFu64, "native"),
-        || (60u64, "linux"),
-    );
-    assert_eq!(ran, "native");
-    assert_eq!(result, 0xFFFF_FFFF_FFFF_FFFF, "native error value is unchanged");
-
-    let (result, ran) = linux_syscall::route(
-        Abi::from_elf(&linux_elf),
-        || (0xFFFF_FFFF_FFFF_FFFFu64, "native"),
-        || ((-9i64) as u64, "linux"),
-    );
-    assert_eq!(ran, "linux");
-    assert_eq!(result as i64, -9);
-}
-
-/// Linux number 0 means read, while native number 0 means write: the two
-/// tables must not share a dispatch arm. The Linux dispatcher turns number 0
-/// with fd 1 into EBADF (read only accepts stdin), never into a console write.
-#[test]
-fn linux_number_zero_does_not_run_the_native_write_call() {
-    let mut fake = Fake::new();
-    let address = fake.buffer_address();
-    fake.write_memory(64, b"native");
-    let result = fake.call(SYS_READ, [1, address, 6, 0, 0, 0]);
-    assert_eq!(result, Outcome::Return(-EBADF));
-    assert!(fake.console_out.is_empty(), "no byte was written by number 0");
-}
-
-/// The six argument slots are in Linux register order rdi, rsi, rdx, r10, r8,
-/// r9. The current calls only read the first three, so a wrong value in a later
-/// register must not change the result.
-#[test]
-fn unused_argument_registers_do_not_change_the_result() {
-    let mut fake = Fake::new();
-    let address = fake.buffer_address();
-    fake.write_memory(64, b"ok");
-    assert_eq!(
-        fake.call(SYS_WRITE, [1, address, 2, 0xDEAD, 0xBEEF, 0xCAFE]),
-        Outcome::Return(2)
-    );
-    assert_eq!(fake.console_out, b"ok");
-}
+include!("linux_syscall_extra.rs");

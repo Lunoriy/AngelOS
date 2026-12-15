@@ -11,6 +11,7 @@ a new `## [<version>] - <date>` section.
 ## [Unreleased]
 
 - Linux syscall layer (part 1): an ELF with OSABI 3 uses a separate Linux x86-64 table for read, write, brk, getpid, exit, exit_group and arch_prctl (`-ENOSYS`), with negative errno results, a console fd table and validated user pointers; native syscalls are unchanged; host tests in `tests/linux_syscall.rs`.
+- Linux syscall layer (part 2): open, close, fstat, newfstatat, lseek, pread64, pwrite64, mkdir, unlink, getdents64, mmap/munmap (anonymous private only, complete unmaps only), mprotect (`-ENOSYS`), clock_gettime and nanosleep; the per-process Linux fd table has 32 entries with lowest-free allocation, paths are capped at 240 bytes and validated, and fstat writes the Linux x86-64 `struct stat` layout; host tests in `tests/linux_syscall.rs`.
 - Design: specify the native monochrome glass desktop, tiling, browser, login, shell, ORBITAL and low-resource fallback; documentation only (docs/design/desktop-glass-spec.md).
 
 ### Added
@@ -43,7 +44,9 @@ a new `## [<version>] - <date>` section.
   transfers for the removed slot; `usbdev` lists port, slot, class and state,
   and `docs/architecture/usb.md` documents the plug and pull path, slot rules
   and limits. Host tests are in `tests/usb_hotplug.rs`, 12 cases.
-- A repository wiki under `docs/wiki/` with pages for build and run, boot, kernel, files, shell, login, packages, drivers, graphics, network, testing and an FAQ, linked from the README.
+- A repository wiki under `docs/wiki/` with pages for build and run, boot, kernel,
+  files, shell, login, packages, drivers, graphics, network, testing and an FAQ,
+  linked from the README.
 - The Files window can copy, rename and delete. Delete asks `y/n` first, F2 and
   F5 open a name line, and one status line reports done or the error. Copy and
   rename are a host-tested tree walk over the calls AngelFS already has; the
