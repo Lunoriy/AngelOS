@@ -149,7 +149,7 @@ machine before the release.
 - Storage stack: PCIe ECAM enumeration, AHCI and NVMe drivers, GPT parsing and
   a synchronous block layer.
 - AngelFS: directories, files, permissions, inode numbers, account records and
-  a backup superblock, behind a real kernel VDe.
+  a backup superblock, behind a real kernel VFS.
 - Ring 3: ELF64 loader with W^X validation, per-process address spaces, a system
   call boundary and a freestanding C runtime.
 - `init` service supervisor with a restart policy, and a persistent account
