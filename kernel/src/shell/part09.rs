@@ -62,7 +62,7 @@ fn print_manager() {
     }
     let usb = xhci::info();
     crate::kprintln!(
-        "[pm] usb        {} controller | xHCI driver: {} | keyboard: {} | hubs/hot-plug: no",
+        "[pm] usb        {} controller | xHCI driver: {} | keyboard: {} | hot-plug: yes | hubs: no",
         manager_count(0x0C, Some(0x03)),
         if usb.running {
             "running"
@@ -86,7 +86,7 @@ fn print_manager() {
     }
     crate::kprintln!("[pm] hdmi/dp    no connector manager | no EDID | GOP framebuffer only");
     crate::kprintln!(
-        "[pm] boundary   e1000 and xHCI are implemented; missing: USB hubs and hot-plug, HDMI/DP connector managers, GPU driver"
+        "[pm] boundary   e1000 and xHCI are implemented; missing: USB hubs, HDMI/DP connector managers, GPU driver"
     );
 }
 
@@ -102,7 +102,7 @@ fn manager_usb() {
     crate::kprintln!("\x1b[1mANGEL PORT MANAGER\x1b[0m — USB");
     manager_list(0x0C, Some(0x03), "usb");
     crate::kprintln!(
-        "[pm] boundary   xHCI driver: one HID boot keyboard, polled | missing: USB hubs, hot-plug, other device classes"
+        "[pm] boundary   xHCI driver: root port hot-plug, HID boot keyboard/mouse and mass storage, polled | missing: USB hubs, SuperSpeed streams, suspend"
     );
 }
 
@@ -348,9 +348,41 @@ fn command_block(args: &[&str]) {
 }
 
 
+fn print_usb_devices() {
+    let devices = crate::xhci::devices();
+    let mut found = 0usize;
+    let mut index = 0usize;
+    while index < devices.len() {
+        let device = devices[index];
+        if device.used {
+            found += 1;
+            crate::kprintln!(
+                "[usb] dev {}        port {} | slot {} | class {} | state {}",
+                device.device,
+                device.port,
+                device.slot,
+                device.class,
+                device.state
+            );
+        }
+        index += 1;
+    }
+    if found == 0 {
+        crate::kprintln!("[usb] devices     no USB device tracked");
+    }
+}
+
+fn command_usbdev(args: &[&str]) {
+    match args.first().copied().unwrap_or("") {
+        "" | "info" => print_usb_devices(),
+        other => crate::kprintln!("[usb] usage       usbdev [info]  (got '{}')", other),
+    }
+}
+
 fn command_usb(args: &[&str]) {
     match args.first().copied().unwrap_or("") {
         "" | "info" => {
+            print_usb_devices();
             let sticks = crate::xhci::usb_storage::all();
             let mut found = 0usize;
             let mut index = 0usize;
@@ -415,6 +447,7 @@ fn command_usb(args: &[&str]) {
         other => crate::kprintln!("[usb] usage       usb [info]  (got '{}')", other),
     }
 }
+
 
 fn command_mount(args: &[&str]) {
     match args.first().copied().unwrap_or("") {

@@ -4,14 +4,17 @@ A stick in a root port is readable. This page says what the driver does, what it
 deliberately does not do, and which part of it has actually run.
 
 The short version: every device on the controller has its own endpoint state, a
-stick in any root port is found, reading is the only operation, GPT and FAT32 is
-the only layout, and the first stick is mounted read-only at `/usb`. No hubs, no
-re-scan after boot, no writing.
+stick in any root port is found, a stick plugged in or pulled after boot is
+handled on its port without a reboot, reading is the only operation, GPT and
+FAT32 is the only layout, and the first stick is mounted read-only at `/usb`.
+No hubs, no SuperSpeed streams, no suspend, no writing.
 
 | File | Role |
 | --- | --- |
-| `kernel/src/xhci.rs` | finds the mass-storage interface, configures its bulk endpoints, runs the transport, reads whole blocks, handles port removal |
+| `kernel/src/xhci.rs` | finds the mass-storage interface, configures its bulk endpoints, runs the transport, reads whole blocks, handles connect and disconnect events |
 | `kernel/src/usb_endpoints.rs` | the per-device endpoint table: slot, kind, port, endpoint-0 ring, interrupt or bulk device context indices, attached flag |
+| `kernel/src/usb_class.rs` | configuration descriptor walk and class decision per device |
+| `kernel/src/usb_hotplug.rs` | port event parser, busy port refusal and slot reuse rules |
 | `kernel/src/usb_msc.rs` | CBW and CSW layout, SCSI command bytes, reply parsers, what a reply means |
 | `kernel/src/usb_block.rs` | the block layer over a `Transport`: INQUIRY, READ CAPACITY(10), whole-block reads |
 | `kernel/src/usb_storage.rs` | the block sink: boot summary, geometry, state, 512-byte sector reads |
@@ -131,19 +134,29 @@ FAT32 readers already handle.
 
 ## Removal and hot plug
 
-A stick that leaves its port is noticed in two places, both of which end in the
-same state:
+A port change after the boot scan is handled on that port alone:
 
-* a port status event arrives while the shell polls or while a transfer waits:
-  `Controller::port_event` acknowledges the change bits and, when `PORTSC.CCS`
-  is 0, asks `usb_endpoints::Table::detach_port` for the devices on that port.
-  The entry keeps its port and kind with `attached = false`, the slot and the
-  endpoint indices are cleared, the storage record gets state `gone` and the
-  error `the device was removed`, and a HID device on the same port is disarmed;
+* a connect event (`CSC` and `CCS` set) is refused when the port already has an
+  attached device. On a free port it runs the reset, Enable Slot, Address Device,
+  descriptor read and configuration for that port, then claims a table entry and
+  configures either the HID interrupt endpoint or the two bulk rings of the
+  stick. A stick is never armed as HID. A short log line names the port, slot and
+  class;
+* a disconnect event (`CSC` set and `CCS` clear) asks `Table::detach_port` for the
+  device on that port, issues Disable Slot for its slot, clears the endpoint
+  indices and addresses, marks a storage record `gone` and clears the storage
+  error to `the device was removed`. Other devices keep their entries, slots and
+  endpoints;
 * a command finds the device gone between two stages of an exchange: the
   exchange returns `usb_msc::Error::Removed`, `storage_read` marks the record
   gone and the read returns `the stick was removed`. A removed device is not
-  reset.
+  reset. A transfer event for the removed slot has no entry to match and is
+  dropped.
+
+`usbdev` lists every tracked device with port, slot, class and state; a removed
+entry stays visible with slot 0 and state `gone`. Host tests for the parser, the
+busy refusal, the single-device disconnect, the dropped transfer for a removed
+slot, slot reuse and the class decision are in `tests/usb_hotplug.rs`, 12 cases.
 
 The shell shows it. `usb` lists every stick the controller found with its state,
 and `block info` lists `usb` as unavailable with the reason:
@@ -154,10 +167,10 @@ and `block info` lists `usb` as unavailable with the reason:
     angel> block info
     [block] device    usb | available no | sector 512 B | the device was removed
 
-A device inserted after boot is not noticed: the port scan runs once at boot, and
-there is no re-scan command. A stick pulled and plugged back in needs a reboot.
-There is no unmount command either; the mount stays until the next boot and its
-reads fail while no stick is attached.
+A stick pulled and plugged back in on a root port is found again without a
+reboot; the old entry is reused and a new slot id is assigned. There is no unmount
+command either; the mount stays until the next boot and its reads fail while no
+stick is attached.
 
 ## Mount and paths
 
@@ -197,9 +210,10 @@ a VFS node, so no mutation can reach the medium.
 
 * **No hubs.** A stick behind a hub is not seen: the driver only looks at root
   ports. A machine whose only free ports are behind a hub needs a direct port.
-* **No insertion hot plug.** The scan runs once at boot. A stick inserted after
-  the shell starts is not noticed; plug it in before power-on. Removal is handled
-  as described above.
+* **No USB 3 SuperSpeed streams.** A SuperSpeed stick uses the normal endpoint
+  contexts; stream IDs and secondary rings are not implemented.
+* **No suspend or resume.** A port is reset on connect and a device is addressed
+  again; link power management and selective suspend are not implemented.
 * **No writing.** There is no write path in `usb_storage`, `usb_block`,
   `usb_mount` or `usb_msc`, and `block::write` and `block::flush` return
   `Error::ReadOnly` for `Device::Usb`. Copying a file to a stick is not possible
@@ -214,6 +228,10 @@ a VFS node, so no mutation can reach the medium.
 
 Proven on a host, with no stick and no controller:
 
+* `tests/usb_hotplug.rs`, 12 tests: the port event parser, a connect on a busy
+  port refused, a full table refused, one disconnect that leaves the other
+  device's slot and endpoints intact, a transfer for a removed slot dropped, the
+  freed entry and slot id reused, and the class decision per descriptor.
 * `tests/usb_storage.rs`, 42 tests:
   * 22 for the wire format in `usb_msc.rs`: the CBW field layout in
     little-endian, the CSW signature and tag checks, the INQUIRY, TEST UNIT

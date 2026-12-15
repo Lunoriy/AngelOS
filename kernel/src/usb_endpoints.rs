@@ -119,13 +119,14 @@ impl Table {
         }
     }
 
-    /// Claim the next free entry for a device on `port`. The entry index is the
-    /// device index the driver uses for that device's pages and rings. `None`
-    /// when the table is full.
+    /// Claim the next free entry for a device on `port`. A detached entry is
+    /// free again, so a connect after a disconnect reuses its device index and
+    /// slot without touching the entries still attached. `None` when the table
+    /// is full.
     pub fn claim(&mut self, port: u8) -> Option<usize> {
         let mut device = 0usize;
         while device < MAX_DEVICES {
-            if !self.entries[device].used {
+            if !self.entries[device].used || !self.entries[device].attached {
                 self.entries[device] = Endpoints {
                     used: true,
                     attached: true,
@@ -137,6 +138,20 @@ impl Table {
             device += 1;
         }
         None
+    }
+
+    /// True when an attached device already owns `port`. A connect event on a
+    /// busy port is refused; a detached entry does not keep the port busy.
+    pub fn port_busy(&self, port: u8) -> bool {
+        let mut device = 0usize;
+        while device < MAX_DEVICES {
+            let entry = &self.entries[device];
+            if entry.used && entry.attached && entry.port == port {
+                return true;
+            }
+            device += 1;
+        }
+        false
     }
 
     /// Give an entry back. Used for a device this driver does not serve, so its
@@ -253,11 +268,14 @@ impl Table {
         let mut device = 0usize;
         while device < MAX_DEVICES {
             let entry = &mut self.entries[device];
-            if entry.used && entry.attached && entry.port == port && entry.slot != 0 {
+            if entry.used && entry.attached && entry.port == port {
                 entry.attached = false;
                 entry.slot = 0;
                 entry.dci = 0;
                 entry.dci_out = 0;
+                entry.in_address = 0;
+                entry.out_address = 0;
+                entry.interface = 0;
                 list.push(device);
             }
             device += 1;

@@ -189,6 +189,7 @@ fn execute(text: &str) {
         "manager" | "ports" => command_manager(args),
         "block" => command_block(args),
         "usb" => command_usb(args),
+        "usbdev" => command_usbdev(args),
         "mount" => command_mount(args),
         "nvme" => command_nvme(args),
         "pci" => command_pci(args),

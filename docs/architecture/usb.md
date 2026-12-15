@@ -12,6 +12,8 @@ the compositor.
 | `kernel/src/xhci.rs` | xHCI controller, per-device rings, enumeration, one interrupt IN endpoint per HID device, the bulk-only transport of a stick |
 | `kernel/src/xhci_core.rs` | ring pointers, bounded waits, HID boot-report decoders, pointer state |
 | `kernel/src/usb_endpoints.rs` | per-device endpoint table: slot, kind, port, endpoint indices, attached flag |
+| `kernel/src/usb_class.rs` | configuration descriptor walk and the class decision per device |
+| `kernel/src/usb_hotplug.rs` | port event parser, busy port refusal, slot and entry reuse rules |
 | `kernel/src/usb_msc.rs` | bulk-only wire format and the SCSI commands a stick answers |
 | `kernel/src/usb_block.rs` | block layer over a transport: INQUIRY, READ CAPACITY(10), whole-block reads |
 | `kernel/src/usb_storage.rs` | the block sink for the stick: geometry, state, 512-byte sector reads |
@@ -21,12 +23,16 @@ the compositor.
 | `kernel/src/gfx/platform.rs` | moves the cursor and presents only the damage of the move |
 
 `tests/xhci_hid.rs` compiles `keymap.rs` and `xhci_core.rs` into a host binary,
-and `tests/xhci_mouse.rs` compiles the same two files plus the compositor core:
+`tests/xhci_mouse.rs` compiles the same two files plus the compositor core, and
+`tests/usb_hotplug.rs` compiles the endpoint table, the class decision and the
+hot-plug rules:
 
     rustc --edition 2021 --test tests/xhci_hid.rs -o build/xhci_hid_test
     ./build/xhci_hid_test
     rustc --edition 2021 --test tests/xhci_mouse.rs -o build/xhci_mouse_test
     ./build/xhci_mouse_test
+    rustc --edition 2021 --test tests/usb_hotplug.rs -o build/usb_hotplug_test
+    ./build/usb_hotplug_test
 
 The same controller also takes mass-storage sticks on any root port, with the
 bulk-only transport, the block layer and the read-only mount at `/usb`. That
@@ -91,7 +97,75 @@ the keyboard's producer state.
 The class change: the keyboard and the mouse are armed only after the port scan
 finished. An armed interrupt IN transfer stays pending, and its event arriving
 during a storage wait would be taken by the wrong caller. A storage device is
-never armed; its bulk rings are only used while one command is in flight.
+never armed; its bulk rings are only used while one command is in flight. The
+same rule holds during hot plug: a HID device connected after the scan is armed
+for that device only, and a storage device gets its bulk rings and no interrupt
+endpoint.
+
+## Plug and pull at run time
+
+After the boot scan finished, a Root Hub Port Status Change Event is handled
+from the event ring. The parser in `usb_hotplug.rs` reads the port number from
+bits 31:24 of the event parameter and looks at the change bits of `PORTSC`:
+
+* `CSC` set and `CCS` set is a connect: reset the port, Enable Slot, Address
+  Device, read the device and configuration descriptors, classify the device and
+  configure the one interface it declares. The configuration runs for this one
+  port only; the entries, slots, rings and reports of the other devices are not
+  touched.
+* `CSC` set and `CCS` clear is a disconnect: mark only the device on that port
+  gone, issue Disable Slot for its slot, clear its endpoint state and leave the
+  other entries alone.
+* Any other change bit without `CSC` is acknowledged in `PORTSC` and starts no
+  device action.
+
+A connect on a port that already has an attached device is refused before any
+reset or command runs. The log says `connect refused | port already busy` and
+the working device keeps its slot and endpoints. A connect with no free table
+entry is refused with `more USB devices than this driver tracks`.
+
+A connect that succeeds prints one short line, and so does a disconnect:
+
+    [ xhci ] hotplug   port 2 connected | slot 3 | storage
+    [ xhci ] hotplug   port 2 disconnected | slot 3 | storage gone
+
+After a HID connect, its interrupt IN endpoint is armed on its own report page
+(`arm_after_connect` is true only after the boot scan and only for a HID kind).
+A storage connect configures the bulk IN and bulk OUT rings and runs the
+bulk-only probe; it is never armed as HID.
+
+While one port is being configured, another port event is left unacknowledged in
+its `PORTSC` change bit. `poll_port_changes` walks the root ports after the
+handler finishes and handles the remaining change bits one by one.
+
+### Slot rules and device safety
+
+* One device per root port. An attached entry makes `port_busy` true and a second
+  connect on that port is refused.
+* An entry holds port, kind, slot, endpoint indices and the attached flag. A
+  disconnect clears the slot and all endpoint fields, so `find`, `find_slot` and
+  `port_busy` no longer match it.
+* A detached entry is free for the next connect: the device index is reused and
+  the controller assigns a slot id again with Enable Slot after the old slot was
+  released with Disable Slot.
+* A transfer event matches only when both slot id and endpoint id belong to an
+  attached entry (`transfer_target` in `usb_hotplug.rs`). An event for a removed
+  slot has no target and is dropped before any page or ring is touched.
+* A wait on a slot that was removed ends with `the device was removed` as soon as
+  the port event is processed; it does not run into the deadline.
+* A stick read after the disconnect returns `the stick was removed`. A key or
+  mouse report for the removed slot is dropped, and the keyboard and mouse
+  queues are cleared when their device leaves.
+
+`usbdev` lists the table with port, slot, class and state. The list changes after
+a plug or a pull without a reboot:
+
+    angel> usbdev
+    [usb] dev 0        port 1 | slot 2 | class keyboard | state ready
+    [usb] dev 1        port 2 | slot 3 | class storage | state ready
+    [usb] dev 2        port 4 | slot 0 | class mouse | state gone
+
+`usb info` prints the same device list before the stick details.
 
 ## The boot mouse report
 
@@ -172,20 +246,37 @@ that only HID devices are armed and only after the scan, the bulk-only wire
 format, and the block layer over a fake transport. What is still unproven for a
 stick, and what is proven there, is in [USB storage](usb-storage.md).
 
+Proven on a host (`tests/usb_hotplug.rs`, 12 tests): the port event parser for
+connect, disconnect and other change bits; a connect on a busy port is refused
+and the working device keeps its state; a full table refuses a new device; a
+disconnect releases only that device's slot and endpoints while the other keeps
+its slot and endpoints; a transfer for a removed slot is dropped; the freed
+device index and slot id are reused without aliasing the other device; the class
+decision for keyboard, mouse, storage, hub, report-protocol HID and a composite
+device; and that HID arming happens only after the scan while storage is never
+armed as HID. The removed-stick read error is proven in `tests/usb_storage.rs`
+(`reading_stops_when_the_stick_leaves_its_port` and
+`a_removed_stick_refuses_the_next_command_without_waiting`).
+
 Not proven: anything that needs the controller. No xHCI hardware was available,
 so the register sequence, the port reset, enumeration, the interrupt IN transfer,
 the three-byte short packet and the click line are unverified. The same holds for
-the bulk endpoints and the bulk-only transport of a stick. Expect the first real
-boot to need fixes in the TRB flags, the port power sequence and the report
-length of the mouse.
+the bulk endpoints and the bulk-only transport of a stick, and for the hot-plug
+path: no port status event from a real plug or pull has been handled, Disable
+Slot has never run against hardware, and no device has been enumerated after the
+shell started. Expect the first real boot to need fixes in the TRB flags, the
+port power sequence and the report length of the mouse.
 
 ## Limits
 
 * Root ports only: no hub support, so a keyboard, mouse or stick behind a hub is
   not found.
-* No hot-plug insertion: a device must be attached before boot; a new device
-  needs a reboot. A disconnect after boot disarms that HID device and marks a
-  stick gone, so its reads fail and `usb` shows it.
+* No USB 3 SuperSpeed streams. A SuperSpeed device is enumerated at its port
+  speed with the normal endpoint contexts; stream IDs and secondary rings are not
+  used.
+* No suspend or resume. A port is reset on connect and a device is addressed
+  again on reconnect; link power management and selective suspend are not
+  implemented.
 * Four tracked devices (`MAX_DEVICES`): one keyboard, one mouse and up to two
   sticks. A further device on a root port is logged and ignored.
 * Boot protocol only: an interface with protocol 0 (report protocol) is skipped.
