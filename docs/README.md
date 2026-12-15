@@ -46,9 +46,12 @@ and line, the control flow, the invariants and the known limits.
 | [Graphics](architecture/graphics.md) | framebuffer console, compositor, terminal widget, what is wired |
 | [Security](architecture/security.md) | W^X, NX, SMEP/SMAP, pointer checks, accounts |
 
-One page sits outside that set because it follows one path through the system
+Two pages sit outside that set because they follow one path through the system
 rather than one subsystem: [the login](LOGIN.md) describes the prompt before the
-shell, where the password hashes live, the lockout and what is still weak.
+shell, where the password hashes live, the lockout and what is still weak, and
+[the accounts](USERS.md) describes `useradd`, `userdel`, `passwd` and `users`,
+the home directory with its default files, and what account management still
+lacks.
 
 ## Decisions
 
