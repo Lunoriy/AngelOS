@@ -63,11 +63,27 @@ prints one line per state it reaches:
    bulk endpoints instead, and its `storage` line.
 8. `keyboard` or `mouse` — the endpoint is armed on its first report buffer,
    after every root port was probed. A stick is never armed.
+5. `deferred` — the controller is running and the root-port scan waits for the
+   first input poll after boot. Root-port enumeration is off the boot path: a
+   controller that answers reset but stalls on a port can only delay that poll,
+   not the login prompt, the shell or the scheduler.
+
+Then, on the first input poll, the scan prints:
+
+6. `port N` — a root port reported a device, and its reset produced
+   `PORTSC.PRC` and `PORTSC.PED` with a speed.
+7. `slot` — Enable Slot returned a slot and Address Device produced the address.
+8. `config` / `endpoint` — a HID boot interface was selected, set to boot
+   protocol, and its interrupt IN endpoint was configured.
+9. `keyboard` or `mouse` — the endpoint is armed on its first report buffer.
 
 Every wait has a deadline in microseconds (`RESET_TIMEOUT_US` and friends in
 `kernel/src/xhci.rs`). A timeout prints which register did not change, the value
-that was expected and the bound that expired, then the boot continues with PS/2
-and the console.
+that was expected and the bound that expired, then a `disabled` line says that
+USB is off and the boot continues with PS/2 and the console. The BAR0 register
+window is computed from the offsets in the capability block and capped at
+1 MiB; a bad offset block can never make the page-table walker map a huge
+range.
 
 The port scan does not stop at the first device. It walks every root port and
 keeps each device that fits the table: a keyboard, a mouse and up to two sticks
@@ -228,7 +244,9 @@ frame after `gfx demo` shows it in the right place.
 Proven on a host (`tests/xhci_hid.rs`): the keyboard report decoder for letters,
 shift, caps lock, control, enter, backspace, tab, space, an unknown usage code, a
 rollover report, a held key and arrow keys; the enqueue and dequeue pointer wrap
-including the Link TRB cycle; and that both wait helpers stop at their bound.
+including the Link TRB cycle; that both wait helpers stop at their bound; that a
+timed-out bounded wait disables the controller; and that the BAR0 register
+window is relative to the BAR and rejects oversized capability offsets.
 
 Proven on a host (`tests/xhci_mouse.rs`): the three-byte report for a positive
 move, a negative move and the extreme steps `0x7F` and `0x80`; the three button
