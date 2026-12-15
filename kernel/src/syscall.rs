@@ -11,8 +11,9 @@
 //! SYSCALL clears IF via FMASK. Syscalls that wait use the timer interrupt to
 //! schedule another thread and resume on the same kernel stack.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use crate::sync::SpinLock;
 use crate::{arch, paging, process, sched, serial};
 
 pub const SYS_WRITE: u64 = 0;
@@ -30,6 +31,9 @@ pub const SYS_SPAWN_ARGS: u64 = 11;
 pub const SYS_GETUID: u64 = 12;
 pub const SYS_GETGID: u64 = 13;
 pub const SYS_PROC_LIST: u64 = 14;
+pub const SYS_READ_FILE: u64 = 15;
+pub const SYS_KILL: u64 = 16;
+pub const SYS_INIT_CTL: u64 = 17;
 
 const PROT_WRITE: u64 = 2;
 const PROT_EXEC: u64 = 4;
@@ -42,6 +46,40 @@ const MSR_LSTAR: u32 = 0xC000_0082;
 const MSR_FMASK: u32 = 0xC000_0084;
 
 static SYSCALL_COUNT: AtomicU64 = AtomicU64::new(0);
+
+const INIT_STATUS_CAP: usize = 512;
+
+struct InitStatus {
+    bytes: [u8; INIT_STATUS_CAP],
+    len: usize,
+}
+
+static INIT_STATUS: SpinLock<InitStatus> = SpinLock::new(InitStatus {
+    bytes: [0; INIT_STATUS_CAP],
+    len: 0,
+});
+static INIT_SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+static INIT_SHUTDOWN_DONE: AtomicBool = AtomicBool::new(false);
+
+/// Copy the last status text published by init into `out`.
+pub fn init_status(out: &mut [u8]) -> usize {
+    let status = INIT_STATUS.lock();
+    let count = status.len.min(out.len());
+    out[..count].copy_from_slice(&status.bytes[..count]);
+    count
+}
+
+pub fn request_init_shutdown() {
+    INIT_SHUTDOWN_REQUESTED.store(true, Ordering::Release);
+}
+
+pub fn init_shutdown_requested() -> bool {
+    INIT_SHUTDOWN_REQUESTED.load(Ordering::Acquire)
+}
+
+pub fn init_shutdown_done() -> bool {
+    INIT_SHUTDOWN_DONE.load(Ordering::Acquire)
+}
 
 #[repr(C)]
 pub struct SyscallFrame {
@@ -286,6 +324,9 @@ pub extern "C" fn angel_syscall_dispatch(frame: *mut SyscallFrame) -> u64 {
     if frame.is_null() {
         return ERROR;
     }
+    if process::kill_requested_current() {
+        sched::exit_code(-2);
+    }
     // SAFETY: the assembly stub points RCX at its own live kernel-stack frame.
     let number = unsafe { (*frame).number };
     let rdi = unsafe { (*frame).rdi };
@@ -399,6 +440,9 @@ pub extern "C" fn angel_syscall_dispatch(frame: *mut SyscallFrame) -> u64 {
         }
         SYS_SLEEP => {
             delay_ms(rdi.min(60_000));
+            if process::kill_requested_current() {
+                sched::exit_code(-2);
+            }
             0
         }
         SYS_MMAP => {
@@ -498,6 +542,80 @@ pub extern "C" fn angel_syscall_dispatch(frame: *mut SyscallFrame) -> u64 {
                 0
             } else {
                 ERROR
+            }
+        }
+        SYS_READ_FILE => {
+            let Some(root) = current_root() else {
+                return ERROR;
+            };
+            let mut path = [0u8; 128];
+            paging::user_access_begin();
+            let length = copy_user_string(root, rdi, &mut path);
+            paging::user_access_end();
+            let Some(length) = length else {
+                return ERROR;
+            };
+            let Ok(path) = core::str::from_utf8(&path[..length]) else {
+                return ERROR;
+            };
+            let (uid, gid) = process::current_credentials();
+            let data = match crate::vfs::read_file(path, uid, gid) {
+                Ok(data) => data,
+                Err("file does not exist") => return ERROR - 1,
+                Err("permission denied") => return ERROR - 2,
+                Err(_) => return ERROR - 4,
+            };
+            if data.len() as u64 > rdx {
+                return ERROR - 3;
+            }
+            if data.is_empty() {
+                return 0;
+            }
+            let Some(destination) = copy_user_bytes_mut(root, rsi, data.len() as u64) else {
+                return ERROR;
+            };
+            paging::user_access_begin();
+            destination.copy_from_slice(&data);
+            paging::user_access_end();
+            data.len() as u64
+        }
+        SYS_KILL => {
+            if process::current_credentials().0 != 0 {
+                return ERROR;
+            }
+            if process::request_kill(process::current_pid(), rdi as u32) {
+                0
+            } else {
+                ERROR
+            }
+        }
+        SYS_INIT_CTL => {
+            if process::current_credentials().0 != 0 {
+                return ERROR;
+            }
+            match rdi {
+                0 => {
+                    let Some(root) = current_root() else {
+                        return ERROR;
+                    };
+                    if rsi == 0 || rdx > INIT_STATUS_CAP as u64 {
+                        return ERROR;
+                    }
+                    let Some(bytes) = copy_user_bytes(root, rsi, rdx, false) else {
+                        return ERROR;
+                    };
+                    let mut status = INIT_STATUS.lock();
+                    let count = bytes.len().min(INIT_STATUS_CAP);
+                    status.bytes[..count].copy_from_slice(&bytes[..count]);
+                    status.len = count;
+                    count as u64
+                }
+                1 => init_shutdown_requested() as u64,
+                2 => {
+                    INIT_SHUTDOWN_DONE.store(true, Ordering::Release);
+                    0
+                }
+                _ => ERROR,
             }
         }
         _ => ERROR,

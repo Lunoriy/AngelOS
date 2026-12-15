@@ -468,6 +468,29 @@ impl SleepQueue {
         }
         None
     }
+
+    /// Remove a sleeper whose process has a pending kill request so its
+    /// blocked sleep returns without waiting for the deadline.
+    fn pop_killed(&mut self) -> Option<Sleeper> {
+        let mut index = 0;
+        while index < self.len {
+            let thread = self.entries[index].thread as *mut Thread;
+            let killed = !thread.is_null()
+                && unsafe {
+                    (*thread).user && crate::process::kill_requested((*thread).process)
+                };
+            if killed {
+                let sleeper = self.entries[index];
+                for slot in index..self.len - 1 {
+                    self.entries[slot] = self.entries[slot + 1];
+                }
+                self.len -= 1;
+                return Some(sleeper);
+            }
+            index += 1;
+        }
+        None
+    }
 }
 
 static SLEEPERS: SpinLock<SleepQueue> = SpinLock::new(SleepQueue::new());
@@ -525,8 +548,15 @@ pub fn sleep_ms(milliseconds: u64) {
 fn wake_sleepers() {
     let now = unsafe { core::arch::x86_64::_rdtsc() };
     loop {
-        let Some(sleeper) = SLEEPERS.lock().pop_due(now) else {
-            return;
+        let sleeper = {
+            let mut queue = SLEEPERS.lock();
+            match queue.pop_due(now) {
+                Some(sleeper) => sleeper,
+                None => match queue.pop_killed() {
+                    Some(sleeper) => sleeper,
+                    None => return,
+                },
+            }
         };
         let thread = sleeper.thread as *mut Thread;
         if thread.is_null() {

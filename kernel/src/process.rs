@@ -5,7 +5,7 @@
 //! lifecycle. Slots are released only after a parent has waited (or after a
 //! dedicated reaper in a later slice).
 
-use core::sync::atomic::{fence, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{fence, AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use crate::{memmap, paging};
 
@@ -21,6 +21,9 @@ pub struct Process {
     pub parent: u32,
     pub state: AtomicU8,
     pub exit_code: AtomicI32,
+    /// Set by the parent through SYS_KILL; the child exits at its next
+    /// syscall boundary (or as soon as its sleep is interrupted).
+    pub kill: AtomicBool,
     pub root: AtomicU64,
     pub uid: AtomicU32,
     pub gid: AtomicU32,
@@ -37,6 +40,7 @@ impl Process {
             parent: 0,
             state: AtomicU8::new(FREE),
             exit_code: AtomicI32::new(0),
+            kill: AtomicBool::new(false),
             root: AtomicU64::new(0),
             uid: AtomicU32::new(0),
             gid: AtomicU32::new(0),
@@ -70,6 +74,7 @@ pub fn allocate(parent: u32, root: u64, name: &str, uid: u32, gid: u32) -> Optio
                 (*slot).pid = (index + 1) as u32;
                 (*slot).parent = parent;
                 (*slot).exit_code.store(0, Ordering::Release);
+                (*slot).kill.store(false, Ordering::Release);
                 (*slot).root.store(root, Ordering::Release);
                 (*slot).uid.store(uid, Ordering::Release);
                 (*slot).gid.store(gid, Ordering::Release);
@@ -183,6 +188,30 @@ pub fn exit_code(index: usize) -> i32 {
         -1
     } else {
         PROCESSES[index].exit_code.load(Ordering::Acquire)
+    }
+}
+
+/// Parent-only kill request: the child is marked and exits at its next
+/// syscall boundary, or right after a sleep is woken early by the timer.
+pub fn request_kill(parent_pid: u32, child_pid: u32) -> bool {
+    let Some(index) = index_for_pid(child_pid) else {
+        return false;
+    };
+    if parent(index) != parent_pid || state(index) != RUNNING {
+        return false;
+    }
+    PROCESSES[index].kill.store(true, Ordering::Release);
+    true
+}
+
+pub fn kill_requested(index: usize) -> bool {
+    index < MAX_PROCESSES && PROCESSES[index].kill.load(Ordering::Acquire)
+}
+
+pub fn kill_requested_current() -> bool {
+    match current_index() {
+        Some(index) => PROCESSES[index].kill.load(Ordering::Acquire),
+        None => false,
     }
 }
 

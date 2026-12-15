@@ -131,8 +131,36 @@ fn command_shutdown(args: &[&str]) {
         return;
     }
     crate::kprintln!("[angel] shutting down through ACPI S5");
+    crate::syscall::request_init_shutdown();
+    let mut waited = 0u64;
+    while !crate::syscall::init_shutdown_done() && waited < 4000 {
+        sched::sleep_ms(50);
+        waited += 50;
+    }
+    if crate::syscall::init_shutdown_done() {
+        crate::kprintln!("[angel] shutdown   init stopped all services");
+    } else {
+        crate::kprintln!("[angel] shutdown   init stop timeout after {} ms", waited);
+    }
     power::init();
     power::shutdown()
+}
+
+/// `init status`: show the state line published by the ring-3 supervisor.
+fn command_init(args: &[&str]) {
+    match args.first().copied().unwrap_or("status") {
+        "status" => {
+            let mut buffer = [0u8; 512];
+            let count = crate::syscall::init_status(&mut buffer);
+            if count == 0 {
+                crate::kprintln!("[init] status     init has not published a status");
+            } else {
+                let text = core::str::from_utf8(&buffer[..count]).unwrap_or("?");
+                crate::kprintln!("[init] status     {}", text);
+            }
+        }
+        other => crate::kprintln!("[init] usage      init status  (got '{}')", other),
+    }
 }
 
 /// Same guard for `reboot`.
@@ -215,6 +243,7 @@ fn execute(text: &str) {
         "user" => command_user(args),
         "users" => command_users(args),
         "ps" => command_ps(),
+        "init" => command_init(args),
         "pkg" => crate::pkg_shell::command(args),
         "vfs" => command_vfs(args),
         "angelfs" => command_angelfs(args),

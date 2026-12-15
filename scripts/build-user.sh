@@ -27,10 +27,15 @@ LDFLAGS=(
 )
 
 gcc "${CFLAGS[@]}" -c "$ROOT/user/runtime.c" -o "$OUT/runtime.o"
-for app in hello info id memtest syscall_test spawn_test multi ush init ps fault stackoverflow isolation_child isolation sysbench ring kernelaccess codewrite sleepyield exitcode exitstatus args argspawn python; do
+for app in hello info id memtest syscall_test spawn_test multi ush ps fault stackoverflow isolation_child isolation sysbench ring kernelaccess codewrite sleepyield exitcode exitstatus args argspawn python; do
     gcc "${CFLAGS[@]}" -c "$ROOT/user/$app.c" -o "$OUT/$app.o"
     gcc "${LDFLAGS[@]}" "$OUT/runtime.o" "$OUT/$app.o" -o "$OUT/$app.elf"
 done
+
+# init links its shared parser/order/backoff module (also host-tested).
+gcc "${CFLAGS[@]}" -c "$ROOT/user/initlib.c" -o "$OUT/initlib.o"
+gcc "${CFLAGS[@]}" -c "$ROOT/user/init.c" -o "$OUT/init.o"
+gcc "${LDFLAGS[@]}" "$OUT/runtime.o" "$OUT/initlib.o" "$OUT/init.o" -o "$OUT/init.elf"
 
 # C++17 without libstdc++: same ELF64 loader, same C runtime, no exceptions/RTTI.
 # The supervised test service reads its attempt number from argv. Only this

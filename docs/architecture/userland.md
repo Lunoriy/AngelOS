@@ -181,21 +181,13 @@ script sums 1 to 5 and must end with `total == 15` (`user/python.c:817`).
 
 ## init and service
 
-`user/init.c` supervises one service and is the only program that uses
-`spawn_args` with an attempt number.
-
-| Step | Behaviour | Line |
-| --- | --- | --- |
-| Start delay | sleeps 1500 ms so the shell prompt is printed first | `user/init.c:24` |
-| Loop | three attempts | `user/init.c:29` |
-| Spawn | `spawn_args("service", argv, 2, 0, 0)` | `user/init.c:32` |
-| Wait | sleeps 200 ms before attempt 1, 2000 ms before attempt 2, then `wait` | `user/init.c:46` |
-| Attempt 3 | no wait: the third child is meant to stay alive | `user/init.c:40` |
-
-`user/service.c` returns 1 on attempt 1, prints three heartbeats and returns 0 on
-attempt 2, and loops forever on attempt 3 (`user/service.c:21`, `user/service.c:26`,
-`user/service.c:35`). The supervisor does not fork: all three are independent
-processes created by the kernel on request.
+`user/init.c` reads `/etc/init.conf` (`name`, `path`, `args`, `restart`,
+`after`), starts services in `after` order and falls back to the three-attempt
+`service` demo when the file is missing or broken. It logs start, exit,
+restarts and a status line, restarts with 100-1600 ms backoff, publishes state
+for `init status`, and stops services in reverse order on `shutdown now`.
+The pure parser, order and backoff code is `user/initlib.c` (host test
+`tests/init.c`); `user/service.c` is the test service.
 
 ## Corrections to older pages
 

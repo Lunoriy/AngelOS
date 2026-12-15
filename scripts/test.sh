@@ -436,6 +436,20 @@ else
     FAILED_HOST=1
 fi
 
+# Host tests for init: /etc/init.conf parser, start order, cycle detection and
+# restart backoff. Pure C, no emulator; the same module runs in user/init.c.
+echo "[test] init host test"
+INIT_HOST_LOG="$ROOT/build/init-host.log"
+if gcc -std=c11 -O2 -Wall -Wextra -Werror "$ROOT/tests/init.c" "$ROOT/user/initlib.c" \
+    -o "$ROOT/build/init_host_test" >"$INIT_HOST_LOG" 2>&1 &&
+    "$ROOT/build/init_host_test" >>"$INIT_HOST_LOG" 2>&1 &&
+    grep -q '0 failures: PASS' "$INIT_HOST_LOG"; then
+    echo "[test] init host test: PASS ($(sed -n 's/^\[init-host\] //p' "$INIT_HOST_LOG" | tail -n 1))"
+else
+    echo "  FAIL  init host test did not build or run, see build/init-host.log"
+    FAILED_HOST=1
+fi
+
 # Independent host-side proof that the guest's NVMe Write/Flush reached the
 # backing image, not just a RAM buffer. LBA 1 carries the documented pattern.
 echo "[test] NVMe host readback"
