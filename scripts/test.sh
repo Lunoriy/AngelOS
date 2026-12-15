@@ -353,9 +353,12 @@ sed 's/\x1b\[[0-9;]*m//g' "$LOG" >"$CLEAN"
 # every declared #[test] must have run and none of them may fail. A build and
 # an exit status alone would not show a test that the binary never ran.
 host_result() {
-    local name="$1" log="$2" source="$3"
-    local declared passed
-    declared="$(grep -c '^#\[test\]' "$source")"
+    local name="$1" log="$2"
+    shift 2
+    local declared=0 passed source
+    for source in "$@"; do
+        declared=$((declared + $(grep -c '^#\[test\]' "$source")))
+    done
     passed="$(sed -n 's/^test result: ok\. \([0-9]\+\) passed; 0 failed;.*/\1/p' "$log" | tail -n 1)"
     if [ -z "$passed" ]; then
         echo "  FAIL  $name: no 'test result: ok. ... 0 failed' line in $log"
@@ -445,11 +448,27 @@ LINUX_HOST_LOG="$ROOT/build/linux-syscall-host.log"
 echo "[test] linux syscall host test"
 if "$RUSTC" --edition 2021 --test "$ROOT/tests/linux_syscall.rs" -o "$ROOT/build/linux_syscall_test" \
     >"$LINUX_HOST_LOG" 2>&1 && "$ROOT/build/linux_syscall_test" >>"$LINUX_HOST_LOG" 2>&1; then
-    if ! host_result "linux syscall host test" "$LINUX_HOST_LOG" "$ROOT/tests/linux_syscall.rs"; then
+    if ! host_result "linux syscall host test" "$LINUX_HOST_LOG" \
+        "$ROOT/tests/linux_syscall.rs" \
+        "$ROOT/tests/linux_syscall_extra.rs"; then
         FAILED_HOST=1
     fi
 else
     echo "  FAIL  linux syscall host test did not build or run, see build/linux-syscall-host.log"
+    FAILED_HOST=1
+fi
+
+# Host test for the part 3 Linux ELF path: OSABI detection and marker,
+# static-only loader rejections, and checked argument/errno mapping.
+LINUX_ELF_HOST_LOG="$ROOT/build/linux-elf-host.log"
+echo "[test] linux ELF loader host test"
+if "$RUSTC" --edition 2021 --test "$ROOT/tests/linux_syscall_part3.rs" -o "$ROOT/build/linux_elf_test" \
+    >"$LINUX_ELF_HOST_LOG" 2>&1 && "$ROOT/build/linux_elf_test" >>"$LINUX_ELF_HOST_LOG" 2>&1; then
+    if ! host_result "linux ELF loader host test" "$LINUX_ELF_HOST_LOG" "$ROOT/tests/linux_syscall_part3.rs"; then
+        FAILED_HOST=1
+    fi
+else
+    echo "  FAIL  linux ELF loader host test did not build or run, see build/linux-elf-host.log"
     FAILED_HOST=1
 fi
 

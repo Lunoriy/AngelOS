@@ -16,6 +16,7 @@ a new `## [<version>] - <date>` section.
   tests in `tests/auth_gate.rs`.
 - Linux syscall layer (part 1): an ELF with OSABI 3 uses a separate Linux x86-64 table for read, write, brk, getpid, exit, exit_group and arch_prctl (`-ENOSYS`), with negative errno results, a console fd table and validated user pointers; native syscalls are unchanged; host tests in `tests/linux_syscall.rs`.
 - Linux syscall layer (part 2): open, close, fstat, newfstatat, lseek, pread64, pwrite64, mkdir, unlink, getdents64, mmap/munmap (anonymous private only, complete unmaps only), mprotect (`-ENOSYS`), clock_gettime and nanosleep; the per-process Linux fd table has 32 entries with lowest-free allocation, paths are capped at 240 bytes and validated, and fstat writes the Linux x86-64 `struct stat` layout; host tests in `tests/linux_syscall.rs`.
+- Linux probe (part 3): freestanding OSABI-3 ELF in `user/linux-probe/`, static-only loader checks that reject wrong machine, OSABI, dynamic/interpreter requests cleanly, separate Linux stack/brk layout, kernel shell `linux-run <path>` (ELFOSABI_NONE needs `--osabi-none-linux`) with built-in `/system/bin/linux-probe`, QEMU proof `scripts/linux-probe-proof.sh`, and extended host tests in `tests/linux_syscall_part3.rs`.
 - Design: specify the native monochrome glass desktop, tiling, browser, login, shell, ORBITAL and low-resource fallback; documentation only (docs/design/desktop-glass-spec.md).
 
 ### Added
