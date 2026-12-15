@@ -110,7 +110,7 @@ pub fn self_test() -> (usize, usize) {
     );
     check!(chunked.map(|response| response.body == b"hello" && !response.truncated).unwrap_or(false));
 
-    check!(text::html_to_text("<p>a<b>b</b> c</p>") == "a bb c");
+    check!(text::html_to_text("<p>a<b>b</b> c</p>") == "ab c");
     check!(text::wrap("alpha beta gamma", 5) == alloc::vec!["alpha", "beta", "gamma"]);
     check!(render::glyph('A').is_some());
     check!(dns::build_query("example.com", 7).is_ok());
