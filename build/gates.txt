@@ -1,24 +1,17 @@
-branch=docs/wiki
-base=61fe72c5577fb14c5f42e5807735653e3e14906c
+branch=fix/iso-first-boot-login
+base=691e92e620b37717dcb93b968c60614228efd88c
 reapply=false
-Switched to a new branch 'integrate/docs/wiki'
+Switched to a new branch 'integrate/fix/iso-first-boot-login'
 M	build/gates.txt
-branch 'integrate/docs/wiki' set up to track 'origin/main'.
+branch 'integrate/fix/iso-first-boot-login' set up to track 'origin/main'.
 checkout code=0
-Auto-merging CHANGELOG.md
-CONFLICT (content): Merge conflict in CHANGELOG.md
-Auto-merging README.md
-Auto-merging docs/wiki/FAQ.md
-CONFLICT (content): Merge conflict in docs/wiki/FAQ.md
-Automatic merge failed; fix conflicts and then commit the result.
-merge code=1
-unmerged: CHANGELOG.md docs/wiki/FAQ.md
+Automatic merge went well; stopped before committing as requested
+merge code=0
+unmerged: 
 main.rs: no conflict
-md union CHANGELOG.md code=0
-md union docs/wiki/FAQ.md code=0
 commit code=0
-head is now 98f1b89
-98f1b89 docs: add the wiki pages
+head is now 6a1bbe5
+6a1bbe5 ci: complete first-run login in the ISO boot proof
 stage gates
 gate check=0 build=0 docs=0 smoke=0
 stage record
