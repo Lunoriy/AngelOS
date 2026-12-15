@@ -1,0 +1,115 @@
+# run2 serial log (ANSI control sequences removed)
+# measurements: {"jump_after_menu_s": 0.815, "jump_from_power_on_s": 4.25, "menu_shown_from_power_on_s": 3.435, "run_seconds": 8.031}
+# events: [[3.43, "[loader] bootmenu   preset"], [3.435, "[loader] bootmenu   shown"], [0.362, "screendump menu"], [0.611, "sendkey 3"], [4.166, "[loader] boot mode"], [4.166, "[loader] bootmenu   choice"], [4.166, "[loader] bootmenu   saved"], [4.25, "[loader] jump"], [5.148, "Kernel initialization successful."], [5.148, "AngelOS! first boot"], [5.148, "reply angelos"], [5.149, "reply angelos"], [5.33, "Password set for"], [5.331, "angelos login: "], [5.331, "reply root"], [5.331, "reply angelos"], [5.518, "Welcome, root."], [7.016, "shell prompt input version"]]
+BdsDxe: failed to load Boot0001 "UEFI QEMU DVD-ROM QM00005 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x2,0xFFFF,0x0): Not Found
+BdsDxe: loading Boot0002 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
+BdsDxe: starting Boot0002 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
+
+AngelOS! UEFI loader
+[loader] image      0x1ea0b218
+[loader] framebuffer 1280x800 stride 1280 base 0xc0000000
+[loader] bootmenu   preset  normal (no saved choice)
+[loader] bootmenu   entries 1="AngelOS" 2="AngelOS, no splash" 3="Serial console"
+[loader] bootmenu   keys    arrows+Enter or 1-3 | 5 s countdown
+[loader] bootmenu   shown   countdown 5 s
+[loader] bootmenu   stop    key pressed at 610 ms
+[loader] bootmenu   choice  serial-console "Serial console" | confirmed | 610 ms
+[loader] bootmenu   saved   serial-console to ANGELBOOT.CFG
+[loader] boot mode  serial-console (610 ms in menu)
+[loader] framebuffer unused for serial console mode
+[loader] rsdp       0x1fb7e000
+[loader] file       KERNEL.ELF (5682976 bytes)
+[loader] kernel     19676 KiB at 0x4000000, entry 0x4000000
+[loader] bootinfo   v2 160 bytes, 117 regions, 117 descriptors, 448 MiB usable
+[loader] handoff    ExitBootServices
+[loader] jump       bootinfo 0x1e058000, magic 0x414e47454c424f4f, size 160
+
+AngelOS!
+Built for Performance. Engineered for Control.
+Version 0.1.0 :: UEFI-native bring-up
+
+[ core ] loader       UEFI loader released firmware; kernel entry reached
+[ core ] ownership    firmware released; AngelOS! owns CPU, memory and devices
+[ mem  ] bootinfo     memory map re-parsed from handoff | 117 regions / 117 descriptors
+[ core ] bootinfo     validated | framebuffer none | rsdp 0x1fb7e000 | map 5616 bytes | kernel 19676 KiB
+[ mem  ] allocator    131072 frames (512 MiB) | 114752 free | bitmap 16 KiB at 0x5338000
+[ gop  ] runtime      framebuffer mapped for live console: no (banner only)
+[ mem ] paging       4-level, own CR3 0x1feda000, 512 MiB identity-mapped, NX/W^X active
+[ mem ] hardening    CR4.SMEP=yes | CR4.SMAP=yes | AC cleared outside user copies
+[ mem ] w^x          text RX 1120 KiB | rodata 4296 KiB + data 14264 KiB NX | image 19680 KiB at 0x4000000 | CR0.WP on
+[ mem ] heap         slab 8..1024 B | 8 classes | 4 KiB in 1 slab pages | GlobalAlloc: Box, Vec
+[ gfx ] error        compositor unavailable: no framebuffer geometry | console stays direct
+[ acpi ] tables       RSDT | MADT cpus=1 | MCFG ecam=0xb0000000 | IOAPIC 0xfec00000
+[ pm   ] power      S5 SLP_TYP 5 via PM1a 0x604 (PM1b none) | reset 0xcf9 space 1 width 8 | identity map (2 MiB leaf)
+[ acpi ] fadt       pm_timer=0x608 len=4 | 24 bit
+[ acpi ] hpet       base=0xfed00000 | 100 MHz | 3 timers | rev 0x1 | MMIO probed=yes
+[ pci ] ecam       segment 0 buses 0-255 | 6 devices, 11 functions | 8199 config pages
+[ ahci ] controller  BAR5=0xc1084000 | version 0x10000 | PI=0x3f | port 0
+[ ahci ] sector 0    read 512 bytes | signature 0xaa55 | first eb 58 90 6d
+[ ahci ] dma        sector 0 DMA wrote 0 bytes | verified | VA=0x455d000 PA=0x455d000
+[ nvme ] storage    unavailable: no NVMe controller in PCI scan
+[ gpt ] unavailable  no protective MBR entry (type 0xEE)
+[ gfx ] wallpaper    none (no compositor) | background stays 0xFF101418
+[ arch ] gdt/tss      cs=0x08 ss=0x10 tr=0x18 | gdt 0x4af0080/0x37 | ist1 0x49b4080
+[ core ] interrupts   own IDT, PIC remapped to 0x20, PIT bootstrap 250 Hz, idle path sti;hlt
+[ irq  ] router       device vectors 0x60-0xfe | IOAPIC INTx + PIRQ | dispatcher lock-free
+[ bench] tsc          3857 MHz | measured against the PIT
+[ xhci ] error      no xHCI function (class 0x0C/0x03/0x30) in the PCI device list
+[ core ] clock        LAPIC timer 250 Hz (measured 249 Hz) | LAPIC 0xfee00000 | IOAPIC 0xfec00000, 24 redirections masked
+[clock] rtc         2026-12-15 05:36:34 UTC | 250 Hz tick layer | offset +0 min
+[ smp ] cpus       1 discovered | BSP apic 0 | APs online 0/0
+[vm ] high frame    no free frame above 1 GiB (machine has 512 MiB)
+[vm ] ist stacks  cpu 0 df 0x49b4080 pf 0x48b4080 | cpu 1 df 0x0 pf 0x0
+[vm ] self test   RAM 512 MiB | identity-mapped 512 MiB
+[vm ] user space   root 0x1bfb3000 | page 0x8000000000 mapped in the user window
+[vm ] high memory test 4 checks: PASS
+[ boot ] phases       gdt 0 ms | irq 1 ms | tsc-cal 48 ms | apic 95 ms
+[ boot ] ready        703 ms to shell prompt | profile ANGEL MAX PERFORMANCE
+[ vfs ] tree       13 directories, 0 files | root/owner/mode checks: PASS
+[ vfs ] angelfs    no AngelData partition with room for a volume
+[ vfs ] store      unavailable: no GPT partition named AngelData
+[users] accounts   root uid=0 home=/root | angel uid=1000 home=/home/angel (persistent store when AngelData is available, real VFS directories)
+[login] gate       password prompt before the shell | PBKDF2-HMAC-SHA256, 50000 iterations, 3 wrong tries then 30 s | first boot asks for the root password
+[ net ] adapter    Intel 8086:10d3 at 00:02.0 | BAR0 0xc1060000 | rx 32 tx 8 descriptors
+[ net ] link       mac 52:54:00:12:34:56 | link yes | interrupts masked, receive polled
+[ net ] config     10.0.2.15/24 gw 10.0.2.2 (default)
+[ net ] stack      ethernet + arp + ipv4 + icmp echo | ready
+[net] self-test  92 checks, 0 failures: PASS
+[net] live       gateway 10.0.2.2 | arp resolved yes | 3/3 replies | rtt 3 us | 0 timeouts | 2 ms
+[web ] self-test  12 checks, 0 failures: PASS
+[init] spawn      pid 1 | user-space service supervisor
+Kernel initialization successful.
+
+
+  AngelOS! first boot. No password is set for root.
+  Set one now; the shell starts after the next login.
+New password: 
+Retype new password: 
+  Password set for root.
+
+angelos login: root
+Password: 
+Welcome, root.
+
+  profile  ANGEL MAX PERFORMANCE   tick 250 Hz
+  boot     703 ms to prompt
+  shell    type help for the command list
+
+root@angelos:/root# [init] pid=1
+[init] angel-init service supervisor
+[init] start attempt=1
+[init] child pid=2
+[svc] start attempt=1
+[svc] simulated failure
+version
+AngelOS! 0.1.0
+  target      x86_64-unknown-none
+  build       release / no_std / panic=abort
+  ownership   firmware released; no firmware services after handoff
+root@angelos:/root# [init] child exit=1
+[init] restart policy: starting next attempt
+[init] start attempt=2
+[init] child pid=2
+[svc] start attempt=2
+[svc] heartbeat
+[svc] heartbeat
