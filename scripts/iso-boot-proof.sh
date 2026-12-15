@@ -7,9 +7,9 @@
 #   cdrom      QEMU -cdrom, El Torito EFI boot image
 #   usb-stick  QEMU usb-storage, GPT EFI System Partition (the dd path)
 #
-# Each boot waits for the kernel shell prompt in the COM1 serial log, dumps the
-# framebuffer with the QEMU monitor screendump command, and quits. A missing
-# prompt within 90 seconds is an error. The ISO is never modified.
+# Each boot completes first-run setup and login over COM1, waits for the shell
+# prompt, then dumps the framebuffer and quits. A missing prompt within 90
+# seconds is an error. The ISO is never modified.
 #
 # Output, next to the ISO in dist/:
 #   serial.log                 raw serial log of the CD-ROM boot
@@ -196,6 +196,15 @@ class Monitor:
 
 ansi_re = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 prompt_re = re.compile(r"root@angelos:[^ \r\n]*#")
+# Same disposable VM password as scripts/login-input.sh, not a shipped default.
+test_password = b"angelos\r"
+login_steps = (
+    ("New password: ", test_password),
+    ("Retype new password: ", test_password),
+    ("angelos login: ", b"root\r"),
+    ("Password: ", test_password),
+    ("Welcome, root.", None),
+)
 
 
 def serial():
@@ -221,6 +230,8 @@ monitor = Monitor(mon_path)
 started = time.monotonic()
 marker_at = None
 escape_sent = False
+login_step = 0
+serial_offset = 0
 reason = ""
 shell_at = None
 prompt = ""
@@ -235,7 +246,14 @@ try:
         text = serial()
         if marker_at is None and "to shell prompt" in text:
             marker_at = now
-        if marker_at is not None and not escape_sent and now - marker_at >= 0.6:
+        if (
+            marker_at is not None
+            and not escape_sent
+            and now - marker_at >= 0.6
+            and login_step == 0
+            and "New password: " not in text
+            and "angelos login: " not in text
+        ):
             # The kernel opens the Files window before the shell. Escape closes
             # it, as a person would, and then the shell can print its prompt.
             try:
@@ -244,14 +262,30 @@ try:
             except (BrokenPipeError, ValueError):
                 pass
             escape_sent = True
-        match = prompt_re.search(text)
-        if match and marker_at is not None and escape_sent:
+        if marker_at is not None and login_step < len(login_steps):
+            # A boot with an initialized account starts directly at login.
+            if login_step == 0 and "New password: " not in text and "angelos login: " in text:
+                login_step = 2
+            expected, keys = login_steps[login_step]
+            found = text.find(expected, serial_offset)
+            if found != -1:
+                # Consume the prompt so it cannot satisfy another login step.
+                serial_offset = found + len(expected)
+                if keys is not None:
+                    vm.stdin.write(keys)
+                    vm.stdin.flush()
+                login_step += 1
+        match = prompt_re.search(text, serial_offset)
+        if match and login_step == len(login_steps):
             shell_at = now - started
             prompt = match.group(0)
             break
         if now - started > boot_wait:
             if marker_at is None:
                 reason = "the serial log did not print `to shell prompt` within %.0fs" % boot_wait
+            elif login_step < len(login_steps):
+                expected, _ = login_steps[login_step]
+                reason = "login did not reach %r within %.0fs" % (expected.strip(), boot_wait)
             else:
                 reason = "the prompt root@angelos did not appear within %.0fs" % boot_wait
             break
