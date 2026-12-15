@@ -39,10 +39,11 @@ pub fn run(path: &str) {
     let (rows, columns) = screen_size();
     let mut editor = Editor::new(path, &content, rows, columns, readonly);
     let mut frame = Vec::new();
+    let mut utf8 = crate::keymap::text::Utf8Decoder::new();
 
     draw(&mut editor, &mut frame);
     loop {
-        let key = match read_key() {
+        let key = match read_key(&mut utf8) {
             Some(key) => key,
             None => continue,
         };
@@ -111,9 +112,14 @@ fn save(editor: &mut Editor, path: &str, uid: u32, gid: u32) {
 }
 
 /// Read one key. `None` means the byte was not a key the editor uses, for
-/// example the tail of an unknown escape sequence.
-fn read_key() -> Option<Key> {
+/// example the tail of an unknown escape sequence or half of a UTF-8
+/// character. Input is UTF-8 bytes; non-ASCII characters arrive as
+/// [`Key::Unicode`] after the stream decoder finishes the sequence.
+fn read_key(utf8: &mut crate::keymap::text::Utf8Decoder) -> Option<Key> {
     let byte = input::read_byte();
+    if utf8.is_pending() || byte >= 0x80 {
+        return utf8.feed(byte).map(Key::Unicode);
+    }
     match byte {
         0x1B => read_escape(),
         b'\r' | b'\n' => Some(Key::Enter),

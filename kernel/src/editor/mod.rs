@@ -10,13 +10,20 @@
 //! rendering, so saving a file never rewrites a character the user did not
 //! touch.
 //!
+//! Text is UTF-8. The buffer keeps bytes and every cursor move, insert, delete
+//! and Backspace stays on a character boundary, so `ä`, `ö`, `ü`, `ß` and `€`
+//! save and load byte for byte. One code point occupies one display cell.
+//!
 //! Limits of this version, stated once here because the documentation repeats
-//! them: ASCII only (a byte outside printable ASCII is drawn as `?` and saved
-//! unchanged), no undo, no search, no syntax highlight, one file at a time.
+//! them: no undo, no search, no syntax highlight, one file at a time, no dead
+//! keys and no compose key.
 
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+
+#[path = "../keymap/text.rs"]
+mod text;
 
 /// Columns a tab occupies, and the width of the spaces a Tab key inserts.
 pub const TAB_WIDTH: usize = 4;
@@ -30,6 +37,8 @@ pub const HELP_LINE: &str = "^S save   ^Q quit   Tab: 4 spaces   PgUp/PgDn page 
 pub enum Key {
     /// A printable ASCII byte, inserted at the cursor.
     Char(u8),
+    /// A non-ASCII Unicode code point, inserted at the cursor as UTF-8.
+    Unicode(char),
     Enter,
     Backspace,
     Delete,
@@ -145,12 +154,19 @@ impl Buffer {
             .unwrap_or(&[])
     }
 
-    /// Insert one printable byte at the cursor.
+    /// Insert one printable ASCII byte at the cursor.
     pub fn insert(&mut self, byte: u8) {
+        self.insert_char(byte as char);
+    }
+
+    /// Insert one Unicode code point at the cursor as UTF-8.
+    pub fn insert_char(&mut self, ch: char) {
         let column = self.column.min(self.lines[self.line].len());
-        self.lines[self.line].insert(column, byte);
-        self.column = column + 1;
-        self.goal = self.column;
+        let mut encoded = [0u8; 4];
+        let bytes = ch.encode_utf8(&mut encoded).as_bytes().to_vec();
+        self.lines[self.line].splice(column..column, bytes);
+        self.column = column + ch.len_utf8();
+        self.goal = display_column_at(&self.lines[self.line], self.column);
         self.dirty = true;
     }
 
@@ -173,12 +189,15 @@ impl Buffer {
         self.dirty = true;
     }
 
-    /// Delete the byte left of the cursor. At the start of a line the line is
-    /// joined to the one above and the cursor lands on the join.
+    /// Delete the character left of the cursor. At the start of a line the line
+    /// is joined to the one above and the cursor lands on the join.
     pub fn backspace(&mut self) {
         if self.column > 0 {
-            self.lines[self.line].remove(self.column - 1);
-            self.column -= 1;
+            let line = &mut self.lines[self.line];
+            let end = self.column.min(line.len());
+            let start = text::prev_char_boundary(line, end);
+            line.drain(start..end);
+            self.column = start;
             self.dirty = true;
         } else if self.line > 0 {
             let current = self.lines.remove(self.line);
@@ -188,40 +207,53 @@ impl Buffer {
             previous.extend_from_slice(&current);
             self.dirty = true;
         }
-        self.goal = self.column;
+        self.goal = display_column_at(&self.lines[self.line], self.column);
     }
 
-    /// Delete the byte under the cursor. At the end of a line the next line is
-    /// joined onto this one.
+    /// Delete the character under the cursor. At the end of a line the next
+    /// line is joined onto this one.
     pub fn delete(&mut self) {
         if self.column < self.lines[self.line].len() {
-            self.lines[self.line].remove(self.column);
+            let line = &mut self.lines[self.line];
+            let start = self.column;
+            let mut end = start + 1;
+            while end < line.len() && (line[end] & 0xC0) == 0x80 {
+                end += 1;
+            }
+            line.drain(start..end);
             self.dirty = true;
         } else if self.line + 1 < self.lines.len() {
             let next = self.lines.remove(self.line + 1);
             self.lines[self.line].extend_from_slice(&next);
             self.dirty = true;
         }
+        self.goal = display_column_at(&self.lines[self.line], self.column);
     }
 
     pub fn move_left(&mut self) {
         if self.column > 0 {
-            self.column -= 1;
+            let line = &self.lines[self.line];
+            self.column = text::prev_char_boundary(line, self.column);
         } else if self.line > 0 {
             self.line -= 1;
             self.column = self.lines[self.line].len();
         }
-        self.goal = self.column;
+        self.goal = display_column_at(&self.lines[self.line], self.column);
     }
 
     pub fn move_right(&mut self) {
-        if self.column < self.lines[self.line].len() {
-            self.column += 1;
+        let line = &self.lines[self.line];
+        if self.column < line.len() {
+            let mut next = self.column + 1;
+            while next < line.len() && (line[next] & 0xC0) == 0x80 {
+                next += 1;
+            }
+            self.column = next;
         } else if self.line + 1 < self.lines.len() {
             self.line += 1;
             self.column = 0;
         }
-        self.goal = self.column;
+        self.goal = display_column_at(&self.lines[self.line], self.column);
     }
 
     /// Up one line, keeping the column the cursor aimed for.
@@ -246,7 +278,7 @@ impl Buffer {
             }
             self.line -= 1;
         }
-        self.column = self.goal.min(self.lines[self.line].len());
+        self.column = column_for_display(&self.lines[self.line], self.goal);
     }
 
     /// Up or down by `height` lines, for PageUp and PageDown.
@@ -258,7 +290,7 @@ impl Buffer {
         } else {
             self.line = self.line.saturating_sub(steps);
         }
-        self.column = self.goal.min(self.lines[self.line].len());
+        self.column = column_for_display(&self.lines[self.line], self.goal);
     }
 
     pub fn home(&mut self) {
@@ -268,7 +300,7 @@ impl Buffer {
 
     pub fn end(&mut self) {
         self.column = self.lines[self.line].len();
-        self.goal = self.column;
+        self.goal = display_column_at(&self.lines[self.line], self.column);
     }
 }
 
@@ -365,6 +397,7 @@ impl Editor {
                 return Outcome::Quit;
             }
             Key::Char(byte) => self.buffer.insert(byte),
+            Key::Unicode(ch) => self.buffer.insert_char(ch),
             Key::Tab => self.buffer.insert_tab(),
             Key::Enter => self.buffer.split_line(),
             Key::Backspace => self.buffer.backspace(),
@@ -465,19 +498,11 @@ impl Editor {
         }
     }
 
-    /// Display column of the cursor: tabs expanded, so it matches the screen.
+    /// Display column of the cursor: tabs expanded and one cell per code
+    /// point, so it matches the screen.
     pub fn display_column(&self) -> usize {
         let line = self.buffer.line_at(self.buffer.line());
-        let limit = self.buffer.column().min(line.len());
-        let mut display = 0usize;
-        for byte in &line[..limit] {
-            if *byte == b'\t' {
-                display = (display / TAB_WIDTH + 1) * TAB_WIDTH;
-            } else {
-                display += 1;
-            }
-        }
-        display
+        display_column_at(line, self.buffer.column().min(line.len()))
     }
 
     /// Screen row and column of the cursor, both zero based.
@@ -492,8 +517,8 @@ impl Editor {
     }
 
     /// Every screen row as text: the file text, then the status row, then the
-    /// help row. Every row is at most `columns` bytes, so the console never
-    /// wraps it.
+    /// help row. Every row is at most `columns` display cells, so the console
+    /// never wraps it. Text is UTF-8 and passes through unchanged.
     pub fn render(&mut self, out: &mut Vec<String>) {
         out.clear();
         let width = self.columns.max(1);
@@ -535,36 +560,138 @@ impl Editor {
 fn is_edit(key: Key) -> bool {
     matches!(
         key,
-        Key::Char(_) | Key::Tab | Key::Enter | Key::Backspace | Key::Delete
+        Key::Char(_)
+            | Key::Unicode(_)
+            | Key::Tab
+            | Key::Enter
+            | Key::Backspace
+            | Key::Delete
     )
 }
 
-/// One buffer line as it appears on screen: tabs expanded, bytes the font has
-/// no glyph for drawn as `?`, clipped to `width` columns after `left`.
+/// Display cells before byte `limit` in `line`: tabs expand, one cell per code
+/// point.
+fn display_column_at(line: &[u8], limit: usize) -> usize {
+    let limit = limit.min(line.len());
+    let mut display = 0usize;
+    let mut index = 0usize;
+    while index < limit {
+        if line[index] == b'\t' {
+            display = (display / TAB_WIDTH + 1) * TAB_WIDTH;
+            index += 1;
+        } else {
+            let step = char_step(line, index);
+            display += 1;
+            index = (index + step).min(limit);
+        }
+    }
+    display
+}
+
+/// Byte length of the UTF-8 character starting at `index`, or 1 for a byte
+/// that is not a valid character start. Invalid bytes are drawn as `?`.
+fn char_step(line: &[u8], index: usize) -> usize {
+    let byte = line[index];
+    if byte < 0x80 {
+        return 1;
+    }
+    match core::str::from_utf8(&line[index..]) {
+        Ok(text) => text.chars().next().map(|ch| ch.len_utf8()).unwrap_or(1),
+        Err(error) => {
+            if error.valid_up_to() == 0 {
+                1
+            } else {
+                core::str::from_utf8(&line[index..index + error.valid_up_to()])
+                    .ok()
+                    .and_then(|text| text.chars().next())
+                    .map(|ch| ch.len_utf8())
+                    .unwrap_or(1)
+            }
+        }
+    }
+}
+
+/// Decode the character at `index` for display. Invalid or control bytes are
+/// drawn as `?`; valid UTF-8 keeps its code point.
+fn render_char(line: &[u8], index: usize) -> (char, usize) {
+    let byte = line[index];
+    if byte < 0x80 {
+        if (0x20..=0x7E).contains(&byte) {
+            return (byte as char, 1);
+        }
+        return ('?', 1);
+    }
+    match core::str::from_utf8(&line[index..]) {
+        Ok(text) => {
+            let ch = text.chars().next().unwrap_or('?');
+            (ch, ch.len_utf8())
+        }
+        Err(error) if error.valid_up_to() > 0 => {
+            let end = index + error.valid_up_to();
+            match core::str::from_utf8(&line[index..end]) {
+                Ok(text) => {
+                    let ch = text.chars().next().unwrap_or('?');
+                    (ch, ch.len_utf8())
+                }
+                Err(_) => ('?', 1),
+            }
+        }
+        Err(_) => ('?', 1),
+    }
+}
+
+/// Byte column that puts the cursor at display column `target` or as close as
+/// the line allows, never inside a UTF-8 character.
+fn column_for_display(line: &[u8], target: usize) -> usize {
+    let mut display = 0usize;
+    let mut index = 0usize;
+    while index < line.len() && display < target {
+        if line[index] == b'\t' {
+            let next = (display / TAB_WIDTH + 1) * TAB_WIDTH;
+            if next > target {
+                break;
+            }
+            display = next;
+            index += 1;
+        } else {
+            let step = char_step(line, index);
+            if display + 1 > target {
+                break;
+            }
+            display += 1;
+            index += step;
+        }
+    }
+    index
+}
+
+/// One buffer line as it appears on screen: tabs expanded, UTF-8 characters
+/// kept, invalid bytes drawn as `?`, clipped to `width` display columns after
+/// `left`.
 fn render_line(line: &[u8], left: usize, width: usize) -> String {
     let mut out = String::new();
     let mut display = 0usize;
-    for byte in line {
-        let advance = if *byte == b'\t' {
-            (display / TAB_WIDTH + 1) * TAB_WIDTH - display
+    let mut emitted = 0usize;
+    let mut index = 0usize;
+    while index < line.len() && emitted < width {
+        if line[index] == b'\t' {
+            let advance = (display / TAB_WIDTH + 1) * TAB_WIDTH - display;
+            for _ in 0..advance {
+                if display >= left && emitted < width {
+                    out.push(' ');
+                    emitted += 1;
+                }
+                display += 1;
+            }
+            index += 1;
         } else {
-            1
-        };
-        for _ in 0..advance {
-            if display >= left && out.len() < width {
-                let ch = if *byte == b'\t' {
-                    ' '
-                } else if (0x20..=0x7E).contains(byte) {
-                    *byte as char
-                } else {
-                    '?'
-                };
+            let (ch, step) = render_char(line, index);
+            if display >= left && emitted < width {
                 out.push(ch);
+                emitted += 1;
             }
             display += 1;
-        }
-        if out.len() >= width {
-            break;
+            index += step;
         }
     }
     out
@@ -575,14 +702,16 @@ fn render_line(line: &[u8], left: usize, width: usize) -> String {
 #[cfg(any(target_os = "none", target_os = "uefi"))]
 pub mod platform;
 
-/// Cut a string to `width` bytes on a character boundary.
+/// Cut a string to `width` display cells.
 fn clip(text: &str, width: usize) -> String {
     let mut out = String::new();
+    let mut count = 0usize;
     for ch in text.chars() {
-        if out.len() + ch.len_utf8() > width {
+        if count >= width {
             break;
         }
         out.push(ch);
+        count += 1;
     }
     out
 }
