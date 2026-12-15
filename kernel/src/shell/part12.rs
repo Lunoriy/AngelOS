@@ -146,6 +146,38 @@ fn command_reboot(args: &[&str]) {
     power::reboot()
 }
 
+/// Run a static Linux x86-64 ELF through the kernel loader. OSABI 3 selects
+/// the Linux syscall table; an OSABI 0 image is accepted only with the small
+/// explicit `--osabi-none-linux` marker after the path. `/system/bin/linux-probe`
+/// is a built-in system image embedded in the kernel.
+fn command_linux_run(args: &[&str]) {
+    let Some(path) = args.first().copied() else {
+        crate::kprintln!("[linux] usage     linux-run <path> [--osabi-none-linux] [args...]");
+        crate::kprintln!("[linux] note      OSABI 3 is Linux; ELFOSABI_NONE needs --osabi-none-linux");
+        return;
+    };
+    let mut osabi_none_linux = false;
+    let mut argv: Vec<&[u8]> = Vec::with_capacity(args.len());
+    argv.push(path.as_bytes());
+    for argument in args.iter().skip(1) {
+        if *argument == crate::elf::OSABI_NONE_LINUX_MARKER {
+            osabi_none_linux = true;
+        } else {
+            argv.push(argument.as_bytes());
+        }
+    }
+    let account = users::shell_account();
+    let ok = crate::user::run_linux_file(
+        path,
+        account.uid,
+        account.gid,
+        &argv,
+        &[],
+        osabi_none_linux,
+    );
+    crate::kprintln!("[linux] {} {}", path, status(ok));
+}
+
 fn execute(text: &str) {
     let mut args = [""; 8];
     let mut count = 0usize;
@@ -213,6 +245,7 @@ fn execute(text: &str) {
         "smp" => command_smp(args),
         "sched" => command_sched(args),
         "user" => command_user(args),
+        "linux-run" => command_linux_run(args),
         "users" => command_users(args),
         "ps" => command_ps(),
         "pkg" => crate::pkg_shell::command(args),
