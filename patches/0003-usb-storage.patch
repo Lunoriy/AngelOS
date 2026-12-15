@@ -1,0 +1,673 @@
+From c4c991c80beafd2064114a330d71d8a406ab3ad0 Mon Sep 17 00:00:00 2001
+From: Lunoriy <297418407+Lunoriy@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 23:50:12 +0000
+Subject: [PATCH] usb: add Device::Usb, the GPT helper, the VFS hooks and the
+ shell commands
+
+Part 1 of 5 of the wiring. Apply the series in order:
+
+    git am patches/0003-usb-storage.patch patches/0004-usb-storage.patch \
+           patches/0005-usb-storage.patch patches/0006-usb-storage.patch \
+           patches/0007-usb-storage-tests.patch
+
+block gets Device::Usb and Error::ReadOnly, installer_plan gains the helpers
+the mount reuses (first partition without an ESP, directory walk, readable GPT
+errors), vfs asks usb_mount first, and the shell gains `usb` and `mount usb`.
+---
+ docs/README.md               |   1 +
+ docs/architecture/usb.md     |   8 +-
+ kernel/src/block.rs          |  53 +++++++++-
+ kernel/src/installer.rs      |   6 +-
+ kernel/src/installer_plan.rs | 195 ++++++++++++++++++++++++++++++-----
+ kernel/src/main.rs           |  10 +-
+ kernel/src/shell.rs          |  85 ++++++++++++++-
+ kernel/src/vfs.rs            |  17 +++
+ 8 files changed, 340 insertions(+), 35 deletions(-)
+
+diff --git a/docs/README.md b/docs/README.md
+index 54222e0..97ef4c5 100644
+--- a/docs/README.md
++++ b/docs/README.md
+@@ -40,6 +40,7 @@ and line, the control flow, the invariants and the known limits.
+ | [Processes](architecture/process.md) | process table, address space, stack, exit, `wait`, faults |
+ | [Userland](architecture/userland.md) | `ush`, `init`, the 27 images, the C runtime |
+ | [USB](architecture/usb.md) | xHCI bring-up and one HID boot keyboard, proven and unproven |
++| [USB storage](architecture/usb-storage.md) | one stick, read only: bulk-only transport, GPT/FAT32 at `/usb`, proven and unproven |
+ | [Boot log](architecture/boot-log.md) | the ring, the marker, the size cap, reading a failed boot |
+ | [Testing](architecture/testing.md) | how the boot tests wait for the log instead of sleeping |
+ | [Network](architecture/net.md) | the e1000 driver, Ethernet/ARP/IPv4/ICMP/UDP, DNS, the Bluetooth test double |
+diff --git a/docs/architecture/usb.md b/docs/architecture/usb.md
+index 9d21c82..8fcc650 100644
+--- a/docs/architecture/usb.md
++++ b/docs/architecture/usb.md
+@@ -12,6 +12,10 @@ ASCII table in `kernel/src/keymap.rs`.
+ | `kernel/src/keymap.rs` | set-1 make code to byte; shared with PS/2 |
+ | `kernel/src/input.rs` | console order and the PS/2 scancode path |
+ 
++The same controller also takes one mass-storage stick; the bulk-only transport,
++the block sink and the read-only mount at `/usb` are described in
++[USB storage](usb-storage.md).
++
+ `tests/xhci_hid.rs` compiles `keymap.rs` and `xhci_core.rs` into a host binary:
+ 
+     rustc --edition 2021 --test tests/xhci_hid.rs -o build/xhci_hid_test
+@@ -31,7 +35,9 @@ prints one line per state it reaches:
+    base address array and, when requested, the scratchpad array.
+ 4. `running` — `USBCMD.RS` was set and `USBSTS.HCH` cleared within the deadline.
+ 5. `port N` — a root port reported a device, and its reset produced
+-   `PORTSC.PRC` and `PORTSC.PED` with a speed.
++   `PORTSC.PRC` and `PORTSC.PED` with a speed. The configuration descriptor
++   decides what the device is: a HID boot keyboard, a HID boot mouse (reported
++   and left alone) or a mass-storage interface.
+ 6. `slot` — Enable Slot returned a slot and Address Device produced the address.
+ 7. `config` / `endpoint` — a HID boot interface was selected, set to boot
+    protocol, and its interrupt IN endpoint was configured.
+diff --git a/kernel/src/block.rs b/kernel/src/block.rs
+index 59b90e1..e28d021 100644
+--- a/kernel/src/block.rs
++++ b/kernel/src/block.rs
+@@ -1,4 +1,4 @@
+-//! ANGEL BLOCK — synchronized sector I/O over AHCI and NVMe.
++//! ANGEL BLOCK — synchronized sector I/O over AHCI, NVMe and a USB stick.
+ //!
+ //! The layer provides one explicit request at a time, a bounded write-through
+ //! sector cache and typed errors. AHCI and NVMe remain polling drivers; this
+@@ -11,9 +11,13 @@
+ //! cache flush. A driver path that bypasses this module (for example the
+ //! explicit NVMe write self-test) must call [`invalidate`] before cached data
+ //! may be used again.
++//!
++//! The USB stick is read only. `read` reaches it through the bulk-only
++//! transport in `xhci.rs`, and `write` and `flush` refuse it with
++//! [`Error::ReadOnly`] instead of pretending the sector was stored.
+ 
+ use crate::sync::SpinLock;
+-use crate::{ahci, nvme};
++use crate::{ahci, nvme, usb_storage};
+ 
+ pub const SECTOR_BYTES: usize = 512;
+ pub const CACHE_SLOTS: usize = 16;
+@@ -24,6 +28,8 @@ pub const SOFTWARE_QUEUE_DEPTH: usize = 1;
+ pub enum Device {
+     Ahci,
+     Nvme,
++    /// A USB stick through the bulk-only transport. Reads only.
++    Usb,
+ }
+ 
+ impl Device {
+@@ -31,6 +37,7 @@ impl Device {
+         match self {
+             Self::Ahci => 0,
+             Self::Nvme => 1,
++            Self::Usb => 2,
+         }
+     }
+ }
+@@ -43,6 +50,8 @@ pub enum Error {
+     DmaUnavailable,
+     Io,
+     Busy,
++    /// The device exists but this step does not write to it.
++    ReadOnly,
+ }
+ 
+ impl Error {
+@@ -54,6 +63,7 @@ impl Error {
+             Self::DmaUnavailable => "no free DMA page",
+             Self::Io => "device I/O failed",
+             Self::Busy => "request gate busy",
++            Self::ReadOnly => "device is read only",
+         }
+     }
+ }
+@@ -122,6 +132,31 @@ pub fn info(device: Device) -> DeviceInfo {
+                 error: "ok",
+             }
+         }
++        Device::Usb => {
++            let report = usb_storage::info();
++            if !report.present {
++                return DeviceInfo {
++                    available: false,
++                    sector_size: 0,
++                    sectors: 0,
++                    error: report.error,
++                };
++            }
++            if report.block_bytes != SECTOR_BYTES as u32 {
++                return DeviceInfo {
++                    available: false,
++                    sector_size: report.block_bytes,
++                    sectors: report.sectors,
++                    error: "block layer supports only 512-byte USB blocks",
++                };
++            }
++            DeviceInfo {
++                available: true,
++                sector_size: report.block_bytes,
++                sectors: report.sectors,
++                error: "ok",
++            }
++        }
+     }
+ }
+ 
+@@ -284,6 +319,7 @@ pub fn read(device: Device, lba: u64, out: &mut [u8; SECTOR_BYTES]) -> Result<()
+     let ok = match device {
+         Device::Ahci => ahci::read_sector(lba, out),
+         Device::Nvme => nvme::read_sector(lba, out),
++        Device::Usb => usb_storage::read_sector(lba, out),
+     };
+     if !ok {
+         return Err(record_error(Error::Io));
+@@ -299,6 +335,11 @@ pub fn read(device: Device, lba: u64, out: &mut [u8; SECTOR_BYTES]) -> Result<()
+ /// successful write. Call [`flush`] before treating the write as durable.
+ pub fn write(device: Device, lba: u64, input: &[u8; SECTOR_BYTES]) -> Result<(), Error> {
+     let _gate = REQUEST.lock();
++    if device == Device::Usb {
++        // This step reads sticks only. Refusing here keeps every caller honest
++        // instead of dropping the sector quietly.
++        return Err(record_error(Error::ReadOnly));
++    }
+     let report = info(device);
+     if !report.available {
+         return Err(record_error(if report.sector_size == 0 {
+@@ -313,6 +354,8 @@ pub fn write(device: Device, lba: u64, input: &[u8; SECTOR_BYTES]) -> Result<(),
+     let ok = match device {
+         Device::Ahci => ahci::write_sector(lba, input),
+         Device::Nvme => nvme::write_sector(lba, input),
++        // Unreachable: the read-only check above returned already.
++        Device::Usb => false,
+     };
+     if !ok {
+         // A failed device write must never make stale cache data authoritative.
+@@ -331,6 +374,10 @@ pub fn write(device: Device, lba: u64, input: &[u8; SECTOR_BYTES]) -> Result<(),
+ /// cache, so the next read observes media rather than a potentially stale slot.
+ pub fn flush(device: Device) -> Result<(), Error> {
+     let _gate = REQUEST.lock();
++    if device == Device::Usb {
++        // Nothing was written, so there is nothing to flush.
++        return Err(record_error(Error::ReadOnly));
++    }
+     let report = info(device);
+     if !report.available {
+         return Err(record_error(if report.sector_size == 0 {
+@@ -342,6 +389,8 @@ pub fn flush(device: Device) -> Result<(), Error> {
+     let ok = match device {
+         Device::Ahci => ahci::flush_cache(),
+         Device::Nvme => nvme::flush_cache(),
++        // Unreachable: the read-only check above returned already.
++        Device::Usb => false,
+     };
+     if !ok {
+         invalidate(device);
+diff --git a/kernel/src/installer.rs b/kernel/src/installer.rs
+index ed96f2c..0c93de1 100644
+--- a/kernel/src/installer.rs
++++ b/kernel/src/installer.rs
+@@ -22,17 +22,13 @@
+ //! hardware path (port enumeration, read, write, flush) has not run here; it
+ //! needs the bare-metal build and a machine with two SATA disks.
+ 
+-#[path = "installer_plan.rs"]
+-mod plan;
+-
+ use alloc::vec::Vec;
+ 
+ use crate::ahci;
++use crate::installer_plan::{self as plan, SectorReader, SectorSink};
+ use crate::interrupts;
+ use crate::serial;
+ 
+-use plan::{SectorReader, SectorSink};
+-
+ const LINE_BYTES: usize = 96;
+ /// One confirmation read is cancelled after this many idle polls. No loop in
+ /// the installer waits without a bound.
+diff --git a/kernel/src/installer_plan.rs b/kernel/src/installer_plan.rs
+index 166f709..c2cd4d7 100644
+--- a/kernel/src/installer_plan.rs
++++ b/kernel/src/installer_plan.rs
+@@ -1097,6 +1097,95 @@ fn crc_update(mut crc: u32, bytes: &[u8]) -> u32 {
+     crc
+ }
+ 
++/// Most entries one directory listing returns. A mount point lists in part
++/// rather than copying an unbounded tree into the heap.
++pub const MAX_DIR_READ: usize = 32;
++
++/// List one FAT32 directory. Deleted entries, long-name fragments and volume
++/// labels are skipped; the cluster chain is walked with the same bound `lookup`
++/// uses. Returns how many entries were written.
++pub fn read_dir(
++    volume: &FatVolume,
++    reader: &mut impl SectorReader,
++    dir_cluster: u32,
++    out: &mut [DirEntry; MAX_DIR_READ],
++) -> usize {
++    let mut count = 0usize;
++    let mut cluster = dir_cluster;
++    let mut hops = 0u32;
++    while hops < volume.clusters && count < out.len() {
++        let Some(lba) = cluster_lba(volume, cluster) else {
++            break;
++        };
++        let mut sector = [0u8; SECTOR_BYTES];
++        if !reader.read(lba, &mut sector) {
++            break;
++        }
++        let mut slot = 0usize;
++        let mut finished = false;
++        while slot < 16 && count < out.len() {
++            let offset = slot * 32;
++            // A zero first byte marks the end of the directory, not a gap.
++            if sector[offset] == 0 {
++                finished = true;
++                break;
++            }
++            let attr = sector[offset + 11];
++            if sector[offset] != 0xE5 && attr != 0x0F && attr & 0x08 == 0 {
++                let mut name = [0u8; 11];
++                name.copy_from_slice(&sector[offset..offset + 11]);
++                out[count] = DirEntry {
++                    name,
++                    attr,
++                    cluster: ((get_u16(&sector, offset + 20) as u32) << 16)
++                        | get_u16(&sector, offset + 26) as u32,
++                    size: get_u32(&sector, offset + 28),
++                };
++                count += 1;
++            }
++            slot += 1;
++        }
++        if finished {
++            break;
++        }
++        match next_cluster(volume, reader, cluster) {
++            Some(next) => cluster = next,
++            None => break,
++        }
++        hops += 1;
++    }
++    count
++}
++
++/// Resolve a directory path on the volume and return its first cluster. `""`
++/// and `"/"` name the root. `open_path` refuses a directory as its last
++/// component, so a listing needs this separate walk with the same bounds.
++pub fn open_dir(volume: &FatVolume, reader: &mut impl SectorReader, path: &str) -> Option<u32> {
++    let bytes = path.as_bytes();
++    if bytes.is_empty() || (bytes.len() == 1 && bytes[0] == b'/') {
++        return Some(FAT_ROOT_CLUSTER);
++    }
++    let mut dir_cluster = FAT_ROOT_CLUSTER;
++    let mut start = 0usize;
++    let mut index = 0usize;
++    while index <= bytes.len() {
++        if index == bytes.len() || bytes[index] == b'/' {
++            if index == start {
++                return None;
++            }
++            let name = short_name(&bytes[start..index])?;
++            let entry = lookup(volume, reader, dir_cluster, &name)?;
++            if entry.attr & 0x10 == 0 {
++                return None;
++            }
++            dir_cluster = entry.cluster;
++            start = index + 1;
++        }
++        index += 1;
++    }
++    Some(dir_cluster)
++}
++
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub struct Partition {
+     pub first_lba: u64,
+@@ -1113,14 +1202,31 @@ pub enum GptError {
+     BadEntriesCrc,
+     ShortTable,
+     NoEsp,
++    NoPartition,
+     BadRange,
+ }
+ 
+-/// Validate a primary GPT header and its entry table, then return the ESP.
+-pub fn esp_partition(
+-    header: &[u8; SECTOR_BYTES],
+-    table: &[u8],
+-) -> Result<Partition, GptError> {
++impl GptError {
++    /// One line the shell can print. The installer prints its own texts, so
++    /// this is only for the USB mount path.
++    pub const fn reason(self) -> &'static str {
++        match self {
++            Self::BadSignature => "no GPT signature at LBA 1",
++            Self::BadHeaderSize => "invalid GPT header size",
++            Self::BadHeaderCrc => "GPT header CRC32 mismatch",
++            Self::BadEntriesCrc => "partition-entry CRC32 mismatch",
++            Self::ShortTable => "partition-entry table is shorter than its header claims",
++            Self::NoEsp => "the GPT holds no EFI system partition",
++            Self::NoPartition => "the GPT holds no partition entry",
++            Self::BadRange => "a partition entry lies outside the usable range",
++        }
++    }
++}
++
++/// Check a primary GPT header and its entry table and return the entry
++/// geometry both partition readers need: entry count, entry size and the last
++/// usable LBA.
++fn validate(header: &[u8; SECTOR_BYTES], table: &[u8]) -> Result<(usize, usize, u64), GptError> {
+     if &header[0..8] != b"EFI PART" {
+         return Err(GptError::BadSignature);
+     }
+@@ -1148,37 +1254,78 @@ pub fn esp_partition(
+     if crc32(&table[..total]) != get_u32(header, 88) {
+         return Err(GptError::BadEntriesCrc);
+     }
+-    let last_usable = get_u64(header, 48);
++    Ok((entry_count, entry_size, get_u64(header, 48)))
++}
++
++/// Copy one 128-byte entry into the reader's partition record.
++fn partition_at(entry: &[u8], type_guid: [u8; 16]) -> Partition {
++    let mut name = [0u8; 11];
++    let mut unit = 0usize;
++    while unit < 11 {
++        name[unit] = (get_u16(entry, 56 + unit * 2) & 0xFF) as u8;
++        unit += 1;
++    }
++    Partition {
++        first_lba: get_u64(entry, 32),
++        last_lba: get_u64(entry, 40),
++        type_guid,
++        name,
++    }
++}
++
++fn type_guid_at(entry: &[u8]) -> [u8; 16] {
++    let mut guid = [0u8; 16];
++    guid.copy_from_slice(&entry[0..16]);
++    guid
++}
++
++/// Validate a primary GPT header and its entry table, then return the ESP.
++pub fn esp_partition(
++    header: &[u8; SECTOR_BYTES],
++    table: &[u8],
++) -> Result<Partition, GptError> {
++    let (entry_count, entry_size, last_usable) = validate(header, table)?;
+     let mut index = 0usize;
+     while index < entry_count {
+         let offset = index * entry_size;
+         let entry = &table[offset..offset + GPT_ENTRY_BYTES];
+-        let mut guid = [0u8; 16];
+-        guid.copy_from_slice(&entry[0..16]);
+-        if guid == ESP_TYPE_GUID {
+-            let first = get_u64(entry, 32);
+-            let last = get_u64(entry, 40);
+-            if first > last || last > last_usable {
++        if type_guid_at(entry) == ESP_TYPE_GUID {
++            let partition = partition_at(entry, ESP_TYPE_GUID);
++            if partition.first_lba > partition.last_lba || partition.last_lba > last_usable {
+                 return Err(GptError::BadRange);
+             }
+-            let mut name = [0u8; 11];
+-            let mut unit = 0usize;
+-            while unit < 11 {
+-                name[unit] = (get_u16(entry, 56 + unit * 2) & 0xFF) as u8;
+-                unit += 1;
+-            }
+-            return Ok(Partition {
+-                first_lba: first,
+-                last_lba: last,
+-                type_guid: guid,
+-                name,
+-            });
++            return Ok(partition);
+         }
+         index += 1;
+     }
+     Err(GptError::NoEsp)
+ }
+ 
++/// The first entry that carries a type GUID, whatever the partition is for. A
++/// USB stick is not required to hold an ESP, so `mount usb` uses this instead
++/// of `esp_partition`; the header and table checks are the same.
++pub fn first_partition(
++    header: &[u8; SECTOR_BYTES],
++    table: &[u8],
++) -> Result<Partition, GptError> {
++    let (entry_count, entry_size, last_usable) = validate(header, table)?;
++    let mut index = 0usize;
++    while index < entry_count {
++        let offset = index * entry_size;
++        let entry = &table[offset..offset + GPT_ENTRY_BYTES];
++        let guid = type_guid_at(entry);
++        if guid != [0u8; 16] {
++            let partition = partition_at(entry, guid);
++            if partition.first_lba > partition.last_lba || partition.last_lba > last_usable {
++                return Err(GptError::BadRange);
++            }
++            return Ok(partition);
++        }
++        index += 1;
++    }
++    Err(GptError::NoPartition)
++}
++
+ /// A disk GUID that is stable for one medium and one payload but differs
+ /// between targets. Not a random generator: the installer has no entropy source.
+ pub fn disk_guid(port: u8, sectors: u64, payload_crc: u32) -> [u8; 16] {
+diff --git a/kernel/src/main.rs b/kernel/src/main.rs
+index 2f4a832..52b9ef5 100644
+--- a/kernel/src/main.rs
++++ b/kernel/src/main.rs
+@@ -56,6 +56,7 @@ mod kimage;
+ mod keymap;
+ mod input;
+ mod installer;
++mod installer_plan;
+ mod interrupts;
+ mod irq;
+ mod log;
+@@ -77,6 +78,9 @@ mod sync;
+ mod syscall;
+ mod terminal;
+ mod uefi;
++mod usb_mount;
++mod usb_msc;
++mod usb_storage;
+ mod user;
+ mod users;
+ mod vfs;
+@@ -590,9 +594,11 @@ fn kernel_main() -> usize {
+     cpu::set_tsc_hz(tsc_hz);
+     kprintln!("[ bench] tsc          {} MHz | measured against the PIT", tsc_hz / 1_000_000);
+ 
+-    // USB HID: one xHCI controller and one boot keyboard. The driver prints its
+-    // own report lines; a missing controller is a log line, not a boot failure.
++    // USB: one xHCI controller, one HID boot keyboard and, when one is plugged
++    // in, one mass-storage stick. The driver prints its own report lines; a
++    // missing controller or a missing stick is a log line, not a boot failure.
+     xhci::init();
++    usb_storage::init();
+ 
+     let clock = apic::init(tick_hz);
+     let phase_apic = unsafe { core::arch::x86_64::_rdtsc() };
+diff --git a/kernel/src/shell.rs b/kernel/src/shell.rs
+index b8f43b6..252b313 100644
+--- a/kernel/src/shell.rs
++++ b/kernel/src/shell.rs
+@@ -6,7 +6,7 @@
+ 
+ use alloc::string::String;
+ 
+-use crate::{acpi, ahci, apic, bench, bluetooth, bootinfo, clock, cpu, fs_mount, gpt, heap, input, installer, interrupts, irq, memmap, net, nvme, paging, pci, power, process, profile, sched, serial, smp, splash, user, users, vfs, xhci, CODENAME, VERSION};
++use crate::{acpi, ahci, apic, bench, bluetooth, bootinfo, clock, cpu, fs_mount, gpt, heap, input, installer, interrupts, irq, memmap, net, nvme, paging, pci, power, process, profile, sched, serial, smp, splash, usb_mount, usb_msc, usb_storage, user, users, vfs, xhci, CODENAME, VERSION};
+ 
+ pub const LINE_MAX: usize = 256;
+ const HISTORY_MAX: usize = 16;
+@@ -322,6 +322,8 @@ const COMMANDS: &[CommandHelp] = &[
+     CommandHelp { name: "pci", argument: Some("[info|list]"), description: "PCIe ECAM devices, BARs, MSI/MSI-X capabilities" },
+     CommandHelp { name: "ahci", argument: Some("[info|read]"), description: "AHCI disk port, read sector and persistent write/flush path" },
+     CommandHelp { name: "gpt", argument: Some("[info|list]"), description: "read-only GPT header, CRC and partitions" },
++    CommandHelp { name: "usb", argument: Some("[info]"), description: "USB mass storage stick: geometry, size, mount state" },
++    CommandHelp { name: "mount", argument: Some("usb"), description: "make the first partition of a stick readable at /usb (read only)" },
+     CommandHelp { name: "apic", argument: Some("[info|test|route|oneshot]"), description: "LAPIC, IOAPIC, timer delivery, ISA IRQ0 route, one-shot" },
+     CommandHelp { name: "irq", argument: Some("[info|test [cpu]|alloc]"), description: "device IRQ routing, PCI INTx/PIRQ, vector allocation, IRQ affinity" },
+     CommandHelp { name: "smp", argument: Some("[test]"), description: "MADT CPUs, AP states, parallel execution" },
+@@ -665,6 +667,84 @@ fn command_sched(args: &[&str]) {
+     }
+ }
+ 
++fn command_usb(args: &[&str]) {
++    match args.first().copied().unwrap_or("") {
++        "" | "info" => {
++            let info = usb_storage::info();
++            if !info.present {
++                crate::kprintln!(
++                    "[usb] storage     no USB mass storage device found ({})",
++                    info.error
++                );
++                return;
++            }
++            let vendor = core::str::from_utf8(usb_msc::trimmed(&info.vendor)).unwrap_or("?");
++            let product = core::str::from_utf8(usb_msc::trimmed(&info.product)).unwrap_or("?");
++            let revision = core::str::from_utf8(usb_msc::trimmed(&info.revision)).unwrap_or("?");
++            crate::kprintln!(
++                "[usb] stick       {} {} rev {}",
++                vendor,
++                product,
++                revision
++            );
++            crate::kprintln!(
++                "[usb] size        {} MiB | {} sectors x {} bytes | slot {} | LUN {} of {} | {}",
++                usb_storage::mib(),
++                info.sectors,
++                info.block_bytes,
++                info.slot,
++                info.lun,
++                info.max_lun,
++                info.error
++            );
++            match usb_mount::info() {
++                Some(mount) => crate::kprintln!(
++                    "[usb] partition   first entry LBA {}..{} | {} | FAT32 at LBA {} | {} clusters of {} sectors | mounted at {}",
++                    mount.first_lba,
++                    mount.last_lba,
++                    mount.kind,
++                    mount.fat_lba,
++                    mount.clusters,
++                    mount.sectors_per_cluster,
++                    usb_mount::MOUNT_POINT
++                ),
++                None => crate::kprintln!(
++                    "[usb] mount       not mounted; run 'mount usb' to read the first partition at {}",
++                    usb_mount::MOUNT_POINT
++                ),
++            }
++        }
++        other => crate::kprintln!("[usb] usage       usb [info]  (got '{}')", other),
++    }
++}
++
++fn command_mount(args: &[&str]) {
++    match args.first().copied().unwrap_or("") {
++        "usb" => match usb_mount::mount() {
++            Ok(info) => {
++                crate::kprintln!(
++                    "[ mount ] usb       partition LBA {}..{} | {} | FAT32 at {} | {} clusters of {} sectors",
++                    info.first_lba,
++                    info.last_lba,
++                    info.kind,
++                    info.fat_lba,
++                    info.clusters,
++                    info.sectors_per_cluster
++                );
++                crate::kprintln!(
++                    "[ mount ] usb       readable at {} (read only): try 'ls {}' and 'cat {}/NAME.TXT'",
++                    usb_mount::MOUNT_POINT,
++                    usb_mount::MOUNT_POINT,
++                    usb_mount::MOUNT_POINT
++                );
++            }
++            Err(error) => crate::kprintln!("[ mount ] usb       {}", error),
++        },
++        "" => crate::kprintln!("[ mount ] usage     mount usb"),
++        other => crate::kprintln!("[ mount ] usage     mount usb  (got '{}')", other),
++    }
++}
++
+ fn command_splash(args: &[&str]) {
+     match args.first().copied().unwrap_or("") {
+         "" | "info" => {
+@@ -2163,6 +2243,7 @@ fn block_device_name(device: crate::block::Device) -> &'static str {
+     match device {
+         crate::block::Device::Ahci => "ahci",
+         crate::block::Device::Nvme => "nvme",
++        crate::block::Device::Usb => "usb",
+     }
+ }
+ 
+@@ -2865,6 +2946,8 @@ fn execute(text: &str) {
+         "pci" => command_pci(args),
+         "ahci" => command_ahci(args),
+         "gpt" => command_gpt(args),
++        "usb" => command_usb(args),
++        "mount" => command_mount(args),
+         "apic" => command_apic(args),
+         "irq" => command_irq(args),
+         "smp" => command_smp(args),
+diff --git a/kernel/src/vfs.rs b/kernel/src/vfs.rs
+index df7b168..643d881 100644
+--- a/kernel/src/vfs.rs
++++ b/kernel/src/vfs.rs
+@@ -13,6 +13,11 @@
+ //! volume: mutations below the mount point are committed to AngelFS first and
+ //! then applied to the tree, and the legacy store stops recording the mirrored
+ //! nodes. Without a mount every path behaves exactly as before.
++//!
++//! A USB stick is the one read-only window: `stat`, `list` and `read_file` ask
++//! `usb_mount` first, and a path below `/usb` is answered from the stick's
++//! FAT32 partition. No mutation reaches that window, so no write can be lost by
++//! accident.
+ 
+ use alloc::string::String;
+ use alloc::vec::Vec;
+@@ -603,12 +608,21 @@ pub fn tree() -> Vec<(String, Entry)> {
+ }
+ 
+ pub fn stat(path: &str) -> Option<Entry> {
++    // A mounted USB stick answers for its own paths: they are not nodes here.
++    if let Some(entry) = crate::usb_mount::stat(path) {
++        return Some(entry);
++    }
+     let state = TREE.lock();
+     let index = resolve_in(&state, path)?;
+     entry(&state, index)
+ }
+ 
+ pub fn list(path: &str, uid: u32, gid: u32) -> Result<Vec<Entry>, &'static str> {
++    // Below a mounted USB stick the volume is authoritative and read only, so
++    // the listing comes from the stick before the tree is consulted.
++    if let Some(result) = crate::usb_mount::list(path) {
++        return result;
++    }
+     let state = TREE.lock();
+     let index = resolve_in(&state, path).ok_or("directory does not exist")?;
+     if !permitted(&state.nodes[index], uid, gid, ACCESS_READ | ACCESS_EXEC) {
+@@ -740,6 +754,9 @@ pub fn write_file(path: &str, content: &[u8], uid: u32, gid: u32) -> Result<Entr
+ }
+ 
+ pub fn read_file(path: &str, uid: u32, gid: u32) -> Result<Vec<u8>, &'static str> {
++    if let Some(result) = crate::usb_mount::read_file(path) {
++        return result;
++    }
+     let state = TREE.lock();
+     let index = resolve_in(&state, path).ok_or("file does not exist")?;
+     if !live(&state, index) || state.nodes[index].is_dir {
+-- 
+2.43.0
+

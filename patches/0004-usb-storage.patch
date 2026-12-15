@@ -1,0 +1,416 @@
+From ba97dedc334af50838637348c539423715024d16 Mon Sep 17 00:00:00 2001
+From: Lunoriy <297418407+Lunoriy@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 23:50:12 +0000
+Subject: [PATCH] usb: probe the mass-storage interface in the xHCI driver
+
+Part 2 of 5. The port scan reads the class of each interface: a HID keyboard,
+a HID mouse that is reported and left alone, or class 8/6/0x50, which gets its
+own endpoint 0 ring and slot context so it cannot move the keyboard's producer
+state. The keyboard endpoint is armed only after every port was probed.
+---
+ kernel/src/xhci.rs | 234 ++++++++++++++++++++++++++++++++++++++-------
+ 1 file changed, 201 insertions(+), 33 deletions(-)
+
+diff --git a/kernel/src/xhci.rs b/kernel/src/xhci.rs
+index 44fea37..dd6d803 100644
+--- a/kernel/src/xhci.rs
++++ b/kernel/src/xhci.rs
+@@ -13,14 +13,23 @@
+ //! shell thread drains the event ring. Every register wait has a deadline in
+ //! microseconds, so a controller that never answers costs one line in the boot
+ //! log and nothing else. There is no hot-plug handling after boot, no hub
+-//! support, no isochronous or bulk endpoints and no USB 3 link training retry
+-//! loop beyond the port reset itself.
++//! support, no isochronous endpoints and no USB 3 link training retry loop
++//! beyond the port reset itself.
++//!
++//! A device whose configuration carries a mass-storage interface (class 8,
++//! subclass 6, protocol 0x50) gets the bulk-only transport instead of a
++//! keyboard: reset, Get Max LUN, INQUIRY, READ CAPACITY, then whole-block
++//! reads. `kernel/src/usb_msc.rs` holds the wire format and the decision what a
++//! reply means; `kernel/src/usb_storage.rs` turns the block reads into the
++//! sector device the GPT and FAT32 readers consume. Writing to a stick is not
++//! implemented.
+ 
+ use core::ptr;
+ 
+ use crate::cpu;
+ use crate::paging;
+ use crate::pci;
++use crate::usb_msc::{self, Exchange, Link};
+ use crate::xhci_core::{Consumer, Deadline, Decoder, Ring, REPORT_BYTES};
+ 
+ // ------------------------------- registers --------------------------------
+@@ -103,12 +112,15 @@ const CC_SHORT_PACKET: u32 = 13;
+ 
+ const EP_TYPE_CONTROL: u32 = 4;
+ const EP_TYPE_INTERRUPT_IN: u32 = 7;
++const EP_TYPE_BULK_OUT: u32 = 2;
++const EP_TYPE_BULK_IN: u32 = 6;
+ const EP0_DCI: u8 = 1;
+ 
+ const CMD_TRBS: u16 = 32;
+ const EVT_TRBS: u16 = 256;
+ const EP0_TRBS: u16 = 32;
+ const EPIN_TRBS: u16 = 16;
++const MSC_TRBS: u16 = 32;
+ const REPORT_BUFFERS: usize = 4;
+ const MAX_SCRATCHPAD: usize = 8;
+ 
+@@ -117,6 +129,10 @@ const RUN_TIMEOUT_US: u64 = 100_000;
+ const PORT_TIMEOUT_US: u64 = 150_000;
+ const CMD_TIMEOUT_US: u64 = 200_000;
+ const TRANSFER_TIMEOUT_US: u64 = 200_000;
++/// One bulk stage of a mass-storage command. A stick that has not answered a
++/// single 4 KiB transfer within a second has stopped, and the block layer
++/// would rather report an error than hang the shell.
++const MSC_TIMEOUT_US: u64 = 1_000_000;
+ 
+ // ------------------------------- memory ----------------------------------
+ 
+@@ -134,6 +150,15 @@ static mut EPDATA: Page = Page([0; 4096]);
+ static mut DATA: Page = Page([0; 4096]);
+ static mut REPORTS: Page = Page([0; 4096]);
+ static mut SCRATCH_ARRAY: Page = Page([0; 4096]);
++// Mass-storage pages. The stick gets its own endpoint 0 ring and slot context,
++// its own bulk rings, one page for the CBW and the CSW, and one data page for
++// a whole 4 KiB transfer.
++static mut MSC_EP0_RING: Page = Page([0; 4096]);
++static mut MSC_CTX: Page = Page([0; 4096]);
++static mut MSC_IN_RING: Page = Page([0; 4096]);
++static mut MSC_OUT_RING: Page = Page([0; 4096]);
++static mut MSC_PACKET: Page = Page([0; 4096]);
++static mut MSC_DATA: Page = Page([0; 4096]);
+ static mut SCRATCH: [Page; MAX_SCRATCHPAD] = [const { Page([0; 4096]) }; MAX_SCRATCHPAD];
+ 
+ fn page_address(page: *mut Page) -> u64 {
+@@ -271,6 +296,15 @@ fn fail(error: &'static str) {
+ 
+ // ------------------------------ controller --------------------------------
+ 
++/// One transfer event, reduced to what the callers act on.
++#[derive(Clone, Copy)]
++struct Transfer {
++    /// Completion code from the event's status dword.
++    code: u32,
++    /// Bytes the device did not move. Success is zero.
++    residual: u32,
++}
++
+ struct Controller {
+     base: u64,
+     op: u64,
+@@ -281,10 +315,22 @@ struct Controller {
+     cmd: Ring,
+     ep0: Ring,
+     epin: Ring,
++    msc_ep0: Ring,
++    msc_in: Ring,
++    msc_out: Ring,
+     events: Consumer,
+     decoder: Decoder,
+     slot: u8,
+     dci: u8,
++    msc_slot: u8,
++    msc_dci_in: u8,
++    msc_dci_out: u8,
++    msc_in_address: u8,
++    msc_out_address: u8,
++    msc_interface: u8,
++    msc_tag: u32,
++    msc_lun: u8,
++    msc_ready: bool,
+     epin_armed: bool,
+     report_index: u8,
+     armed_report: u8,
+@@ -306,10 +352,22 @@ impl Controller {
+             cmd: Ring::new(CMD_TRBS),
+             ep0: Ring::new(EP0_TRBS),
+             epin: Ring::new(EPIN_TRBS),
++            msc_ep0: Ring::new(MSC_TRBS),
++            msc_in: Ring::new(MSC_TRBS),
++            msc_out: Ring::new(MSC_TRBS),
+             events: Consumer::new(EVT_TRBS),
+             decoder: Decoder::new(),
+             slot: 0,
+             dci: 3,
++            msc_slot: 0,
++            msc_dci_in: 0,
++            msc_dci_out: 0,
++            msc_in_address: 0,
++            msc_out_address: 0,
++            msc_interface: 0,
++            msc_tag: 0,
++            msc_lun: 0,
++            msc_ready: false,
+             epin_armed: false,
+             report_index: 0,
+             armed_report: 0,
+@@ -402,16 +460,34 @@ impl Controller {
+     }
+ 
+     /// Push one TRB on a producer ring and write the Link TRB when it wraps.
++    /// The ring is named by index: 0 command, 1 keyboard endpoint 0, 2 keyboard
++    /// interrupt IN, 3 mass-storage endpoint 0, 4 bulk IN, 5 bulk OUT.
+     fn queue(&mut self, which: u8, trb: Trb) {
+-        let base = match which {
+-            0 => page_address(ptr::addr_of_mut!(CMD_RING)),
+-            1 => page_address(ptr::addr_of_mut!(EP0_RING)),
+-            _ => page_address(ptr::addr_of_mut!(EPDATA)),
+-        };
+-        let ring = match which {
+-            0 => &mut self.cmd,
+-            1 => &mut self.ep0,
+-            _ => &mut self.epin,
++        let (base, ring) = match which {
++            0 => (
++                page_address(ptr::addr_of_mut!(CMD_RING)),
++                &mut self.cmd,
++            ),
++            1 => (
++                page_address(ptr::addr_of_mut!(EP0_RING)),
++                &mut self.ep0,
++            ),
++            2 => (
++                page_address(ptr::addr_of_mut!(EPDATA)),
++                &mut self.epin,
++            ),
++            3 => (
++                page_address(ptr::addr_of_mut!(MSC_EP0_RING)),
++                &mut self.msc_ep0,
++            ),
++            4 => (
++                page_address(ptr::addr_of_mut!(MSC_IN_RING)),
++                &mut self.msc_in,
++            ),
++            _ => (
++                page_address(ptr::addr_of_mut!(MSC_OUT_RING)),
++                &mut self.msc_out,
++            ),
+         };
+         let (index, cycle) = ring.slot();
+         let mut trb = trb;
+@@ -457,7 +533,7 @@ impl Controller {
+         }
+     }
+ 
+-    fn wait_transfer(&mut self, dci: u8, micros: u64) -> Result<u32, &'static str> {
++    fn wait_transfer(&mut self, dci: u8, micros: u64) -> Result<Transfer, &'static str> {
+         let start = tsc();
+         let deadline = Deadline::after(start, cpu::info().tsc_hz, micros);
+         loop {
+@@ -468,11 +544,13 @@ impl Controller {
+                         if endpoint != dci {
+                             continue;
+                         }
+-                        let code = event.status >> 24;
+-                        if code == CC_SUCCESS || code == CC_SHORT_PACKET {
+-                            return Ok(event.status & 0x00FF_FFFF);
+-                        }
+-                        return Err("transfer completed with an error");
++                        // The code is reported unchanged: a stall, a short
++                        // packet and a bare failure all look different to the
++                        // caller, and only the caller knows which matters.
++                        return Ok(Transfer {
++                            code: event.status >> 24,
++                            residual: event.status & 0x00FF_FFFF,
++                        });
+                     }
+                     EVT_COMMAND => {
+                         self.command_code = event.status >> 24;
+@@ -490,8 +568,9 @@ impl Controller {
+         }
+     }
+ 
+-    /// One control transfer on endpoint 0. `data` is a physical address in the
+-    /// driver's own BSS page; `length` is the number of bytes to move.
++    /// One control transfer on the keyboard's endpoint 0. `data` is a physical
++    /// address in the driver's own BSS page; `length` is the number of bytes to
++    /// move.
+     fn control(
+         &mut self,
+         setup: [u8; 8],
+@@ -499,7 +578,22 @@ impl Controller {
+         length: usize,
+         dir_in: bool,
+     ) -> Result<u32, &'static str> {
+-        if self.slot == 0 {
++        self.control_on(Ep0::Keyboard, self.slot, setup, data, length, dir_in)
++    }
++
++    /// One control transfer on the endpoint 0 ring of `ep0` for `slot`. The
++    /// keyboard and a stick never share a ring, so neither can move the other's
++    /// producer state.
++    fn control_on(
++        &mut self,
++        ep0: Ep0,
++        slot: u8,
++        setup: [u8; 8],
++        data: u64,
++        length: usize,
++        dir_in: bool,
++    ) -> Result<u32, &'static str> {
++        if slot == 0 {
+             return Err("no addressed device");
+         }
+         let word = u64::from_le_bytes([
+@@ -512,6 +606,7 @@ impl Controller {
+         } else {
+             3
+         };
++        let ring = ep0.ring_index();
+         let setup_trb = Trb {
+             param: word,
+             status: 8,
+@@ -520,7 +615,7 @@ impl Controller {
+                 | ((dir_in as u32) << 16)
+                 | (TRB_SETUP << TRB_TYPE_SHIFT),
+         };
+-        self.queue(1, setup_trb);
++        self.queue(ring, setup_trb);
+ 
+         if length > 0 {
+             let data_trb = Trb {
+@@ -528,7 +623,7 @@ impl Controller {
+                 status: length as u32,
+                 control: TRB_IOC | ((dir_in as u32) << 16) | (TRB_DATA << TRB_TYPE_SHIFT),
+             };
+-            self.queue(1, data_trb);
++            self.queue(ring, data_trb);
+         }
+ 
+         // The status stage runs in the opposite direction of the data stage.
+@@ -538,14 +633,27 @@ impl Controller {
+             status: 0,
+             control: TRB_IOC | ((status_in as u32) << 16) | (TRB_STATUS << TRB_TYPE_SHIFT),
+         };
+-        self.queue(1, status_trb);
+-        self.doorbell(self.slot, EP0_DCI);
++        self.queue(ring, status_trb);
++        self.doorbell(slot, EP0_DCI);
+ 
+-        let residual = self.wait_transfer(EP0_DCI, TRANSFER_TIMEOUT_US)?;
+-        Ok(length.saturating_sub(residual as usize) as u32)
++        let transfer = self.wait_transfer(EP0_DCI, TRANSFER_TIMEOUT_US)?;
++        if transfer.code != CC_SUCCESS && transfer.code != CC_SHORT_PACKET {
++            return Err("control transfer completed with an error");
++        }
++        Ok(length.saturating_sub(transfer.residual as usize) as u32)
+     }
+ 
+     fn get_descriptor(&mut self, kind: u8, length: usize) -> Result<usize, &'static str> {
++        self.get_descriptor_on(Ep0::Keyboard, self.slot, kind, length)
++    }
++
++    fn get_descriptor_on(
++        &mut self,
++        ep0: Ep0,
++        slot: u8,
++        kind: u8,
++        length: usize,
++    ) -> Result<usize, &'static str> {
+         let mut setup = [0u8; 8];
+         setup[0] = 0x80; // device to host, standard, device
+         setup[1] = 0x06; // GET_DESCRIPTOR
+@@ -553,7 +661,8 @@ impl Controller {
+         setup[3] = kind;
+         setup[6] = (length & 0xFF) as u8;
+         setup[7] = (length >> 8) as u8;
+-        let moved = self.control(setup, page_address(ptr::addr_of_mut!(DATA)), length, true)?;
++        let data = page_address(ptr::addr_of_mut!(DATA));
++        let moved = self.control_on(ep0, slot, setup, data, length, true)?;
+         Ok(moved as usize)
+     }
+ 
+@@ -971,12 +1080,71 @@ fn enable_slot(ctl: &mut Controller) -> Result<u8, &'static str> {
+     Ok(slot)
+ }
+ 
+-fn address_device(ctl: &mut Controller, slot: u8, speed: u8, port: u8) -> Result<u8, &'static str> {
+-    let ep0_ring = page_address(ptr::addr_of_mut!(EP0_RING));
+-    let device_ctx = page_address(ptr::addr_of_mut!(DEV_CTX));
++/// Which endpoint 0 ring and output slot context one device uses. A second
++/// device on the bus must not share either with the first, or the producer
++/// state of one transfer would move under the other.
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum Ep0 {
++    Keyboard,
++    Storage,
++}
++
++impl Ep0 {
++    fn ring_page(self) -> u64 {
++        match self {
++            Ep0::Keyboard => page_address(ptr::addr_of_mut!(EP0_RING)),
++            Ep0::Storage => page_address(ptr::addr_of_mut!(MSC_EP0_RING)),
++        }
++    }
++
++    fn context_page(self) -> u64 {
++        match self {
++            Ep0::Keyboard => page_address(ptr::addr_of_mut!(DEV_CTX)),
++            Ep0::Storage => page_address(ptr::addr_of_mut!(MSC_CTX)),
++        }
++    }
++
++    fn ring_size(self) -> u16 {
++        match self {
++            Ep0::Keyboard => EP0_TRBS,
++            Ep0::Storage => MSC_TRBS,
++        }
++    }
++
++    /// Ring index this device's endpoint 0 uses in `Controller::queue`.
++    fn ring_index(self) -> u8 {
++        match self {
++            Ep0::Keyboard => 1,
++            Ep0::Storage => 3,
++        }
++    }
++
++    fn reset(self, ctl: &mut Controller) {
++        match self {
++            Ep0::Keyboard => ctl.ep0 = Ring::new(EP0_TRBS),
++            Ep0::Storage => ctl.msc_ep0 = Ring::new(MSC_TRBS),
++        }
++    }
++}
++
++fn zero_at(address: u64) {
++    // SAFETY: every caller passes a page this driver owns in BSS.
++    unsafe { ptr::write_bytes(address as *mut u8, 0, 4096) }
++}
++
++fn address_device(
++    ctl: &mut Controller,
++    slot: u8,
++    speed: u8,
++    port: u8,
++    ep0: Ep0,
++) -> Result<u8, &'static str> {
++    let ep0_ring = ep0.ring_page();
++    let device_ctx = ep0.context_page();
++    let ring_size = ep0.ring_size();
+     // The output device context for this slot must be blank, and the array must
+     // point at it; otherwise the controller has nowhere to put the slot state.
+-    zero_page(ptr::addr_of_mut!(DEV_CTX));
++    zero_at(device_ctx);
+     // SAFETY: `slot` is the id Enable Slot returned, so it is below MaxSlots and
+     // inside the DCBAA page.
+     unsafe {
+@@ -985,10 +1153,10 @@ fn address_device(ctl: &mut Controller, slot: u8, speed: u8, port: u8) -> Result
+             device_ctx,
+         )
+     };
+-    ctl.ep0 = Ring::new(EP0_TRBS);
++    ep0.reset(ctl);
+     write_trb(
+         ep0_ring,
+-        EP0_TRBS - 1,
++        ring_size - 1,
+         Trb {
+             param: ep0_ring,
+             status: 0,
+-- 
+2.43.0
+
