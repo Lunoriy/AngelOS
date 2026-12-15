@@ -29,6 +29,7 @@ a new `## [<version>] - <date>` section.
   package signature, a typed `yes` warning for an unsigned index, and a
   transfer line with bytes and speed; see `docs/PACKAGES.md` and
   `tests/packages.rs`.
+- The hybrid ISO carries a 17 MiB `AngelData` GPT partition with an empty preformatted AngelFS v2 volume: a USB stick written with `dd` keeps files across reboots, a CD boot marks the partition read-only and the shell refuses writes with `read-only media (CD-ROM)`, `scripts/make-iso.sh` patches the GPT label and checks its label and size in `iso-layout.txt`, and `scripts/iso-boot-proof.sh` proves the CD refusal, USB write and USB reboot/delete/free-space in three timed QEMU runs.
 - The Files window can copy, rename and delete. Delete asks `y/n` first, F2 and
   F5 open a name line, and one status line reports done or the error. Copy and
   rename are a host-tested tree walk over the calls AngelFS already has; the

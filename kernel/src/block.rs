@@ -13,7 +13,7 @@
 //! may be used again.
 
 use crate::sync::SpinLock;
-use crate::{ahci, nvme};
+use crate::{ahci, ehci, nvme};
 
 pub const SECTOR_BYTES: usize = 512;
 pub const CACHE_SLOTS: usize = 16;
@@ -24,6 +24,8 @@ pub const SOFTWARE_QUEUE_DEPTH: usize = 1;
 pub enum Device {
     Ahci,
     Nvme,
+    Cd,
+    Usb,
 }
 
 impl Device {
@@ -31,7 +33,43 @@ impl Device {
         match self {
             Self::Ahci => 0,
             Self::Nvme => 1,
+            Self::Cd => 2,
+            Self::Usb => 3,
         }
+    }
+}
+
+/// The device the boot volume is on. A SATA disk wins when present, then a
+/// USB stick on EHCI, then an ATAPI CD-ROM (read-only). The order keeps the
+/// existing bare-metal disk path first and makes the two ISO boot paths work
+/// on a machine without another disk.
+pub fn boot_device() -> Device {
+    if ahci::ata_available() {
+        Device::Ahci
+    } else if ehci::available() {
+        Device::Usb
+    } else if ahci::atapi_available() {
+        Device::Cd
+    } else {
+        Device::Ahci
+    }
+}
+
+/// True when the media cannot take writes.
+pub fn read_only(device: Device) -> bool {
+    matches!(device, Device::Cd)
+}
+
+pub fn boot_read_only() -> bool {
+    read_only(boot_device())
+}
+
+pub fn media_name() -> &'static str {
+    match boot_device() {
+        Device::Ahci => "ATA disk",
+        Device::Nvme => "NVMe disk",
+        Device::Cd => "CD-ROM",
+        Device::Usb => "USB stick",
     }
 }
 
@@ -43,6 +81,7 @@ pub enum Error {
     DmaUnavailable,
     Io,
     Busy,
+    ReadOnly,
 }
 
 impl Error {
@@ -54,6 +93,7 @@ impl Error {
             Self::DmaUnavailable => "no free DMA page",
             Self::Io => "device I/O failed",
             Self::Busy => "request gate busy",
+            Self::ReadOnly => "media is read-only",
         }
     }
 }
@@ -120,6 +160,24 @@ pub fn info(device: Device) -> DeviceInfo {
                 sector_size: report.lba_size,
                 sectors: report.namespace_size,
                 error: "ok",
+            }
+        }
+        Device::Cd => {
+            let available = ahci::atapi_available();
+            DeviceInfo {
+                available,
+                sector_size: SECTOR_BYTES as u32,
+                sectors: 0,
+                error: if available { "ok" } else { "no ATAPI CD-ROM" },
+            }
+        }
+        Device::Usb => {
+            let report = ehci::info();
+            DeviceInfo {
+                available: report.ready,
+                sector_size: SECTOR_BYTES as u32,
+                sectors: report.sectors,
+                error: if report.ready { "ok" } else { report.error },
             }
         }
     }
@@ -284,6 +342,8 @@ pub fn read(device: Device, lba: u64, out: &mut [u8; SECTOR_BYTES]) -> Result<()
     let ok = match device {
         Device::Ahci => ahci::read_sector(lba, out),
         Device::Nvme => nvme::read_sector(lba, out),
+        Device::Cd => ahci::cd_read_sector(lba, out),
+        Device::Usb => ehci::read_sector(lba, out),
     };
     if !ok {
         return Err(record_error(Error::Io));
@@ -298,6 +358,9 @@ pub fn read(device: Device, lba: u64, out: &mut [u8; SECTOR_BYTES]) -> Result<()
 /// Write one sector through the device. The cache is updated only after a
 /// successful write. Call [`flush`] before treating the write as durable.
 pub fn write(device: Device, lba: u64, input: &[u8; SECTOR_BYTES]) -> Result<(), Error> {
+    if read_only(device) {
+        return Err(record_error(Error::ReadOnly));
+    }
     let _gate = REQUEST.lock();
     let report = info(device);
     if !report.available {
@@ -313,6 +376,8 @@ pub fn write(device: Device, lba: u64, input: &[u8; SECTOR_BYTES]) -> Result<(),
     let ok = match device {
         Device::Ahci => ahci::write_sector(lba, input),
         Device::Nvme => nvme::write_sector(lba, input),
+        Device::Cd => false,
+        Device::Usb => ehci::write_sector(lba, input),
     };
     if !ok {
         // A failed device write must never make stale cache data authoritative.
@@ -330,6 +395,9 @@ pub fn write(device: Device, lba: u64, input: &[u8; SECTOR_BYTES]) -> Result<(),
 /// Flush the device's volatile cache and invalidate this device's software
 /// cache, so the next read observes media rather than a potentially stale slot.
 pub fn flush(device: Device) -> Result<(), Error> {
+    if read_only(device) {
+        return Err(record_error(Error::ReadOnly));
+    }
     let _gate = REQUEST.lock();
     let report = info(device);
     if !report.available {
@@ -342,6 +410,8 @@ pub fn flush(device: Device) -> Result<(), Error> {
     let ok = match device {
         Device::Ahci => ahci::flush_cache(),
         Device::Nvme => nvme::flush_cache(),
+        Device::Cd => false,
+        Device::Usb => ehci::flush_cache(),
     };
     if !ok {
         invalidate(device);

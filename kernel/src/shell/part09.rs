@@ -244,6 +244,8 @@ fn block_device_name(device: crate::block::Device) -> &'static str {
     match device {
         crate::block::Device::Ahci => "ahci",
         crate::block::Device::Nvme => "nvme",
+        crate::block::Device::Cd => "cd",
+        crate::block::Device::Usb => "usb",
     }
 }
 
@@ -251,7 +253,12 @@ fn command_block(args: &[&str]) {
     match args.first().copied().unwrap_or("") {
         "" | "info" => {
             crate::kprintln!("\x1b[1mANGEL BLOCK\x1b[0m  synchronous 512-byte sector layer");
-            for device in [crate::block::Device::Ahci, crate::block::Device::Nvme] {
+            for device in [
+                crate::block::Device::Ahci,
+                crate::block::Device::Nvme,
+                crate::block::Device::Cd,
+                crate::block::Device::Usb,
+            ] {
                 let report = crate::block::info(device);
                 if report.available {
                     if report.sectors == 0 {

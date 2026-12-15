@@ -39,6 +39,18 @@ make smoke   # headless boot test
 
 At the prompt, type `help`.
 
+## ISO image and USB stick
+
+Build the hybrid ISO with `bash scripts/make-iso.sh` and write
+`dist/AngelOS-<version>-x86_64.iso` to a USB stick with `dd` or an image writer.
+The ISO carries a 17 MiB `AngelData` partition with an empty, preformatted
+AngelFS volume. Booted from the stick, set the root password on the first boot,
+run `angelfs mount /mnt`, and write files under `/mnt`; they survive a reboot.
+Booted from a CD, the same ISO works but `AngelData` is read-only: the shell
+refuses writes with `read-only media (CD-ROM)`. See [docs/ISO.md](docs/ISO.md)
+for the build, the three-run QEMU proof and the real-hardware limits, and
+[docs/LOGIN.md](docs/LOGIN.md) for the login gate.
+
 ## Boot video
 
 The `boot video` workflow records a real boot in QEMU and uploads the clip as

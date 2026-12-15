@@ -1,6 +1,6 @@
 //! ANGEL GPT — read-only GUID Partition Table parser (M4.3).
 //!
-//! The parser consumes sectors through the AHCI block device, validates the
+//! The parser consumes sectors through the boot block device, validates the
 //! protective MBR, the GPT header CRC32 and the partition-entry CRC32 before it
 //! exposes a single partition. It never writes to the disk. It deliberately does
 //! not understand filesystems: a partition is only a type GUID and an LBA range.
@@ -11,7 +11,7 @@ const GPT_SIGNATURE: &[u8; 8] = b"EFI PART";
 const MBR_SIGNATURE: u16 = 0xAA55;
 const MBR_PARTITION_TABLE: usize = 446;
 const ENTRY_BYTES: usize = 128;
-const MAX_ENTRIES: usize = 128;
+const MAX_ENTRIES: usize = 256;
 const TABLE_BYTES: usize = ENTRY_BYTES * MAX_ENTRIES;
 const MAX_PARTITIONS: usize = 16;
 
@@ -196,8 +196,8 @@ pub fn init() -> Info {
         ..Info::EMPTY
     };
     let mut mbr = [0u8; 512];
-    if !block::read_sector(block::Device::Ahci, 0, &mut mbr) {
-        return fail(report, "sector 0 unreadable through AHCI");
+    if !block::read_sector(block::boot_device(), 0, &mut mbr) {
+        return fail(report, "sector 0 unreadable on boot device");
     }
     if u16::from_le_bytes([mbr[510], mbr[511]]) != MBR_SIGNATURE {
         return fail(report, "no MBR signature 0xAA55");
@@ -218,7 +218,7 @@ pub fn init() -> Info {
     }
 
     let mut header = [0u8; 512];
-    if !block::read_sector(block::Device::Ahci, 1, &mut header) {
+    if !block::read_sector(block::boot_device(), 1, &mut header) {
         return fail(report, "GPT header sector unreadable");
     }
     if &header[0..8] != GPT_SIGNATURE {
@@ -248,13 +248,13 @@ pub fn init() -> Info {
     }
     let total = report.entry_count as usize * report.entry_size as usize;
     if total > TABLE_BYTES {
-        return fail(report, "partition table exceeds 128 x 128 bytes");
+        return fail(report, "partition table exceeds 256 x 128 bytes");
     }
     let expected_entries_crc = le32(&header, 88);
     let mut loaded = 0usize;
     while loaded < total {
         let mut sector = [0u8; 512];
-        if !block::read_sector(block::Device::Ahci, report.entries_lba + (loaded / 512) as u64, &mut sector) {
+        if !block::read_sector(block::boot_device(), report.entries_lba + (loaded / 512) as u64, &mut sector) {
             return fail(report, "partition-entry sector unreadable");
         }
         let copy_bytes = (total - loaded).min(512);

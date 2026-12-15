@@ -52,11 +52,27 @@ fn store_warning() {
     }
 }
 
+fn refuse_read_only(operation: &str, path: &str) -> bool {
+    if crate::block::boot_read_only() {
+        crate::kprintln!(
+            "[vfs] error     {} {}: read-only media ({})",
+            operation,
+            path,
+            crate::block::media_name()
+        );
+        return true;
+    }
+    false
+}
+
 fn command_mkdir(args: &[&str]) {
     let Some(path) = args.first().copied() else {
         crate::kprintln!("[vfs] usage     mkdir <path>");
         return;
     };
+    if refuse_read_only("mkdir", path) {
+        return;
+    }
     let account = users::shell_account();
     match vfs::mkdir(path, account.uid, account.gid) {
         Ok(entry) => {
@@ -75,6 +91,9 @@ fn command_rmdir(args: &[&str]) {
         crate::kprintln!("[vfs] usage     rmdir <path>");
         return;
     };
+    if refuse_read_only("rmdir", path) {
+        return;
+    }
     let account = users::shell_account();
     match vfs::rmdir(path, account.uid, account.gid) {
         Ok(()) => {
@@ -90,6 +109,9 @@ fn command_write(args: &[&str]) {
         crate::kprintln!("[vfs] usage     write <path> [text...]");
         return;
     };
+    if refuse_read_only("write", path) {
+        return;
+    }
     let limit = vfs::FILE_CONTENT_MAX;
     let mut content = Vec::new();
     for (index, word) in args.iter().skip(1).enumerate() {
@@ -190,6 +212,9 @@ fn command_rm(args: &[&str]) {
         crate::kprintln!("[vfs] usage     rm <path>");
         return;
     };
+    if refuse_read_only("rm", path) {
+        return;
+    }
     let account = users::shell_account();
     match vfs::unlink(path, account.uid, account.gid) {
         Ok(()) => {
