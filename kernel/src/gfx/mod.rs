@@ -13,7 +13,10 @@
 //!   * a surface reports the rectangle it changed; the compositor unions those
 //!     rectangles into the frame damage and presents only that,
 //!   * blending is integer only, so there is no floating point in the frame
-//!     path, and an opaque pixel is copied instead of blended.
+//!     path, and an opaque pixel is copied instead of blended,
+//!   * a surface may ask for a backdrop blur; the compositor box-blurs the
+//!     rectangle behind it before the surface is blended on top, and reports
+//!     what that cost.
 //!
 //! Frame time is measured with the TSC the kernel already calibrates
 //! (`cpu::info().tsc_hz`), never with a made-up number.
@@ -37,6 +40,19 @@ pub const MAX_PIXELS: i64 = 4096 * 2304;
 
 /// Alpha value of a fully opaque pixel.
 pub const OPAQUE: u8 = 255;
+
+/// Largest backdrop blur radius the compositor runs, in pixels. A surface that
+/// asks for more is clamped: past this the cost climbs and the picture barely
+/// changes.
+pub const MAX_BLUR_RADIUS: i32 = 24;
+
+/// Corner selectors for [`Surface::fill_round_rect_corners`].
+pub const CORNER_TOP_LEFT: u8 = 0b0001;
+pub const CORNER_TOP_RIGHT: u8 = 0b0010;
+pub const CORNER_BOTTOM_RIGHT: u8 = 0b0100;
+pub const CORNER_BOTTOM_LEFT: u8 = 0b1000;
+/// Every corner, which is what [`Surface::fill_round_rect`] uses.
+pub const CORNER_ALL: u8 = 0b1111;
 
 /// Desktop background colour behind every surface.
 pub const BACKGROUND: u32 = 0xFF10_1418;
@@ -395,6 +411,8 @@ pub struct Surface {
     pub width: i32,
     pub height: i32,
     pub pixels: Vec<u32>,
+    /// Backdrop blur radius in pixels, zero for a sharp backdrop.
+    pub blur_radius: i32,
     /// Rectangle used by the last composed frame, in screen space.
     last_rect: Rect,
     /// Rectangle changed since the last frame, in surface space.
@@ -423,6 +441,7 @@ impl Surface {
             width,
             height,
             pixels,
+            blur_radius: 0,
             last_rect: Rect::EMPTY,
             pending: Rect::EMPTY,
         })
@@ -506,7 +525,23 @@ impl Surface {
         target
     }
 
-    /// Fill a rectangle with rounded corners.
+    /// Ask for a blurred backdrop under this surface, in pixels; zero turns it
+    /// off. The compositor blurs the rectangle behind the surface before it
+    /// blends the surface on top, so the window reads as frosted glass.
+    ///
+    /// The blur never allocates on the frame path: the compositor keeps one
+    /// scratch row and grows it once. When that buffer cannot be had, the blur
+    /// is skipped and the surface draws sharp, which is the fallback.
+    pub fn set_blur_radius(&mut self, radius: i32) {
+        let radius = radius.clamp(0, MAX_BLUR_RADIUS);
+        if self.blur_radius == radius {
+            return;
+        }
+        self.blur_radius = radius;
+        self.invalidate_all();
+    }
+
+    /// Fill a rectangle with all four corners rounded.
     ///
     /// Pixels outside the rounded shape are untouched, so the corners show what
     /// is below the surface. Edge pixels are anti-aliased with 16 samples, and
@@ -516,6 +551,21 @@ impl Surface {
     /// `radius` is clamped to half the shorter side. The returned rectangle is
     /// the changed area in surface space.
     pub fn fill_round_rect(&mut self, rect: Rect, radius: i32, color: u32) -> Rect {
+        self.fill_round_rect_corners(rect, radius, CORNER_ALL, color)
+    }
+
+    /// Fill a rectangle with only the corners in `corners` rounded.
+    ///
+    /// A corner whose bit is clear is square, so a title bar can round its top
+    /// two corners and stay flush with the body along the bottom. The rest is
+    /// exactly [`Surface::fill_round_rect`].
+    pub fn fill_round_rect_corners(
+        &mut self,
+        rect: Rect,
+        radius: i32,
+        corners: u8,
+        color: u32,
+    ) -> Rect {
         let target = Rect::new(0, 0, self.width, self.height).intersect(&rect);
         if target.is_empty() {
             return Rect::EMPTY;
@@ -524,7 +574,7 @@ impl Surface {
             .max(0)
             .min(target.width / 2)
             .min(target.height / 2);
-        if radius == 0 {
+        if radius == 0 || corners & CORNER_ALL == 0 {
             return self.fill_rect(target, color);
         }
         let left = target.x;
@@ -534,7 +584,7 @@ impl Surface {
         for y in top..bottom {
             let row = y as usize * self.width as usize;
             for x in left..right {
-                let coverage = round_rect_coverage(x, y, left, top, right, bottom, radius);
+                let coverage = round_rect_coverage(x, y, left, top, right, bottom, radius, corners);
                 if coverage == 0 {
                     continue;
                 }
@@ -557,6 +607,7 @@ impl Surface {
 ///
 /// The pixel is sampled on a 4x4 grid. A pixel in the straight part of an edge
 /// is fully covered without sampling; only the four corner squares are sampled.
+/// `corners` decides which of those squares is an arc and which stays square.
 fn round_rect_coverage(
     x: i32,
     y: i32,
@@ -565,6 +616,7 @@ fn round_rect_coverage(
     right: i32,
     bottom: i32,
     radius: i32,
+    corners: u8,
 ) -> u32 {
     if x < left || x >= right || y < top || y >= bottom {
         return 0;
@@ -576,9 +628,21 @@ fn round_rect_coverage(
     if (x >= inner_left && x < inner_right) || (y >= inner_top && y < inner_bottom) {
         return 255;
     }
-    // Corner square: sample the corner circle.
-    let centre_x = if x < inner_left { inner_left } else { inner_right };
-    let centre_y = if y < inner_top { inner_top } else { inner_bottom };
+    // Corner square. A corner that is not rounded is part of the straight edge.
+    let left_side = x < inner_left;
+    let top_side = y < inner_top;
+    let corner = match (top_side, left_side) {
+        (true, true) => CORNER_TOP_LEFT,
+        (true, false) => CORNER_TOP_RIGHT,
+        (false, true) => CORNER_BOTTOM_LEFT,
+        (false, false) => CORNER_BOTTOM_RIGHT,
+    };
+    if corners & corner == 0 {
+        return 255;
+    }
+    // Sample the corner circle.
+    let centre_x = if left_side { inner_left } else { inner_right };
+    let centre_y = if top_side { inner_top } else { inner_bottom };
     let radius_squared = (radius * radius) as i64;
     let mut hits = 0u32;
     for sample_y in 0..4 {
@@ -612,6 +676,11 @@ pub struct FrameStats {
     pub present_us_last: u64,
     pub compose_us_total: u64,
     pub present_us_total: u64,
+    /// Time the backdrop blur took in the last composed frame.
+    pub blur_us_last: u64,
+    pub blur_us_total: u64,
+    /// Pixels the backdrop blur has processed since boot.
+    pub blur_pixels: u64,
 }
 
 /// The compositor: back buffer, surfaces, damage and frame budget.
@@ -621,6 +690,10 @@ pub struct Compositor {
     stride: i32,
     background: u32,
     back: Vec<u32>,
+    /// One row/column buffer for the backdrop blur, grown once and reused. It is
+    /// not allocated in `new` so a machine with a tight heap still gets a
+    /// compositor: a blur that cannot allocate is skipped, not fatal.
+    blur_scratch: Vec<u32>,
     surfaces: Vec<Surface>,
     damage: Damage,
     cursor_surface: Option<u32>,
@@ -693,6 +766,7 @@ impl Compositor {
             stride: width,
             background,
             back,
+            blur_scratch: Vec::new(),
             surfaces: Vec::new(),
             damage: Damage::new(),
             cursor_surface: None,
@@ -886,6 +960,7 @@ impl Compositor {
         if self.damage.is_empty() {
             self.stats.idle_frames += 1;
             self.stats.compose_us_last = 0;
+            self.stats.blur_us_last = 0;
             return 0;
         }
         self.sort_surfaces();
@@ -897,6 +972,8 @@ impl Compositor {
         }
 
         let mut composed = 0i64;
+        let mut blur_cycles = 0u64;
+        let mut blur_pixels = 0i64;
         let stride = self.stride;
         for rect in rects.iter().take(count) {
             if rect.is_empty() {
@@ -913,6 +990,25 @@ impl Compositor {
                 if !surface.visible {
                     continue;
                 }
+                // The blur runs over the rectangle behind this surface, which
+                // was just repainted with the background and every surface
+                // below it, and before the surface itself is blended on top.
+                if surface.blur_radius > 0 {
+                    let behind = surface.visible_rect().intersect(&self.bounds());
+                    let region = behind.intersect(rect);
+                    if !region.is_empty() {
+                        let start = now_cycles();
+                        let pixels = blur_region(
+                            &mut self.back,
+                            stride,
+                            region,
+                            surface.blur_radius,
+                            &mut self.blur_scratch,
+                        );
+                        blur_cycles += now_cycles().saturating_sub(start);
+                        blur_pixels += pixels;
+                    }
+                }
                 compose_surface(&mut self.back, stride, *rect, surface);
             }
         }
@@ -920,6 +1016,9 @@ impl Compositor {
         self.stats.frames += 1;
         self.stats.composed_pixels += composed as u64;
         self.stats.damage_merges = self.damage.merges();
+        self.stats.blur_us_last = cycles_to_us(blur_cycles);
+        self.stats.blur_us_total += self.stats.blur_us_last;
+        self.stats.blur_pixels += blur_pixels.max(0) as u64;
         let elapsed = now_cycles().saturating_sub(start);
         self.stats.compose_us_last = cycles_to_us(elapsed);
         self.stats.compose_us_total += self.stats.compose_us_last;
@@ -991,6 +1090,148 @@ impl Compositor {
         }
         Some(self.back[y as usize * self.stride as usize + x as usize])
     }
+}
+
+/// Columns the vertical blur pass handles at a time: sixteen 32-bit pixels make
+/// one 64-byte cache line.
+const BLUR_STRIP: usize = 16;
+
+/// Index of a blurred sample, clamped to the rectangle.
+///
+/// Clamping instead of reading a neighbouring pixel keeps the blur inside the
+/// rectangle it was asked for, so a damage-limited blur never reads memory the
+/// caller does not own, and the edge keeps the colour it already has.
+#[inline]
+fn clamp_index(index: i32, length: i32) -> usize {
+    index.clamp(0, length - 1) as usize
+}
+
+/// Smallest multiplier that turns `sum * reciprocal >> 32` into `sum / taps`.
+#[inline]
+fn box_reciprocal(taps: u32) -> u64 {
+    (1u64 << 32) / taps as u64 + 1
+}
+
+/// One channel of a box average, rounded down, without a division.
+#[inline]
+fn box_average(sum: i32, reciprocal: u64) -> u32 {
+    ((sum.max(0) as u64 * reciprocal) >> 32) as u32
+}
+
+/// Box-blur the back buffer inside `rect`, in place.
+///
+/// Separable and integer only: one horizontal pass into the scratch row buffer
+/// and one vertical pass back into the back buffer. Both passes slide a window
+/// of `2 * radius + 1` samples with one add and one subtract per pixel, so the
+/// cost per pixel is two reads, one write and three multiplies whatever the
+/// radius is: a 2 px blur costs what a 20 px blur costs. The only lever that
+/// changes the price is the area, and the caller keeps that small by blurring
+/// the damage rectangle, not the screen. Edge pixels are clamped, never
+/// wrapped, so the blur has no bright seams at the border.
+///
+/// Returns the number of pixels blurred. Zero means the scratch buffer could
+/// not be allocated, and the caller keeps a sharp backdrop instead.
+fn blur_region(
+    back: &mut [u32],
+    stride: i32,
+    rect: Rect,
+    radius: i32,
+    scratch: &mut Vec<u32>,
+) -> i64 {
+    if rect.is_empty() {
+        return 0;
+    }
+    let radius = radius.clamp(1, MAX_BLUR_RADIUS);
+    let width = rect.width as usize;
+    let height = rect.height as usize;
+    let taps = (2 * radius + 1) as u32;
+    let reciprocal = box_reciprocal(taps);
+    // One row for the horizontal pass, or one strip of columns for the vertical
+    // pass, whichever is larger.
+    let strip_max = BLUR_STRIP.min(width);
+    let needed = width.max(strip_max * height);
+    if scratch.len() < needed {
+        if scratch.try_reserve_exact(needed - scratch.len()).is_err() {
+            return 0;
+        }
+        scratch.resize(needed, 0);
+    }
+
+    // The back buffer is opaque, so every blurred pixel is opaque too.
+    const BLUR_ALPHA: u32 = 0xFF00_0000;
+    let reach = radius as usize;
+    let stride = stride as usize;
+    let base_row = rect.y as usize;
+    let base_column = rect.x as usize;
+
+    // Horizontal pass: read the original row, write the blend into the scratch.
+    for y in 0..height {
+        let start = (base_row + y) * stride + base_column;
+        let line = &back[start..start + width];
+        let mut red = 0i32;
+        let mut green = 0i32;
+        let mut blue = 0i32;
+        for offset in -radius..=radius {
+            let pixel = line[clamp_index(offset, rect.width)];
+            red += ((pixel >> 16) & 0xFF) as i32;
+            green += ((pixel >> 8) & 0xFF) as i32;
+            blue += (pixel & 0xFF) as i32;
+        }
+        for x in 0..width {
+            scratch[x] = BLUR_ALPHA
+                | (box_average(red, reciprocal) << 16)
+                | (box_average(green, reciprocal) << 8)
+                | box_average(blue, reciprocal);
+            let leaving = line[if x >= reach { x - reach } else { 0 }];
+            let entering = line[if x + reach + 1 < width { x + reach + 1 } else { width - 1 }];
+            red += ((entering >> 16) & 0xFF) as i32 - ((leaving >> 16) & 0xFF) as i32;
+            green += ((entering >> 8) & 0xFF) as i32 - ((leaving >> 8) & 0xFF) as i32;
+            blue += (entering & 0xFF) as i32 - (leaving & 0xFF) as i32;
+        }
+        back[start..start + width].copy_from_slice(&scratch[..width]);
+    }
+
+    // Vertical pass, in strips of `BLUR_STRIP` columns. Sixteen pixels are one
+    // 64-byte cache line, so a strip reads every line of the rectangle once and
+    // keeps it; walking a single column instead would take a cache miss per
+    // pixel and cost four times as much on a real screen.
+    let mut x0 = 0usize;
+    while x0 < width {
+        let strip = strip_max.min(width - x0);
+        for y in 0..height {
+            let source = (base_row + y) * stride + base_column + x0;
+            let destination = y * strip;
+            scratch[destination..destination + strip]
+                .copy_from_slice(&back[source..source + strip]);
+        }
+        for column in 0..strip {
+            let mut red = 0i32;
+            let mut green = 0i32;
+            let mut blue = 0i32;
+            for offset in -radius..=radius {
+                let pixel = scratch[clamp_index(offset, rect.height) * strip + column];
+                red += ((pixel >> 16) & 0xFF) as i32;
+                green += ((pixel >> 8) & 0xFF) as i32;
+                blue += (pixel & 0xFF) as i32;
+            }
+            for y in 0..height {
+                let index = (base_row + y) * stride + base_column + x0 + column;
+                back[index] = BLUR_ALPHA
+                    | (box_average(red, reciprocal) << 16)
+                    | (box_average(green, reciprocal) << 8)
+                    | box_average(blue, reciprocal);
+                let leaving = scratch[if y >= reach { y - reach } else { 0 } * strip + column];
+                let entering = scratch
+                    [if y + reach + 1 < height { y + reach + 1 } else { height - 1 } * strip + column];
+                red += ((entering >> 16) & 0xFF) as i32 - ((leaving >> 16) & 0xFF) as i32;
+                green += ((entering >> 8) & 0xFF) as i32 - ((leaving >> 8) & 0xFF) as i32;
+                blue += (entering & 0xFF) as i32 - (leaving & 0xFF) as i32;
+            }
+        }
+        x0 += strip;
+    }
+
+    rect.area()
 }
 
 fn compose_surface(back: &mut [u32], stride: i32, damage: Rect, surface: &Surface) {
