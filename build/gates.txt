@@ -1,21 +1,22 @@
-branch=feat/vfs-size
-base=ce4b4a38084b0b84f0672749b9901414ec3c5f64
+branch=ci/iso2
+base=d853b9f8b14c9739fcde167cb5595144afff5c3a
 reapply=false
-Switched to a new branch 'integrate/feat/vfs-size'
+From https://github.com/Lunoriy/AngelOS
+ * [new branch]      ci/iso-bootstrap -> origin/ci/iso-bootstrap
+Switched to a new branch 'integrate/ci/iso2'
 M	build/gates.txt
-branch 'integrate/feat/vfs-size' set up to track 'origin/main'.
+branch 'integrate/ci/iso2' set up to track 'origin/main'.
 checkout code=0
 Auto-merging CHANGELOG.md
-Auto-merging docs/handbook/06-command-reference.md
-Auto-merging kernel/src/shell/part02.rs
-Auto-merging kernel/src/vfs.rs
-Automatic merge went well; stopped before committing as requested
-merge code=0
-unmerged: 
+CONFLICT (content): Merge conflict in CHANGELOG.md
+Automatic merge failed; fix conflicts and then commit the result.
+merge code=1
+unmerged: CHANGELOG.md
 main.rs: no conflict
+md union CHANGELOG.md code=0
 commit code=0
-head is now 268ef28
-268ef28 feat: AngelFS format v2 with 256 KiB files and 620 inodes
+head is now a576bae
+a576bae ci: add the ISO build workflow and documentation
 stage gates
 gate check=0 build=0 docs=0 smoke=0
 stage record
