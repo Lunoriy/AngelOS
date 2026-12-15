@@ -5,7 +5,7 @@
 //! no serial console, so the same shell is also fed by the 8042/PS/2 keyboard
 //! and, when the machine has an xHCI controller, by a USB HID boot keyboard
 //! (`xhci.rs`). Both keyboards reduce their key to a set-1 make code and go
-//! through the one ASCII table in `keymap.rs`.
+//! through the one layout table in `keymap.rs`.
 //!
 //! Every keyboard is polled from the shell thread; neither driver installs an
 //! IRQ handler and therefore neither can race the scheduler or the timer.
@@ -20,6 +20,12 @@ const DATA: u16 = 0x60;
 static mut SHIFT: bool = false;
 static mut CONTROL: bool = false;
 static mut CAPS: bool = false;
+/// Left Alt (make 0x38). Ctrl+Alt+L uses it; it is not AltGr.
+static mut LEFT_ALT: bool = false;
+/// Right Alt, the AltGr of the German layout (`E0 38`).
+static mut ALTGR: bool = false;
+/// Set while L is held, so a typematic repeat switches only once.
+static mut L_DOWN: bool = false;
 static mut EXTENDED: bool = false;
 static mut PENDING: [u8; 6] = [0; 6];
 static mut PENDING_INDEX: usize = 0;
@@ -129,6 +135,10 @@ fn translate(code: u8) -> Option<u8> {
     unsafe {
         if EXTENDED {
             EXTENDED = false;
+            if make == 0x38 {
+                ALTGR = !released;
+                return None;
+            }
             if released {
                 return None;
             }
@@ -147,6 +157,10 @@ fn translate(code: u8) -> Option<u8> {
                 _ => None,
             };
         }
+        if make == 0x38 {
+            LEFT_ALT = !released;
+            return None;
+        }
         match make {
             0x2A | 0x36 => {
                 SHIFT = !released;
@@ -164,13 +178,39 @@ fn translate(code: u8) -> Option<u8> {
             }
             _ => {}
         }
+        if make == 0x26 {
+            if released {
+                L_DOWN = false;
+            } else {
+                let was_down = L_DOWN;
+                L_DOWN = true;
+                if !was_down
+                    && keymap::is_switch_combo(make, CONTROL, LEFT_ALT, ALTGR)
+                {
+                    keymap::toggle_and_save();
+                    return None;
+                }
+            }
+        }
         if released {
             return None;
         }
         if let Some(sequence) = keymap::sequence_for_make(make) {
             return pending(sequence);
         }
-        keymap::byte_for_make(make, SHIFT, CAPS, CONTROL)
+        let mods = keymap::Mods {
+            shift: SHIFT,
+            caps: CAPS,
+            control: CONTROL,
+            altgr: ALTGR,
+        };
+        let mut encoded = [0u8; 4];
+        let count = keymap::encode_key(keymap::current(), make, mods, &mut encoded);
+        match count {
+            0 => None,
+            1 => Some(encoded[0]),
+            _ => pending(&encoded[..count]),
+        }
     }
 }
 
@@ -229,7 +269,6 @@ pub fn read_byte() -> u8 {
         crate::interrupts::idle();
     }
 }
-
 
 /// True when the 8042 reports a keyboard controller. This is diagnostic only.
 pub fn keyboard_present() -> bool {
