@@ -12,6 +12,7 @@ a new `## [<version>] - <date>` section.
 
 ### Added
 
+- A hybrid UEFI ISO: the `iso` workflow builds and boot-tests `AngelOS-<version>-x86_64.iso` for CD-ROM and USB (`docs/ISO.md`).
 - The Files window can copy, rename and delete. Delete asks `y/n` first, F2 and
   F5 open a name line, and one status line reports done or the error. Copy and
   rename are a host-tested tree walk over the calls AngelFS already has; the
