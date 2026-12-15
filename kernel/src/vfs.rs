@@ -13,6 +13,11 @@
 //! volume: mutations below the mount point are committed to AngelFS first and
 //! then applied to the tree, and the legacy store stops recording the mirrored
 //! nodes. Without a mount every path behaves exactly as before.
+//!
+//! A USB stick is the one read-only window: `stat`, `list` and `read_file` ask
+//! `usb_mount` first, and a path below `/usb` is answered from the stick's
+//! FAT32 partition. No mutation reaches that window, so no write can be lost by
+//! accident.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -603,12 +608,21 @@ pub fn tree() -> Vec<(String, Entry)> {
 }
 
 pub fn stat(path: &str) -> Option<Entry> {
+    // A mounted USB stick answers for its own paths: they are not nodes here.
+    if let Some(entry) = crate::xhci::usb_mount::stat(path) {
+        return Some(entry);
+    }
     let state = TREE.lock();
     let index = resolve_in(&state, path)?;
     entry(&state, index)
 }
 
 pub fn list(path: &str, uid: u32, gid: u32) -> Result<Vec<Entry>, &'static str> {
+    // Below a mounted USB stick the volume is authoritative and read only, so
+    // the listing comes from the stick before the tree is consulted.
+    if let Some(result) = crate::xhci::usb_mount::list(path) {
+        return result;
+    }
     let state = TREE.lock();
     let index = resolve_in(&state, path).ok_or("directory does not exist")?;
     if !permitted(&state.nodes[index], uid, gid, ACCESS_READ | ACCESS_EXEC) {
@@ -757,6 +771,9 @@ pub fn writable(path: &str, uid: u32, gid: u32) -> bool {
 }
 
 pub fn read_file(path: &str, uid: u32, gid: u32) -> Result<Vec<u8>, &'static str> {
+    if let Some(result) = crate::xhci::usb_mount::read_file(path) {
+        return result;
+    }
     let state = TREE.lock();
     let index = resolve_in(&state, path).ok_or("file does not exist")?;
     if !live(&state, index) || state.nodes[index].is_dir {

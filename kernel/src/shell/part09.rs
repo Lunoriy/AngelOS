@@ -244,6 +244,7 @@ fn block_device_name(device: crate::block::Device) -> &'static str {
     match device {
         crate::block::Device::Ahci => "ahci",
         crate::block::Device::Nvme => "nvme",
+        crate::block::Device::Usb => "usb",
     }
 }
 
@@ -251,7 +252,11 @@ fn command_block(args: &[&str]) {
     match args.first().copied().unwrap_or("") {
         "" | "info" => {
             crate::kprintln!("\x1b[1mANGEL BLOCK\x1b[0m  synchronous 512-byte sector layer");
-            for device in [crate::block::Device::Ahci, crate::block::Device::Nvme] {
+            for device in [
+                crate::block::Device::Ahci,
+                crate::block::Device::Nvme,
+                crate::block::Device::Usb,
+            ] {
                 let report = crate::block::info(device);
                 if report.available {
                     if report.sectors == 0 {
@@ -342,3 +347,98 @@ fn command_block(args: &[&str]) {
     }
 }
 
+
+fn command_usb(args: &[&str]) {
+    match args.first().copied().unwrap_or("") {
+        "" | "info" => {
+            let sticks = crate::xhci::usb_storage::all();
+            let mut found = 0usize;
+            let mut index = 0usize;
+            while index < sticks.len() {
+                let stick = sticks[index];
+                if stick.present {
+                    found += 1;
+                    let vendor =
+                        core::str::from_utf8(crate::xhci::usb_msc::trimmed(&stick.vendor)).unwrap_or("?");
+                    let product =
+                        core::str::from_utf8(crate::xhci::usb_msc::trimmed(&stick.product)).unwrap_or("?");
+                    let revision = core::str::from_utf8(crate::xhci::usb_msc::trimmed(&stick.revision))
+                        .unwrap_or("?");
+                    crate::kprintln!(
+                        "[usb] stick {}     {} {} rev {} | port {} | slot {} | state {} ({})",
+                        index,
+                        vendor,
+                        product,
+                        revision,
+                        stick.port,
+                        stick.slot,
+                        stick.state,
+                        stick.error
+                    );
+                    if stick.ready {
+                        crate::kprintln!(
+                            "[usb] size  {}     {} MiB | {} sectors x {} bytes | LUN {} of {} | device {}",
+                            index,
+                            stick.sectors * stick.block_bytes as u64 / (1024 * 1024),
+                            stick.sectors,
+                            stick.block_bytes,
+                            stick.lun,
+                            stick.max_lun,
+                            index
+                        );
+                    }
+                }
+                index += 1;
+            }
+            if found == 0 {
+                crate::kprintln!("[usb] storage     no USB mass storage device found");
+                return;
+            }
+            match crate::xhci::usb_mount::info() {
+                Some(mount) => crate::kprintln!(
+                    "[usb] mount       first entry LBA {}..{} | {} | FAT32 at LBA {} | {} clusters of {} sectors | mounted at {}",
+                    mount.first_lba,
+                    mount.last_lba,
+                    mount.kind,
+                    mount.fat_lba,
+                    mount.clusters,
+                    mount.sectors_per_cluster,
+                    crate::xhci::usb_mount::MOUNT_POINT
+                ),
+                None => crate::kprintln!(
+                    "[usb] mount       {} (run 'mount usb' for the first partition at {})",
+                    crate::xhci::usb_mount::last_error(),
+                    crate::xhci::usb_mount::MOUNT_POINT
+                ),
+            }
+        }
+        other => crate::kprintln!("[usb] usage       usb [info]  (got '{}')", other),
+    }
+}
+
+fn command_mount(args: &[&str]) {
+    match args.first().copied().unwrap_or("") {
+        "usb" => match crate::xhci::usb_mount::mount() {
+            Ok(info) => {
+                crate::kprintln!(
+                    "[ mount ] usb       partition LBA {}..{} | {} | FAT32 at {} | {} clusters of {} sectors",
+                    info.first_lba,
+                    info.last_lba,
+                    info.kind,
+                    info.fat_lba,
+                    info.clusters,
+                    info.sectors_per_cluster
+                );
+                crate::kprintln!(
+                    "[ mount ] usb       readable at {} (read only): try 'ls {}' and 'cat {}/NAME.TXT'",
+                    crate::xhci::usb_mount::MOUNT_POINT,
+                    crate::xhci::usb_mount::MOUNT_POINT,
+                    crate::xhci::usb_mount::MOUNT_POINT
+                );
+            }
+            Err(error) => crate::kprintln!("[ mount ] error     mount usb: {}", error),
+        },
+        "" => crate::kprintln!("[ mount ] usage     mount usb  (read-only FAT32 at /usb)"),
+        other => crate::kprintln!("[ mount ] usage     mount usb  (got '{}')", other),
+    }
+}

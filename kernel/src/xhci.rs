@@ -1,36 +1,59 @@
-//! ANGEL USB — xHCI bring-up with a HID boot keyboard and a HID boot mouse.
+//! ANGEL USB — xHCI bring-up with a HID boot keyboard, a HID boot mouse and
+//! USB mass-storage sticks.
 //!
 //! The PCI pass already listed the controllers; this module takes the first
 //! xHCI function, maps its register window, resets it, gives it a command ring,
 //! an event ring, a scratchpad array when it asks for one, and the doorbells.
 //! It then walks the root ports, resets each one that has a device, addresses
-//! the device, reads its descriptors and selects a HID boot-protocol interface:
-//! protocol 1 is the keyboard, protocol 2 is the mouse. Each of them keeps one
-//! interrupt IN endpoint armed. Key bytes come out of the same decode path the
-//! PS/2 keyboard uses (`keymap.rs`); mouse reports become movement and button
-//! events in `xhci_core.rs`, so the shell does not care which board is in the
-//! machine.
+//! the device, reads its descriptors and selects the interface the
+//! configuration descriptor declares:
 //!
-//! Every device owns its own context page, interrupt ring and report page, and
-//! a transfer event is matched to its device by slot id and endpoint id. The
-//! driver serves one keyboard and one mouse (`MAX_DEVICES`); a further device on
-//! a root port is reported and ignored.
+//! * a HID boot keyboard (subclass 1, protocol 1) or a HID boot mouse
+//!   (protocol 2) gets one interrupt IN endpoint armed after the scan;
+//! * an interface with class 8, subclass 6, protocol 0x50 gets the bulk-only
+//!   transport: two bulk rings, one CBW/CSW page and one data page, all owned by
+//!   that device, and INQUIRY, READ CAPACITY(10) and READ(10) over it.
+//!
+//! Every device owns its own context page, endpoint-0 ring, interrupt ring,
+//! report page, bulk rings and data pages, all indexed by the device index in
+//! `usb_endpoints::Table`, and a transfer event is matched to its device by
+//! slot id and endpoint id. A stick in any root port therefore works, not only
+//! the first one, and the keyboard's ring cannot be moved by a storage command.
 //!
 //! Everything is polled: the controller runs with interrupts masked and the
 //! shell thread drains the event ring. Every register wait has a deadline in
 //! microseconds, so a controller that never answers costs one line in the boot
-//! log and nothing else. There is no hot-plug handling after boot, no hub
-//! support, no isochronous or bulk endpoints and no USB 3 link training retry
-//! loop beyond the port reset itself.
+//! log and nothing else. A device that leaves its port is marked gone: a read
+//! from that stick returns an error at once, and `usb` and `block info` show
+//! it. There is no hub support, no isochronous endpoint and no re-scan for a
+//! device plugged in after boot.
 
 use core::ptr;
+
+// The storage pieces live in their own files and are declared here so the
+// driver owns them: the wire format, the block layer, the endpoint table, the
+// block sink and the read-only mount.
+#[path = "usb_msc.rs"]
+pub mod usb_msc;
+#[path = "usb_block.rs"]
+mod usb_block;
+#[path = "usb_endpoints.rs"]
+mod usb_endpoints;
+#[path = "usb_storage.rs"]
+pub mod usb_storage;
+#[path = "usb_mount.rs"]
+pub mod usb_mount;
 
 use crate::cpu;
 use crate::paging;
 use crate::pci;
+use self::usb_block::Geometry;
+use self::usb_endpoints::{Kind, Table, MAX_DEVICES, NO_DEVICE};
+use self::usb_msc::{Exchange, Link};
 use crate::xhci_core::{
     decode_mouse_report, Consumer, Deadline, Decoder, MouseEvent, MouseQueue, Ring, REPORT_BYTES,
 };
+
 
 // ------------------------------- registers --------------------------------
 
@@ -112,25 +135,27 @@ const CC_SHORT_PACKET: u32 = 13;
 
 const EP_TYPE_CONTROL: u32 = 4;
 const EP_TYPE_INTERRUPT_IN: u32 = 7;
+const EP_TYPE_BULK_OUT: u32 = 2;
+const EP_TYPE_BULK_IN: u32 = 6;
 const EP0_DCI: u8 = 1;
 
 const CMD_TRBS: u16 = 32;
 const EVT_TRBS: u16 = 256;
 const EP0_TRBS: u16 = 32;
 const EPIN_TRBS: u16 = 16;
+const MSC_TRBS: u16 = 32;
 const REPORT_BUFFERS: usize = 4;
 const MAX_SCRATCHPAD: usize = 8;
-/// Devices this driver serves: one HID boot keyboard and one HID boot mouse.
-/// Each one gets its own context page, interrupt ring and report page.
-const MAX_DEVICES: usize = 2;
-/// Index that means "this driver has no device of that kind".
-const NO_DEVICE: u8 = 0xFF;
 
 const RESET_TIMEOUT_US: u64 = 100_000;
 const RUN_TIMEOUT_US: u64 = 100_000;
 const PORT_TIMEOUT_US: u64 = 150_000;
 const CMD_TIMEOUT_US: u64 = 200_000;
 const TRANSFER_TIMEOUT_US: u64 = 200_000;
+/// One bulk stage of a mass-storage command. A stick that has not answered a
+/// single stage in one second has stopped answering; the command fails and the
+/// shell gets an error instead of a wait without end.
+const MSC_TIMEOUT_US: u64 = 1_000_000;
 
 // ------------------------------- memory ----------------------------------
 
@@ -143,8 +168,15 @@ static mut ERST: Page = Page([0; 4096]);
 static mut DCBAA: Page = Page([0; 4096]);
 static mut INPUT_CTX: Page = Page([0; 4096]);
 static mut DEV_CTX: [Page; MAX_DEVICES] = [const { Page([0; 4096]) }; MAX_DEVICES];
-static mut EP0_RING: Page = Page([0; 4096]);
+/// One endpoint-0 ring per device index. Control transfers on one device never
+/// move the producer state of another.
+static mut EP0_RING: [Page; MAX_DEVICES] = [const { Page([0; 4096]) }; MAX_DEVICES];
 static mut EPIN_RING: [Page; MAX_DEVICES] = [const { Page([0; 4096]) }; MAX_DEVICES];
+/// Bulk rings, CBW/CSW page and data page of each mass-storage device.
+static mut MSC_IN_RING: [Page; MAX_DEVICES] = [const { Page([0; 4096]) }; MAX_DEVICES];
+static mut MSC_OUT_RING: [Page; MAX_DEVICES] = [const { Page([0; 4096]) }; MAX_DEVICES];
+static mut MSC_PACKET: [Page; MAX_DEVICES] = [const { Page([0; 4096]) }; MAX_DEVICES];
+static mut MSC_DATA: [Page; MAX_DEVICES] = [const { Page([0; 4096]) }; MAX_DEVICES];
 static mut DATA: Page = Page([0; 4096]);
 static mut REPORTS: [Page; MAX_DEVICES] = [const { Page([0; 4096]) }; MAX_DEVICES];
 static mut SCRATCH_ARRAY: Page = Page([0; 4096]);
@@ -348,6 +380,15 @@ fn fail(error: &'static str) {
 
 // ------------------------------ controller --------------------------------
 
+/// One transfer event, reduced to what the callers act on.
+#[derive(Clone, Copy)]
+struct Transfer {
+    /// Completion code from the event's status dword.
+    code: u32,
+    /// Bytes the device did not move. Success is zero.
+    residual: u32,
+}
+
 struct Controller {
     base: u64,
     op: u64,
@@ -356,18 +397,23 @@ struct Controller {
     max_slots: u8,
     ports: u8,
     cmd: Ring,
-    ep0: Ring,
-    /// One interrupt IN ring per attached device.
+    /// One endpoint-0 ring per device.
+    ep0: [Ring; MAX_DEVICES],
+    /// One interrupt IN ring per attached HID device.
     epin: [Ring; MAX_DEVICES],
+    /// One bulk IN and one bulk OUT ring per attached storage device.
+    msc_in: [Ring; MAX_DEVICES],
+    msc_out: [Ring; MAX_DEVICES],
+    /// Per-device transport state for the bulk-only transport.
+    msc_ready: [bool; MAX_DEVICES],
+    msc_tag: [u32; MAX_DEVICES],
+    msc_lun: [u8; MAX_DEVICES],
     events: Consumer,
     decoder: Decoder,
     mouse: MouseQueue,
-    /// Slot id of the device being enumerated. Control transfers use it.
-    slot: u8,
-    /// Slot id and endpoint index of every armed device, by device index.
-    slots: [u8; MAX_DEVICES],
-    dcis: [u8; MAX_DEVICES],
-    device_ports: [u8; MAX_DEVICES],
+    /// Slot id, endpoint indices, port and kind of every device, by device
+    /// index. The index picks the device's context page, rings and pages.
+    devices: Table,
     armed: [bool; MAX_DEVICES],
     report_index: [u8; MAX_DEVICES],
     armed_report: [u8; MAX_DEVICES],
@@ -391,15 +437,17 @@ impl Controller {
             max_slots: 0,
             ports: 0,
             cmd: Ring::new(CMD_TRBS),
-            ep0: Ring::new(EP0_TRBS),
+            ep0: [Ring::new(EP0_TRBS); MAX_DEVICES],
             epin: [Ring::new(EPIN_TRBS); MAX_DEVICES],
+            msc_in: [Ring::new(MSC_TRBS); MAX_DEVICES],
+            msc_out: [Ring::new(MSC_TRBS); MAX_DEVICES],
+            msc_ready: [false; MAX_DEVICES],
+            msc_tag: [0; MAX_DEVICES],
+            msc_lun: [0; MAX_DEVICES],
             events: Consumer::new(EVT_TRBS),
             decoder: Decoder::new(),
             mouse: MouseQueue::new(),
-            slot: 0,
-            slots: [0; MAX_DEVICES],
-            dcis: [0; MAX_DEVICES],
-            device_ports: [0; MAX_DEVICES],
+            devices: Table::new(),
             armed: [false; MAX_DEVICES],
             report_index: [0; MAX_DEVICES],
             armed_report: [0; MAX_DEVICES],
@@ -494,21 +542,16 @@ impl Controller {
         Some(trb)
     }
 
-    /// Push one TRB on the command ring (`which` 0) or the endpoint 0 ring
-    /// (`which` 1).
-    fn queue(&mut self, which: u8, trb: Trb) {
-        match which {
-            0 => push_trb(
-                page_address(ptr::addr_of_mut!(CMD_RING)),
-                &mut self.cmd,
-                trb,
-            ),
-            _ => push_trb(
-                page_address(ptr::addr_of_mut!(EP0_RING)),
-                &mut self.ep0,
-                trb,
-            ),
-        }
+    /// Push one TRB on the endpoint-0 ring of `device`. The ring and the slot
+    /// both belong to that device, so a stick and the keyboard can never move
+    /// each other's producer state.
+    fn queue_ep0(&mut self, device: usize, trb: Trb) {
+        let index = device.min(MAX_DEVICES - 1);
+        push_trb(
+            device_page(ptr::addr_of_mut!(EP0_RING), index),
+            &mut self.ep0[index],
+            trb,
+        );
     }
 
     /// Push one TRB on the interrupt IN ring of `device`. The ring and report
@@ -522,22 +565,32 @@ impl Controller {
         );
     }
 
-    /// Which attached device owns endpoint `dci` in slot `slot`. A transfer
-    /// event names both, and two devices may use the same endpoint number, so
-    /// both have to match.
-    fn device_for_transfer(&self, slot: u8, dci: u8) -> Option<usize> {
-        let mut device = 0usize;
-        while device < MAX_DEVICES {
-            if self.slots[device] == slot && self.dcis[device] == dci {
-                return Some(device);
-            }
-            device += 1;
+    /// Push one TRB on the bulk IN or bulk OUT ring of `device`. The two
+    /// directions have separate rings and separate producers, so a command
+    /// cannot overtake its own status stage.
+    fn queue_bulk(&mut self, device: usize, dir_in: bool, trb: Trb) {
+        let index = device.min(MAX_DEVICES - 1);
+        if dir_in {
+            push_trb(
+                device_page(ptr::addr_of_mut!(MSC_IN_RING), index),
+                &mut self.msc_in[index],
+                trb,
+            );
+        } else {
+            push_trb(
+                device_page(ptr::addr_of_mut!(MSC_OUT_RING), index),
+                &mut self.msc_out[index],
+                trb,
+            );
         }
-        None
     }
 
     fn command(&mut self, trb: Trb) -> Result<(u32, u8), &'static str> {
-        self.queue(0, trb);
+        push_trb(
+            page_address(ptr::addr_of_mut!(CMD_RING)),
+            &mut self.cmd,
+            trb,
+        );
         self.doorbell(0, 0);
         let start = tsc();
         let deadline = Deadline::after(start, cpu::info().tsc_hz, CMD_TIMEOUT_US);
@@ -564,7 +617,12 @@ impl Controller {
         }
     }
 
-    fn wait_transfer(&mut self, dci: u8, micros: u64) -> Result<u32, &'static str> {
+    /// Wait for the transfer event of endpoint `dci` in `slot`. Port events
+    /// that arrive in the meantime are handled at once, so a port that reports
+    /// its device gone ends the wait with an error instead of letting it run
+    /// into the deadline. The completion code is reported unchanged: a stall, a
+    /// short packet and a bare failure all look different to the caller.
+    fn wait_transfer(&mut self, slot: u8, dci: u8, micros: u64) -> Result<Transfer, &'static str> {
         let start = tsc();
         let deadline = Deadline::after(start, cpu::info().tsc_hz, micros);
         loop {
@@ -573,25 +631,28 @@ impl Controller {
                     EVT_TRANSFER => {
                         // A Transfer Event names its slot id in bits 31:24 and
                         // its endpoint id in bits 20:16 of the control dword.
-                        if trb_event_endpoint(&event) != dci
-                            || trb_event_slot(&event) != self.slot
-                        {
+                        if trb_event_endpoint(&event) != dci || trb_event_slot(&event) != slot {
                             continue;
                         }
-                        let code = event.status >> 24;
-                        if code == CC_SUCCESS || code == CC_SHORT_PACKET {
-                            return Ok(event.status & 0x00FF_FFFF);
-                        }
-                        return Err("transfer completed with an error");
+                        return Ok(Transfer {
+                            code: event.status >> 24,
+                            residual: event.status & 0x00FF_FFFF,
+                        });
                     }
                     EVT_COMMAND => {
                         self.command_code = event.status >> 24;
                         self.command_slot = (event.control >> 24) as u8;
                         continue;
                     }
-                    EVT_PORT_STATUS => continue,
+                    EVT_PORT_STATUS => {
+                        self.port_event(&event);
+                        continue;
+                    }
                     _ => continue,
                 }
+            }
+            if slot == 0 || self.devices.find_slot(slot).is_none() {
+                return Err("the device was removed");
             }
             if deadline.reached(tsc()) {
                 return Err("no Transfer Event arrived in time");
@@ -600,16 +661,67 @@ impl Controller {
         }
     }
 
-    /// One control transfer on endpoint 0. `data` is a physical address in the
-    /// driver's own BSS page; `length` is the number of bytes to move.
+    /// A port status change: acknowledge every change bit and, when the port
+    /// reports no device any more, end the device that was attached to it. A
+    /// removed stick is marked gone and its slot is dropped; a removed keyboard
+    /// or mouse is disarmed so input falls back to PS/2 and serial.
+    fn port_event(&mut self, event: &Trb) {
+        let port = (event.param >> 24) as u8;
+        let offset = self.port_offset(port.max(1));
+        let status = self.read32(self.op, offset);
+        self.write32(
+            self.op,
+            offset,
+            (status & PORTSC_PRESERVE) | (status & PORTSC_CHANGES),
+        );
+        if status & PORTSC_CCS != 0 {
+            return;
+        }
+        let removed = self.devices.detach_port(port);
+        if removed.count == 0 {
+            return;
+        }
+        let mut index = 0usize;
+        while index < removed.count {
+            let device = removed.devices[index] as usize;
+            self.armed[device] = false;
+            self.msc_ready[device] = false;
+            if self.keyboard == device as u8 {
+                self.keyboard = NO_DEVICE;
+            }
+            if self.mouse_device == device as u8 {
+                self.mouse_device = NO_DEVICE;
+            }
+            // The storage record keeps what was learned about the stick, so
+            // `usb` and `block info` can still show which stick was removed.
+            // SAFETY: single-threaded polling path.
+            unsafe {
+                let record = &mut STORAGE[device.min(MAX_DEVICES - 1)];
+                if record.present {
+                    record.ready = false;
+                    record.slot = 0;
+                    record.state = "gone";
+                    record.error = "the device was removed";
+                }
+            }
+            index += 1;
+        }
+        fail("a USB device disconnected; its endpoints are no longer armed");
+    }
+
+    /// One control transfer on the endpoint-0 ring of `device`. `data` is a
+    /// physical address in the driver's own BSS page; `length` is the number of
+    /// bytes to move.
     fn control(
         &mut self,
+        device: usize,
         setup: [u8; 8],
         data: u64,
         length: usize,
         dir_in: bool,
     ) -> Result<u32, &'static str> {
-        if self.slot == 0 {
+        let slot = self.devices.slot(device);
+        if slot == 0 {
             return Err("no addressed device");
         }
         let word = u64::from_le_bytes([
@@ -630,7 +742,7 @@ impl Controller {
                 | ((dir_in as u32) << 16)
                 | (TRB_SETUP << TRB_TYPE_SHIFT),
         };
-        self.queue(1, setup_trb);
+        self.queue_ep0(device, setup_trb);
 
         if length > 0 {
             let data_trb = Trb {
@@ -638,7 +750,7 @@ impl Controller {
                 status: length as u32,
                 control: TRB_IOC | ((dir_in as u32) << 16) | (TRB_DATA << TRB_TYPE_SHIFT),
             };
-            self.queue(1, data_trb);
+            self.queue_ep0(device, data_trb);
         }
 
         // The status stage runs in the opposite direction of the data stage.
@@ -648,14 +760,22 @@ impl Controller {
             status: 0,
             control: TRB_IOC | ((status_in as u32) << 16) | (TRB_STATUS << TRB_TYPE_SHIFT),
         };
-        self.queue(1, status_trb);
-        self.doorbell(self.slot, EP0_DCI);
+        self.queue_ep0(device, status_trb);
+        self.doorbell(slot, EP0_DCI);
 
-        let residual = self.wait_transfer(EP0_DCI, TRANSFER_TIMEOUT_US)?;
-        Ok(length.saturating_sub(residual as usize) as u32)
+        let transfer = self.wait_transfer(slot, EP0_DCI, TRANSFER_TIMEOUT_US)?;
+        if transfer.code != CC_SUCCESS && transfer.code != CC_SHORT_PACKET {
+            return Err("control transfer completed with an error");
+        }
+        Ok(length.saturating_sub(transfer.residual as usize) as u32)
     }
 
-    fn get_descriptor(&mut self, kind: u8, length: usize) -> Result<usize, &'static str> {
+    fn get_descriptor(
+        &mut self,
+        device: usize,
+        kind: u8,
+        length: usize,
+    ) -> Result<usize, &'static str> {
         let mut setup = [0u8; 8];
         setup[0] = 0x80; // device to host, standard, device
         setup[1] = 0x06; // GET_DESCRIPTOR
@@ -663,12 +783,19 @@ impl Controller {
         setup[3] = kind;
         setup[6] = (length & 0xFF) as u8;
         setup[7] = (length >> 8) as u8;
-        let moved = self.control(setup, page_address(ptr::addr_of_mut!(DATA)), length, true)?;
+        let moved = self.control(
+            device,
+            setup,
+            page_address(ptr::addr_of_mut!(DATA)),
+            length,
+            true,
+        )?;
         Ok(moved as usize)
     }
 
     fn request(
         &mut self,
+        device: usize,
         request: u8,
         value: u16,
         index: u16,
@@ -683,11 +810,17 @@ impl Controller {
         setup[5] = (index >> 8) as u8;
         setup[6] = (length & 0xFF) as u8;
         setup[7] = (length >> 8) as u8;
-        self.control(setup, 0, length, false)?;
+        self.control(device, setup, 0, length, false)?;
         Ok(())
     }
 
-    fn class_request(&mut self, request: u8, value: u16, index: u16) -> Result<(), &'static str> {
+    fn class_request(
+        &mut self,
+        device: usize,
+        request: u8,
+        value: u16,
+        index: u16,
+    ) -> Result<(), &'static str> {
         let mut setup = [0u8; 8];
         setup[0] = 0x21; // host to device, class, interface
         setup[1] = request;
@@ -695,8 +828,231 @@ impl Controller {
         setup[3] = (value >> 8) as u8;
         setup[4] = (index & 0xFF) as u8;
         setup[5] = (index >> 8) as u8;
-        self.control(setup, 0, 0, false)?;
+        self.control(device, setup, 0, 0, false)?;
         Ok(())
+    }
+
+    /// One control transfer on the stick's endpoint 0. The data stage uses that
+    /// device's mass-storage data page, which is large enough for every reply
+    /// this driver asks for.
+    fn msc_control(
+        &mut self,
+        device: usize,
+        setup: [u8; 8],
+        length: usize,
+        dir_in: bool,
+    ) -> Result<u32, &'static str> {
+        let data = device_page(ptr::addr_of_mut!(MSC_DATA), device);
+        self.control(device, setup, data, length, dir_in)
+    }
+
+    /// One bulk transfer on the IN or OUT ring of `device`. A stall and a
+    /// timeout come back as an outcome, not as a panic or a wait without end.
+    fn msc_bulk(
+        &mut self,
+        device: usize,
+        dir_in: bool,
+        address: u64,
+        length: usize,
+        micros: u64,
+    ) -> Link {
+        let slot = self.devices.slot(device);
+        let dci = match self.devices.get(device) {
+            Some(entry) => {
+                if dir_in {
+                    entry.dci
+                } else {
+                    entry.dci_out
+                }
+            }
+            None => 0,
+        };
+        if slot == 0 || dci == 0 || length == 0 {
+            return Link::Failed;
+        }
+        self.queue_bulk(
+            device,
+            dir_in,
+            Trb {
+                param: address,
+                status: length as u32,
+                control: TRB_IOC
+                    | ((dir_in as u32) << 16)
+                    | (TRB_NORMAL << TRB_TYPE_SHIFT),
+            },
+        );
+        self.doorbell(slot, dci);
+        let Ok(transfer) = self.wait_transfer(slot, dci, micros) else {
+            return if self.devices.attached(device) {
+                Link::Timeout
+            } else {
+                Link::Failed
+            };
+        };
+        let moved = length.saturating_sub(transfer.residual as usize) as u32;
+        usb_msc::link_from_completion(Some(transfer.code), moved)
+    }
+
+    /// Recover from a halted bulk endpoint: clear both halts, then reset the
+    /// bulk-only transport. Every request is bounded; a device that does not
+    /// answer costs a log line and the failed command. A removed device is not
+    /// reset: there is nothing left to talk to.
+    fn msc_recover(&mut self, device: usize) {
+        let Some(entry) = self.devices.get(device).copied() else {
+            return;
+        };
+        if !entry.attached {
+            return;
+        }
+        if entry.in_address != 0 {
+            if let Err(error) =
+                self.msc_control(device, usb_msc::clear_halt_setup(entry.in_address), 0, false)
+            {
+                kprintln!("[ xhci ] storage     clear halt failed: {}", error);
+            }
+        }
+        if entry.out_address != 0 {
+            if let Err(error) =
+                self.msc_control(device, usb_msc::clear_halt_setup(entry.out_address), 0, false)
+            {
+                kprintln!("[ xhci ] storage     clear halt failed: {}", error);
+            }
+        }
+        if let Err(error) = self.msc_control(
+            device,
+            usb_msc::bot_reset_setup(entry.interface as u16),
+            0,
+            false,
+        ) {
+            kprintln!("[ xhci ] storage     bulk-only reset failed: {}", error);
+        }
+    }
+
+    /// Run one SCSI command through the bulk-only transport of `device` and
+    /// return how many data bytes the device moved. The CBW goes out first,
+    /// then the data stage when the command has one, then the CSW;
+    /// `usb_msc::Exchange` builds the CBW, checks the data stage and checks the
+    /// CSW, so every error path is decided in one place. A data stage that
+    /// succeeded is copied into `out`.
+    fn msc_command(
+        &mut self,
+        device: usize,
+        command: usb_msc::Command,
+        out: &mut [u8],
+    ) -> Result<usize, usb_msc::Error> {
+        if !self.devices.attached(device) {
+            return Err(usb_msc::Error::Removed);
+        }
+        if !self.msc_ready[device.min(MAX_DEVICES - 1)] {
+            return Err(usb_msc::Error::Io);
+        }
+        if command.data_bytes > usb_msc::MAX_TRANSFER_BYTES {
+            return Err(usb_msc::Error::Range);
+        }
+        let lun = self.msc_lun[device.min(MAX_DEVICES - 1)];
+        let tag = self.msc_tag[device.min(MAX_DEVICES - 1)].wrapping_add(1).max(1);
+        self.msc_tag[device.min(MAX_DEVICES - 1)] = tag;
+        let exchange = Exchange::new(tag, lun, command.in_data, command.data_bytes);
+        let cbw = exchange.cbw(command.bytes())?;
+        let packet = device_page(ptr::addr_of_mut!(MSC_PACKET), device);
+        // SAFETY: the packet page is driver-owned BSS, and 31 bytes fit before
+        // the CSW slot at CSW_OFFSET.
+        unsafe {
+            ptr::copy_nonoverlapping(cbw.as_ptr(), packet as *mut u8, cbw.len());
+        }
+        match self.msc_bulk(device, false, packet, cbw.len(), MSC_TIMEOUT_US) {
+            Link::Complete => {}
+            Link::Timeout => return Err(usb_msc::Error::Timeout),
+            Link::Stall => {
+                self.msc_recover(device);
+                return Err(usb_msc::Error::Stall);
+            }
+            _ => {
+                return Err(if self.devices.attached(device) {
+                    usb_msc::Error::Io
+                } else {
+                    usb_msc::Error::Removed
+                })
+            }
+        }
+        if !self.devices.attached(device) {
+            return Err(usb_msc::Error::Removed);
+        }
+
+        if command.data_bytes > 0 {
+            let data = device_page(ptr::addr_of_mut!(MSC_DATA), device);
+            let link = self.msc_bulk(
+                device,
+                command.in_data,
+                data,
+                command.data_bytes as usize,
+                MSC_TIMEOUT_US,
+            );
+            if let Err(error) = exchange.data(link) {
+                // A stick that left its port between two stages is reported as
+                // removed, not as a transfer failure.
+                if !self.devices.attached(device) {
+                    return Err(usb_msc::Error::Removed);
+                }
+                if error == usb_msc::Error::Stall {
+                    self.msc_recover(device);
+                }
+                return Err(error);
+            }
+            if !self.devices.attached(device) {
+                return Err(usb_msc::Error::Removed);
+            }
+            if command.in_data {
+                let moved = (command.data_bytes as usize).min(out.len());
+                // SAFETY: the controller wrote `moved` bytes into this device's
+                // data page, and the loop stays inside that page.
+                unsafe {
+                    let mut index = 0usize;
+                    while index < moved {
+                        out[index] = ptr::read_volatile((data + index as u64) as *const u8);
+                        index += 1;
+                    }
+                }
+            }
+        }
+
+        let csw_address = packet + usb_msc::CSW_OFFSET as u64;
+        match self.msc_bulk(device, true, csw_address, usb_msc::CSW_BYTES, MSC_TIMEOUT_US) {
+            Link::Complete => {}
+            Link::Timeout => return Err(usb_msc::Error::Timeout),
+            Link::Stall => {
+                self.msc_recover(device);
+                return Err(usb_msc::Error::Stall);
+            }
+            Link::Short { moved } => {
+                return Err(usb_msc::Error::ShortRead {
+                    expected: usb_msc::CSW_BYTES as u32,
+                    moved,
+                })
+            }
+            Link::Failed => {
+                return Err(if self.devices.attached(device) {
+                    usb_msc::Error::Io
+                } else {
+                    usb_msc::Error::Removed
+                })
+            }
+        }
+        if !self.devices.attached(device) {
+            return Err(usb_msc::Error::Removed);
+        }
+        let mut csw = [0u8; usb_msc::CSW_BYTES];
+        // SAFETY: the controller wrote the CSW into the packet page and the
+        // loop stays inside the array.
+        unsafe {
+            let mut index = 0usize;
+            while index < csw.len() {
+                csw[index] = ptr::read_volatile((csw_address + index as u64) as *const u8);
+                index += 1;
+            }
+        }
+        let moved = exchange.finish(&csw)?;
+        Ok(moved as usize)
     }
 }
 
@@ -723,7 +1079,7 @@ fn write_context(base: u64, index: u16, words: &[u32; 8]) {
 
 fn zero_page(page: *mut Page) {
     // SAFETY: the page is a valid, page-aligned BSS object owned by this driver.
-    unsafe { (*page).0.fill(0) };
+    unsafe { (*page).0.fill(0) }
 }
 
 /// Build one input context. Context index 0 is the input control context, 1 is
@@ -951,7 +1307,12 @@ fn program_structures(ctl: &mut Controller, scratchpad: u32) -> Result<(), &'sta
     let mut device = 0usize;
     while device < MAX_DEVICES {
         zero_page(device_slot(ptr::addr_of_mut!(DEV_CTX), device));
+        zero_page(device_slot(ptr::addr_of_mut!(EP0_RING), device));
         zero_page(device_slot(ptr::addr_of_mut!(EPIN_RING), device));
+        zero_page(device_slot(ptr::addr_of_mut!(MSC_IN_RING), device));
+        zero_page(device_slot(ptr::addr_of_mut!(MSC_OUT_RING), device));
+        zero_page(device_slot(ptr::addr_of_mut!(MSC_PACKET), device));
+        zero_page(device_slot(ptr::addr_of_mut!(MSC_DATA), device));
         zero_page(device_slot(ptr::addr_of_mut!(REPORTS), device));
         device += 1;
     }
@@ -971,8 +1332,10 @@ fn program_structures(ctl: &mut Controller, scratchpad: u32) -> Result<(), &'sta
         );
     }
     ctl.cmd = Ring::new(CMD_TRBS);
-    ctl.ep0 = Ring::new(EP0_TRBS);
+    ctl.ep0 = [Ring::new(EP0_TRBS); MAX_DEVICES];
     ctl.epin = [Ring::new(EPIN_TRBS); MAX_DEVICES];
+    ctl.msc_in = [Ring::new(MSC_TRBS); MAX_DEVICES];
+    ctl.msc_out = [Ring::new(MSC_TRBS); MAX_DEVICES];
     // Command ring: the initial producer cycle state is one.
     write_trb(
         page_address(ptr::addr_of_mut!(CMD_RING)),
@@ -1104,11 +1467,12 @@ fn address_device(
     speed: u8,
     port: u8,
 ) -> Result<u8, &'static str> {
-    let ep0_ring = page_address(ptr::addr_of_mut!(EP0_RING));
-    let device_ctx = device_page(ptr::addr_of_mut!(DEV_CTX), device);
+    let index = device.min(MAX_DEVICES - 1);
+    let ep0_ring = device_page(ptr::addr_of_mut!(EP0_RING), index);
+    let device_ctx = device_page(ptr::addr_of_mut!(DEV_CTX), index);
     // The output device context for this slot must be blank, and the array must
     // point at it; otherwise the controller has nowhere to put the slot state.
-    zero_page(device_slot(ptr::addr_of_mut!(DEV_CTX), device));
+    zero_page(device_slot(ptr::addr_of_mut!(DEV_CTX), index));
     // SAFETY: `slot` is the id Enable Slot returned, so it is below MaxSlots and
     // inside the DCBAA page.
     unsafe {
@@ -1117,7 +1481,7 @@ fn address_device(
             device_ctx,
         )
     };
-    ctl.ep0 = Ring::new(EP0_TRBS);
+    ctl.ep0[index] = Ring::new(EP0_TRBS);
     write_trb(
         ep0_ring,
         EP0_TRBS - 1,
@@ -1168,6 +1532,282 @@ fn reset_device(ctl: &mut Controller, slot: u8) -> Result<(), &'static str> {
     Ok(())
 }
 
+// ----------------------------- mass storage --------------------------------
+
+/// What the boot log, the `usb` command and the block layer can say about one
+/// stick. There is one record per device index, so a second stick never
+/// overwrites the first one's geometry, and a removed stick keeps its record
+/// with `state` "gone".
+#[derive(Clone, Copy)]
+pub struct StorageInfo {
+    /// A stick was found on this device, whether or not it still works.
+    pub present: bool,
+    /// True while the stick is still in its port and answers commands.
+    pub ready: bool,
+    /// Device index in the controller's per-device table.
+    pub device: u8,
+    pub port: u8,
+    pub slot: u8,
+    pub vendor: [u8; 8],
+    pub product: [u8; 16],
+    pub revision: [u8; 4],
+    pub removable: bool,
+    pub max_lun: u8,
+    pub lun: u8,
+    /// Logical block length the device reported. The block layer needs 512.
+    pub block_bytes: u32,
+    /// Last addressable logical block, from READ CAPACITY(10).
+    pub last_lba: u32,
+    /// Whole 512-byte sectors on the medium.
+    pub sectors: u64,
+    pub state: &'static str,
+    pub error: &'static str,
+}
+
+impl StorageInfo {
+    const EMPTY: StorageInfo = StorageInfo {
+        present: false,
+        ready: false,
+        device: NO_DEVICE,
+        port: 0,
+        slot: 0,
+        vendor: [0; 8],
+        product: [0; 16],
+        revision: [0; 4],
+        removable: false,
+        max_lun: 0,
+        lun: 0,
+        block_bytes: 0,
+        last_lba: 0,
+        sectors: 0,
+        state: "not initialised",
+        error: "no USB mass storage device",
+    };
+}
+
+static mut STORAGE: [StorageInfo; MAX_DEVICES] = [StorageInfo::EMPTY; MAX_DEVICES];
+
+/// Every stick record the controller holds, in device order.
+pub fn storages() -> [StorageInfo; MAX_DEVICES] {
+    // SAFETY: written during boot and on removal, then copied out for
+    // diagnostics.
+    unsafe { STORAGE }
+}
+
+/// The record of one device index.
+pub fn storage_of(device: usize) -> StorageInfo {
+    let all = storages();
+    all[device.min(MAX_DEVICES - 1)]
+}
+
+/// The stick the block layer talks to: the first one that is still ready,
+/// otherwise the first one that was found, so the shell can say why it is not
+/// readable. `None` when no stick was found at all.
+pub fn storage() -> Option<StorageInfo> {
+    let all = storages();
+    let mut index = 0usize;
+    while index < MAX_DEVICES {
+        if all[index].present && all[index].ready {
+            return Some(all[index]);
+        }
+        index += 1;
+    }
+    let mut index = 0usize;
+    while index < MAX_DEVICES {
+        if all[index].present {
+            return Some(all[index]);
+        }
+        index += 1;
+    }
+    None
+}
+
+pub fn storage_present() -> bool {
+    matches!(storage(), Some(info) if info.present)
+}
+
+/// Record that the stick at `device` failed a probe or a transfer. The record
+/// keeps its slot, port and geometry so the shell can still name the stick.
+fn storage_fail(device: usize, error: &'static str) {
+    let index = device.min(MAX_DEVICES - 1);
+    let entry = controller().devices.get(index).copied();
+    // SAFETY: single-threaded boot path, and the transport is not usable after
+    // a failed command.
+    unsafe {
+        let record = &mut STORAGE[index];
+        record.present = true;
+        record.ready = false;
+        record.device = index as u8;
+        if let Some(entry) = entry {
+            record.port = entry.port;
+            record.slot = entry.slot;
+        }
+        record.state = "failed";
+        record.error = error;
+    }
+    kprintln!("[ xhci ] storage     {}", error);
+}
+
+/// Record that the stick at `device` left its port. Every later read fails with
+/// the reason instead of waiting for a device that is not there.
+fn mark_storage_gone(device: usize) {
+    let index = device.min(MAX_DEVICES - 1);
+    // SAFETY: single-threaded polling path.
+    unsafe {
+        let record = &mut STORAGE[index];
+        if record.present {
+            record.ready = false;
+            record.slot = 0;
+            record.state = "gone";
+            record.error = "the device was removed";
+        }
+    }
+}
+
+/// A mass-storage interface with one bulk IN and one bulk OUT endpoint.
+#[derive(Clone, Copy)]
+struct MscInterface {
+    config_value: u8,
+    interface: u8,
+    in_address: u8,
+    in_max_packet: u16,
+    out_address: u8,
+    out_max_packet: u16,
+}
+
+impl MscInterface {
+    /// Bulk packets are 512 bytes at high speed and at super speed, and up to
+    /// 64 bytes at full speed. A descriptor that says zero is treated as the
+    /// smallest value the speed allows.
+    fn packet(&self, speed: u8) -> (u16, u16) {
+        let default: u16 = if speed >= 3 { 512 } else { 64 };
+        (
+            if self.in_max_packet == 0 {
+                default
+            } else {
+                self.in_max_packet
+            },
+            if self.out_max_packet == 0 {
+                default
+            } else {
+                self.out_max_packet
+            },
+        )
+    }
+}
+
+/// Walk a configuration descriptor for a mass-storage interface: class 8,
+/// subclass 6, protocol 0x50, with one bulk IN and one bulk OUT endpoint. Any
+/// other interface resets the candidate, so an endpoint only counts for the
+/// interface that declared it.
+fn scan_storage(bytes: &[u8]) -> Option<MscInterface> {
+    let mut config_value = 0u8;
+    let mut inside = false;
+    let mut candidate = MscInterface {
+        config_value: 0,
+        interface: 0,
+        in_address: 0,
+        in_max_packet: 0,
+        out_address: 0,
+        out_max_packet: 0,
+    };
+    let mut offset = 0usize;
+    while offset + 2 <= bytes.len() {
+        let length = bytes[offset] as usize;
+        let kind = bytes[offset + 1];
+        if length < 2 || offset + length > bytes.len() {
+            break;
+        }
+        match kind {
+            2 if length >= 9 => {
+                config_value = bytes[offset + 5];
+                inside = false;
+            }
+            4 if length >= 9 => {
+                inside = bytes[offset + 5] == 0x08
+                    && bytes[offset + 6] == 0x06
+                    && bytes[offset + 7] == 0x50;
+                if inside {
+                    candidate = MscInterface {
+                        config_value,
+                        interface: bytes[offset + 2],
+                        in_address: 0,
+                        in_max_packet: 0,
+                        out_address: 0,
+                        out_max_packet: 0,
+                    };
+                }
+            }
+            5 if length >= 7 && inside => {
+                let address = bytes[offset + 2];
+                let attributes = bytes[offset + 3] & 0x03;
+                let packet = (bytes[offset + 4] as u16) | ((bytes[offset + 5] as u16) << 8);
+                if attributes == 0x02 {
+                    if address & 0x80 != 0 && candidate.in_address == 0 {
+                        candidate.in_address = address;
+                        candidate.in_max_packet = packet;
+                    } else if address & 0x80 == 0 && candidate.out_address == 0 {
+                        candidate.out_address = address;
+                        candidate.out_max_packet = packet;
+                    }
+                }
+            }
+            _ => {}
+        }
+        offset += length;
+    }
+    if candidate.in_address != 0 && candidate.out_address != 0 && candidate.config_value != 0 {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+/// One byte of a device's mass-storage data page.
+fn msc_data_byte(device: usize, offset: usize) -> u8 {
+    let address = device_page(ptr::addr_of_mut!(MSC_DATA), device) + offset as u64;
+    // SAFETY: the caller keeps `offset` inside the 4096-byte page.
+    unsafe { ptr::read_volatile(address as *const u8) }
+}
+
+/// One stick as the block layer sees it: its device index in the controller's
+/// per-device arrays. The rings, the data page and the slot all come from that
+/// index, so two sticks never share transport state.
+struct Stick {
+    device: usize,
+}
+
+impl usb_block::Transport for Stick {
+    fn execute(
+        &mut self,
+        command: usb_msc::Command,
+        out: &mut [u8],
+    ) -> Result<usize, usb_msc::Error> {
+        controller().msc_command(self.device, command, out)
+    }
+
+    fn reset(&mut self) -> Result<(), usb_msc::Error> {
+        controller().msc_recover(self.device);
+        Ok(())
+    }
+
+    fn attached(&self) -> bool {
+        controller().devices.attached(self.device)
+    }
+}
+
+fn controller_geometry(info: &StorageInfo) -> Geometry {
+    Geometry {
+        last_lba: info.last_lba,
+        block_bytes: info.block_bytes,
+        sectors: info.sectors,
+        removable: info.removable,
+        vendor: info.vendor,
+        product: info.product,
+        revision: info.revision,
+    }
+}
+
 fn configure_endpoint(
     ctl: &mut Controller,
     device: usize,
@@ -1212,9 +1852,16 @@ fn configure_endpoint(
     Ok(dci)
 }
 
+/// Arm the interrupt IN endpoint of `device` on its next report buffer. Only a
+/// HID device gets here: a storage device has no interrupt endpoint, and
+/// arming one would make its transfer event arrive while the transport is
+/// waiting for a bulk stage.
 fn arm_endpoint(ctl: &mut Controller, device: usize) {
     let index = device.min(MAX_DEVICES - 1);
-    if !ctl.ready || ctl.slots[index] == 0 {
+    let Some(entry) = ctl.devices.get(index).copied() else {
+        return;
+    };
+    if !ctl.ready || !entry.attached || entry.slot == 0 || !entry.kind.arms_interrupt() {
         return;
     }
     let report = ctl.report_index[index] % REPORT_BUFFERS as u8;
@@ -1230,15 +1877,254 @@ fn arm_endpoint(ctl: &mut Controller, device: usize) {
         },
     );
     ctl.armed[index] = true;
-    let target = ctl.dcis[index];
-    let slot = ctl.slots[index];
-    ctl.doorbell(slot, target);
+    ctl.doorbell(entry.slot, entry.dci);
+}
+
+/// Configure the two bulk endpoints of a mass-storage interface in one input
+/// context. The slot context records the highest device context index in use.
+/// Each device has its own bulk rings, so two sticks never share a producer.
+fn configure_bulk(
+    ctl: &mut Controller,
+    device: usize,
+    slot: u8,
+    speed: u8,
+    port: u8,
+    address: u8,
+    iface: &MscInterface,
+) -> Result<(u8, u8), &'static str> {
+    let index = device.min(MAX_DEVICES - 1);
+    let (in_max_packet, out_max_packet) = iface.packet(speed);
+    let in_ring = device_page(ptr::addr_of_mut!(MSC_IN_RING), index);
+    let out_ring = device_page(ptr::addr_of_mut!(MSC_OUT_RING), index);
+    ctl.msc_in[index] = Ring::new(MSC_TRBS);
+    ctl.msc_out[index] = Ring::new(MSC_TRBS);
+    write_trb(
+        in_ring,
+        MSC_TRBS - 1,
+        Trb {
+            param: in_ring,
+            status: 0,
+            control: TRB_TC | (TRB_LINK << TRB_TYPE_SHIFT) | TRB_CYCLE,
+        },
+    );
+    write_trb(
+        out_ring,
+        MSC_TRBS - 1,
+        Trb {
+            param: out_ring,
+            status: 0,
+            control: TRB_TC | (TRB_LINK << TRB_TYPE_SHIFT) | TRB_CYCLE,
+        },
+    );
+    // Bulk IN endpoints take odd device context indices, bulk OUT even ones.
+    let dci_in = (iface.in_address & 0x0F) * 2 + 1;
+    let dci_out = (iface.out_address & 0x0F) * 2;
+    let entries = dci_in.max(dci_out);
+    let slot_ctx = slot_context(speed, entries, port, address);
+    let in_ctx = endpoint_context(
+        EP_TYPE_BULK_IN,
+        in_max_packet,
+        0,
+        in_ring,
+        in_max_packet,
+    );
+    let out_ctx = endpoint_context(
+        EP_TYPE_BULK_OUT,
+        out_max_packet,
+        0,
+        out_ring,
+        out_max_packet,
+    );
+    zero_page(ptr::addr_of_mut!(INPUT_CTX));
+    let base = page_address(ptr::addr_of_mut!(INPUT_CTX));
+    let add = 1u32 | (1u32 << dci_in) | (1u32 << dci_out);
+    write_context(base, 0, &[0, add, 0, 0, 0, 0, 0, 0]);
+    write_context(base, 1, &slot_ctx);
+    write_context(base, 1 + dci_in as u16, &in_ctx);
+    write_context(base, 1 + dci_out as u16, &out_ctx);
+    let (code, _) = ctl.command(Trb {
+        param: base,
+        status: 0,
+        control: (TRB_CONFIGURE_ENDPOINT << TRB_TYPE_SHIFT) | ((slot as u32) << 24),
+    })?;
+    if code != CC_SUCCESS {
+        return Err("Configure Endpoint failed for the bulk endpoints");
+    }
+    Ok((dci_in, dci_out))
+}
+
+/// Set up the bulk-only transport on an addressed mass-storage interface:
+/// reset, Get Max LUN, TEST UNIT READY, INQUIRY and READ CAPACITY. The first
+/// three can fail on a device that has no medium; those results are logged and
+/// the ones the block layer needs decide whether the stick is usable.
+fn enumerate_storage(
+    ctl: &mut Controller,
+    device: usize,
+    slot: u8,
+    speed: u8,
+    port: u8,
+    address: u8,
+    iface: &MscInterface,
+) -> Result<(), &'static str> {
+    let index = device.min(MAX_DEVICES - 1);
+    ctl.control(
+        device,
+        usb_msc::set_configuration_setup(iface.config_value),
+        0,
+        0,
+        false,
+    )?;
+    kprintln!(
+        "[ xhci ] config      set to {} | interface {} | class 8/6/0x50 | bulk IN 0x{:02x} | bulk OUT 0x{:02x}",
+        iface.config_value,
+        iface.interface,
+        iface.in_address,
+        iface.out_address
+    );
+
+    let (dci_in, dci_out) = configure_bulk(ctl, device, slot, speed, port, address, iface)?;
+    ctl.devices.set_bulk(
+        device,
+        dci_in,
+        dci_out,
+        iface.in_address,
+        iface.out_address,
+        iface.interface,
+    );
+    ctl.msc_ready[index] = true;
+
+    // The transport starts with a reset, and the halt is cleared on both bulk
+    // endpoints because the previous owner of the port may have left them
+    // halted.
+    if let Err(error) = ctl.msc_control(
+        device,
+        usb_msc::bot_reset_setup(iface.interface as u16),
+        0,
+        false,
+    ) {
+        ctl.msc_ready[index] = false;
+        storage_fail(device, error);
+        return Err(error);
+    }
+    let mut maximum_lun = 0u8;
+    match ctl.msc_control(
+        device,
+        usb_msc::get_max_lun_setup(iface.interface as u16),
+        1,
+        true,
+    ) {
+        Ok(1) => maximum_lun = msc_data_byte(device, 0) & 0x0F,
+        // A device that refuses the request has LUN 0 only, which is all this
+        // driver uses.
+        Ok(_) | Err(_) => {}
+    }
+    ctl.msc_lun[index] = 0;
+
+    if let Err(error) = ctl.msc_command(device, usb_msc::test_unit_ready(), &mut []) {
+        kprintln!("[ xhci ] storage     TEST UNIT READY failed: {}", error.as_str());
+        let mut sense = [0u8; usb_msc::SENSE_BYTES];
+        if ctl
+            .msc_command(
+                device,
+                usb_msc::request_sense(usb_msc::SENSE_BYTES as u8),
+                &mut sense,
+            )
+            .is_ok()
+        {
+            if let Some((key, code, qualifier)) = usb_msc::sense_key(&sense) {
+                kprintln!(
+                    "[ xhci ] storage     sense key {:#04x} | asc {:#04x} | ascq {:#04x}",
+                    key,
+                    code,
+                    qualifier
+                );
+            }
+        }
+    }
+
+    // INQUIRY and READ CAPACITY are the two answers the block layer needs: the
+    // names for the log and the geometry for the reads.
+    let mut stick = Stick { device };
+    let geometry = match usb_block::probe(&mut stick) {
+        Ok(geometry) => geometry,
+        Err(error) => {
+            ctl.msc_ready[index] = false;
+            let gone = error == usb_msc::Error::Removed;
+            let message = if gone {
+                "the device was removed"
+            } else {
+                error.as_str()
+            };
+            storage_fail(device, message);
+            return Err(message);
+        }
+    };
+    if !geometry.sector_ok() {
+        kprintln!(
+            "[ xhci ] storage     block length {} is not 512 bytes; the block layer will refuse it",
+            geometry.block_bytes
+        );
+    }
+
+    // SAFETY: single-threaded boot path; the record is read by the shell and
+    // the block layer after.
+    unsafe {
+        STORAGE[index] = StorageInfo {
+            present: true,
+            ready: true,
+            device: index as u8,
+            port,
+            slot,
+            vendor: geometry.vendor,
+            product: geometry.product,
+            revision: geometry.revision,
+            removable: geometry.removable,
+            max_lun: maximum_lun,
+            lun: 0,
+            block_bytes: geometry.block_bytes,
+            last_lba: geometry.last_lba,
+            sectors: geometry.sectors,
+            state: "ready",
+            error: "ok",
+        };
+    }
+    Ok(())
+}
+
+/// Read `blocks` whole blocks at `lba` into `out` from the stick the block
+/// layer uses. The transport moves at most one page per command, so a longer
+/// request becomes several commands, each bounded by its own deadline. A stick
+/// that left its port is marked gone here and every later read fails with the
+/// reason. Reading only: there is no write path.
+pub fn storage_read(lba: u64, blocks: u32, out: &mut [u8]) -> Result<(), &'static str> {
+    let Some(info) = storage() else {
+        return Err("no USB mass storage device");
+    };
+    if !info.ready {
+        return Err(match info.state {
+            "gone" => "the stick was removed",
+            _ => "the USB stick is not ready",
+        });
+    }
+    let device = info.device as usize;
+    let geometry = controller_geometry(&info);
+    let mut stick = Stick { device };
+    match usb_block::read(&mut stick, &geometry, lba, blocks, out) {
+        Ok(()) => Ok(()),
+        Err(usb_msc::Error::Removed) => {
+            controller().msc_ready[device.min(MAX_DEVICES - 1)] = false;
+            mark_storage_gone(device);
+            Err("the stick was removed")
+        }
+        Err(error) => Err(error.as_str()),
+    }
 }
 
 // --------------------------------- init -----------------------------------
 
-/// Bring up the first xHCI controller and one HID boot keyboard. Every outcome,
-/// including "no controller", is printed here so `main.rs` only makes the call.
+/// Bring up the first xHCI controller and every device on its root ports.
+/// Every outcome, including "no controller", is printed here so `main.rs` only
+/// makes the call.
 pub fn init() -> Info {
     let device = match find_controller() {
         Some(device) => device,
@@ -1323,7 +2209,7 @@ pub fn init() -> Info {
         device.bus,
         device.device,
         device.function,
-        bar,
+        base,
         version,
         max_slots,
         ports,
@@ -1389,9 +2275,6 @@ pub fn init() -> Info {
 
     let mut port = 1u8;
     let mut connected = 0u8;
-    let mut devices = 0usize;
-    let mut keyboard: Option<usize> = None;
-    let mut mouse: Option<usize> = None;
     while port <= ctl.ports {
         let status = ctl.read32(ctl.op, ctl.port_offset(port));
         if status & PORTSC_CCS != 0 {
@@ -1403,72 +2286,11 @@ pub fn init() -> Info {
                 (status & PORTSC_PLS_MASK) >> 5,
                 if status & PORTSC_PP != 0 { "on" } else { "off" }
             );
-            if devices >= MAX_DEVICES {
-                kprintln!(
-                    "[ xhci ] port {}      ignored: this driver keeps one keyboard and one mouse",
-                    port
-                );
-                port += 1;
-                continue;
-            }
-            match attach_port(ctl, port, devices) {
-                Ok(Some(attachment)) => {
-                    let index = devices;
-                    ctl.slots[index] = attachment.slot;
-                    ctl.dcis[index] = attachment.dci;
-                    ctl.device_ports[index] = port;
-                    match attachment.role {
-                        Role::Keyboard => {
-                            keyboard = Some(index);
-                            unsafe {
-                                INFO.keyboard = true;
-                                INFO.keyboard_port = port;
-                                INFO.address = attachment.address;
-                                INFO.endpoint = attachment.endpoint;
-                                INFO.endpoint_mps = attachment.max_packet;
-                                INFO.interval = attachment.interval;
-                            }
-                            kprintln!(
-                                "[ xhci ] keyboard    slot {} | address {} | {:04x}:{:04x} | endpoint 0x{:02x} | MPS {} B | interval {}",
-                                attachment.slot,
-                                attachment.address,
-                                attachment.vendor,
-                                attachment.product,
-                                attachment.endpoint,
-                                attachment.max_packet,
-                                attachment.interval
-                            );
-                        }
-                        Role::Mouse => {
-                            mouse = Some(index);
-                            unsafe {
-                                INFO.mouse = true;
-                                INFO.mouse_port = port;
-                                INFO.mouse_address = attachment.address;
-                                INFO.mouse_endpoint = attachment.endpoint;
-                                INFO.mouse_endpoint_mps = attachment.max_packet;
-                                INFO.mouse_interval = attachment.interval;
-                                INFO.mouse_vendor = attachment.vendor;
-                                INFO.mouse_product = attachment.product;
-                            }
-                            kprintln!(
-                                "[ xhci ] mouse       slot {} | address {} | {:04x}:{:04x} | endpoint 0x{:02x} | MPS {} B | interval {}",
-                                attachment.slot,
-                                attachment.address,
-                                attachment.vendor,
-                                attachment.product,
-                                attachment.endpoint,
-                                attachment.max_packet,
-                                attachment.interval
-                            );
-                        }
-                    }
-                    devices += 1;
-                    arm_endpoint(ctl, index);
-                }
+            match attach_port(ctl, port) {
+                Ok(Some(_)) => {}
                 Ok(None) => {
                     kprintln!(
-                        "[ xhci ] port {}      no HID boot keyboard or boot mouse on this port",
+                        "[ xhci ] port {}      no HID boot keyboard, boot mouse or mass-storage interface on this port",
                         port
                     );
                 }
@@ -1480,11 +2302,23 @@ pub fn init() -> Info {
         port += 1;
     }
 
-    ctl.keyboard = match keyboard {
+    // The class change: the keyboard and the mouse are armed only now, after
+    // every root port was probed. Each interrupt IN transfer stays pending, and
+    // its event arriving in the middle of a storage wait would be taken by the
+    // wrong caller. Storage devices are never armed: their bulk rings are only
+    // used while one command is in flight.
+    let arm = ctl.devices.to_arm();
+    let mut armed = 0usize;
+    while armed < arm.count {
+        let device = arm.devices[armed] as usize;
+        arm_endpoint(ctl, device);
+        armed += 1;
+    }
+    ctl.keyboard = match ctl.devices.first_of(Kind::Keyboard) {
         Some(index) => index as u8,
         None => NO_DEVICE,
     };
-    ctl.mouse_device = match mouse {
+    ctl.mouse_device = match ctl.devices.first_of(Kind::Mouse) {
         Some(index) => index as u8,
         None => NO_DEVICE,
     };
@@ -1492,40 +2326,36 @@ pub fn init() -> Info {
     if connected == 0 {
         set_state("running, no device");
         kprintln!("[ xhci ] ports       no device attached to any root port");
-    } else if keyboard.is_none() && mouse.is_none() {
+    } else if ctl.keyboard == NO_DEVICE && ctl.mouse_device == NO_DEVICE && !storage_present() {
         set_state("running, no HID device");
-        kprintln!("[ xhci ] hid         no HID boot keyboard or boot mouse found on any root port");
-    } else if keyboard.is_none() {
+        kprintln!("[ xhci ] hid         no HID boot keyboard, no boot mouse and no mass storage on any root port");
+    } else if ctl.keyboard == NO_DEVICE {
         set_state("running, no keyboard");
         kprintln!("[ xhci ] hid         no HID boot keyboard found; serial and PS/2 stay in charge");
-    } else if mouse.is_none() {
+    } else if ctl.mouse_device == NO_DEVICE && !storage_present() {
         set_state("keyboard armed, no mouse");
         kprintln!("[ xhci ] hid         no HID boot mouse found; the keyboard keeps working");
     } else {
         set_state("keyboard and mouse armed");
     }
+    // The boot summary line for a machine without a stick, and nothing when a
+    // stick was found: its geometry is already in the `storage` line above.
+    usb_storage::init();
     info()
 }
 
-/// What one attached root port turned out to be. The caller stores it under the
-/// device index that the context page, ring and report page were taken from.
+/// What one attached root port turned out to be, plus the device index the
+/// caller uses for the rest of the port scan.
 struct Attachment {
-    role: Role,
-    slot: u8,
-    dci: u8,
-    address: u8,
-    vendor: u16,
-    product: u16,
-    endpoint: u8,
-    max_packet: u16,
-    interval: u8,
+    device: usize,
+    kind: Kind,
 }
 
-fn attach_port(
-    ctl: &mut Controller,
-    port: u8,
-    device: usize,
-) -> Result<Option<Attachment>, &'static str> {
+/// Reset one root port, address the device, read its descriptors and set up the
+/// one interface this driver serves: a HID boot keyboard, a HID boot mouse or a
+/// mass-storage interface with the bulk-only transport. A port carries one
+/// device, so the configuration descriptor decides which path runs.
+fn attach_port(ctl: &mut Controller, port: u8) -> Result<Option<Attachment>, &'static str> {
     let (_status, speed) = port_reset(ctl, port)?;
     unsafe {
         INFO.speed = speed;
@@ -1536,8 +2366,47 @@ fn attach_port(
         speed
     );
 
+    // The entry index is the device index: it picks the device context page,
+    // the endpoint-0 ring, the report page and the bulk rings for this device.
+    let Some(device) = ctl.devices.claim(port) else {
+        return Err("more USB devices than this driver tracks (MAX_DEVICES)");
+    };
+    match attach_device(ctl, device, port, speed) {
+        Ok(Some(attachment)) => Ok(Some(attachment)),
+        Ok(None) => {
+            release_device(ctl, device);
+            Ok(None)
+        }
+        Err(error) => {
+            // A device whose class is still unknown is not tracked; a storage
+            // device that failed keeps its entry so `usb` can name it.
+            let unknown = match ctl.devices.get(device) {
+                Some(entry) => entry.kind == Kind::Pending,
+                None => false,
+            };
+            if unknown {
+                release_device(ctl, device);
+            }
+            Err(error)
+        }
+    }
+}
+
+fn release_device(ctl: &mut Controller, device: usize) {
+    let index = device.min(MAX_DEVICES - 1);
+    ctl.armed[index] = false;
+    ctl.msc_ready[index] = false;
+    ctl.devices.release(index);
+}
+
+fn attach_device(
+    ctl: &mut Controller,
+    device: usize,
+    port: u8,
+    speed: u8,
+) -> Result<Option<Attachment>, &'static str> {
     let slot = enable_slot(ctl)?;
-    ctl.slot = slot;
+    ctl.devices.set_slot(device, slot);
     let address = address_device(ctl, device, slot, speed, port)?;
     kprintln!(
         "[ xhci ] slot {}      enabled | device address {}",
@@ -1551,17 +2420,13 @@ fn attach_port(
         reset_device(ctl, slot)?;
     }
 
-    let length = ctl.get_descriptor(1, 18)?;
+    let length = ctl.get_descriptor(device, 1, 18)?;
     if length < 18 {
         return Err("device descriptor came back short");
     }
     let descriptor = descriptor_bytes(length);
     let vendor = u16::from_le_bytes([descriptor[8], descriptor[9]]);
     let product = u16::from_le_bytes([descriptor[10], descriptor[11]]);
-    unsafe {
-        INFO.vendor = vendor;
-        INFO.product = product;
-    }
     kprintln!(
         "[ xhci ] device      {:04x}:{:04x} | USB {}.{} | EP0 max packet {} | {} configuration(s)",
         vendor,
@@ -1572,7 +2437,7 @@ fn attach_port(
         descriptor[17]
     );
 
-    let header = ctl.get_descriptor(2, 9)?;
+    let header = ctl.get_descriptor(device, 2, 9)?;
     if header < 9 {
         return Err("configuration descriptor header came back short");
     }
@@ -1581,55 +2446,126 @@ fn attach_port(
     if total < 9 || total > 512 {
         return Err("configuration descriptor reports an impossible length");
     }
-    let read = ctl.get_descriptor(2, total)?;
-    // A device this driver does not speak to (mass storage, hub, a report
-    // protocol HID interface) is one log line in the caller and never armed.
-    let Some((interface, role)) = scan_configuration(descriptor_bytes(read)) else {
-        return Ok(None);
-    };
-    if interface.config_value == 0 {
-        return Err("configuration descriptor has no usable configuration value");
+    let read = ctl.get_descriptor(device, 2, total)?;
+    let bytes = descriptor_bytes(read);
+
+    // A HID boot interface wins over nothing else on this port, a mass-storage
+    // interface is the one other thing this driver speaks to, and everything
+    // else (a hub, a report-protocol HID device) is one log line in the caller
+    // and never armed.
+    if let Some((interface, role)) = scan_configuration(bytes) {
+        if interface.config_value == 0 {
+            return Err("configuration descriptor has no usable configuration value");
+        }
+        let kind = match role {
+            Role::Keyboard => Kind::Keyboard,
+            Role::Mouse => Kind::Mouse,
+        };
+        ctl.devices.set_kind(device, kind);
+        ctl.request(device, 0x09, interface.config_value as u16, 0, 0)?;
+        kprintln!(
+            "[ xhci ] config      set to {} | interface {} | protocol {} ({})",
+            interface.config_value,
+            interface.interface,
+            interface.protocol,
+            if role == Role::Keyboard {
+                "boot keyboard"
+            } else {
+                "boot mouse"
+            }
+        );
+
+        // Boot protocol, then an indefinite idle period: the device reports
+        // only when its state changes, which is what the polled path expects.
+        // The mouse sends one three-byte report per change, the keyboard eight.
+        ctl.class_request(device, 0x0B, 0, interface.interface as u16)?;
+        ctl.class_request(device, 0x0A, 0, interface.interface as u16)?;
+
+        let dci = configure_endpoint(ctl, device, slot, speed, port, address, &interface)?;
+        ctl.devices.set_interrupt(device, dci);
+        kprintln!(
+            "[ xhci ] endpoint    0x{:02x} IN | DCI {} | max packet {} | interval {} | ring {:#x}",
+            interface.endpoint,
+            dci,
+            interface.max_packet,
+            interface.interval,
+            device_page(ptr::addr_of_mut!(EPIN_RING), device)
+        );
+        if role == Role::Keyboard {
+            unsafe {
+                INFO.keyboard = true;
+                INFO.keyboard_port = port;
+                INFO.vendor = vendor;
+                INFO.product = product;
+                INFO.address = address;
+                INFO.endpoint = interface.endpoint;
+                INFO.endpoint_mps = interface.max_packet;
+                INFO.interval = interface.interval;
+            }
+            kprintln!(
+                "[ xhci ] keyboard    slot {} | address {} | {:04x}:{:04x} | endpoint 0x{:02x} | MPS {} B | interval {}",
+                slot,
+                address,
+                vendor,
+                product,
+                interface.endpoint,
+                interface.max_packet,
+                interface.interval
+            );
+        } else {
+            unsafe {
+                INFO.mouse = true;
+                INFO.mouse_port = port;
+                INFO.mouse_address = address;
+                INFO.mouse_endpoint = interface.endpoint;
+                INFO.mouse_endpoint_mps = interface.max_packet;
+                INFO.mouse_interval = interface.interval;
+                INFO.mouse_vendor = vendor;
+                INFO.mouse_product = product;
+            }
+            kprintln!(
+                "[ xhci ] mouse       slot {} | address {} | {:04x}:{:04x} | endpoint 0x{:02x} | MPS {} B | interval {}",
+                slot,
+                address,
+                vendor,
+                product,
+                interface.endpoint,
+                interface.max_packet,
+                interface.interval
+            );
+        }
+        return Ok(Some(Attachment { device, kind }));
     }
 
-    ctl.request(0x09, interface.config_value as u16, 0, 0)?;
-    kprintln!(
-        "[ xhci ] config      set to {} | interface {} | protocol {} ({})",
-        interface.config_value,
-        interface.interface,
-        interface.protocol,
-        if role == Role::Keyboard {
-            "boot keyboard"
-        } else {
-            "boot mouse"
+    if let Some(msc) = scan_storage(bytes) {
+        ctl.devices.set_kind(device, Kind::Storage);
+        enumerate_storage(ctl, device, slot, speed, port, address, &msc)?;
+        let info = storage_of(device);
+        if info.ready {
+            let vendor_text =
+                core::str::from_utf8(usb_msc::trimmed(&info.vendor)).unwrap_or("?");
+            let product_text =
+                core::str::from_utf8(usb_msc::trimmed(&info.product)).unwrap_or("?");
+            kprintln!(
+                "[ xhci ] storage     {} {} | port {} | slot {} | LUN {} of {} | {} blocks x {} bytes | {} MiB",
+                vendor_text,
+                product_text,
+                port,
+                info.slot,
+                info.lun,
+                info.max_lun,
+                info.sectors,
+                info.block_bytes,
+                info.sectors * info.block_bytes as u64 / (1024 * 1024)
+            );
         }
-    );
+        return Ok(Some(Attachment {
+            device,
+            kind: Kind::Storage,
+        }));
+    }
 
-    // Boot protocol, then an indefinite idle period: the device reports only
-    // when its state changes, which is what the polled path expects. The mouse
-    // sends one three-byte report per change, the keyboard eight.
-    ctl.class_request(0x0B, 0, interface.interface as u16)?;
-    ctl.class_request(0x0A, 0, interface.interface as u16)?;
-
-    let dci = configure_endpoint(ctl, device, slot, speed, port, address, &interface)?;
-    kprintln!(
-        "[ xhci ] endpoint    0x{:02x} IN | DCI {} | max packet {} | interval {} | ring {:#x}",
-        interface.endpoint,
-        dci,
-        interface.max_packet,
-        interface.interval,
-        device_page(ptr::addr_of_mut!(EPIN_RING), device)
-    );
-    Ok(Some(Attachment {
-        role,
-        slot,
-        dci,
-        address,
-        vendor,
-        product,
-        endpoint: interface.endpoint,
-        max_packet: interface.max_packet,
-        interval: interface.interval,
-    }))
+    Ok(None)
 }
 
 // ------------------------------- polling ----------------------------------
@@ -1639,7 +2575,7 @@ fn drain(ctl: &mut Controller) {
         match trb_type(&event) {
             EVT_TRANSFER => {
                 let Some(device) =
-                    ctl.device_for_transfer(trb_event_slot(&event), trb_event_endpoint(&event))
+                    ctl.devices.find(trb_event_slot(&event), trb_event_endpoint(&event))
                 else {
                     continue;
                 };
@@ -1687,32 +2623,10 @@ fn drain(ctl: &mut Controller) {
                 arm_endpoint(ctl, device);
             }
             EVT_PORT_STATUS => {
-                // A disconnect after boot ends that device only; the other one
-                // keeps its endpoint, and a keyboard falls back to PS/2 and
-                // serial on the next read.
-                let port = (event.param >> 24) as u8;
-                let offset = ctl.port_offset(port.max(1));
-                let status = ctl.read32(ctl.op, offset);
-                ctl.write32(
-                    ctl.op,
-                    offset,
-                    (status & PORTSC_PRESERVE) | (status & PORTSC_CHANGES),
-                );
-                if status & PORTSC_CCS == 0 {
-                    let mut lost = false;
-                    let mut device = 0usize;
-                    while device < MAX_DEVICES {
-                        if ctl.device_ports[device] == port && ctl.slots[device] != 0 {
-                            ctl.armed[device] = false;
-                            ctl.slots[device] = 0;
-                            lost = true;
-                        }
-                        device += 1;
-                    }
-                    if lost {
-                        fail("a HID device disconnected; its endpoint is no longer armed");
-                    }
-                }
+                // A disconnect after boot ends that device only: a stick is
+                // marked gone, so its reads fail and `usb` shows it, and a HID
+                // device falls back to PS/2 and serial on the next read.
+                ctl.port_event(&event);
             }
             _ => {}
         }
@@ -1779,7 +2693,9 @@ pub fn keyboard_live() -> bool {
 
 /// True when a HID boot keyboard is addressed and its endpoint is armed.
 pub fn keyboard_armed() -> bool {
-    unsafe { CONTROLLER.ready && INFO.keyboard }
+    // SAFETY: single-threaded polling path, as `controller()`.
+    let ctl = unsafe { &*ptr::addr_of!(CONTROLLER) };
+    ctl.ready && ctl.devices.first_of(Kind::Keyboard).is_some()
 }
 
 /// True once the USB mouse has produced at least one report.
@@ -1789,7 +2705,9 @@ pub fn mouse_live() -> bool {
 
 /// True when a HID boot mouse is addressed and its endpoint is armed.
 pub fn mouse_armed() -> bool {
-    unsafe { CONTROLLER.ready && INFO.mouse && CONTROLLER.mouse_device != NO_DEVICE }
+    // SAFETY: single-threaded polling path, as `controller()`.
+    let ctl = unsafe { &*ptr::addr_of!(CONTROLLER) };
+    ctl.ready && ctl.devices.first_of(Kind::Mouse).is_some()
 }
 
 const CONFIG_BYTES: u64 = 4096;
