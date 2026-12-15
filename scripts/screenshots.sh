@@ -29,11 +29,13 @@
 # Wait conditions, one per screen. "Quiet" means the serial log stopped growing
 # for 0.3 s and two frames 0.3 s apart are byte for byte the same.
 #
-#   01-boot      dump every 0.12 s from the splash banner (`[ gop  ] splash`)
-#                until the log says "Kernel initialization successful." plus
-#                0.2 s; keep the newest frame that shows the word "boot". The
-#                Files window clears the console text when it opens, so the
-#                newest frame with boot text on it is the boot screen.
+#   01-boot      dump every 0.12 s from the loader handoff (`[loader] handoff`,
+#                the last loader line, so the kernel console follows within one
+#                frame) until the log says "Kernel initialization successful."
+#                plus 0.2 s; keep the newest frame that shows the word "boot"
+#                and does not show the word "Files". The Files window clears
+#                the console text when it opens, so the newest frame with boot
+#                text on it is the boot screen.
 #   02-files     quiet, and the frame shows "Files".
 #   03-sysinfo   the log carries the `uptime` row `sysinfo` prints, then quiet;
 #                the frame shows "sysinfo" and "uptime".
@@ -309,17 +311,17 @@ vm = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=log_file,
 try:
     # 01 boot: the banner is on screen and the log is printing. Dump a frame
     # every 0.12 s and keep the newest one that still shows boot text.
-    if not wait_log("[ gop  ] splash", boot_wait):
-        raise SystemExit("the boot never painted the splash banner; serial tail:\n"
+    if not wait_log("[loader] handoff", boot_wait):
+        raise SystemExit("the loader never handed the kernel over; serial tail:\n"
                          + "\n".join(serial().splitlines()[-12:]))
     frames = []
     started = time.monotonic()
     while time.monotonic() - started < boot_wait:
-        if len(frames) < 12:
+        if len(frames) < 24:
             frames.append(dump("candidate-%02d" % len(frames)))
         if "Kernel initialization successful." in serial():
             time.sleep(0.2)
-            if len(frames) < 12:
+            if len(frames) < 24:
                 frames.append(dump("candidate-%02d" % len(frames)))
             break
         time.sleep(0.12)
@@ -327,10 +329,15 @@ try:
         raise SystemExit("the kernel never printed 'Kernel initialization successful.'")
     chosen = None
     for path in reversed(frames):
-        ok, reason, _ = checker.check_file(str(path), SCREENS["01-boot"][0], "console")
-        if ok:
-            chosen = path
-            break
+        ok, _, _ = checker.check_file(str(path), "boot", "console")
+        if not ok:
+            continue
+        # A file named boot.log in the Files window is not the boot screen.
+        files_window, _, _ = checker.check_file(str(path), "Files", "console")
+        if files_window:
+            continue
+        chosen = path
+        break
     if chosen is None:
         raise SystemExit("no boot frame shows the word 'boot'; %d frames dumped" % len(frames))
     kept_path = keep(chosen, "01-boot")
