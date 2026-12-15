@@ -51,4 +51,40 @@ with QEMU, OVMF, ffmpeg and Pillow installed; the clip lands in
 `build/boot-video/`. The reference clip and its facts are in
 [docs/media/boot.txt](docs/media/boot.txt).
 
+## Screens
+
+These four pictures are frames of one boot in QEMU, taken from the framebuffer
+by the `screenshots` workflow. The run types the shell commands over the serial
+console, waits for the screen to settle, then dumps it. Each frame is checked
+before it is kept: it must not be blank, must not be one colour, and must show
+the word that belongs on that screen. `scripts/check-screen.py` reads the glyphs
+back from the bitmap font to find that word, so a black or half-drawn frame
+fails the job instead of landing here.
+
+![The boot console below the AngelOS! banner](docs/media/screens/boot.png)
+
+The boot console under the banner, three lines into the kernel log. The log
+keeps printing below this point and the console scrolls each new line in.
+
+![The Files window on the AngelFS root](docs/media/screens/files.png)
+
+The Files window opens by itself before the shell starts. This run has no
+AngelData partition, so the volume is not mounted and the window says so. The
+first key the window does not use returns the display to the shell.
+
+![The shell prompt and the sysinfo output](docs/media/screens/shell-sysinfo.png)
+
+`sysinfo` prints the profile and its tick rate, the boot time, the uptime, the
+CPU, the usable memory and the interrupt setup.
+
+![The command list at the AngelOS shell](docs/media/screens/shell-help.png)
+
+`help` prints every command the shell accepts. The terminal keeps the rows that
+fit and scrolls the rest off the top.
+
+To take the set yourself, run `bash scripts/screenshots.sh` with QEMU, OVMF and
+Pillow installed, or start the `screenshots` workflow. That workflow keeps the
+four checked pictures in `docs/media/screens`. The settings window and the
+editor are not on this branch, so a run skips those screens and says so.
+
 AngelOS is released under the MIT license. See [LICENSE](LICENSE).
