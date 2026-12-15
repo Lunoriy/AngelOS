@@ -1,19 +1,24 @@
-branch=ci/boot-video
-base=da574123a1d5cd649fa52d122ef45c2174b8e378
+branch=feat/editor
+base=3fe976fb26c5322271c5e45aceb076167d29687a
 reapply=false
-From https://github.com/Lunoriy/AngelOS
-   cd9c1fd..22a2844  feat/proctools -> origin/feat/proctools
-Switched to a new branch 'integrate/ci/boot-video'
+Switched to a new branch 'integrate/feat/editor'
 M	build/gates.txt
-branch 'integrate/ci/boot-video' set up to track 'origin/main'.
+branch 'integrate/feat/editor' set up to track 'origin/main'.
 checkout code=0
-Automatic merge went well; stopped before committing as requested
-merge code=0
-unmerged: 
-main.rs: no conflict
+Auto-merging kernel/src/input.rs
+CONFLICT (content): Merge conflict in kernel/src/input.rs
+Auto-merging kernel/src/main.rs
+CONFLICT (content): Merge conflict in kernel/src/main.rs
+Auto-merging kernel/src/terminal/platform.rs
+Auto-merging scripts/test.sh
+Automatic merge failed; fix conflicts and then commit the result.
+merge code=1
+unmerged: kernel/src/input.rs kernel/src/main.rs
+main.rs added: 1 line(s)
+  mod editor;
+main.rs code=0
+Updated 1 path from the index
+theirs kernel/src/input.rs code=0
 commit code=0
-head is now 1d31093
-1d31093 ci: record the boot to a video
-stage gates
-gate check=0 build=0 docs=0 smoke=0
-stage record
+head is now 807ad87
+807ad87 feat: add the shell editor
