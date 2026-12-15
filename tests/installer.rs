@@ -17,9 +17,10 @@ mod plan;
 use std::collections::HashMap;
 
 use plan::{
-    check_range, confirmation_matches, crc32, disk_list, esp_partition, fat_plan, format_esp,
-    gpt_entries, gpt_header, pick, plan, write_gpt, PickError, PlanError, PortReport, RangeError,
-    SectorReader, SectorSink, SECTOR_BYTES,
+    check_range, confirmation_matches, crc32, disk_list, esp_partition, fat_plan, first_partition,
+    format_esp, gpt_entries, gpt_header, open_dir, pick, plan, read_dir, write_gpt, DirEntry,
+    GptError, PickError, PlanError, PortReport, RangeError, SectorReader, SectorSink,
+    FAT_BOOT_CLUSTER, FAT_EFI_CLUSTER, FAT_ROOT_CLUSTER, MAX_DIR_READ, SECTOR_BYTES,
 };
 
 /// Hand-written primary GPT header for a 128 MiB disk, disk GUID 00..0f, with
@@ -97,7 +98,8 @@ impl SectorSink for Memory {
         while offset < data.len() {
             let mut sector = [0u8; SECTOR_BYTES];
             sector.copy_from_slice(&data[offset..offset + SECTOR_BYTES]);
-            self.sectors.insert(lba + (offset / SECTOR_BYTES) as u64, sector);
+            self.sectors
+                .insert(lba + (offset / SECTOR_BYTES) as u64, sector);
             offset += SECTOR_BYTES;
         }
         true
@@ -202,7 +204,9 @@ fn confirmation_requires_the_typed_word() {
 fn formatted_esp_reads_both_files_back() {
     let target = plan(128 * 1024 * 2).expect("128 MiB must plan");
     let loader: Vec<u8> = (0..700u32).map(|index| (index % 251) as u8).collect();
-    let kernel: Vec<u8> = (0..5000u32).map(|index| (index % 239) as u8 ^ 0x5a).collect();
+    let kernel: Vec<u8> = (0..5000u32)
+        .map(|index| (index % 239) as u8 ^ 0x5a)
+        .collect();
     let fat = fat_plan(loader.len(), kernel.len()).expect("files must fit");
     let mut memory = Memory::new();
     write_gpt(&target, &GUID, &mut memory).expect("GPT must be written");
@@ -260,6 +264,96 @@ fn gpt_entries_parse_back_to_the_esp() {
     let mut broken = entries;
     broken[0] = 0;
     assert!(esp_partition(&header, &broken).is_err());
+}
+
+#[test]
+fn first_partition_accepts_a_stick_without_an_esp() {
+    // A stick carries whatever the person formatting it chose. The installer
+    // insists on an ESP; `mount usb` takes the first entry that has a type.
+    let layout = plan(256 * 1024 * 2).expect("256 MiB must plan");
+    let mut entries = gpt_entries(&layout, &GUID);
+    // Slot 0 is the ESP. Clear its type GUID and keep both CRCs consistent.
+    for byte in entries[0..16].iter_mut() {
+        *byte = 0;
+    }
+    let header = gpt_header(&layout, &GUID, crc32(&entries), true);
+
+    assert_eq!(esp_partition(&header, &entries), Err(GptError::NoEsp));
+    let partition = first_partition(&header, &entries).expect("AngelData must parse");
+    assert_eq!(partition.first_lba, layout.data_start);
+    assert_eq!(partition.type_guid, plan::ANGELFS_TYPE_GUID);
+
+    // Every entry empty: nothing to mount, and the reason names that.
+    let mut empty = entries;
+    for byte in empty.iter_mut() {
+        *byte = 0;
+    }
+    let header = gpt_header(&layout, &GUID, crc32(&empty), true);
+    assert_eq!(first_partition(&header, &empty), Err(GptError::NoPartition));
+    assert_eq!(
+        GptError::NoPartition.reason(),
+        "the GPT holds no partition entry"
+    );
+
+    // The same header checks apply here: a damaged table is still refused.
+    let mut damaged = entries;
+    damaged[0] = 1;
+    assert_eq!(
+        first_partition(&header, &damaged),
+        Err(GptError::BadEntriesCrc)
+    );
+}
+
+#[test]
+fn directory_listing_walks_a_formatted_volume() {
+    let layout = plan(128 * 1024 * 2).expect("128 MiB must plan");
+    let fat = fat_plan(64, 64).expect("two small files must fit");
+    let mut memory = Memory::new();
+    write_gpt(&layout, &GUID, &mut memory).expect("GPT must be written");
+    format_esp(&fat, &mut memory, 0x1234_5678, &[0u8; 64], &[1u8; 64])
+        .expect("ESP must be written");
+    let volume = plan::parse_fat(&memory.sector(plan::ESP_START_LBA), plan::ESP_START_LBA)
+        .expect("the BPB must parse");
+
+    // The empty path names the root, and the root holds only EFI.
+    assert_eq!(open_dir(&volume, &mut memory, ""), Some(FAT_ROOT_CLUSTER));
+    assert_eq!(open_dir(&volume, &mut memory, "/"), Some(FAT_ROOT_CLUSTER));
+    let root = list_dir(&volume, &mut memory, FAT_ROOT_CLUSTER);
+    assert_eq!(root.len(), 1);
+    assert_eq!(&root[0].name, b"EFI        ");
+    assert_eq!(root[0].attr & 0x10, 0x10, "EFI is a directory");
+
+    // A path resolves through the tree, and a file is not a directory.
+    assert_eq!(open_dir(&volume, &mut memory, "EFI"), Some(FAT_EFI_CLUSTER));
+    assert_eq!(
+        open_dir(&volume, &mut memory, "EFI/BOOT"),
+        Some(FAT_BOOT_CLUSTER)
+    );
+    assert_eq!(open_dir(&volume, &mut memory, "EFI/BOOTX64.EFI"), None);
+    assert_eq!(open_dir(&volume, &mut memory, "EFI/MISSING"), None);
+    assert_eq!(open_dir(&volume, &mut memory, "EFI//BOOT"), None);
+
+    let boot = list_dir(&volume, &mut memory, FAT_BOOT_CLUSTER);
+    assert_eq!(boot.len(), 2);
+    assert_eq!(&boot[0].name, b"BOOTX64 EFI");
+    assert_eq!(boot[0].size, 64);
+    assert_eq!(&boot[1].name, b"KERNEL  ELF");
+}
+
+/// Fill a listing buffer and return the entries that were written.
+fn list_dir(
+    volume: &plan::FatVolume,
+    reader: &mut impl SectorReader,
+    cluster: u32,
+) -> Vec<DirEntry> {
+    let mut entries = [DirEntry {
+        name: [0; 11],
+        attr: 0,
+        cluster: 0,
+        size: 0,
+    }; MAX_DIR_READ];
+    let count = read_dir(volume, reader, cluster, &mut entries);
+    entries[..count].to_vec()
 }
 
 #[test]
