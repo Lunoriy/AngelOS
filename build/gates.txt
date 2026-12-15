@@ -1,27 +1,19 @@
-branch=feat/hotplug
-base=bd5b08bd5fb8c6ad60c3db0d143491cb96ce97be
+branch=splash
+base=67bc02087f182eb90b7271161021faa7304d1cf0
 reapply=false
-From https://github.com/Lunoriy/AngelOS
-   07dfab1..9ecf4be  freebuff/a6332a3642d70f050111b53d -> origin/freebuff/a6332a3642d70f050111b53d
-Switched to a new branch 'integrate/feat/hotplug'
+Switched to a new branch 'integrate/splash'
 M	build/gates.txt
-branch 'integrate/feat/hotplug' set up to track 'origin/main'.
+branch 'integrate/splash' set up to track 'origin/main'.
 checkout code=0
 Auto-merging CHANGELOG.md
-CONFLICT (content): Merge conflict in CHANGELOG.md
-Auto-merging kernel/src/shell/part12.rs
-Auto-merging kernel/src/vfs.rs
-CONFLICT (content): Merge conflict in kernel/src/vfs.rs
-Automatic merge failed; fix conflicts and then commit the result.
-merge code=1
-unmerged: CHANGELOG.md kernel/src/vfs.rs
+Auto-merging README.md
+Automatic merge went well; stopped before committing as requested
+merge code=0
+unmerged: 
 main.rs: no conflict
-md union CHANGELOG.md code=0
-Updated 1 path from the index
-theirs kernel/src/vfs.rs code=0
 commit code=0
-head is now b8f6fd4
-b8f6fd4 usb: handle connect and disconnect events at run time
+head is now 40ad44e
+40ad44e boot: paint an AngelOS splash during loader and first kernel steps
 stage gates
 gate check=0 build=0 docs=0 smoke=0
 stage record
