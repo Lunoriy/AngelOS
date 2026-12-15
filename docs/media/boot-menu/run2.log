@@ -14,27 +14,102 @@ AngelOS! UEFI loader
 [loader] bootmenu   shown   countdown 5 s
 [loader] bootmenu   stop    key pressed at 610 ms
 [loader] bootmenu   choice  serial-console "Serial console" | confirmed | 610 ms
-[loader] bootmenu   saved  serial-console to ANGELBOOT.CFG
+[loader] bootmenu   saved   serial-console to ANGELBOOT.CFG
 [loader] boot mode  serial-console (610 ms in menu)
 [loader] framebuffer unused for serial console mode
-[loader] rsdp       0x,fb7e000 | map 5616 bytes | kernel 19676 KiB
+[loader] rsdp       0x1fb7e000
+[loader] file       KERNEL.ELF (5682976 bytes)
+[loader] kernel     19676 KiB at 0x4000000, entry 0x4000000
+[loader] bootinfo   v2 160 bytes, 117 regions, 117 descriptors, 448 MiB usable
+[loader] handoff    ExitBootServices
+[loader] jump       bootinfo 0x1e058000, magic 0x414e47454c424f4f, size 160
+
+AngelOS!
+Built for Performance. Engineered for Control.
+Version 0.1.0 :: UEFI-native bring-up
+
+[ core ] loader       UEFI loader released firmware; kernel entry reached
+[ core ] ownership    firmware released; AngelOS! owns CPU, memory and devices
+[ mem  ] bootinfo     memory map re-parsed from handoff | 117 regions / 117 descriptors
+[ core ] bootinfo     validated | framebuffer none | rsdp 0x1fb7e000 | map 5616 bytes | kernel 19676 KiB
 [ mem  ] allocator    131072 frames (512 MiB) | 114752 free | bitmap 16 KiB at 0x5338000
 [ gop  ] runtime      framebuffer mapped for live console: no (banner only)
-[ mem ] paging       4-level, own CR3 0x1feda000, 512 MiB identity-mapped, NX/W^XHXİ]™B–ÈY[HH\™[š[™ÈÔ”ÓQT^Y\ÈÔ”ÓPT^Y\ÈPÈÛX\™Yİ]ÚYH\Ù\ˆÛÜY\Â–ÈY[HH×^–LLŒÚPˆ›Ù]HMˆÚPˆ
-È]HMÚPˆ–[XYÙHNMÚPˆ]ÔŒ•ÔÛ‚–ÈY[HHX\ÛXˆ‹ŒLˆÛ\ÜÙ\ÈÚPˆ[ˆHÛXˆYÙ\ÈÛØ˜[[ØÎˆ›Ş™XÂ–ÈÙH\œ›ÜˆÛÛ\ÜÚ]Üˆ[˜]˜Z[X›Nˆ›Èœ˜[YXY™™\ˆÙ[ÛY]HÛÛœÛÛHİ^\È\™Xİ–ÈXÜHHX›\È”ÑPQÜ\ÏLHPÑ‘ÈXØ[OLŒSĞTPÈ™XÌ–ÈHHİÙ\ˆÍHÓÕTHšXHLXHŒ
-LXˆ›Û™JH™\Ù]ÙHÜXÙHHÚYY[]HX\
-ˆZPˆXYŠB–ÈXÜHH˜YWİ[Y\LŒ[Mš]–ÈXÜHH]˜\ÙOL™YLRˆÈ[Y\œÈ™]ˆHSRSÈ›Ø™Y^Y\Â–ÈÚHHXØ[HÙYÛY[\Ù\ÈLMHˆ]šXÙ\ËLH[˜İ[ÛœÈNNHÛÛ™šYÈYÙ\Â–ÈZÚHHÛÛ›Û\ˆTOLÌL™\œÚ[ÛˆLOLÙˆÜ–ÈZÚHHÙXİÜˆ™XYLLˆ]\ÈÚYÛ˜]\™HXMMHš\œİXˆNL™–ÈZÚHHXHÙXİÜˆPHÜ›İH]\È™\šYšYYOLMYOLMY–È›YHHİÜ˜YÙH[˜]˜Z[X›Nˆ›È•“YHÛÛ›Û\ˆ[ˆÒHØØ[‚–ÈÜH[˜]˜Z[X›H›È›İXİ]™HP”ˆ[H
-\HQJB–ÈÙHØ[\\ˆ›Û™H
-›ÈÛÛ\ÜÚ]ÜŠH˜XÚÙÜ›İ[™İ^\È‘ŒLMN–È\˜ÚHÙİÜÈÜÏLÜÏLLLNÙYŒÌÍÈ\İHX–ÈÛÜ™HH[\œ\ÈİÛˆQPÈ™[X\YÈŒU›Ûİİ˜\L‹YH]İNÚ–È\œHH›İ]\ˆ]šXÙH™XİÜœÈŒL™HSĞTPÈS•
-ÈT”H\Ü]Ú\ˆØÚËYœ™YB–È™[˜ÚHØÈÎMÈRˆYX\İ\™YYØZ[œİHU–ÈÚHH\œ›Üˆ›ÈÒH[˜İ[Ûˆ
-Û\ÜÈËÌËÌÌ
-H[ˆHÒH]šXÙH\İ–ÈÛÜ™HHÛØÚÈTPÈ[Y\ˆLˆ
-YX\İ\™YHŠHTPÈ™YLSĞTPÈ™XÌ™Y\™Xİ[ÛœÈX\ÚÙY–ØÛØÚ×HÈŒ‹LL‹LMHNŒÍŒÍUÈLˆXÚÈ^Y\ˆÙ™œÙ]
-ÌZ[‚–ÈÛ\HÜ\ÈH\ØÛİ™\™Y”Ô\XÈTÈÛ›[™HÌ–İ›HHYÚœ˜[YH›Èœ™YHœ˜[YHX›İ™HHÚPˆ
-XXÚ[™H\ÈLLˆZPŠB–İ›HH\İİXÚÜÈÜHˆXˆÜHHˆˆ–İ›HHÙ[ˆ\İSHLLˆZPˆY[]K[X\YLLˆZP‚–İ›HH\Ù\ˆÜXÙH›ÛİX™˜ŒÌYÙHX\Y[ˆH\Ù\ˆÚ[™İÂ–İ›HHYÚY[[ÜH\İÚXÚÜÎˆTÔÂ–È›ÛİH\Ù\ÈÙ\È\œHH\ÈØËXØ[\È\XÈMH\Â–È›ÛİH™XYHÌÈ\ÈÈÚ[›Û\›Ùš[HS‘ÑSPVT‘“Ô“PSÑB–È™œÈH™YHLÈ\™XİÜšY\Ëš[\È›ÛİÛİÛ™\‹Û[ÙHÚXÚÜÎˆTÔÂ–È™œÈH[™Ù[œÈ›È[™Ù[]H\][ÛˆÚ]›ÛÛH›ÜˆH›Û[YB–È™œÈHİÜ™H[˜]˜Z[X›Nˆ›ÈÔ\][Ûˆ˜[YY[™Ù[]B–İ\Ù\œ×HXØÛİ[È›ÛİZYLÛYOKÜ›Ûİ[™Ù[ZYLLÛYOKÚÛYKØ[™Ù[
-\œÚ\İ[İÜ™HÚ[ˆ[™Ù[]H\È]˜Z[X›K™X[‘”È\™XİÜšY\ÊB–ÛÙÚ[—HØ]H\ÜİÛÜ™›Û\™Y›Ü™HHÚ[’ÑŒ‹RPPËTÒLM‹L]\˜][ÛœËÈÜ›Û™ÈšY\È[ˆÌÈš\œİ›Ûİ\ÚÜÈ›ÜˆH›Ûİ\ÜİÛÜ™–È™]HY\\ˆ[[ŒLÈ]Œ‹ŒTŒÌLŒÌˆ\ØÜš\ÜœÂ–È™]H[šÈXXÈLMŒŒLŒÍMˆ[šÈY\È[\œ\ÈX\ÚÙY™XÙZ]™HÛY–È™]HÛÛ™šYÈLŒŒ‹ŒMKÌİÈLŒŒ‹Œˆ
-Y˜][
-B–È™]HİXÚÈ]\›™]
-È\œ
-È\
-ÈXÛ\XÚÈ™XYB–Û™]HÙ[‹]\İLˆÚXÚÜË˜Z[\™\ÎˆTÔÂ–Û™]H]™HØ]]Ø^HLŒŒ‹Œˆ\œ™\ÛÛ™YY\ÈËÌÈ™\Y\ÈÈ\È[Y[İ]Èˆ\Â–İÙXˆHÙ[‹]\İLˆÚXÚÜË˜Z[\™\ÎˆTÔÂ–Ú[š]HÜ]ÛˆYH\Ù\‹\ÜXÙHÙ\šXÙHİ\\š\ÛÜ‚’Ù\›™[[š]X[^˜][ÛˆİXØÙ\ÜÙ[‚‚‚ˆ[™Ù[ÔÈHš\œİ›Ûİˆ›È\ÜİÛÜ™\ÈÙ]›Üˆ›Ûİ‚ˆÙ]Û™H›İÎÈHÚ[İ\ÈY\ˆH™^ÙÚ[‹‚“™]È\ÜİÛÜ™ˆ”™]\H™]È\ÜİÛÜ™ˆˆ\ÜİÛÜ™Ù]›Üˆ›Ûİ‚‚˜[™Ù[ÜÈÙÚ[ˆ›Ûİ”\ÜİÛÜ™ˆ•Ù[ÛÛYK›Ûİ‚‚ˆ›Ùš[HS‘ÑSPVT‘“Ô“PSÑHXÚÈL‚ˆ›ÛİÌÈ\ÈÈ›Û\ˆÚ[\H[›ÜˆHÛÛ[X[™\İ‚œ›Ûİ[™Ù[ÜÎ‹Ü›ÛİÈÚ[š]HYLB–Ú[š]H[™Ù[Z[š]Ù\šXÙHİ\\š\ÛÜ‚–Ú[š]Hİ\][\LB–Ú[š]HÚ[YL‚–Üİ˜×Hİ\][\LB–Üİ˜×HÚ[][]Y˜Z[\™B™\œÚ[Û‚[™Ù[ÔÈHŒKŒˆ\™Ù]—Í][šÛ›İÛ‹[›Û™BˆZ[™[X\ÙHÈ›×ÜİÈ[šXÏXX›ÜˆİÛ™\œÚ\š\›]Ø\™H™[X\ÙYÈ›Èš\›]Ø\™HÙ\šXÙ\ÈY\ˆ[™Ù™‚œ›Ûİ[™Ù[ÜÎ‹Ü›ÛİÈÚ[š]HÚ[^]LB–Ú[š]H™\İ\ÛXŞNˆİ\[™È™^][\–Ú[š]Hİ\][\L‚–Ú[š]HÚ[YL‚–Üİ˜×Hİ\][\L‚–Üİ˜×HX\™X]–Üİ˜×HX\™X]
+[ mem ] paging       4-level, own CR3 0x1feda000, 512 MiB identity-mapped, NX/W^X active
+[ mem ] hardening    CR4.SMEP=yes | CR4.SMAP=yes | AC cleared outside user copies
+[ mem ] w^x          text RX 1120 KiB | rodata 4296 KiB + data 14264 KiB NX | image 19680 KiB at 0x4000000 | CR0.WP on
+[ mem ] heap         slab 8..1024 B | 8 classes | 4 KiB in 1 slab pages | GlobalAlloc: Box, Vec
+[ gfx ] error        compositor unavailable: no framebuffer geometry | console stays direct
+[ acpi ] tables       RSDT | MADT cpus=1 | MCFG ecam=0xb0000000 | IOAPIC 0xfec00000
+[ pm   ] power      S5 SLP_TYP 5 via PM1a 0x604 (PM1b none) | reset 0xcf9 space 1 width 8 | identity map (2 MiB leaf)
+[ acpi ] fadt       pm_timer=0x608 len=4 | 24 bit
+[ acpi ] hpet       base=0xfed00000 | 100 MHz | 3 timers | rev 0x1 | MMIO probed=yes
+[ pci ] ecam       segment 0 buses 0-255 | 6 devices, 11 functions | 8199 config pages
+[ ahci ] controller  BAR5=0xc1084000 | version 0x10000 | PI=0x3f | port 0
+[ ahci ] sector 0    read 512 bytes | signature 0xaa55 | first eb 58 90 6d
+[ ahci ] dma        sector 0 DMA wrote 0 bytes | verified | VA=0x455d000 PA=0x455d000
+[ nvme ] storage    unavailable: no NVMe controller in PCI scan
+[ gpt ] unavailable  no protective MBR entry (type 0xEE)
+[ gfx ] wallpaper    none (no compositor) | background stays 0xFF101418
+[ arch ] gdt/tss      cs=0x08 ss=0x10 tr=0x18 | gdt 0x4af0080/0x37 | ist1 0x49b4080
+[ core ] interrupts   own IDT, PIC remapped to 0x20, PIT bootstrap 250 Hz, idle path sti;hlt
+[ irq  ] router       device vectors 0x60-0xfe | IOAPIC INTx + PIRQ | dispatcher lock-free
+[ bench] tsc          3857 MHz | measured against the PIT
+[ xhci ] error      no xHCI function (class 0x0C/0x03/0x30) in the PCI device list
+[ core ] clock        LAPIC timer 250 Hz (measured 249 Hz) | LAPIC 0xfee00000 | IOAPIC 0xfec00000, 24 redirections masked
+[clock] rtc         2026-12-15 05:36:34 UTC | 250 Hz tick layer | offset +0 min
+[ smp ] cpus       1 discovered | BSP apic 0 | APs online 0/0
+[vm ] high frame    no free frame above 1 GiB (machine has 512 MiB)
+[vm ] ist stacks  cpu 0 df 0x49b4080 pf 0x48b4080 | cpu 1 df 0x0 pf 0x0
+[vm ] self test   RAM 512 MiB | identity-mapped 512 MiB
+[vm ] user space   root 0x1bfb3000 | page 0x8000000000 mapped in the user window
+[vm ] high memory test 4 checks: PASS
+[ boot ] phases       gdt 0 ms | irq 1 ms | tsc-cal 48 ms | apic 95 ms
+[ boot ] ready        703 ms to shell prompt | profile ANGEL MAX PERFORMANCE
+[ vfs ] tree       13 directories, 0 files | root/owner/mode checks: PASS
+[ vfs ] angelfs    no AngelData partition with room for a volume
+[ vfs ] store      unavailable: no GPT partition named AngelData
+[users] accounts   root uid=0 home=/root | angel uid=1000 home=/home/angel (persistent store when AngelData is available, real VFS directories)
+[login] gate       password prompt before the shell | PBKDF2-HMAC-SHA256, 50000 iterations, 3 wrong tries then 30 s | first boot asks for the root password
+[ net ] adapter    Intel 8086:10d3 at 00:02.0 | BAR0 0xc1060000 | rx 32 tx 8 descriptors
+[ net ] link       mac 52:54:00:12:34:56 | link yes | interrupts masked, receive polled
+[ net ] config     10.0.2.15/24 gw 10.0.2.2 (default)
+[ net ] stack      ethernet + arp + ipv4 + icmp echo | ready
+[net] self-test  92 checks, 0 failures: PASS
+[net] live       gateway 10.0.2.2 | arp resolved yes | 3/3 replies | rtt 3 us | 0 timeouts | 2 ms
+[web ] self-test  12 checks, 0 failures: PASS
+[init] spawn      pid 1 | user-space service supervisor
+Kernel initialization successful.
+
+
+  AngelOS! first boot. No password is set for root.
+  Set one now; the shell starts after the next login.
+New password: 
+Retype new password: 
+  Password set for root.
+
+angelos login: root
+Password: 
+Welcome, root.
+
+  profile  ANGEL MAX PERFORMANCE   tick 250 Hz
+  boot     703 ms to prompt
+  shell    type help for the command list
+
+root@angelos:/root# [init] pid=1
+[init] angel-init service supervisor
+[init] start attempt=1
+[init] child pid=2
+[svc] start attempt=1
+[svc] simulated failure
+version
+AngelOS! 0.1.0
+  target      x86_64-unknown-none
+  build       release / no_std / panic=abort
+  ownership   firmware released; no firmware services after handoff
+root@angelos:/root# [init] child exit=1
+[init] restart policy: starting next attempt
+[init] start attempt=2
+[init] child pid=2
+[svc] start attempt=2
+[svc] heartbeat
+[svc] heartbeat
