@@ -39,6 +39,14 @@ make smoke   # headless boot test
 
 At the prompt, type `help`.
 
+## Download
+
+The [iso workflow](https://github.com/Lunoriy/AngelOS/actions/workflows/iso.yml)
+builds a hybrid UEFI ISO and uploads it as the `angelos-iso` artifact with
+`SHA256SUMS`, the serial log and a screenshot. Download
+`AngelOS-<version>-x86_64.iso`, write it to a USB stick, and see
+[docs/ISO.md](docs/ISO.md). The ISO is unsigned, so Secure Boot must be off.
+
 ## Boot video
 
 The `boot video` workflow records a real boot in QEMU and uploads the clip as

@@ -29,6 +29,7 @@ a new `## [<version>] - <date>` section.
   package signature, a typed `yes` warning for an unsigned index, and a
   transfer line with bytes and speed; see `docs/PACKAGES.md` and
   `tests/packages.rs`.
+- A hybrid UEFI ISO: the `iso` workflow builds and boot-tests `AngelOS-<version>-x86_64.iso` for CD-ROM and USB (`docs/ISO.md`).
 - The Files window can copy, rename and delete. Delete asks `y/n` first, F2 and
   F5 open a name line, and one status line reports done or the error. Copy and
   rename are a host-tested tree walk over the calls AngelFS already has; the
