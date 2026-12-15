@@ -1,21 +1,22 @@
-branch=feat/files-2
-base=39570461d83e1b381b2a0c8a9fb2746e33141252
+branch=feat/usb-mouse
+base=2c8c408461c617378023b549f231309bb5de0fdb
 reapply=false
-From https://github.com/Lunoriy/AngelOS
-   935a393..9870b05  feat/useradmin -> origin/feat/useradmin
-Switched to a new branch 'integrate/feat/files-2'
+Switched to a new branch 'integrate/feat/usb-mouse'
 M	build/gates.txt
-branch 'integrate/feat/files-2' set up to track 'origin/main'.
+branch 'integrate/feat/usb-mouse' set up to track 'origin/main'.
 checkout code=0
-Auto-merging kernel/Cargo.toml
-Auto-merging kernel/src/main.rs
-Automatic merge went well; stopped before committing as requested
-merge code=0
-unmerged: 
+Auto-merging docs/architecture/graphics.md
+CONFLICT (content): Merge conflict in docs/architecture/graphics.md
+Auto-merging kernel/src/input.rs
+CONFLICT (content): Merge conflict in kernel/src/input.rs
+Auto-merging kernel/src/xhci_core.rs
+Automatic merge failed; fix conflicts and then commit the result.
+merge code=1
+unmerged: docs/architecture/graphics.md kernel/src/input.rs
 main.rs: no conflict
+md union docs/architecture/graphics.md code=0
+Updated 1 path from the index
+theirs kernel/src/input.rs code=0
 commit code=0
-head is now 6db39b7
-6db39b7 feat: add the files view
-stage gates
-gate check=0 build=0 docs=0 smoke=0
-stage record
+head is now 8b7e591
+8b7e591 feat: add usb mouse support
