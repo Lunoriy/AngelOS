@@ -39,4 +39,16 @@ make smoke   # headless boot test
 
 At the prompt, type `help`.
 
+## Boot video
+
+The `boot video` workflow records a real boot in QEMU and uploads the clip as
+the `boot-video` artifact. It runs on demand and every night. The job fails
+when the boot does not reach the shell prompt, so a clip without a real boot
+cannot exist.
+
+The MP4 is not committed. To make your own, run `bash scripts/boot-video.sh`
+with QEMU, OVMF, ffmpeg and Pillow installed; the clip lands in
+`build/boot-video/`. The reference clip and its facts are in
+[docs/media/boot.txt](docs/media/boot.txt).
+
 AngelOS is released under the MIT license. See [LICENSE](LICENSE).
