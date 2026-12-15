@@ -148,18 +148,30 @@ impl Shell {
 
     /// Read a credential without recording it in history or echoing it. The
     /// caller must consume the returned bytes before the next shell command.
+    ///
+    /// Input is UTF-8 bytes and the line keeps the exact code points the
+    /// keyboard produced; each code point is masked by one `*` and removed as
+    /// a whole character on Backspace.
     fn read_secret(&mut self) -> Option<usize> {
         let mut len = 0usize;
+        let mut utf8 = crate::keymap::text::Utf8Decoder::new();
         loop {
             let byte = input::read_byte();
+            if utf8.is_pending() || byte >= 0x80 {
+                if let Some(ch) = utf8.feed(byte) {
+                    if !ch.is_control() && push_line_char(&mut len, ch) {
+                        serial::write_byte(b'*');
+                    }
+                }
+                continue;
+            }
             match byte {
                 b'\r' | b'\n' => {
                     serial::write_str("\n");
                     return Some(len);
                 }
                 0x7F | 0x08 => {
-                    if len > 0 {
-                        len -= 1;
+                    if pop_line_char(&mut len).is_some() {
                         serial::write_str("\x08 \x08");
                     }
                 }
@@ -168,9 +180,7 @@ impl Shell {
                     return None;
                 }
                 0x20..=0x7E => {
-                    if len < LINE_MAX {
-                        write_line_byte(len, byte);
-                        len += 1;
+                    if push_line_char(&mut len, byte as char) {
                         serial::write_byte(b'*');
                     }
                 }
@@ -181,18 +191,26 @@ impl Shell {
 
     fn read_line(&mut self) -> Option<usize> {
         let mut len = 0usize;
+        let mut utf8 = crate::keymap::text::Utf8Decoder::new();
         self.history_pos = self.history_count;
 
         loop {
             let byte = input::read_byte();
+            if utf8.is_pending() || byte >= 0x80 {
+                if let Some(ch) = utf8.feed(byte) {
+                    if !ch.is_control() && push_line_char(&mut len, ch) {
+                        echo_char(ch);
+                    }
+                }
+                continue;
+            }
             match byte {
                 b'\r' | b'\n' => {
                     serial::write_str("\n");
                     return Some(len);
                 }
                 0x7F | 0x08 => {
-                    if len > 0 {
-                        len -= 1;
+                    if pop_line_char(&mut len).is_some() {
                         serial::write_str("\x08 \x08");
                     }
                 }
@@ -206,6 +224,7 @@ impl Shell {
                 }
                 0x15 => {
                     len = 0;
+                    utf8.reset();
                     redraw(len);
                 }
                 b'\t' => {
@@ -217,9 +236,7 @@ impl Shell {
                     redraw(len);
                 }
                 0x20..=0x7E => {
-                    if len < LINE_MAX {
-                        write_line_byte(len, byte);
-                        len += 1;
+                    if push_line_char(&mut len, byte as char) {
                         serial::write_byte(byte);
                     }
                 }
@@ -255,6 +272,28 @@ fn write_line_byte(index: usize, byte: u8) {
     }
 }
 
+fn line_slice() -> &'static mut [u8] {
+    // SAFETY: only the shell thread touches LINE, exactly as with the helpers
+    // above; the slice points at the static buffer itself.
+    unsafe { core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(LINE) as *mut u8, LINE_MAX) }
+}
+
+fn push_line_char(len: &mut usize, ch: char) -> bool {
+    crate::keymap::text::append_char(line_slice(), len, ch) > 0
+}
+
+fn pop_line_char(len: &mut usize) -> Option<char> {
+    crate::keymap::text::pop_char(line_slice(), len)
+}
+
+fn echo_char(ch: char) {
+    let mut encoded = [0u8; 4];
+    let count = crate::keymap::text::encode_char(ch, &mut encoded);
+    for byte in &encoded[..count] {
+        serial::write_byte(*byte);
+    }
+}
+
 fn line_text(len: usize) -> &'static str {
     let len = len.min(LINE_MAX);
     let pointer = core::ptr::addr_of!(LINE) as *const u8;
@@ -282,7 +321,9 @@ fn print_prompt() {
         .and_then(|len| core::str::from_utf8(&cwd[..len]).ok())
         .unwrap_or("/");
     serial::write_str(cwd_text);
-    serial::write_str("\x1b[0m");
+    serial::write_str("\x1b[0m\x1b[38;5;244m[");
+    serial::write_str(crate::keymap::current().label());
+    serial::write_str("]\x1b[0m");
     if account.is_root() {
         serial::write_str("\x1b[38;5;203m#\x1b[0m ");
     } else {
@@ -302,6 +343,10 @@ fn print_welcome() {
     crate::kprintln!("");
     crate::kprintln!("  profile  \x1b[38;5;213m{}\x1b[0m   tick {} Hz", profile::current().name(), interrupts::tick_hz());
     crate::kprintln!("  boot     {} ms to prompt", crate::boot_time_ms());
+    crate::kprintln!(
+        "  layout   \x1b[38;5;213m{}\x1b[0m (Ctrl+Alt+L switches; layout [us|de])",
+        crate::keymap::current().label()
+    );
     crate::kprintln!("  shell    type \x1b[1mhelp\x1b[0m for the command list");
     crate::kprintln!("");
 }
