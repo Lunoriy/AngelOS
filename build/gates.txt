@@ -1,27 +1,267 @@
-branch=feat/hotplug
-base=bd5b08bd5fb8c6ad60c3db0d143491cb96ce97be
+branch=fix/xhci-boot
+base=67bc02087f182eb90b7271161021faa7304d1cf0
 reapply=false
-From https://github.com/Lunoriy/AngelOS
-   07dfab1..9ecf4be  freebuff/a6332a3642d70f050111b53d -> origin/freebuff/a6332a3642d70f050111b53d
-Switched to a new branch 'integrate/feat/hotplug'
+Switched to a new branch 'integrate/fix/xhci-boot'
 M	build/gates.txt
-branch 'integrate/feat/hotplug' set up to track 'origin/main'.
+branch 'integrate/fix/xhci-boot' set up to track 'origin/main'.
 checkout code=0
-Auto-merging CHANGELOG.md
-CONFLICT (content): Merge conflict in CHANGELOG.md
-Auto-merging kernel/src/shell/part12.rs
-Auto-merging kernel/src/vfs.rs
-CONFLICT (content): Merge conflict in kernel/src/vfs.rs
+Auto-merging docs/architecture/usb.md
+CONFLICT (content): Merge conflict in docs/architecture/usb.md
+Auto-merging kernel/src/xhci.rs
+CONFLICT (content): Merge conflict in kernel/src/xhci.rs
 Automatic merge failed; fix conflicts and then commit the result.
 merge code=1
-unmerged: CHANGELOG.md kernel/src/vfs.rs
+unmerged: docs/architecture/usb.md kernel/src/xhci.rs
 main.rs: no conflict
-md union CHANGELOG.md code=0
+md union docs/architecture/usb.md code=0
 Updated 1 path from the index
-theirs kernel/src/vfs.rs code=0
+theirs kernel/src/xhci.rs code=0
 commit code=0
-head is now b8f6fd4
-b8f6fd4 usb: handle connect and disconnect events at run time
+head is now 72a9227
+72a9227 Fix the xHCI boot hang with a QEMU xHCI controller
 stage gates
-gate check=0 build=0 docs=0 smoke=0
+gate check=101 build=101 docs=0 smoke=1
+--- check tail
+[1m[91merror[E0433][0m[1m: cannot find `usb_mount` in `xhci`[0m
+   [1m[94m--> [0mkernel/src/shell/part09.rs:454:37
+    [1m[94m|[0m
+[1m[94m454[0m [1m[94m|[0m         "usb" => match crate::xhci::usb_mount::mount() {
+    [1m[94m|[0m                                     [1m[91m^^^^^^^^^[0m [1m[91mcould not find `usb_mount` in `xhci`[0m
+
+[1m[91merror[E0433][0m[1m: cannot find `usb_mount` in `xhci`[0m
+   [1m[94m--> [0mkernel/src/shell/part09.rs:467:34
+    [1m[94m|[0m
+[1m[94m467[0m [1m[94m|[0m                     crate::xhci::usb_mount::MOUNT_POINT,
+    [1m[94m|[0m                                  [1m[91m^^^^^^^^^[0m [1m[91mcould not find `usb_mount` in `xhci`[0m
+
+[1m[91merror[E0433][0m[1m: cannot find `usb_mount` in `xhci`[0m
+   [1m[94m--> [0mkernel/src/shell/part09.rs:468:34
+    [1m[94m|[0m
+[1m[94m468[0m [1m[94m|[0m                     crate::xhci::usb_mount::MOUNT_POINT,
+    [1m[94m|[0m                                  [1m[91m^^^^^^^^^[0m [1m[91mcould not find `usb_mount` in `xhci`[0m
+
+[1m[91merror[E0433][0m[1m: cannot find `usb_mount` in `xhci`[0m
+   [1m[94m--> [0mkernel/src/shell/part09.rs:469:34
+    [1m[94m|[0m
+[1m[94m469[0m [1m[94m|[0m                     crate::xhci::usb_mount::MOUNT_POINT
+    [1m[94m|[0m                                  [1m[91m^^^^^^^^^[0m [1m[91mcould not find `usb_mount` in `xhci`[0m
+
+[1m[91merror[E0433][0m[1m: cannot find `usb_mount` in `xhci`[0m
+   [1m[94m--> [0mkernel/src/vfs.rs:659:39
+    [1m[94m|[0m
+[1m[94m659[0m [1m[94m|[0m     if let Some(entry) = crate::xhci::usb_mount::stat(path) {
+    [1m[94m|[0m                                       [1m[91m^^^^^^^^^[0m [1m[91mcould not find `usb_mount` in `xhci`[0m
+
+[1m[91merror[E0433][0m[1m: cannot find `usb_mount` in `xhci`[0m
+   [1m[94m--> [0mkernel/src/vfs.rs:670:40
+    [1m[94m|[0m
+[1m[94m670[0m [1m[94m|[0m     if let Some(result) = crate::xhci::usb_mount::list(path) {
+    [1m[94m|[0m                                        [1m[91m^^^^^^^^^[0m [1m[91mcould not find `usb_mount` in `xhci`[0m
+
+[1m[91merror[E0433][0m[1m: cannot find `usb_mount` in `xhci`[0m
+   [1m[94m--> [0mkernel/src/vfs.rs:895:40
+    [1m[94m|[0m
+[1m[94m895[0m [1m[94m|[0m     if let Some(result) = crate::xhci::usb_mount::read_file(path) {
+    [1m[94m|[0m                                        [1m[91m^^^^^^^^^[0m [1m[91mcould not find `usb_mount` in `xhci`[0m
+
+[1m[91merror[E0425][0m[1m: cannot find function `devices` in module `crate::xhci`[0m
+   [1m[94m--> [0mkernel/src/shell/part09.rs:352:32
+    [1m[94m|[0m
+[1m[94m352[0m [1m[94m|[0m     let devices = crate::xhci::devices();
+    [1m[94m|[0m                                [1m[91m^^^^^^^[0m [1m[91mnot found in `crate::xhci`[0m
+
+[1m[33mwarning[0m[1m: unused imports: `EFFECTIVE_CAP`, `flush`, and `path`[0m
+   [1m[94m--> [0mkernel/src/log.rs:470:32
+    [1m[94m|[0m
+[1m[94m470[0m [1m[94m|[0m pub use kernel_side::{capture, flush, init, path, EFFECTIVE_CAP};
+    [1m[94m|[0m                                [1m[33m^^^^^[0m        [1m[33m^^^^[0m  [1m[33m^^^^^^^^^^^^^[0m
+    [1m[94m|[0m
+    [1m[94m= [0m[1mnote[0m: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+[1m[33mwarning[0m[1m: value assigned to `block` is never read[0m
+   [1m[94m--> [0mkernel/src/browser/crypto.rs:446:25
+    [1m[94m|[0m
+[1m[94m446[0m [1m[94m|[0m         let mut block = [0u8; 16];
+    [1m[94m|[0m                         [1m[33m^^^^^^^^^[0m [1m[33mthis value is reassigned later and never used[0m
+[1m[94m...[0m
+[1m[94m450[0m [1m[94m|[0m             block = counter;
+    [1m[94m|[0m             [1m[94m---------------[0m [1m[94m`block` is overwritten here before the previous value is read[0m
+    [1m[94m|[0m
+    [1m[94m= [0m[1mnote[0m: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+[1m[33mwarning[0m[1m: value assigned to `block` is never read[0m
+   [1m[94m--> [0mkernel/src/browser/crypto.rs:479:25
+    [1m[94m|[0m
+[1m[94m479[0m [1m[94m|[0m         let mut block = [0u8; 16];
+    [1m[94m|[0m                         [1m[33m^^^^^^^^^[0m [1m[33mthis value is reassigned later and never used[0m
+[1m[94m...[0m
+[1m[94m483[0m [1m[94m|[0m             block = counter;
+    [1m[94m|[0m             [1m[94m---------------[0m [1m[94m`block` is overwritten here before the previous value is read[0m
+
+[1mSome errors have detailed explanations: E0425, E0432, E0433.[0m
+[1mFor more information about an error, try `rustc --explain E0425`.[0m
+[1m[33mwarning[0m: `angelos-kernel` (bin "angelos") generated 3 warnings
+[1m[91merror[0m: could not compile `angelos-kernel` (bin "angelos") due to 17 previous errors; 3 warnings emitted
+--- build tail
+[1m[91merror[E0433][0m[1m: cannot find `usb_mount` in `xhci`[0m
+   [1m[94m--> [0mkernel/src/shell/part09.rs:454:37
+    [1m[94m|[0m
+[1m[94m454[0m [1m[94m|[0m         "usb" => match crate::xhci::usb_mount::mount() {
+    [1m[94m|[0m                                     [1m[91m^^^^^^^^^[0m [1m[91mcould not find `usb_mount` in `xhci`[0m
+
+[1m[91merror[E0433][0m[1m: cannot find `usb_mount` in `xhci`[0m
+   [1m[94m--> [0mkernel/src/shell/part09.rs:467:34
+    [1m[94m|[0m
+[1m[94m467[0m [1m[94m|[0m                     crate::xhci::usb_mount::MOUNT_POINT,
+    [1m[94m|[0m                                  [1m[91m^^^^^^^^^[0m [1m[91mcould not find `usb_mount` in `xhci`[0m
+
+[1m[91merror[E0433][0m[1m: cannot find `usb_mount` in `xhci`[0m
+   [1m[94m--> [0mkernel/src/shell/part09.rs:468:34
+    [1m[94m|[0m
+[1m[94m468[0m [1m[94m|[0m                     crate::xhci::usb_mount::MOUNT_POINT,
+    [1m[94m|[0m                                  [1m[91m^^^^^^^^^[0m [1m[91mcould not find `usb_mount` in `xhci`[0m
+
+[1m[91merror[E0433][0m[1m: cannot find `usb_mount` in `xhci`[0m
+   [1m[94m--> [0mkernel/src/shell/part09.rs:469:34
+    [1m[94m|[0m
+[1m[94m469[0m [1m[94m|[0m                     crate::xhci::usb_mount::MOUNT_POINT
+    [1m[94m|[0m                                  [1m[91m^^^^^^^^^[0m [1m[91mcould not find `usb_mount` in `xhci`[0m
+
+[1m[91merror[E0433][0m[1m: cannot find `usb_mount` in `xhci`[0m
+   [1m[94m--> [0mkernel/src/vfs.rs:659:39
+    [1m[94m|[0m
+[1m[94m659[0m [1m[94m|[0m     if let Some(entry) = crate::xhci::usb_mount::stat(path) {
+    [1m[94m|[0m                                       [1m[91m^^^^^^^^^[0m [1m[91mcould not find `usb_mount` in `xhci`[0m
+
+[1m[91merror[E0433][0m[1m: cannot find `usb_mount` in `xhci`[0m
+   [1m[94m--> [0mkernel/src/vfs.rs:670:40
+    [1m[94m|[0m
+[1m[94m670[0m [1m[94m|[0m     if let Some(result) = crate::xhci::usb_mount::list(path) {
+    [1m[94m|[0m                                        [1m[91m^^^^^^^^^[0m [1m[91mcould not find `usb_mount` in `xhci`[0m
+
+[1m[91merror[E0433][0m[1m: cannot find `usb_mount` in `xhci`[0m
+   [1m[94m--> [0mkernel/src/vfs.rs:895:40
+    [1m[94m|[0m
+[1m[94m895[0m [1m[94m|[0m     if let Some(result) = crate::xhci::usb_mount::read_file(path) {
+    [1m[94m|[0m                                        [1m[91m^^^^^^^^^[0m [1m[91mcould not find `usb_mount` in `xhci`[0m
+
+[1m[91merror[E0425][0m[1m: cannot find function `devices` in module `crate::xhci`[0m
+   [1m[94m--> [0mkernel/src/shell/part09.rs:352:32
+    [1m[94m|[0m
+[1m[94m352[0m [1m[94m|[0m     let devices = crate::xhci::devices();
+    [1m[94m|[0m                                [1m[91m^^^^^^^[0m [1m[91mnot found in `crate::xhci`[0m
+
+[1m[33mwarning[0m[1m: unused imports: `EFFECTIVE_CAP`, `flush`, and `path`[0m
+   [1m[94m--> [0mkernel/src/log.rs:470:32
+    [1m[94m|[0m
+[1m[94m470[0m [1m[94m|[0m pub use kernel_side::{capture, flush, init, path, EFFECTIVE_CAP};
+    [1m[94m|[0m                                [1m[33m^^^^^[0m        [1m[33m^^^^[0m  [1m[33m^^^^^^^^^^^^^[0m
+    [1m[94m|[0m
+    [1m[94m= [0m[1mnote[0m: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+[1m[33mwarning[0m[1m: value assigned to `block` is never read[0m
+   [1m[94m--> [0mkernel/src/browser/crypto.rs:446:25
+    [1m[94m|[0m
+[1m[94m446[0m [1m[94m|[0m         let mut block = [0u8; 16];
+    [1m[94m|[0m                         [1m[33m^^^^^^^^^[0m [1m[33mthis value is reassigned later and never used[0m
+[1m[94m...[0m
+[1m[94m450[0m [1m[94m|[0m             block = counter;
+    [1m[94m|[0m             [1m[94m---------------[0m [1m[94m`block` is overwritten here before the previous value is read[0m
+    [1m[94m|[0m
+    [1m[94m= [0m[1mnote[0m: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+[1m[33mwarning[0m[1m: value assigned to `block` is never read[0m
+   [1m[94m--> [0mkernel/src/browser/crypto.rs:479:25
+    [1m[94m|[0m
+[1m[94m479[0m [1m[94m|[0m         let mut block = [0u8; 16];
+    [1m[94m|[0m                         [1m[33m^^^^^^^^^[0m [1m[33mthis value is reassigned later and never used[0m
+[1m[94m...[0m
+[1m[94m483[0m [1m[94m|[0m             block = counter;
+    [1m[94m|[0m             [1m[94m---------------[0m [1m[94m`block` is overwritten here before the previous value is read[0m
+
+[1mSome errors have detailed explanations: E0425, E0432, E0433.[0m
+[1mFor more information about an error, try `rustc --explain E0425`.[0m
+[1m[33mwarning[0m: `angelos-kernel` (bin "angelos") generated 3 warnings
+[1m[91merror[0m: could not compile `angelos-kernel` (bin "angelos") due to 17 previous errors; 3 warnings emitted
+--- smoke tail
+   [1m[94m--> [0mkernel/src/shell/part09.rs:454:37
+    [1m[94m|[0m
+[1m[94m454[0m [1m[94m|[0m         "usb" => match crate::xhci::usb_mount::mount() {
+    [1m[94m|[0m                                     [1m[91m^^^^^^^^^[0m [1m[91mcould not find `usb_mount` in `xhci`[0m
+
+[1m[91merror[E0433][0m[1m: cannot find `usb_mount` in `xhci`[0m
+   [1m[94m--> [0mkernel/src/shell/part09.rs:467:34
+    [1m[94m|[0m
+[1m[94m467[0m [1m[94m|[0m                     crate::xhci::usb_mount::MOUNT_POINT,
+    [1m[94m|[0m                                  [1m[91m^^^^^^^^^[0m [1m[91mcould not find `usb_mount` in `xhci`[0m
+
+[1m[91merror[E0433][0m[1m: cannot find `usb_mount` in `xhci`[0m
+   [1m[94m--> [0mkernel/src/shell/part09.rs:468:34
+    [1m[94m|[0m
+[1m[94m468[0m [1m[94m|[0m                     crate::xhci::usb_mount::MOUNT_POINT,
+    [1m[94m|[0m                                  [1m[91m^^^^^^^^^[0m [1m[91mcould not find `usb_mount` in `xhci`[0m
+
+[1m[91merror[E0433][0m[1m: cannot find `usb_mount` in `xhci`[0m
+   [1m[94m--> [0mkernel/src/shell/part09.rs:469:34
+    [1m[94m|[0m
+[1m[94m469[0m [1m[94m|[0m                     crate::xhci::usb_mount::MOUNT_POINT
+    [1m[94m|[0m                                  [1m[91m^^^^^^^^^[0m [1m[91mcould not find `usb_mount` in `xhci`[0m
+
+[1m[91merror[E0433][0m[1m: cannot find `usb_mount` in `xhci`[0m
+   [1m[94m--> [0mkernel/src/vfs.rs:659:39
+    [1m[94m|[0m
+[1m[94m659[0m [1m[94m|[0m     if let Some(entry) = crate::xhci::usb_mount::stat(path) {
+    [1m[94m|[0m                                       [1m[91m^^^^^^^^^[0m [1m[91mcould not find `usb_mount` in `xhci`[0m
+
+[1m[91merror[E0433][0m[1m: cannot find `usb_mount` in `xhci`[0m
+   [1m[94m--> [0mkernel/src/vfs.rs:670:40
+    [1m[94m|[0m
+[1m[94m670[0m [1m[94m|[0m     if let Some(result) = crate::xhci::usb_mount::list(path) {
+    [1m[94m|[0m                                        [1m[91m^^^^^^^^^[0m [1m[91mcould not find `usb_mount` in `xhci`[0m
+
+[1m[91merror[E0433][0m[1m: cannot find `usb_mount` in `xhci`[0m
+   [1m[94m--> [0mkernel/src/vfs.rs:895:40
+    [1m[94m|[0m
+[1m[94m895[0m [1m[94m|[0m     if let Some(result) = crate::xhci::usb_mount::read_file(path) {
+    [1m[94m|[0m                                        [1m[91m^^^^^^^^^[0m [1m[91mcould not find `usb_mount` in `xhci`[0m
+
+[1m[91merror[E0425][0m[1m: cannot find function `devices` in module `crate::xhci`[0m
+   [1m[94m--> [0mkernel/src/shell/part09.rs:352:32
+    [1m[94m|[0m
+[1m[94m352[0m [1m[94m|[0m     let devices = crate::xhci::devices();
+    [1m[94m|[0m                                [1m[91m^^^^^^^[0m [1m[91mnot found in `crate::xhci`[0m
+
+[1m[33mwarning[0m[1m: unused imports: `EFFECTIVE_CAP`, `flush`, and `path`[0m
+   [1m[94m--> [0mkernel/src/log.rs:470:32
+    [1m[94m|[0m
+[1m[94m470[0m [1m[94m|[0m pub use kernel_side::{capture, flush, init, path, EFFECTIVE_CAP};
+    [1m[94m|[0m                                [1m[33m^^^^^[0m        [1m[33m^^^^[0m  [1m[33m^^^^^^^^^^^^^[0m
+    [1m[94m|[0m
+    [1m[94m= [0m[1mnote[0m: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+[1m[33mwarning[0m[1m: value assigned to `block` is never read[0m
+   [1m[94m--> [0mkernel/src/browser/crypto.rs:446:25
+    [1m[94m|[0m
+[1m[94m446[0m [1m[94m|[0m         let mut block = [0u8; 16];
+    [1m[94m|[0m                         [1m[33m^^^^^^^^^[0m [1m[33mthis value is reassigned later and never used[0m
+[1m[94m...[0m
+[1m[94m450[0m [1m[94m|[0m             block = counter;
+    [1m[94m|[0m             [1m[94m---------------[0m [1m[94m`block` is overwritten here before the previous value is read[0m
+    [1m[94m|[0m
+    [1m[94m= [0m[1mnote[0m: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+[1m[33mwarning[0m[1m: value assigned to `block` is never read[0m
+   [1m[94m--> [0mkernel/src/browser/crypto.rs:479:25
+    [1m[94m|[0m
+[1m[94m479[0m [1m[94m|[0m         let mut block = [0u8; 16];
+    [1m[94m|[0m                         [1m[33m^^^^^^^^^[0m [1m[33mthis value is reassigned later and never used[0m
+[1m[94m...[0m
+[1m[94m483[0m [1m[94m|[0m             block = counter;
+    [1m[94m|[0m             [1m[94m---------------[0m [1m[94m`block` is overwritten here before the previous value is read[0m
+
+[1mSome errors have detailed explanations: E0425, E0432, E0433.[0m
+[1mFor more information about an error, try `rustc --explain E0425`.[0m
+[1m[33mwarning[0m: `angelos-kernel` (bin "angelos") generated 3 warnings
+[1m[91merror[0m: could not compile `angelos-kernel` (bin "angelos") due to 17 previous errors; 3 warnings emitted
+[smoke] build failed
 stage record
