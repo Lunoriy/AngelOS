@@ -12,6 +12,13 @@ a new `## [<version>] - <date>` section.
 
 ### Added
 
+- A hybrid UEFI ISO: the `iso` workflow (`scripts/make-iso.sh`,
+  `scripts/iso-boot-proof.sh`) packs the GPT/FAT ESP from `scripts/make-image.sh`
+  into `AngelOS-<version>-x86_64.iso`, boots it in QEMU + OVMF from a CD-ROM and
+  as a USB stick with no disk, and uploads the ISO, checksums, serial logs,
+  screenshot and proof as the `angelos-iso` artifact. `docs/ISO.md` covers the
+  build, writing on Linux, macOS and Windows, checksums, and the missing
+  signature and physical-hardware test.
 - The Files window can copy, rename and delete. Delete asks `y/n` first, F2 and
   F5 open a name line, and one status line reports done or the error. Copy and
   rename are a host-tested tree walk over the calls AngelFS already has; the
