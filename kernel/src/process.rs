@@ -7,6 +7,7 @@
 
 use core::sync::atomic::{fence, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
+use crate::linux_syscall::{FdKind, FdTable};
 use crate::{memmap, paging};
 
 pub const MAX_PROCESSES: usize = 16;
@@ -27,6 +28,12 @@ pub struct Process {
     pub thread_id: AtomicU64,
     pub next_mmap: AtomicU64,
     pub fds: AtomicU32,
+    /// 0 for the native AngelOS ABI, 1 for the Linux x86-64 ABI.
+    pub linux: AtomicU8,
+    /// Linux descriptors 0/1/2 mapped to the console.
+    pub linux_fds: FdTable,
+    /// Current program break of the Linux heap window.
+    pub brk: AtomicU64,
     pub name: [u8; 16],
 }
 
@@ -43,6 +50,9 @@ impl Process {
             thread_id: AtomicU64::new(0),
             next_mmap: AtomicU64::new(MMAP_BASE),
             fds: AtomicU32::new(0b111),
+            linux: AtomicU8::new(0),
+            linux_fds: FdTable::console(),
+            brk: AtomicU64::new(BRK_BASE),
             name: [0; 16],
         }
     }
@@ -76,6 +86,9 @@ pub fn allocate(parent: u32, root: u64, name: &str, uid: u32, gid: u32) -> Optio
                 (*slot).thread_id.store(0, Ordering::Release);
                 (*slot).next_mmap.store(MMAP_BASE, Ordering::Release);
                 (*slot).fds.store(0b111, Ordering::Release);
+                (*slot).linux.store(0, Ordering::Release);
+                (*slot).linux_fds.reset_console();
+                (*slot).brk.store(BRK_BASE, Ordering::Release);
                 (*slot).name = [0; 16];
                 let bytes = name.as_bytes();
                 let count = bytes.len().min(15);
@@ -104,6 +117,29 @@ pub fn close_fd(index: usize, fd: u64) -> bool {
     let bit = 1u32 << fd;
     let previous = PROCESSES[index].fds.fetch_and(!bit, Ordering::AcqRel);
     previous & bit != 0
+}
+
+/// Select the Linux x86-64 system call table for this process.
+pub fn set_linux_abi(index: usize, enabled: bool) {
+    if index < MAX_PROCESSES {
+        PROCESSES[index]
+            .linux
+            .store(enabled as u8, Ordering::Release);
+    }
+}
+
+pub fn uses_linux(index: usize) -> bool {
+    index < MAX_PROCESSES && PROCESSES[index].linux.load(Ordering::Acquire) != 0
+}
+
+/// Descriptor kind in the Linux table: 0 is console input, 1 and 2 are console
+/// output. Unknown or closed descriptors report `FdKind::Closed`.
+pub fn linux_fd(index: usize, fd: u64) -> FdKind {
+    if index >= MAX_PROCESSES {
+        FdKind::Closed
+    } else {
+        PROCESSES[index].linux_fds.kind(fd)
+    }
 }
 
 pub fn release(index: usize) {
@@ -227,6 +263,69 @@ pub fn wait(parent_pid: u32, child_pid: u32) -> i32 {
 /// value 0x6000_0000 was inside the previous 1 GiB window; it is now derived
 /// from the window constants so the two cannot drift apart again.
 const MMAP_BASE: u64 = paging::USER_STACK_TOP + 0x0100_0000;
+
+/// Simple Linux heap window: 8 MiB directly above the user stack and below
+/// the first mmap cursor, so the two mappings can never overlap.
+const BRK_BASE: u64 = paging::USER_STACK_TOP + 0x0080_0000;
+const BRK_LIMIT: u64 = MMAP_BASE;
+
+fn page_end(address: u64) -> u64 {
+    (address + memmap::PAGE_SIZE - 1) & !(memmap::PAGE_SIZE - 1)
+}
+
+fn unmap_user_pages(root: u64, start: u64, end: u64) {
+    let mut page = start;
+    while page < end {
+        if let Some(physical) = paging::translate_in(root, page) {
+            if paging::unmap_user_page(root, page) {
+                memmap::free_frames(physical & !(memmap::PAGE_SIZE - 1), 1);
+            }
+        }
+        page += memmap::PAGE_SIZE;
+    }
+}
+
+/// Linux brk(2): move the program break inside the fixed heap window. Returns
+/// the requested break on success and the old break on an invalid request or
+/// when a frame cannot be mapped (the Linux convention; brk does not return an
+/// errno). Pages a failed call mapped are rolled back.
+pub fn brk(index: usize, requested: u64) -> u64 {
+    if index >= MAX_PROCESSES {
+        return 0;
+    }
+    let root = root(index);
+    if root == 0 {
+        return BRK_BASE;
+    }
+    let old = PROCESSES[index].brk.load(Ordering::Acquire);
+    if requested == 0 || requested == old {
+        return old;
+    }
+    if requested < BRK_BASE || requested > BRK_LIMIT {
+        return old;
+    }
+    let old_end = page_end(old);
+    let new_end = page_end(requested);
+    if new_end > old_end {
+        let mut page = old_end;
+        while page < new_end {
+            let Some(frame) = memmap::alloc_zeroed_frame() else {
+                unmap_user_pages(root, old_end, page);
+                return old;
+            };
+            if !paging::map_user_page(root, page, frame, true, false) {
+                memmap::free_frames(frame, 1);
+                unmap_user_pages(root, old_end, page);
+                return old;
+            }
+            page += memmap::PAGE_SIZE;
+        }
+    } else if new_end < old_end {
+        unmap_user_pages(root, new_end, old_end);
+    }
+    PROCESSES[index].brk.store(requested, Ordering::Release);
+    requested
+}
 
 /// Anonymous private mapping. The process's bump cursor starts above the ELF
 /// image and user stack; mappings are page-aligned, zero-filled and never W+X.

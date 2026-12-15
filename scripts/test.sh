@@ -438,6 +438,21 @@ else
     FAILED_HOST=1
 fi
 
+# Host test for the Linux syscall layer: dispatch, argument and negative errno
+# conversion, user pointer validation, -ENOSYS for unsupported calls and the
+# per-process fd table. Nothing here boots the kernel.
+LINUX_HOST_LOG="$ROOT/build/linux-syscall-host.log"
+echo "[test] linux syscall host test"
+if "$RUSTC" --edition 2021 --test "$ROOT/tests/linux_syscall.rs" -o "$ROOT/build/linux_syscall_test" \
+    >"$LINUX_HOST_LOG" 2>&1 && "$ROOT/build/linux_syscall_test" >>"$LINUX_HOST_LOG" 2>&1; then
+    if ! host_result "linux syscall host test" "$LINUX_HOST_LOG" "$ROOT/tests/linux_syscall.rs"; then
+        FAILED_HOST=1
+    fi
+else
+    echo "  FAIL  linux syscall host test did not build or run, see build/linux-syscall-host.log"
+    FAILED_HOST=1
+fi
+
 # Independent host-side proof that the guest's NVMe Write/Flush reached the
 # backing image, not just a RAM buffer. LBA 1 carries the documented pattern.
 echo "[test] NVMe host readback"
