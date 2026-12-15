@@ -140,13 +140,13 @@ fn command_vm(args: &[&str]) {
             let ok = paging::self_test();
             crate::kprintln!(
                 "[vm ] page test    map/translate/unmap: {}",
-                if ok { "\x1b[38;5;82mPASS\x1b[0m" } else { "\x1b[38;5;203mFAIL\x1b[0m" }
+                status(ok)
             );
             let wx = paging::wx_self_test();
             crate::kprintln!(
                 "[vm ] wx test      NX/W^X: {} checks: {}",
                 wx.checks,
-                if wx.failures == 0 { "\x1b[38;5;82mPASS\x1b[0m" } else { "\x1b[38;5;203mFAIL\x1b[0m" }
+                status(wx.failures == 0)
             );
             if wx.failures != 0 {
                 crate::kprintln!("[vm ] failures     {} of {} W^X checks", wx.failures, wx.checks);
@@ -165,15 +165,15 @@ fn command_profile(args: &[&str]) {
         None => {
             crate::kprintln!("\x1b[1mPERFORMANCE PROFILES\x1b[0m");
             for profile in profile::Profile::ALL {
-                let marker = if profile == profile::current() { "\x1b[38;5;82m*\x1b[0m" } else { " " };
-                crate::kprintln!("  {} {:<22} tick {:>4} Hz  {}", marker, profile.short(), profile.policy().tick_hz, profile.description());
+                let marker = if profile == profile::current() { "*" } else { " " };
+                crate::kprintln!("  {} {:<22} tick {:>4} Hz  {}", Ink(OK, marker), profile.short(), profile.policy().tick_hz, profile.description());
             }
-            crate::kprintln!("  active: \x1b[38;5;213m{}\x1b[0m", profile::current().name());
+            crate::kprintln!("  active: {}", Ink(ACCENT, profile::current().name()));
         }
         Some(name) => match profile::Profile::from_name(name) {
             Some(profile) => {
                 let policy = profile::apply(profile);
-                crate::kprintln!("[perf] {} \x1b[38;5;82mactive\x1b[0m", profile.name());
+                crate::kprintln!("[perf] {} {}", profile.name(), Ink(OK, "active"));
                 crate::kprintln!("       tick         {} Hz  (enforced now)", policy.tick_hz);
                 crate::kprintln!("       placement    {}", policy.placement);
                 crate::kprintln!("       migration    {}", policy.migration);

@@ -293,9 +293,10 @@ fn angelfs_require_root(operation: &str) -> bool {
         return true;
     }
     crate::kprintln!(
-        "\x1b[38;5;203mangel: permission denied\x1b[0m: 'angelfs {}' requires root (try fly angelfs {})",
+        "{denied}: 'angelfs {}' requires root (try fly angelfs {})",
         operation,
-        operation
+        operation,
+        denied = Ink(ERROR, "angel: permission denied")
     );
     false
 }

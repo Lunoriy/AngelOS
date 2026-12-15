@@ -30,7 +30,7 @@ fn command_bluetooth(args: &[&str]) {
             print_bluetooth();
             crate::kprintln!(
                 "[bt] self-test  controller bring-up: {}",
-                if ok { "\x1b[38;5;82mPASS\x1b[0m" } else { "\x1b[38;5;203mFAIL\x1b[0m" }
+                status(ok)
             );
         }
         other => crate::kprintln!("[bt] usage        bluetooth [info|init|test]  (got '{}')", other),
@@ -70,7 +70,7 @@ fn print_bootinfo() {
         info.kernel_base,
         info.kernel_size / 1024,
         info.kernel_entry,
-        if valid { "\x1b[38;5;82mPASS\x1b[0m" } else { "\x1b[38;5;203mFAIL\x1b[0m" }
+        status(valid)
     );
     if !valid {
         crate::kprintln!("[bootinfo] error     {}", bootinfo::last_error());

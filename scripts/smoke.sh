@@ -118,7 +118,7 @@ expect "angelos login: "
 expect_re "\\[vfs\\] self-test +40 checks, 0 failures: PASS"
 expect_re "\\[heap\\] self-test +50 checks: PASS"
 expect_re "\\[vfs\\] list +/tmp"
-expect "ush> "
+expect "ush [US] root@angelos:"
 expect "Hello AngelOS! from Ring 3"
 
 if [ "$FAILED" -ne 0 ]; then

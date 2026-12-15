@@ -529,3 +529,52 @@ fn render_a_preview_image() {
     assert!(compositor.compose() > 0);
     write_ppm(&compositor, "build/terminal-preview.ppm");
 }
+
+#[path = "../kernel/src/shell/ui.rs"]
+mod shell_ui;
+
+#[test]
+fn shell_palette_survives_cell_storage() {
+    use terminal::palette::*;
+    let mut term = widget(10, 2);
+    for (column, ink) in [NORMAL, ACCENT, DIM, ERROR, OK].into_iter().enumerate() {
+        term.ink = ink;
+        term.feed(b'A');
+        assert_eq!(term.cell(0, column as u16).attr, ink);
+    }
+    let colour = |ink| rgb(ink, TEXT, GOLD);
+    assert_eq!(colour(ACCENT), 0x00ff_c14d);
+    assert_eq!(colour(NORMAL), terminal::DEFAULT_TEXT);
+    assert!(colour(DIM) < colour(NORMAL));
+    assert!(colour(ERROR) >> 16 > (colour(ERROR) >> 8 & 255));
+    assert!(colour(OK) >> 16 < (colour(OK) >> 8 & 255));
+    assert_eq!(shell_ui::status(true).0, OK);
+    assert_eq!(shell_ui::status(false).0, ERROR);
+}
+
+#[test]
+fn shell_prompt_is_plain_on_serial() {
+    use shell_ui::Prompt;
+    let root = Prompt { name: "root", path: "/root", root: true, layout: "US", ush: false };
+    assert_eq!(root.to_string(), "[US] root@angelos:/root# ");
+    let user = Prompt { name: "angel", path: "/tmp", root: false, layout: "DE", ush: true };
+    assert_eq!(user.to_string(), "ush [DE] angel@angelos:/tmp$ ");
+    for path in ["a".repeat(256), "é".repeat(128)] {
+        let long = Prompt { path: &path, ..user }.to_string();
+        assert!(long.len() <= 80 && long.starts_with("ush [DE] angel@angelos:..."));
+        assert!(long.ends_with("$ "));
+    }
+}
+
+#[test]
+fn shell_banner_fits_eighty_columns() {
+    for shell in ["angel", "angel-ush: ring 3"] {
+        let banner = shell_ui::Banner("0.1.0", shell).to_string();
+        let lines: Vec<_> = banner.lines().collect();
+        assert_eq!(lines.len(), 8);
+        assert!(lines.iter().all(|line| line.len() <= 80 && !line.contains('\x1b')));
+        assert!(lines[..6].iter().all(|row| !row.trim().is_empty()));
+        assert!(lines[6].contains("AngelOS 0.1.0") && lines[6].ends_with(shell));
+        assert!(lines[7].contains("help") && lines[7].contains("banner off"));
+    }
+}

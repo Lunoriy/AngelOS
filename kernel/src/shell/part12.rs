@@ -169,9 +169,10 @@ fn execute(text: &str) {
     );
     if root_only && !users::shell_is_root() {
         crate::kprintln!(
-            "\x1b[38;5;203mangel: permission denied\x1b[0m: '{}' requires root (try fly {})",
+            "{denied}: '{}' requires root (try fly {})",
             command,
-            command
+            command,
+            denied = Ink(ERROR, "angel: permission denied")
         );
         return;
     }
@@ -179,6 +180,18 @@ fn execute(text: &str) {
     match command {
         "" => {}
         "help" | "?" => print_help(),
+        "banner" => match args {
+            [] => print_welcome(),
+            ["on"] => {
+                shell().show_banner = true;
+                print_welcome();
+            }
+            ["off"] => {
+                shell().show_banner = false;
+                crate::kprintln!("{}", Ink(DIM, "Welcome disabled for this session."));
+            }
+            _ => crate::kprintln!("{}", Ink(ERROR, "usage: banner [on|off]")),
+        },
         "sysinfo" | "info" => print_sysinfo(),
         "hw" | "cpu" => print_hardware(),
         "arch" => print_arch(),
@@ -260,14 +273,16 @@ fn execute(text: &str) {
             if crate::pkg_shell::run_if_installed(other, args) {
                 return;
             }
-            crate::kprintln!("\x1b[38;5;203mangel: command not found: {}\x1b[0m", other);
-            crate::kprintln!("       type 'help' for the command list");
+            crate::kprintln!("{}", Ink(ERROR, format_args!("angel: command not found: {}", other)));
+            crate::kprintln!("{}", Ink(DIM, "       type 'help' for the command list"));
         }
     }
 }
 
 pub fn run() -> ! {
-    print_welcome();
+    if shell_ref().show_banner {
+        print_welcome();
+    }
     loop {
         print_prompt();
         let len = match shell().read_line() {

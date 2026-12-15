@@ -1,3 +1,4 @@
+#define ANGEL_MAIN_ARGS 1
 #include "runtime.h"
 
 static int same(const char *a, const char *b) {
@@ -11,11 +12,32 @@ static int same(const char *a, const char *b) {
     return *a == 0 && *b == 0;
 }
 
-int main(void) {
+static void welcome(const char *version) {
+    puts("AngelOS\nangel-ush: ");
+    puts(version);
+    puts("  |  x86-64  |  ring 3\nType help for commands or banner off to clear the screen.\n");
+}
+
+int main(int argc, char **argv, char **envp) {
+    (void)envp;
+    const char *version = argc >= 3 ? argv[2] : "standalone";
+    if (argc < 3) {
+        welcome(version);
+    }
     char line[64];
-    puts("angel-ush: type hello, info, memtest, exit\n");
     for (;;) {
-        puts("ush> ");
+        if (argc >= 3) {
+            puts(argv[1]);
+        } else {
+            i64 uid = user_getuid();
+            puts("ush [US] ");
+            if (uid == 0) {
+                puts("root@angelos:/# ");
+            } else {
+                put_i64(uid);
+                puts("@angelos:/$ ");
+            }
+        }
         i64 count = 0;
         while (count < (i64)sizeof(line) - 1) {
             char ch;
@@ -30,20 +52,25 @@ int main(void) {
             line[count++] = ch;
         }
         line[count] = 0;
-        if (same(line, "hello")) {
-            i64 child = user_spawn("hello");
+        if (same(line, "help")) {
+            puts("Shell\n"
+                 "  help             Show commands\n"
+                 "  banner [on|off]  Show the welcome or clear the screen\n"
+                 "  exit             Return to angel\n"
+                 "Programs\n"
+                 "  hello            Print a greeting\n"
+                 "  info             Show process information\n"
+                 "  memtest          Test memory\n");
+        } else if (same(line, "banner") || same(line, "banner on")) {
+            welcome(version);
+        } else if (same(line, "banner off")) {
+            puts("\x1b[2J\x1b[1H");
+        } else if (same(line, "hello") || same(line, "info") || same(line, "memtest")) {
+            i64 child = user_spawn(line);
             if (child > 0) {
                 user_wait(child);
-            }
-        } else if (same(line, "info")) {
-            i64 child = user_spawn("info");
-            if (child > 0) {
-                user_wait(child);
-            }
-        } else if (same(line, "memtest")) {
-            i64 child = user_spawn("memtest");
-            if (child > 0) {
-                user_wait(child);
+            } else {
+                puts("ush: cannot start program\n");
             }
         } else if (same(line, "exit")) {
             return 0;
