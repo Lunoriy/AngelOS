@@ -10,6 +10,10 @@ a new `## [<version>] - <date>` section.
 
 ## [Unreleased]
 
+- Login gate: the Files window and browser autostart now start only after a
+  successful login, pre-auth user file access and desktop surface creation are
+  refused, installer/recovery and serial/panic output stay available; host
+  tests in `tests/auth_gate.rs`.
 - Design: specify the native monochrome glass desktop, tiling, browser, login, shell, ORBITAL and low-resource fallback; documentation only (docs/design/desktop-glass-spec.md).
 
 ### Added

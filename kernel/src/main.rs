@@ -38,6 +38,7 @@ mod acpi;
 mod ahci;
 mod apic;
 mod arch;
+mod auth_gate;
 mod bench;
 mod block;
 mod bluetooth;
@@ -828,8 +829,8 @@ fn kernel_main() -> usize {
 
     // M7e: the browser, stage 1, with HTTPS. Its pure parts run as a self-test on
     // every boot, like the other subsystems. The window itself is opt-in at build
-    // time (`--features browser-autostart`) because it takes the console from the
-    // shell, and there is no compositor yet to share it.
+    // time (`--features browser-autostart`) and starts after login, because it
+    // takes the screen and needs the pre-auth gate open.
     let (web_checks, web_failures) = browser::self_test();
     kprintln!(
         "[web ] self-test  {} checks, {} failures: {}",
@@ -837,10 +838,6 @@ fn kernel_main() -> usize {
         web_failures,
         if web_failures == 0 { "PASS" } else { "FAIL" }
     );
-    #[cfg(feature = "browser-autostart")]
-    if net.ready {
-        browser::run_session();
-    }
 
     // M5: the first ring-3 process is the user-space service supervisor. It
     // sleeps while its child runs, and the scheduler blocks sleepers, so the
@@ -855,11 +852,6 @@ fn kernel_main() -> usize {
     // Keep the boot log: the buffered console lines go to /var/log/boot.log on
     // the mounted AngelFS volume, once, before the shell takes the console.
     log::init(interrupts::ticks());
-
-    // The Files window is the first view of the volume. It takes the screen,
-    // hands it back on Escape or on any key it does not use, and returns at
-    // once when there is no framebuffer.
-    files_ui::start();
 
     // The login gate: the one block of this file that comes from a branch
     // besides its `mod` and `use` lines. feat/login cannot work without it,
@@ -879,6 +871,23 @@ fn kernel_main() -> usize {
     ) {
         kprintln!("[login] cancelled; the shell stays closed");
     }
+    // Only a successful login opens user files and desktop surfaces.
+    auth_gate::unlock_after_login();
+
+    #[cfg(feature = "browser-autostart")]
+    if net.ready {
+        let _ = auth_gate::desktop_surface(|| browser::run_session());
+    }
+
+    // The Files window is the first view of the volume. It takes the screen,
+    // hands it back on Escape or on any key it does not use, and returns at
+    // once when there is no framebuffer. It starts after login because it shows
+    // user files and creates a desktop surface, both of which the login gate
+    // refuses before authentication.
+    if auth_gate::desktop_surface(|| files_ui::start()).is_err() {
+        kprintln!("[login] gate closed: Files window not started");
+    }
+
     // Hand the BSP to the scheduler. The shell continues as a real kernel
     // thread; the shell thread is created here so the console is never idle.
     sched::start_shell()
