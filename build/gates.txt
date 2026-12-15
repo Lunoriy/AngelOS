@@ -20,3 +20,6 @@ theirs kernel/src/input.rs code=0
 commit code=0
 head is now 8b7e591
 8b7e591 feat: add usb mouse support
+stage gates
+gate check=0 build=0 docs=0 smoke=0
+stage record
