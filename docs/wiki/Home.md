@@ -1,28 +1,18 @@
-# AngelOS wiki
+# AngelOS
 
-AngelOS is a bare-metal operating system for x86-64, written in `no_std` Rust.
-It has its own UEFI loader, a freestanding kernel in a separate ELF file, a
-persistent metadata store on an `AngelData` partition, a bootable UEFI installer
-and the `ush` user shell. There is no Linux underneath, no libc, no desktop and
-no external crate in the kernel. Every result so far comes from QEMU with OVMF;
-no physical machine has booted it yet.
+AngelOS is a small operating system for x86-64 UEFI machines, written from scratch in Rust, with its own loader, kernel, drivers, filesystem and two shells and no Linux or libc underneath. The pages below describe the tree as it stands: packages, the keyboard layout switch, the settings window, USB storage with hot-plug and the in-kernel TCP stack exist only on unmerged branches, and nothing has been run on physical hardware — every recorded boot used QEMU with OVMF. Where a page and the code disagree, the code is right.
 
-The pages below are the entry points. The `docs/` directory in the repository
-holds the long-form design documents and the ADRs.
-
-## Pages
-
-- [Building](Building) - toolchain, both Rust targets, make targets, artifacts
-- [Booting on real hardware](Booting-on-real-hardware) - USB stick, installer, what is unproven
-- [Architecture](Architecture) - boot to loader to kernel to `ush`, with file paths
-- [AngelFS](AngelFS) - what the filesystem does today and what the design plans
-- [ush shell](ush-Shell) - the user shell and the kernel shell
-- [Roadmap](Roadmap) - milestones and their state
-- [FAQ](FAQ) - short answers to the usual questions
-
-## Where to start
-
-Read [Building](Building) first if you want to run the system. Read
-[Architecture](Architecture) first if you want to read the code. What works is
-in the repository README; what is open is in [Roadmap](Roadmap). These pages are
-older than the chapters in `docs/architecture/`, and the chapters win.
+| Page | What it covers |
+| --- | --- |
+| [Build and Run](Build-and-Run.md) | Toolchain, `make` targets, QEMU with OVMF, the scripts in `scripts/` |
+| [Boot](Boot.md) | Firmware to `angel-boot` to kernel, BootInfo v2, GOP framebuffer, serial log |
+| [Kernel](Kernel.md) | Scheduler, processes, syscalls, interrupts, how a ring-3 image starts |
+| [Files](Files.md) | AngelFS, the AngelData partition, the VFS, limits, the Files window |
+| [Shell](Shell.md) | Commands by job, the login gate, the keyboard layout switch |
+| [Users and Login](Users-and-Login.md) | Accounts, PBKDF2, lockout, `su`/`sudo`, `useradd`/`userdel`/`passwd` |
+| [Packages](Packages.md) | Package format, index, sha256 and minisign checks, `pkg update` |
+| [Drivers](Drivers.md) | USB xHCI, storage sticks, keyboards, mice, hot-plug, PS/2, QEMU-only status |
+| [Graphics](Graphics.md) | Framebuffer, compositor, terminal widget, settings window, fonts |
+| [Network](Network.md) | e1000 stack, UDP, DNS, DHCP, TCP and HTTPS fetching |
+| [Testing](Testing.md) | Host tests, workflow gates, boot proofs, what still needs real hardware |
+| [FAQ](FAQ.md) | Ten short answers for a newcomer |

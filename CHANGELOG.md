@@ -40,6 +40,7 @@ a new `## [<version>] - <date>` section.
   transfers for the removed slot; `usbdev` lists port, slot, class and state,
   and `docs/architecture/usb.md` documents the plug and pull path, slot rules
   and limits. Host tests are in `tests/usb_hotplug.rs`, 12 cases.
+- A repository wiki under `docs/wiki/` with pages for build and run, boot, kernel, files, shell, login, packages, drivers, graphics, network, testing and an FAQ, linked from the README.
 - The Files window can copy, rename and delete. Delete asks `y/n` first, F2 and
   F5 open a name line, and one status line reports done or the error. Copy and
   rename are a host-tested tree walk over the calls AngelFS already has; the

@@ -30,6 +30,10 @@ The system has its own UEFI loader, `angel-boot`, which reads `KERNEL.ELF` from 
 
 Each box is one module or file group. Each arrow is a call or data path in the code.
 
+## Documentation
+
+Start at [the wiki home](docs/wiki/Home.md). The pages cover [build and run](docs/wiki/Build-and-Run.md), [boot](docs/wiki/Boot.md), [kernel](docs/wiki/Kernel.md), [files](docs/wiki/Files.md), [shell](docs/wiki/Shell.md), [users and login](docs/wiki/Users-and-Login.md), [packages](docs/wiki/Packages.md), [drivers](docs/wiki/Drivers.md), [graphics](docs/wiki/Graphics.md), [network](docs/wiki/Network.md), [testing](docs/wiki/Testing.md) and the [FAQ](docs/wiki/FAQ.md).
+
 ## Build and boot
 
 You need Rust stable with the `x86_64-unknown-none` and `x86_64-unknown-uefi` targets, `gcc` and `g++`, `python3` with Pillow, and QEMU with OVMF. The [handbook](docs/handbook/) walks through the build, QEMU, a USB stick and the installer.
