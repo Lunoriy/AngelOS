@@ -29,3 +29,4 @@ angel-bootinfo = { path = "../libs/angel-bootinfo" }
 angeldhcp = { path = "../libs/angeldhcp" }
 angeldns = { path = "../libs/angeldns" }
 angelfs = { path = "../libs/angelfs" }
+files-view = { path = "../libs/files-view" }

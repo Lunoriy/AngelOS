@@ -603,6 +603,29 @@ fn write_gray_pixel(screen: &Screen, x: u32, y: u32, value: u8) {
 }
 
 fn draw_glyph(console: &Console, column: u32, row: u32, byte: u8) {
+    let screen = info();
+    draw_cell(
+        &screen,
+        console.cell_width,
+        console.cell_height,
+        console.text_top,
+        column,
+        row,
+        byte,
+    );
+}
+
+/// Draw one character into one cell of an arbitrary surface. The console and a
+/// full-screen panel both come through here, so there is one glyph path.
+fn draw_cell(
+    screen: &Screen,
+    cell_width: u32,
+    cell_height: u32,
+    text_top: u32,
+    column: u32,
+    row: u32,
+    byte: u8,
+) {
     let Some(font) = load_font() else {
         return;
     };
@@ -610,11 +633,10 @@ fn draw_glyph(console: &Console, column: u32, row: u32, byte: u8) {
     if code < font.first || code >= font.first + font.count {
         return;
     }
-    let screen = info();
     let glyph = (code - font.first) as usize * font.width as usize * font.height as usize;
-    let origin_x = CONSOLE_MARGIN + column * console.cell_width;
-    let origin_y = console.text_top + row * console.cell_height;
-    if origin_x + console.cell_width > screen.width || origin_y + console.cell_height > screen.height {
+    let origin_x = CONSOLE_MARGIN + column * cell_width;
+    let origin_y = text_top + row * cell_height;
+    if origin_x + cell_width > screen.width || origin_y + cell_height > screen.height {
         return;
     }
     let mut y = 0u32;
@@ -624,7 +646,7 @@ fn draw_glyph(console: &Console, column: u32, row: u32, byte: u8) {
             let index = glyph + (y * font.width + x) as usize;
             let alpha = font.pixels[index];
             if alpha != 0 {
-                write_gray_pixel(&screen, origin_x + x, origin_y + y, alpha);
+                write_gray_pixel(screen, origin_x + x, origin_y + y, alpha);
             }
             x += 1;
         }
@@ -813,6 +835,152 @@ pub fn console_byte(byte: u8) {
             console.x += 1;
         }
         _ => {}
+    }
+}
+
+/// A full-screen panel drawn on the text grid. The Files window owns the
+/// display while it is open: it clears the area, writes cells and hands the
+/// screen back with [`release_surface`].
+#[derive(Clone, Copy)]
+pub struct Surface {
+    screen: Screen,
+    cell_width: u32,
+    cell_height: u32,
+    text_top: u32,
+    cols: u32,
+    rows: u32,
+}
+
+/// The text grid as a drawing surface. `None` when there is no framebuffer or
+/// no font, so a panel leaves the display to the serial log.
+pub fn surface() -> Option<Surface> {
+    // SAFETY: the console fields are read, never written, here.
+    let active = unsafe { CONSOLE.active };
+    if !active {
+        return None;
+    }
+    Some(Surface {
+        screen: info(),
+        // SAFETY: see above; `Console` is plain data.
+        cell_width: unsafe { CONSOLE.cell_width },
+        cell_height: unsafe { CONSOLE.cell_height },
+        text_top: unsafe { CONSOLE.text_top },
+        cols: unsafe { CONSOLE.cols },
+        rows: unsafe { CONSOLE.rows },
+    })
+}
+
+/// Hand the display back to the console: clear the text area and home the
+/// cursor, so the next serial line starts at the top left.
+pub fn release_surface() {
+    let active = unsafe { CONSOLE.active };
+    if !active {
+        return;
+    }
+    let text_top = unsafe { CONSOLE.text_top };
+    // SAFETY: the console is written only by the boot/shell thread.
+    unsafe {
+        CONSOLE.x = 0;
+        CONSOLE.row = 0;
+    }
+    clear_console_area(text_top);
+}
+
+impl Surface {
+    pub fn cols(&self) -> u32 {
+        self.cols
+    }
+
+    pub fn rows(&self) -> u32 {
+        self.rows
+    }
+
+    pub fn screen_width(&self) -> u32 {
+        self.screen.width
+    }
+
+    pub fn screen_height(&self) -> u32 {
+        self.screen.height
+    }
+
+    /// Clear the whole text area below the artwork.
+    pub fn clear(&self) {
+        clear_console_area(self.text_top);
+    }
+
+    /// Draw one character in one cell. `selected` fills the cell first, which is
+    /// how the list marks the cursor row.
+    pub fn cell(&self, column: u32, row: u32, byte: u8, selected: bool) {
+        if column >= self.cols || row >= self.rows {
+            return;
+        }
+        if selected {
+            self.fill_cell(column, row);
+        }
+        draw_cell(
+            &self.screen,
+            self.cell_width,
+            self.cell_height,
+            self.text_top,
+            column,
+            row,
+            byte,
+        );
+    }
+
+    /// Draw a string from `column` on. Characters outside ASCII become `?`
+    /// because the font carries 95 glyphs. Returns the column after the last
+    /// character.
+    pub fn text(&self, column: u32, row: u32, text: &str, selected: bool) -> u32 {
+        let mut at = column;
+        for character in text.chars() {
+            let byte = if character.is_ascii() {
+                character as u8
+            } else {
+                b'?'
+            };
+            self.cell(at, row, byte, selected);
+            at += 1;
+        }
+        at
+    }
+
+    /// Fill a row of cells with the selection grey.
+    pub fn select_row(&self, row: u32, from: u32, to: u32) {
+        let mut column = from;
+        while column < to && column < self.cols {
+            self.fill_cell(column, row);
+            column += 1;
+        }
+    }
+
+    fn fill_cell(&self, column: u32, row: u32) {
+        let left = CONSOLE_MARGIN + column * self.cell_width;
+        let top = self.text_top + row * self.cell_height;
+        let mut y = 0u32;
+        while y < self.cell_height && top + y < self.screen.height {
+            let mut x = 0u32;
+            while x < self.cell_width && left + x < self.screen.width {
+                write_gray_pixel(&self.screen, left + x, top + y, 60);
+                x += 1;
+            }
+            y += 1;
+        }
+    }
+
+    /// Map a screen pixel to a cell. The mouse uses this; a pixel outside the
+    /// text area has no cell.
+    pub fn hit(&self, x: u32, y: u32) -> Option<(u32, u32)> {
+        if !self.screen.valid || x < CONSOLE_MARGIN || y < self.text_top {
+            return None;
+        }
+        let column = (x - CONSOLE_MARGIN) / self.cell_width;
+        let row = (y - self.text_top) / self.cell_height;
+        if column < self.cols && row < self.rows {
+            Some((column, row))
+        } else {
+            None
+        }
     }
 }
 
