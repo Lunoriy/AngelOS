@@ -247,6 +247,22 @@ pub fn read_file(path: &str) -> Result<Vec<u8>, &'static str> {
     with_volume(&|volume| volume.read_file(path))
 }
 
+/// Read part of a file block-wise without loading the rest of it.
+pub fn read_at(path: &str, offset: usize, out: &mut [u8]) -> Result<usize, &'static str> {
+    let mut state = STATE.lock();
+    match state.volume.as_mut() {
+        Some(volume) => match volume.read_at(path, offset, out) {
+            Ok(amount) => Ok(amount),
+            Err(error) => {
+                let reason = reason(error);
+                state.error = reason;
+                Err(reason)
+            }
+        },
+        None => Err("no AngelFS volume is mounted"),
+    }
+}
+
 pub fn create_file(path: &str, uid: u32, gid: u32, mode: u16) -> Result<(), &'static str> {
     with_volume(&|volume| volume.create_file(path, uid, gid, mode).map(|_| ()))
 }
@@ -257,6 +273,17 @@ pub fn mkdir(path: &str, uid: u32, gid: u32, mode: u16) -> Result<(), &'static s
 
 pub fn write_file(path: &str, data: &[u8]) -> Result<(), &'static str> {
     with_volume(&|volume| volume.write_file(path, data))
+}
+
+/// Overwrite part of a file. Existing blocks that are not touched stay in
+/// place, so the call does not need a second copy of the whole file.
+pub fn write_at(path: &str, offset: usize, data: &[u8]) -> Result<(), &'static str> {
+    with_volume(&|volume| volume.write_at(path, offset, data))
+}
+
+/// Append to a file; only the new tail is allocated.
+pub fn append_file(path: &str, data: &[u8]) -> Result<(), &'static str> {
+    with_volume(&|volume| volume.append_file(path, data))
 }
 
 pub fn unlink(path: &str) -> Result<(), &'static str> {

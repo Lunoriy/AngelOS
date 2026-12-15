@@ -70,8 +70,8 @@ fn command_angelfs_mount(args: &[&str]) {
     match vfs::mount_angelfs(point, 0, 0) {
         Ok(()) => match fs_mount::info() {
             Some((info, base, blocks)) => crate::kprintln!(
-                "[angelfs] mount     {} | volume LBA {} | {} blocks of 4096 B | generation {} slot {} | {} files, {} directories",
-                point, base, blocks, info.generation, info.slot, info.files, info.dirs
+                "[angelfs] mount     {} | volume LBA {} | {} blocks of 4096 B | format v{} | generation {} slot {} | {} files, {} directories",
+                point, base, blocks, info.version, info.generation, info.slot, info.files, info.dirs
             ),
             None => crate::kprintln!("[angelfs] mount     {} | volume state unavailable", point),
         },
@@ -105,8 +105,8 @@ fn command_angelfs(args: &[&str]) {
             match fs_mount::info() {
                 Some((info, base, blocks)) => {
                     crate::kprintln!(
-                        "[angelfs] volume    LBA {} | {} blocks of 4096 B | generation {} slot {}",
-                        base, blocks, info.generation, info.slot
+                        "[angelfs] volume    LBA {} | {} blocks of 4096 B | format v{} | generation {} slot {}",
+                        base, blocks, info.version, info.generation, info.slot
                     );
                     crate::kprintln!(
                         "[angelfs] usage     inodes {} | {} files | {} directories | free blocks {}",
@@ -127,8 +127,8 @@ fn command_angelfs(args: &[&str]) {
             }
             match fs_mount::format() {
                 Ok((info, _, _)) => crate::kprintln!(
-                    "[angelfs] format    generation {} slot {} | {} blocks | {} free blocks | volume unmounted (mount with 'vfs mount /mnt')",
-                    info.generation, info.slot, info.total_blocks, info.free_blocks
+                    "[angelfs] format    format v{} | generation {} slot {} | {} blocks | {} free blocks | volume unmounted (mount with 'vfs mount /mnt')",
+                    info.version, info.generation, info.slot, info.total_blocks, info.free_blocks
                 ),
                 Err(error) => crate::kprintln!("[angelfs] error     format: {}", error),
             }

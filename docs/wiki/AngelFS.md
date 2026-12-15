@@ -1,107 +1,61 @@
 # AngelFS
 
-AngelFS is designed but not implemented. This page separates what runs today
-from what `docs/FILESYSTEM_DESIGN.md` specifies, because the two are easy to
-confuse.
+AngelFS is the on-disk filesystem of AngelOS!, implemented in `libs/angelfs`
+and mounted into the VFS through `kernel/src/fs_mount.rs`. The exact byte layout
+is in [`docs/ANGELFS.md`](../ANGELFS.md).
 
 ## What runs today
 
-The kernel has a VFS with paths, nodes and permissions, backed by three fixed
-tables on the `AngelData` partition:
+Format version 2 uses 4096-byte blocks and two superblock slots. A metadata
+snapshot has 54 blocks: one header, 20 inode blocks (620 inodes, 31 per block),
+32 directory blocks and one free-space bitmap. The data area starts at block
+110. Every metadata block, every indirect block and every inode carries a
+CRC-32.
 
-| Table | Magic | Content | Limit |
-| --- | --- | --- | --- |
-| directories | `ANGELDIR` | path, owner, group, mode | 64 records |
-| files | `ANGELFIL` | path, owner, mode, size, content slot | 16 files, 4096 bytes each |
-| accounts | `ANGELUSR` | user name, UID, GID, password tag | 8 accounts |
+| Limit | Version 2 value |
+| --- | --- |
+| Inodes (including root) | 620 |
+| Directory blocks | 32, chained per directory (63 entries per block) |
+| Block map per file | 8 direct pointers plus one indirect block (1023 entries) |
+| Maximum file size | 64 blocks = 256 KiB |
+| Volume size | up to 4096 blocks (16 MiB) in the kernel mount, 32736 blocks format maximum |
 
-Code: `kernel/src/vfs.rs` for the tree and the permission check,
-`kernel/src/store.rs` for the tables, `kernel/src/block.rs` for the 512-byte
-sector layer, `kernel/src/ahci.rs` and `kernel/src/nvme.rs` for the disks, and
-`kernel/src/gpt.rs` to find the partition.
+A write commits a complete new snapshot into the inactive half and flips the
+superblock slot last. Data and indirect blocks go to free blocks first and are
+flushed before the superblock points at them. A power cut therefore leaves the
+old file or the new file, never a half-written one. `write_file` commits the
+whole content in one call; `write_at`, `write_range` and `append_file` touch only
+the changed blocks, and each call is still old-or-new across a crash. A
+sequence of calls is not one transaction; that would need a journal.
 
-Each table is written with a primary and a backup superblock and a CRC32 over
-the payload. On a damaged table the VFS starts with the default tree or without
-files; there is no recovery beyond choosing the other superblock.
+Version 1 images still mount with their old geometry (124 inodes, 16 directory
+blocks, 16 direct pointers, 64 KiB per file) and stay version 1 on writes.
+There is no automatic migration; format a volume again to get version 2.
 
-Shell commands on this slice: `ls`, `mkdir`, `rmdir`, `write`, `cat`, `rm`,
-`cd`, `pwd`. Accounts: `useradd`, `userdel`, `passwd`, `su`, `fly`.
+## Tools
 
-Deliberate limits of the slice:
+- `angelfs format`, `angelfs mount [path]`, `angelfs unmount [path]`,
+  `angelfs info`, `angelfs fsck`, `angelfs test`.
+- The VFS can also mount the volume: `vfs mount /mnt`, `vfs unmount /mnt`.
+- The mounted subtree keeps names, owners, modes and sizes in the VFS mirror.
+  File content stays on the volume and is read block-wise with `read_at`.
+- The VFS accepts 1024 nodes, 620 files and 256 KiB per file.
 
-- fixed sizes, no extents and no block bitmap;
-- no rename, no timestamps, no hard links;
-- no journal, no crash consistency;
-- no file I/O from user space: only the kernel shell can read and write files.
+## Legacy fallback
 
-## What AngelFS plans
+`kernel/src/store.rs` still keeps the old fixed tables on the `AngelData`
+partition: `ANGELDIR` (64 directory records), `ANGELFIL` (16 files of 4096 bytes)
+and `ANGELUSR` (8 accounts). They are used for paths outside an AngelFS mount.
+A file that exceeds the legacy slots stays in RAM for the boot and the shell
+prints the store warning. Keep normal files on a mounted AngelFS volume for
+persistence.
 
-Copy-on-write, checksummed, without a journal. 4096-byte blocks.
+## Limits of the current slice
 
-```
-Block 0   Superblock A
-Block 1   Superblock B
-
-Superblock {
-    magic: [u8; 8]     "ANGELFS\0"
-    version: u32
-    generation: u64
-    root: InodeRef     (block, offset)
-    block_size: u32    (4096)
-    total_blocks: u64
-    checksum: u64      own code, no crate
-}
-
-Inode {
-    kind, mode, uid, gid, size, times,
-    extents: [ { logical, physical, length } ],
-    checksum
-}
-```
-
-Free blocks are tracked with a bitmap and a generation number, because copy-on-
-write leaves old blocks alive until the commit.
-
-### Commit protocol
-
-1. Write and verify the new data blocks.
-2. Write the new metadata blocks: inode and extent leaf.
-3. Write the new root block.
-4. Write the superblock with `generation + 1` and a checksum, first one copy,
-   then the second. The second write is the commit.
-5. Only then free the old blocks.
-
-A crash before step 4 leaves the old superblock valid. A crash after step 4
-leaves the new generation valid. There is no half-committed state.
-
-### Mount and recovery
-
-- Check both superblocks, use the highest valid generation.
-- On a bad checksum use the other copy and log a warning.
-- An offline `fsck` checks every reachable block, reports orphaned blocks and
-  repairs a defined set of errors. No heuristic repair.
-
-### Metadata
-
-Unix-style mode bits with room for ACLs, permission checks in the VFS and not in
-the filesystem, timestamps in UTC with nanoseconds, no implicit rights from path
-ownership.
-
-### Not planned for the first format
-
-No journal, no snapshots (copy-on-write generations are not a snapshot API), no
-encryption and no compression in the base format, no size limit that is only a
-current limit.
-
-## Tests
-
-Today: `vfs test` in the kernel shell, `scripts/test.sh` and
-`scripts/test-persistence.sh` (four boots, 21 checks).
-
-For the format itself, the plan is a mount test after a simulated crash at each
-step of the commit protocol, a bit-flip test for every checksum, a copy-on-write
-test that the old blocks stay readable until the commit, a fuzz test where random
-blocks must fail the mount without a panic, and a long run that creates and
-deletes a million files without a leak.
-
-See `docs/FILESYSTEM_DESIGN.md` and `docs/adr/0007-filesystem-strategy.md`.
+- No journal, no multi-call transactions, no rename inside AngelFS itself
+  (the Files window implements copy and rename with existing calls).
+- No hard links, no timestamps, no permissions beyond mode/uid/gid.
+- No file I/O from ring 3; only the kernel shell and kernel code read and write
+  files.
+- The VFS still keeps a whole-file buffer for `edit` and the Files viewer; the
+  limit is 256 KiB.

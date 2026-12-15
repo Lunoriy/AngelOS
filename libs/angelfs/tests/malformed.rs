@@ -7,7 +7,7 @@
 mod common;
 
 use angelfs::{check, BlockDevice, Volume, DATA_FIRST_BLOCK, DIR_ENTRIES, INODE_COUNT, SECTOR_SIZE};
-use common::{patch_block, patch_dir_entry, patch_inode, populated_ram_disk, TEST_BLOCKS};
+use common::{fresh_ram_disk_v1, patch_block, patch_dir_entry, patch_inode, populated_ram_disk, TEST_BLOCKS};
 
 /// Mount a populated image, note the live superblock slot, and return the
 /// media so a test can damage the live generation.
@@ -283,8 +283,11 @@ fn a_free_space_leak_is_reported() {
 
 #[test]
 fn a_full_directory_block_is_a_normal_error_not_damage() {
-    let disk = common::fresh_ram_disk();
+    // Version 1 keeps one directory block per directory, so the 64th entry is
+    // a normal DirectoryFull error and the volume stays clean.
+    let disk = fresh_ram_disk_v1();
     let mut volume = Volume::mount(disk).expect("mount");
+    assert_eq!(volume.version(), angelfs::VERSION_1);
     volume.mkdir("/d", 0, 0, 0o755).expect("mkdir");
     for index in 0..DIR_ENTRIES {
         volume

@@ -32,7 +32,7 @@ const COMMANDS: &[CommandHelp] = &[
     CommandHelp { name: "ls", argument: Some("[path]"), description: "list a directory in the VFS" },
     CommandHelp { name: "mkdir", argument: Some("<path>"), description: "create a directory with the current identity" },
     CommandHelp { name: "rmdir", argument: Some("<path>"), description: "remove an empty directory" },
-    CommandHelp { name: "write", argument: Some("<path> [text...]"), description: "create or overwrite a persistent VFS file (max 4096 bytes)" },
+    CommandHelp { name: "write", argument: Some("<path> [text...]"), description: "create or overwrite a persistent VFS file (max 256 KiB)" },
     CommandHelp { name: "cat", argument: Some("<path>"), description: "print a persistent VFS file" },
     CommandHelp { name: "edit", argument: Some("<path>"), description: "full-screen text editor (^S save, ^Q quit)" },
     CommandHelp { name: "rm", argument: Some("<path>"), description: "remove a persistent VFS file" },

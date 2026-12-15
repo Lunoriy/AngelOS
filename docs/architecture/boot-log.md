@@ -38,11 +38,12 @@ marker and the new lines follow. The file is replaced in one AngelFS commit, so
 a truncation never leaves half a file behind.
 
 The kernel clamps the cap to what the volume can take today:
-`min(256 KiB, angelfs::MAX_FILE_BYTES, vfs::FILE_CONTENT_MAX)`, which is 4 KiB.
-AngelFS stores 64 KiB per file, and the VFS mirror imports at most 4 KiB; a
-larger boot log would make `vfs mount` refuse the whole volume. The ring and the
-truncation rules are the same either way, and `tests/boot_log.rs` proves them at
-the full 256 KiB.
+`min(256 KiB, angelfs::MAX_FILE_BYTES, vfs::FILE_CONTENT_MAX)`. All three are
+256 KiB in format version 2, so the effective cap is 256 KiB and the boot log
+fits the volume's per-file limit. The VFS mirror keeps only the log's size and
+reads its content from AngelFS block-wise. The ring and the truncation rules
+are the same either way, and `tests/boot_log.rs` proves them at the full
+256 KiB.
 
 ## Failure and silence
 

@@ -51,6 +51,39 @@ fn crash_during_large_write_is_atomic() {
 }
 
 #[test]
+fn crash_during_write_at_keeps_old_or_new_content() {
+    let baseline = populated_ram_disk();
+    let old = b"hello angelfs".to_vec();
+    let mut expected = old.clone();
+    expected[2..6].copy_from_slice(b"OVER");
+    crash_matrix(
+        &baseline,
+        |volume| volume.write_at("/home/readme", 2, b"OVER"),
+        |volume| {
+            let data = volume.read_file("/home/readme").expect("read");
+            data == old || data == expected
+        },
+    );
+}
+
+#[test]
+fn crash_during_append_keeps_old_or_new_content() {
+    let baseline = populated_ram_disk();
+    let old = b"hello angelfs".to_vec();
+    let tail = vec![0x66u8; 10 * BLOCK_SIZE + 17];
+    let mut expected = old.clone();
+    expected.extend_from_slice(&tail);
+    crash_matrix(
+        &baseline,
+        move |volume| volume.append_file("/home/readme", &tail),
+        move |volume| {
+            let data = volume.read_file("/home/readme").expect("read");
+            data == old || data == expected
+        },
+    );
+}
+
+#[test]
 fn crash_during_create_leaves_no_half_file() {
     let baseline = populated_ram_disk();
     crash_matrix(

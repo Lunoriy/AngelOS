@@ -99,7 +99,10 @@ instead, where `n` is the whole file size. Tab, newline and carriage return
 count as text. An empty file has no printable byte and is therefore reported as
 binary.
 
-AngelFS caps a file at 4096 bytes, so a whole file fits in memory.
+AngelFS version 2 caps a file at 256 KiB. The viewer still calls
+`fs_mount::read_file` for the whole selected file, so a mounted file up to the
+limit fits in memory; the VFS mirror itself stores only names, owners, modes and
+sizes and reads file content from AngelFS block-wise.
 
 ## Writes and confirmation
 

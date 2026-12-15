@@ -96,11 +96,15 @@ because the VFS keeps the change and reports the disk failure separately.
   unchanged; the 8x16 font has no other glyphs.
 * **No undo, no search, no syntax highlight, no word wrap, no mouse, no
   multiple files.** The buffer is one file and the history is one.
-* **Files up to 4096 bytes.** That is the VFS file limit
-  (`store::FILE_MAX`); a larger file is not loaded, and a save that would grow
-  past the limit is refused by the VFS with its error in the status row.
-* **No backup and no atomic save.** The file is overwritten in place, so a crash
-  in the middle of a save can leave a partial file.
+* **Files up to 256 KiB.** That is the VFS and AngelFS file limit
+  (`vfs::FILE_CONTENT_MAX`, `angelfs::MAX_FILE_BYTES`); a larger file is not
+  loaded, and a save that would grow past the limit is refused by the VFS with
+  its error in the status row. The editor still keeps the whole buffer in
+  memory.
+* **Atomic save only on a mounted AngelFS volume.** A save below a mount point
+  goes through `Volume::write_file`, which commits old or new content across a
+  crash. Outside a mount the legacy `ANGELFIL` table overwrites fixed slots and
+  is not crash-safe; it also caps persistence at 16 files of 4096 bytes.
 * **Line ends become LF**, and a file without a final newline gains one when it
   is saved. CRLF files load correctly.
 * **No reload.** If another writer changes the file, the editor does not notice.

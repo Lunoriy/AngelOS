@@ -52,9 +52,12 @@ kernel, and an `AngelData` partition that the kernel formats for AngelFS.
 
 ## Known limitations
 
-Files are limited to 4096 bytes, AngelFS has no journal and no `fsck`, a ring-3
-fault ends the session, there is no network stack, Bluetooth is a protocol test
-double over a serial port, and only x86_64 UEFI is supported.
+At the 0.1.0 release files were limited to 4096 bytes and AngelFS had no journal
+or `fsck`. Later work raises the AngelFS/VFS limits to 256 KiB per file and 620
+files, adds the offline checker and keeps version 1 images readable; see
+`docs/ANGELFS.md`. The remaining limits: AngelFS has no journal, a ring-3 fault
+ends the session, Bluetooth is a protocol test double over COM2, and only
+x86_64 UEFI is supported.
 
 ## Thanks
 

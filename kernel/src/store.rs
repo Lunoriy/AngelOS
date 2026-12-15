@@ -6,7 +6,10 @@
 //! first 25 sectors hold one superblock and up to 64 directory records; sectors
 //! 26..29 hold the independent persistent account table; sectors 30..165 hold
 //! an independent `ANGELFIL` table with up to 16 file records and their
-//! contents (4 KiB per file).
+//! contents (4 KiB per file). Those `ANGELFIL` limits are the legacy fallback
+//! for VFS paths outside an AngelFS mount; the VFS itself accepts up to 620
+//! files of 256 KiB on a mounted AngelFS version 2 volume (`docs/ANGELFS.md`),
+//! and reports a warning here when an unmounted file does not fit.
 //!
 //! Write order is records first, superblock last, and the superblock carries a
 //! CRC32. A torn record write therefore fails validation and the VFS falls back
@@ -132,9 +135,11 @@ pub struct AccountRecord {
     pub password_set: bool,
 }
 
-/// Serialized file data. Paths are absolute VFS paths; content is limited to
-/// one 4 KiB slot per file. This is a persistent file store, not AngelFS: there
-/// are no extents, allocation bitmap, journal or directory-index blocks.
+/// Serialized file data for the legacy fallback. Paths are absolute VFS paths;
+/// content is limited to one 4 KiB slot per file. This is a persistent file
+/// store, not AngelFS: there are no extents, allocation bitmap, journal or
+/// directory-index blocks. Normal persistent files belong on a mounted AngelFS
+/// volume, which stores up to 256 KiB per file and 620 inodes.
 #[derive(Clone)]
 pub struct FileRecord {
     pub path: String,

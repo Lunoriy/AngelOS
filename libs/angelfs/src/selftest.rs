@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 use crate::ramdisk::RamDisk;
 use crate::{
     check, crc32, snapshot_base, BlockDevice, Error, Volume, BLOCK_SIZE, DATA_FIRST_BLOCK,
-    DIR_BLOCKS, INODE_BLOCKS, META_BLOCKS, SECTOR_SIZE,
+    DIR_BLOCKS, INODE_BLOCKS, META_BLOCKS, MAX_FILE_BYTES, SECTOR_SIZE,
 };
 
 /// 1 MiB image: enough data blocks for every test file.
@@ -126,7 +126,7 @@ pub fn run_files(tally: &mut Tally) {
     );
     tally.check(
         volume
-            .write_file("/large", &vec![0u8; 17 * BLOCK_SIZE])
+            .write_file("/large", &vec![0u8; MAX_FILE_BYTES + 1])
             .is_err(),
     );
     tally.check(volume.check().clean());

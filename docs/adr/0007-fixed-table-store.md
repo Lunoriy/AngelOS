@@ -26,7 +26,9 @@ Writes go through the block layer one 512-byte sector at a time, with the CRC
 computed over the whole table before it is written, and the backup written in the
 same commit (`kernel/src/store.rs`).
 
-The copy-on-write format in `docs/wiki/AngelFS.md` is a design, not this code.
+This ADR records the fixed-table store as it was chosen. The current filesystem
+is AngelFS format version 2 in `libs/angelfs`, documented in `docs/ANGELFS.md`;
+the fixed tables remain only as the unmounted VFS fallback.
 
 ## Alternatives rejected
 
@@ -39,8 +41,10 @@ The copy-on-write format in `docs/wiki/AngelFS.md` is a design, not this code.
 
 ## Consequences
 
-- Hard limits are visible to the user: 64 directories, 16 files, 4096 bytes each,
-  8 accounts. `mkdir` on a full table fails, it does not spill.
+- The legacy store's limits are visible to the user: 64 directories, 16 files,
+  4096 bytes each, 8 accounts. The VFS now accepts 1024 nodes, 620 files and
+  256 KiB per file, backed by AngelFS version 2 on a mounted volume; the legacy
+  table warns when an unmounted file does not fit it.
 - No rename, no timestamps, no hard links, no block reuse, no file growth.
 - The backup superblock guards a torn write, not a record corruption: the load
   falls back to the copy only when the primary fails to parse.
@@ -53,8 +57,9 @@ The copy-on-write format in `docs/wiki/AngelFS.md` is a design, not this code.
 
 - This record does not specify the copy-on-write format. That design is separate
   and unimplemented.
-- It does not decide whether the future filesystem keeps the same 4096-byte file
-  limit or the same permission model.
+- It does not decide the file limit or permission model of the later AngelFS
+  format; version 2 now uses 256 KiB files and 620 inodes while keeping the same
+  permission model.
 
 ## See also
 
