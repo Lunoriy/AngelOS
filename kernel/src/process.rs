@@ -5,7 +5,7 @@
 //! lifecycle. Slots are released only after a parent has waited (or after a
 //! dedicated reaper in a later slice).
 
-use core::sync::atomic::{fence, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{fence, AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use crate::{memmap, paging};
 
@@ -14,6 +14,7 @@ pub const MAX_PROCESSES: usize = 16;
 pub const FREE: u8 = 0;
 pub const RUNNING: u8 = 1;
 pub const ZOMBIE: u8 = 2;
+pub const NOT_RESPONDING: u8 = crate::fault::NOT_RESPONDING_STATE;
 
 #[repr(C)]
 pub struct Process {
@@ -27,6 +28,10 @@ pub struct Process {
     pub thread_id: AtomicU64,
     pub next_mmap: AtomicU64,
     pub fds: AtomicU32,
+    /// Faults counted in this process slot. Kept across slot reuse until a
+    /// clean exit, so a repeated crash in the same slot becomes not responding.
+    pub faults: AtomicU32,
+    faulted: AtomicBool,
     pub name: [u8; 16],
 }
 
@@ -43,6 +48,8 @@ impl Process {
             thread_id: AtomicU64::new(0),
             next_mmap: AtomicU64::new(MMAP_BASE),
             fds: AtomicU32::new(0b111),
+            faults: AtomicU32::new(0),
+            faulted: AtomicBool::new(false),
             name: [0; 16],
         }
     }
@@ -76,6 +83,7 @@ pub fn allocate(parent: u32, root: u64, name: &str, uid: u32, gid: u32) -> Optio
                 (*slot).thread_id.store(0, Ordering::Release);
                 (*slot).next_mmap.store(MMAP_BASE, Ordering::Release);
                 (*slot).fds.store(0b111, Ordering::Release);
+                (*slot).faulted.store(false, Ordering::Release);
                 (*slot).name = [0; 16];
                 let bytes = name.as_bytes();
                 let count = bytes.len().min(15);
@@ -112,9 +120,73 @@ pub fn release(index: usize) {
     }
 }
 
+const MAX_PROCESS_SURFACES: usize = 32;
+static PROCESS_SURFACES: [AtomicU64; MAX_PROCESS_SURFACES] =
+    [const { AtomicU64::new(0) }; MAX_PROCESS_SURFACES];
+
+/// Record a compositor surface id for a process so exit or a fault can remove
+/// every surface that process left behind.
+pub fn register_surface(pid: u32, surface: u32) -> bool {
+    if pid == 0 || surface == 0 {
+        return false;
+    }
+    let packed = ((pid as u64) << 32) | surface as u64;
+    for slot in PROCESS_SURFACES.iter() {
+        if slot
+            .compare_exchange(0, packed, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Release all compositor surfaces owned by `pid`. Called by the existing exit
+/// cleanup path for both normal exits and ring-3 faults.
+pub fn release_surfaces(pid: u32) -> usize {
+    if pid == 0 {
+        return 0;
+    }
+    let mut removed = 0usize;
+    let mut compositor = crate::gfx::platform::compositor();
+    for slot in PROCESS_SURFACES.iter() {
+        let packed = slot.load(Ordering::Acquire);
+        if packed == 0 || (packed >> 32) as u32 != pid {
+            continue;
+        }
+        let surface = packed as u32;
+        slot.store(0, Ordering::Release);
+        if let Some(compositor) = compositor.as_mut() {
+            if compositor.remove_surface(surface) {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
 pub fn set_thread(index: usize, thread_id: u64) {
     if index < MAX_PROCESSES {
         PROCESSES[index].thread_id.store(thread_id, Ordering::Release);
+    }
+}
+
+/// Count a ring-3 fault for this process slot and return the new total.
+pub fn record_fault(index: usize) -> u32 {
+    if index >= MAX_PROCESSES {
+        return 1;
+    }
+    let process = &PROCESSES[index];
+    process.faulted.store(true, Ordering::Release);
+    process.faults.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+pub fn fault_count(index: usize) -> u32 {
+    if index >= MAX_PROCESSES {
+        0
+    } else {
+        PROCESSES[index].faults.load(Ordering::Acquire)
     }
 }
 
@@ -125,7 +197,22 @@ pub fn mark_exit(index: usize, code: i32) {
     let process = &PROCESSES[index];
     if process.state.load(Ordering::Acquire) == RUNNING {
         process.exit_code.store(code, Ordering::Release);
-        process.state.store(ZOMBIE, Ordering::Release);
+        // Release open handles and surfaces before the slot can be observed.
+        process.fds.store(0, Ordering::Release);
+        release_surfaces(process.pid);
+        let faulted = process.faulted.swap(false, Ordering::AcqRel);
+        if faulted {
+            let faults = process.faults.load(Ordering::Acquire);
+            if crate::fault::fault_outcome(faults) == crate::fault::FaultOutcome::NotResponding {
+                process.state.store(NOT_RESPONDING, Ordering::Release);
+            } else {
+                process.state.store(ZOMBIE, Ordering::Release);
+            }
+        } else {
+            // Any non-fault exit ends a crash run in this slot.
+            process.faults.store(0, Ordering::Release);
+            process.state.store(ZOMBIE, Ordering::Release);
+        }
     }
 }
 
@@ -207,7 +294,7 @@ pub fn wait(parent_pid: u32, child_pid: u32) -> i32 {
     }
     let deadline = unsafe { core::arch::x86_64::_rdtsc() }
         + crate::cpu::info().tsc_hz.max(1) * 5; // 5 s
-    while state(index) != ZOMBIE {
+    while state(index) != ZOMBIE && state(index) != NOT_RESPONDING {
         if unsafe { core::arch::x86_64::_rdtsc() } > deadline {
             return -1;
         }

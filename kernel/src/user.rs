@@ -6,7 +6,7 @@
 //! executes user code in ring 0: the initial and subsequent entries use an
 //! IRETQ frame with CS=0x33 / SS=0x2B.
 
-use crate::{elf, memmap, paging, process, sched, smp};
+use crate::{elf, fault, memmap, paging, process, sched, smp};
 
 /// User stack top. The 16 pages below it are guard + 15 mapped stack pages.
 pub const STACK_TOP: u64 = paging::USER_STACK_TOP;
@@ -460,14 +460,29 @@ pub fn run_bad_elf() -> bool {
 /// the kernel remains alive and the shell continues. Kernel faults still use
 /// the fatal stage-2 policy in `interrupts`.
 pub fn handle_user_fault(vector: u64, error: u64, rip: u64, cr2: u64) -> ! {
-    crate::kprintln!(
-        "[user] fault     cpu={} vector {} error={:#x} rip={:#x} cr2={:#x} pid={}",
-        smp::current_index(),
+    let index = process::current_index();
+    let pid = index.map(process::pid).unwrap_or(0);
+    let faults = index.map(process::record_fault).unwrap_or(1);
+    let report = fault::FaultReport {
+        cpu: smp::current_index(),
+        pid,
         vector,
         error,
         rip,
         cr2,
-        process::current_pid()
-    );
+        faults,
+    };
+    struct Console;
+    impl core::fmt::Write for Console {
+        fn write_str(&mut self, text: &str) -> core::fmt::Result {
+            crate::serial::write_str(text);
+            Ok(())
+        }
+    }
+    let _ = fault::write_report(&mut Console, &report);
+    crate::serial::write_str("\n");
+    // The existing exit path marks the process, closes its handles and
+    // releases surfaces; the idle reaper frees its address space and the
+    // parent's wait releases the slot.
     sched::exit_code(-1)
 }

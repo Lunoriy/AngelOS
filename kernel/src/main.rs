@@ -51,6 +51,7 @@ mod files_ui;
 mod fs_mount;
 mod gfx;
 mod elf;
+mod fault;
 mod gpt;
 mod heap;
 mod image;

@@ -10,6 +10,7 @@ a new `## [<version>] - <date>` section.
 
 ## [Unreleased]
 
+- Fault recovery: ring-3 #PF/#GP/#UD/#DE/#BR/#OF/#NM/#AC kill only the faulting process and release its memory, surfaces and handles; a second fault in the same slot becomes not responding, while ring-0 faults and double faults still panic.
 - Design: specify the native monochrome glass desktop, tiling, browser, login, shell, ORBITAL and low-resource fallback; documentation only (docs/design/desktop-glass-spec.md).
 
 ### Added

@@ -436,6 +436,22 @@ else
     FAILED_HOST=1
 fi
 
+# Host test for ring-3 fault recovery: handled vectors kill only the faulting
+# process, ring-0 and double faults still panic, cleanup releases the slot and
+# its memory, surfaces and handles, and a second fault in the same slot becomes
+# not responding. It compiles the pure fault policy only; nothing boots here.
+FAULT_HOST_LOG="$ROOT/build/fault-host.log"
+echo "[test] fault recovery host test"
+if "$RUSTC" --edition 2021 --test "$ROOT/tests/fault_recovery.rs" -o "$ROOT/build/fault_test" \
+    >"$FAULT_HOST_LOG" 2>&1 && "$ROOT/build/fault_test" >>"$FAULT_HOST_LOG" 2>&1; then
+    if ! host_result "fault recovery host test" "$FAULT_HOST_LOG" "$ROOT/tests/fault_recovery.rs"; then
+        FAILED_HOST=1
+    fi
+else
+    echo "  FAIL  fault recovery host test did not build or run, see build/fault-host.log"
+    FAILED_HOST=1
+fi
+
 # Independent host-side proof that the guest's NVMe Write/Flush reached the
 # backing image, not just a RAM buffer. LBA 1 carries the documented pattern.
 echo "[test] NVMe host readback"
