@@ -68,7 +68,7 @@ Version 0.1.0 :: UEFI-native bring-up
 [ vfs ] tree       13 directories, 0 files | root/owner/mode checks: PASS
 [ vfs ] angelfs    no AngelData partition with room for a volume
 [ vfs ] store      unavailable: no GPT partition named AngelData
-[users] accounts   root uid=0 home=/root | angel uid=1000 home=/home/angel (persistent store in an AngelData volume, real VFS directories)
+[users] accounts   root uid=0 home=/root | angel uid=1000 home=/home/angel (persistent store when AngelData is available, real VFS directories)
 [login] gate       password prompt before the shell | PBKDF2-HMAC-SHA256, 50000 iterations, 3 wrong tries then 30 s | first boot asks for the root password
 [ net ] adapter    Intel 8086:10d3 at 00:02.0 | BAR0 0xc1060000 | rx 32 tx 8 descriptors
 [ net ] link       mac 52:54:00:12:34:56 | link yes | interrupts masked, receive polled
@@ -96,7 +96,6 @@ Welcome, root.
   shell    type help for the command list
 
 root@angelos:/root# [init] pid=1
-[init] angel-init service subsystem
 [init] angel-init service supervisor
 [init] start attempt=1
 [init] child pid=2
