@@ -38,6 +38,13 @@ name = "angelfs"
 version = "0.1.0"
 
 [[package]]
+name = "angelgit"
+version = "0.1.0"
+dependencies = [
+ "angelfs",
+]
+
+[[package]]
 name = "angelos-kernel"
 version = "0.1.0"
 dependencies = [
@@ -46,6 +53,7 @@ dependencies = [
  "angeldhcp",
  "angeldns",
  "angelfs",
+ "angelgit",
  "files-view",
 ]
 

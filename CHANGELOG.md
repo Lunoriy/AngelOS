@@ -10,6 +10,7 @@ a new `## [<version>] - <date>` section.
 
 ## [Unreleased]
 
+- Native Git: add the `no_std` `angelgit` crate (SHA-1 objects, v2 index, init/status/add/commit/log/diff/checkout/branch/rev-parse), wire the kernel shell `git` command to the VFS and clock, and raise the AngelFS/VFS name limit to 56 bytes for loose object names.
 - Design: specify the native monochrome glass desktop, tiling, browser, login, shell, ORBITAL and low-resource fallback; documentation only (docs/design/desktop-glass-spec.md).
 
 ### Added

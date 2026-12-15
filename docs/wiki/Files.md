@@ -30,7 +30,7 @@ Those are hard caps, not defaults. A directory record and a file record have fix
 | Inode size | 128 bytes, 31 per block, 4 inode blocks |
 | Inode count | 124 |
 | Directory blocks | 16 blocks, 63 entries per block |
-| Name limits | 56 bytes on disk (`DIR_NAME_MAX`), 32 bytes through the API (`NAME_MAX`) |
+| Name limits | 56 bytes on disk (`DIR_NAME_MAX`), 56 bytes through the API (`NAME_MAX`) |
 | File blocks | 16 direct pointers per inode, so 64 KiB max file |
 | Addressable volume | `MAX_BLOCKS` 32736 blocks, about 128 MiB; minimum 54 blocks |
 | Path limits | 160 bytes, 32 directory levels |

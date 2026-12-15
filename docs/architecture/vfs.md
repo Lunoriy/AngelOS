@@ -42,7 +42,7 @@ Invariants:
   exhausts the table.
 - Every directory has a parent index below its own index, because
   `push_node` (`kernel/src/vfs.rs:178`) appends.
-- Path length is capped at `PATH_MAX` = 160 and one name at `NAME_MAX` = 32
+- Path length is capped at `PATH_MAX` = 160 and one name at `NAME_MAX` = 56
   (`kernel/src/vfs.rs:20`).
 
 ## Path resolution

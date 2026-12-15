@@ -4,8 +4,8 @@ mod common;
 
 use angelfs::{
     check, crc32, Volume, BLOCK_SIZE, DATA_FIRST_BLOCK, DIR_BLOCKS, DIR_ENTRIES, INODE_COUNT,
-    MAGIC, MAX_FILE_BYTES, MAX_FILE_BLOCKS, MAX_BLOCKS, MIN_BLOCKS, META_BLOCKS, SECTOR_SIZE,
-    VERSION, snapshot_base,
+    MAGIC, MAX_FILE_BYTES, MAX_FILE_BLOCKS, MAX_BLOCKS, MIN_BLOCKS, META_BLOCKS, NAME_MAX,
+    SECTOR_SIZE, VERSION, snapshot_base,
 };
 use common::{
     crash_matrix, fresh_ram_disk, patch_inode, populated_ram_disk, read_block_bytes, FileDisk,
@@ -164,7 +164,9 @@ fn paths_and_names_are_validated() {
     assert!(volume.mkdir("/a/../b", 0, 0, 0o755).is_err());
     assert!(volume.mkdir("/ok", 0, 0, 0o755).is_ok());
     assert!(volume.mkdir("/ok/../..", 0, 0, 0o755).is_err());
-    let long = format!("/{}", "x".repeat(40));
+    let longest = format!("/{}", "x".repeat(NAME_MAX));
+    assert!(volume.create_file(&longest, 0, 0, 0o644).is_ok());
+    let long = format!("/{}", "x".repeat(NAME_MAX + 1));
     assert!(volume.create_file(&long, 0, 0, 0o644).is_err());
     assert!(volume.create_file("/ok/nested-missing/deep", 0, 0, 0o644).is_err());
     assert!(volume.stat("/missing").is_err());

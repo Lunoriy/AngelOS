@@ -17,6 +17,36 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 LOG="$ROOT/build/serial.log"
 mkdir -p "$ROOT/build"
+export PATH="$HOME/.cargo/bin:$PATH"
+
+# Native Git crate on the AngelFS test harness: init, two commits, index bytes,
+# checkout and error paths. The test also exports build/git-test-repo for the
+# real host git check below.
+echo "[test] git host test"
+if ! cargo test -p angelgit --target x86_64-unknown-linux-gnu >"$ROOT/build/git-host.log" 2>&1; then
+    echo "  FAIL  git host test, see build/git-host.log"
+    exit 1
+fi
+echo "[test] git host test: PASS"
+
+# Real Git proof on the exported repository, copied to a temporary directory so
+# host git never sees the project checkout.
+if command -v git >/dev/null 2>&1 && [ -d "$ROOT/build/git-test-repo/.git" ]; then
+    GIT_TMP="$(mktemp -d)"
+    cp -R "$ROOT/build/git-test-repo/." "$GIT_TMP/"
+    if git -C "$GIT_TMP" fsck --strict --no-progress >"$ROOT/build/git-fsck.log" 2>&1 \
+        && git -C "$GIT_TMP" cat-file -p HEAD >/dev/null 2>>"$ROOT/build/git-fsck.log" \
+        && git -C "$GIT_TMP" log --oneline >/dev/null 2>>"$ROOT/build/git-fsck.log"; then
+        echo "[test] git fsck --strict: PASS"
+    else
+        echo "  FAIL  git rejected build/git-test-repo, see build/git-fsck.log"
+        rm -rf "$GIT_TMP"
+        exit 1
+    fi
+    rm -rf "$GIT_TMP"
+else
+    echo "[test] git not installed or export missing: git fsck skipped"
+fi
 
 # The browser's parser, address bar and TLS 1.3 client are plain host crates with
 # no hardware behind them, so they run in a second, before the emulator starts.

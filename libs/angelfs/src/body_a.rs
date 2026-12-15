@@ -33,8 +33,9 @@ pub const DIR_ENTRY_SIZE: usize = 64;
 pub const DIR_ENTRIES: usize = 63;
 /// Longest name stored in a directory entry.
 pub const DIR_NAME_MAX: usize = 56;
-/// Longest path component accepted by the API (matches the kernel VFS).
-pub const NAME_MAX: usize = 32;
+/// Longest path component accepted by the API (matches the kernel VFS and the
+/// 56-byte on-disk field; fits a 38-character Git loose object name).
+pub const NAME_MAX: usize = 56;
 /// Direct block pointers per version 2 inode.
 pub const DIRECT_BLOCKS: usize = 8;
 /// Block pointers an indirect block can hold (its last four bytes are the CRC).
