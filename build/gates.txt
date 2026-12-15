@@ -1,20 +1,21 @@
-branch=feat/pkg-net
-base=4b17cbbe826788e49458dc6c64afc0c62ebd612e
+branch=feat/vfs-size
+base=ce4b4a38084b0b84f0672749b9901414ec3c5f64
 reapply=false
-Switched to a new branch 'integrate/feat/pkg-net'
+Switched to a new branch 'integrate/feat/vfs-size'
 M	build/gates.txt
-branch 'integrate/feat/pkg-net' set up to track 'origin/main'.
+branch 'integrate/feat/vfs-size' set up to track 'origin/main'.
 checkout code=0
 Auto-merging CHANGELOG.md
-Auto-merging docs/README.md
-Auto-merging kernel/src/main.rs
+Auto-merging docs/handbook/06-command-reference.md
+Auto-merging kernel/src/shell/part02.rs
+Auto-merging kernel/src/vfs.rs
 Automatic merge went well; stopped before committing as requested
 merge code=0
 unmerged: 
 main.rs: no conflict
 commit code=0
-head is now c1d6038
-c1d6038 feat: add the package fetch over the network
+head is now 268ef28
+268ef28 feat: AngelFS format v2 with 256 KiB files and 620 inodes
 stage gates
 gate check=0 build=0 docs=0 smoke=0
 stage record
