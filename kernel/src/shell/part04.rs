@@ -37,11 +37,19 @@ fn command_user(args: &[&str]) {
     match args.first().copied().unwrap_or("") {
         "run" => {
             let name = args.get(1).copied().unwrap_or("hello");
-            if user::run_as(name, users::shell_uid(), users::shell_gid()) {
-                crate::kprintln!("[user] {} PASS", name);
+            let account = users::shell_account();
+            let ok = if matches!(name, "ush" | "shell") {
+                // ush has no chdir or account lookup. Pass the login prompt as text.
+                let line = alloc::format!("{}", prompt(&account, &mut [0; vfs::PATH_MAX], true));
+                if shell_ref().show_banner {
+                    crate::kprint!("{}", ui::Banner(VERSION, "angel-ush: ring 3"));
+                }
+                user::run_with_args_as(name, account.uid, account.gid,
+                    &[name.as_bytes(), line.as_bytes(), VERSION.as_bytes()], &[])
             } else {
-                crate::kprintln!("[user] {} FAIL", name);
-            }
+                user::run_as(name, account.uid, account.gid)
+            };
+            crate::kprintln!("[user] {} {}", name, status(ok));
         }
         "test" => {
             let mut failures = 0usize;

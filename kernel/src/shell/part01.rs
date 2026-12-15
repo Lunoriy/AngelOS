@@ -11,6 +11,7 @@ const HISTORY_LEN: usize = 128;
 static mut LINE: [u8; LINE_MAX] = [0; LINE_MAX];
 
 struct Shell {
+    show_banner: bool,
     history: [[u8; HISTORY_LEN]; HISTORY_MAX],
     history_len: [usize; HISTORY_MAX],
     history_count: usize,
@@ -20,6 +21,7 @@ struct Shell {
 impl Shell {
     const fn new() -> Shell {
         Shell {
+            show_banner: true,
             history: [[0; HISTORY_LEN]; HISTORY_MAX],
             history_len: [0; HISTORY_MAX],
             history_count: 0,
@@ -273,15 +275,17 @@ fn redraw(len: usize) {
     }
 }
 
-fn print_prompt() {
-    let account = users::shell_account();
-    let mut cwd = [0u8; vfs::PATH_MAX];
-    let cwd_text = vfs::cwd_into(&mut cwd)
+fn prompt<'a>(account: &'a users::Account, cwd: &'a mut [u8; vfs::PATH_MAX], ush: bool) -> ui::Prompt<'a> {
+    let cwd_text = vfs::cwd_into(cwd)
         .and_then(|len| core::str::from_utf8(&cwd[..len]).ok())
         .unwrap_or("/");
-    crate::kprint!("{}", ui::Prompt {
-        name: account.name(), path: cwd_text, root: account.is_root(), layout: "US",
-    });
+    ui::Prompt {
+        name: account.name(), path: cwd_text, root: account.is_root(), layout: "US", ush,
+    }
+}
+
+fn print_prompt() {
+    crate::kprint!("{}", prompt(&users::shell_account(), &mut [0; vfs::PATH_MAX], false));
 }
 
 fn ask_secret(label: &str) -> Option<usize> {
@@ -290,5 +294,5 @@ fn ask_secret(label: &str) -> Option<usize> {
 }
 
 fn print_welcome() {
-    crate::kprint!("{}", ui::Banner(VERSION));
+    crate::kprint!("{}", ui::Banner(VERSION, "angel"));
 }

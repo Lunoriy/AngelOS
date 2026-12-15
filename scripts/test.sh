@@ -610,7 +610,7 @@ expect "[user] parallel"
 expect "angel-ush:"
 # The init supervisor heartbeat can legally interleave with ush output. Require
 # both observable fragments instead of byte-adjacent output across processes.
-expect "ush> "
+expect "ush [US] root@angelos:"
 expect "Hello AngelOS! from Ring 3"
 expect "[user] ush PASS"
 expect "[init] angel-init service supervisor"

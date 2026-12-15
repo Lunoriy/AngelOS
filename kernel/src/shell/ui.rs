@@ -29,28 +29,32 @@ pub struct Prompt<'a> {
     pub path: &'a str,
     pub root: bool,
     pub layout: &'a str,
+    pub ush: bool,
 }
 
 impl Display for Prompt<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let marker = if self.root { '#' } else { '$' };
         let identity = Ink(ACCENT, format_args!("{}@angelos", self.name));
-        write!(f, "[{}] {}:", self.layout, identity)?;
-        let room = 80usize.saturating_sub(self.layout.len() + self.name.len() + 15);
-        let count = self.path.chars().count();
-        if count > room {
-            write!(f, "...")?;
-            for ch in self.path.chars().skip(count - room.saturating_sub(3)) {
-                write!(f, "{ch}")?;
+        let prefix = if self.ush { "ush " } else { "" };
+        write!(f, "{prefix}[{}] {}:", self.layout, identity)?;
+        let room = 80usize.saturating_sub(self.layout.len() + self.name.len() + prefix.len() + 15);
+        // Keep both the terminal line and the ring-3 argument within bounds.
+        let mut path = self.path;
+        if path.len() > room {
+            let mut start = path.len() - room.saturating_sub(3);
+            while !path.is_char_boundary(start) {
+                start += 1;
             }
-        } else {
-            write!(f, "{}", self.path)?;
+            path = &path[start..];
+            write!(f, "...")?;
         }
+        write!(f, "{path}")?;
         write!(f, "{} ", Ink(ACCENT, marker))
     }
 }
 
-pub struct Banner<'a>(pub &'a str);
+pub struct Banner<'a>(pub &'a str, pub &'a str);
 
 impl Display for Banner<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -69,7 +73,7 @@ impl Display for Banner<'_> {
             writeln!(f, "{}", Ink(ACCENT, line.trim_end()))?;
         }
         let build = if cfg!(debug_assertions) { "debug" } else { "release" };
-        writeln!(f, "AngelOS {}  |  x86-64  |  {}  |  angel", self.0, build)?;
-        writeln!(f, "{}", Ink(DIM, "Type help for commands or banner off to clear the screen."))
+        writeln!(f, "AngelOS {}  |  x86-64  |  {}  |  {}", self.0, build, self.1)?;
+        writeln!(f, "{}", Ink(DIM, "Type help for commands or banner off to hide the welcome."))
     }
 }

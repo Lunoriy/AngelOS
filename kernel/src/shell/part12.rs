@@ -181,8 +181,15 @@ fn execute(text: &str) {
         "" => {}
         "help" | "?" => print_help(),
         "banner" => match args {
-            [] | ["on"] => print_welcome(),
-            ["off"] => serial::write_str("\x1b[2J\x1b[1H"),
+            [] => print_welcome(),
+            ["on"] => {
+                shell().show_banner = true;
+                print_welcome();
+            }
+            ["off"] => {
+                shell().show_banner = false;
+                crate::kprintln!("{}", Ink(DIM, "Welcome disabled for this session."));
+            }
             _ => crate::kprintln!("{}", Ink(ERROR, "usage: banner [on|off]")),
         },
         "sysinfo" | "info" => print_sysinfo(),
@@ -273,7 +280,9 @@ fn execute(text: &str) {
 }
 
 pub fn run() -> ! {
-    print_welcome();
+    if shell_ref().show_banner {
+        print_welcome();
+    }
     loop {
         print_prompt();
         let len = match shell().read_line() {

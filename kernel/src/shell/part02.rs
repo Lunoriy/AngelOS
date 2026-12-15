@@ -6,7 +6,7 @@ struct CommandHelp {
 
 const COMMANDS: &[CommandHelp] = &[
     CommandHelp { name: "help", argument: None, description: "this command list" },
-    CommandHelp { name: "banner", argument: Some("[on|off]"), description: "show the welcome or clear the screen" },
+    CommandHelp { name: "banner", argument: Some("[on|off]"), description: "show or hide the session welcome" },
     CommandHelp { name: "sysinfo", argument: None, description: "system summary" },
     CommandHelp { name: "hw", argument: None, description: "CPU, topology, caches, ISA features" },
     CommandHelp { name: "arch", argument: None, description: "GDT, TSS, kernel entry stack, double-fault IST" },

@@ -12,6 +12,8 @@ a new `## [<version>] - <date>` section.
 
 ### Added
 
+- Refreshed the angel and ush prompts, welcome banner and grouped help.
+
 - Package management: `pkg list`, `pkg available`, `pkg install <name>`,
   `pkg remove <name>` and `pkg info <name>` install plain ustar packages from
   `/system/packages` into `/usr/pkgs/<name>/<version>/`, check the index
