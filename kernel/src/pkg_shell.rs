@@ -9,7 +9,8 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::{pkg, user, users, vfs};
+use crate::browser::tcp::Wire;
+use crate::{browser, pkg, pkg_net, user, users, vfs};
 
 struct VfsVolume {
     uid: u32,
@@ -87,13 +88,252 @@ impl pkg::Volume for VfsVolume {
     }
 }
 
+const DNS_BUDGET_MS: u64 = 2_000;
+const ARP_BUDGET_MS: u64 = 1_500;
+const LOCAL_PORT_BASE: u16 = 49152;
+
+fn tcp_error_text(error: browser::tcp::TcpError) -> &'static str {
+    match error {
+        browser::tcp::TcpError::SendFailed => "the NIC refused the frame",
+        browser::tcp::TcpError::Reset => "the peer reset the connection",
+        browser::tcp::TcpError::ConnectTimeout => "no answer to the TCP handshake",
+        browser::tcp::TcpError::Timeout => "the peer stopped sending",
+        browser::tcp::TcpError::TooLarge => "the response is larger than the TCP client keeps",
+    }
+}
+
+struct KernelFetcher;
+
+impl pkg_net::Fetcher for KernelFetcher {
+    fn fetch(
+        &mut self,
+        url: &pkg_net::Url,
+        max_bytes: usize,
+        timeout_ms: u64,
+    ) -> Result<Vec<u8>, pkg_net::FetchError> {
+        if !crate::net::ready() {
+            return Err(pkg_net::FetchError::NoNetwork);
+        }
+        let peer = browser::netwire::resolve(&url.host, DNS_BUDGET_MS).map_err(|error| {
+            pkg_net::FetchError::Network(format!(
+                "cannot resolve '{}': {}; nothing was downloaded",
+                url.host,
+                browser::dns::error_text(error, &url.host)
+            ))
+        })?;
+        let Some(mac) = crate::net::resolve(peer, ARP_BUDGET_MS) else {
+            return Err(pkg_net::FetchError::Network(format!(
+                "{} did not answer ARP within {} ms; nothing was downloaded",
+                crate::net::ip_text(peer),
+                ARP_BUDGET_MS
+            )));
+        };
+        let mut wire = browser::netwire::KernelWire::new(peer, mac);
+        let local_port = LOCAL_PORT_BASE.wrapping_add((wire.now_ms() & 0x3FFF) as u16);
+        if url.secure {
+            let mut connection =
+                browser::tcp::Connection::open(wire, peer, url.port, local_port, timeout_ms)
+                    .map_err(|error| {
+                        pkg_net::FetchError::Network(format!(
+                            "cannot open {}: {}; nothing was downloaded",
+                            url.text(),
+                            tcp_error_text(error)
+                        ))
+                    })?;
+            let mut random = [0u8; 32];
+            let mut private = [0u8; 32];
+            if !browser::entropy(&mut random) || !browser::entropy(&mut private) {
+                return Err(pkg_net::FetchError::Network(String::from(
+                    "the CPU refused to produce random bytes for the TLS handshake; nothing was downloaded",
+                )));
+            }
+            let mut client = browser::tls::Client::new(&url.host, random, private);
+            client
+                .connect(&mut connection, browser::tls::PINS)
+                .map_err(|error| match error {
+                    browser::tls::TlsError::Io => pkg_net::FetchError::Stall,
+                    other => pkg_net::FetchError::Network(format!(
+                        "TLS to {} failed: {}; nothing was downloaded",
+                        url.text(),
+                        other.text()
+                    )),
+                })?;
+            let response = client
+                .get(
+                    &mut connection,
+                    &url.path,
+                    &|bytes| pkg_net::response_complete(bytes, max_bytes),
+                    max_bytes,
+                )
+                .map_err(|error| match error {
+                    browser::tls::TlsError::Io => pkg_net::FetchError::Stall,
+                    other => pkg_net::FetchError::Network(format!(
+                        "TLS to {} failed: {}; nothing was downloaded",
+                        url.text(),
+                        other.text()
+                    )),
+                })?;
+            connection.close();
+            Ok(response)
+        } else {
+            let request = format!(
+                "GET {} HTTP/1.0\r\nHost: {}\r\nUser-Agent: AngelOS-Pkg/0.1\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+                url.path,
+                url.host_header()
+            );
+            browser::tcp::get(
+                &mut wire,
+                peer,
+                url.port,
+                local_port,
+                request.as_bytes(),
+                timeout_ms,
+                &|bytes| pkg_net::response_complete(bytes, max_bytes),
+            )
+            .map_err(|error| match error {
+                browser::tcp::TcpError::Timeout | browser::tcp::TcpError::ConnectTimeout => {
+                    pkg_net::FetchError::Timeout
+                }
+                browser::tcp::TcpError::TooLarge => {
+                    pkg_net::FetchError::TooLarge { limit: max_bytes }
+                }
+                other => pkg_net::FetchError::Network(format!(
+                    "cannot fetch {}: {}; nothing was downloaded",
+                    url.text(),
+                    tcp_error_text(other)
+                )),
+            })
+        }
+    }
+
+    fn now_ms(&mut self) -> u64 {
+        crate::net::now_ms()
+    }
+}
+
+fn read_yes() -> bool {
+    let mut line = String::new();
+    loop {
+        let byte = crate::input::read_byte();
+        match byte {
+            b'\r' | b'\n' => {
+                crate::kprintln!();
+                break;
+            }
+            8 | 127 => {
+                if line.pop().is_some() {
+                    crate::kprint!("\x08 \x08");
+                }
+            }
+            byte if (0x20..0x7f).contains(&byte) => {
+                if line.len() < 16 {
+                    line.push(byte as char);
+                    crate::kprint!("{}", byte as char);
+                }
+            }
+            _ => {}
+        }
+    }
+    line.trim() == "yes"
+}
+
+struct ShellConfirmer;
+
+impl pkg_net::Prompter for ShellConfirmer {
+    fn confirm_unsigned_index(&mut self, mirror: &pkg_net::Mirror, key_id: &str) -> bool {
+        crate::kprintln!(
+            "\x1b[38;5;214m[pkg] warning    the index at {} is not signed (no index.minisig on the mirror)\x1b[0m",
+            mirror.index_url().text()
+        );
+        crate::kprintln!(
+            "[pkg] warning    the release key in this image is {}; an unsigned index cannot be checked against it",
+            key_id
+        );
+        crate::kprintln!(
+            "[pkg] warning    the key is compiled into the kernel image; without a signed boot chain the machine cannot prove the image itself was not replaced"
+        );
+        crate::kprint!("[pkg] confirm    type yes and press Enter to accept this unsigned index: ");
+        let accepted = read_yes();
+        if accepted {
+            crate::kprintln!(
+                "\x1b[38;5;214m[pkg] warning    accepted an UNSIGNED index after confirmation; this is not a verified download\x1b[0m"
+            );
+        } else {
+            crate::kprintln!(
+                "[pkg] refused    the unsigned index was not confirmed; nothing was written"
+            );
+        }
+        accepted
+    }
+}
+
+fn load_mirror() -> Result<Option<pkg_net::Mirror>, String> {
+    let bytes = match vfs::read_file(pkg_net::CONFIG_PATH, users::shell_uid(), users::shell_gid()) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            if vfs::stat(pkg_net::CONFIG_PATH).is_some() {
+                return Err(format!("cannot read {}: {}", pkg_net::CONFIG_PATH, error));
+            }
+            return Ok(None);
+        }
+    };
+    let text = core::str::from_utf8(&bytes)
+        .map_err(|_| format!("{} is not valid UTF-8", pkg_net::CONFIG_PATH))?;
+    pkg_net::parse_config(text)
+}
+
+fn print_install(outcome: &pkg_net::InstallOutcome) {
+    let installed = &outcome.installed;
+    let directory = format!(
+        "{}/{}/{}",
+        pkg::INSTALL_ROOT,
+        installed.name,
+        installed.version
+    );
+    crate::kprintln!(
+        "[pkg] install    {} {} | files: {} | installed in {}",
+        installed.name,
+        installed.version,
+        join_list(&installed.files),
+        directory
+    );
+    if let Some(program) = installed.files.first() {
+        crate::kprintln!(
+            "[pkg] path       {} added to the program search path (run '{}')",
+            directory,
+            program
+        );
+    }
+    if outcome.from_mirror {
+        if let Some(mirror) = &outcome.mirror {
+            crate::kprintln!("[pkg] mirror     {}", mirror);
+        }
+        if outcome.index_signed {
+            crate::kprintln!(
+                "[pkg] signed     index signature verified with the release key in this image"
+            );
+        }
+        if outcome.package_signed {
+            crate::kprintln!("[pkg] signed     package signature verified");
+        } else {
+            crate::kprintln!(
+                "[pkg] signature  no package signature on the mirror (the signed index still pins its sha256)"
+            );
+        }
+        if let Some(warning) = &outcome.warning {
+            crate::kprintln!("\x1b[38;5;214m[pkg] warning    {}\x1b[0m", warning);
+        }
+        crate::kprintln!("[pkg] transfer   {}", outcome.transfer.summary());
+    }
+}
+
 fn print_error(error: &str) {
     crate::kprintln!("\x1b[38;5;203m[pkg] error      {}\x1b[0m", error);
 }
 
 fn print_usage() {
     crate::kprintln!(
-        "[pkg] usage      pkg [list|available|install <name> [version]|remove <name>|info <name>]"
+        "[pkg] usage      pkg [list|available|update|install <name> [version]|remove <name>|info <name>]"
     );
 }
 
@@ -125,11 +365,7 @@ pub fn command(args: &[&str]) {
                 } else {
                     crate::kprintln!("[pkg] list       {} installed package(s)", packages.len());
                     for package in &packages {
-                        crate::kprintln!(
-                            "[pkg] package    {} {}",
-                            package.name,
-                            package.version
-                        );
+                        crate::kprintln!("[pkg] package    {} {}", package.name, package.version);
                     }
                 }
             }
@@ -161,35 +397,109 @@ pub fn command(args: &[&str]) {
             }
             Err(error) => print_error(&error),
         },
+        "update" => {
+            if let Err(error) = pkg::authorize(users::shell_is_root(), "update") {
+                print_error(&error);
+                return;
+            }
+            let mirror = match load_mirror() {
+                Ok(Some(mirror)) => mirror,
+                Ok(None) => {
+                    print_error(&pkg_net::NetError::NoMirror.text());
+                    return;
+                }
+                Err(error) => {
+                    print_error(&error);
+                    return;
+                }
+            };
+            let key = match pkg_net::release_public_key() {
+                Ok(key) => key,
+                Err(error) => {
+                    print_error(&format!(
+                        "the release public key in this image is invalid: {}",
+                        error.text()
+                    ));
+                    return;
+                }
+            };
+            let mut fetcher = KernelFetcher;
+            let mut confirmer = ShellConfirmer;
+            match pkg_net::update(&mut volume, &mut fetcher, &mirror, &key, &mut confirmer) {
+                Ok(outcome) => {
+                    crate::kprintln!(
+                        "[pkg] index      {} package(s) from {} written to {}",
+                        outcome.entries,
+                        outcome.index_url,
+                        pkg::INDEX_PATH
+                    );
+                    if outcome.index_signed {
+                        crate::kprintln!(
+                            "[pkg] signed     index verified with release key {}",
+                            key.key_id_text()
+                        );
+                    }
+                    if let Some(warning) = &outcome.warning {
+                        crate::kprintln!("\x1b[38;5;214m[pkg] warning    {}\x1b[0m", warning);
+                    }
+                    crate::kprintln!("[pkg] transfer   {}", outcome.transfer.summary());
+                }
+                Err(error) => print_error(&error.text()),
+            }
+        }
         "install" => {
             let Some(name) = rest.first().copied() else {
                 print_usage();
                 return;
             };
             let version = rest.get(1).copied();
-            match pkg::install(&mut volume, name, version, users::shell_is_root()) {
-                Ok(installed) => {
-                    let directory = format!(
-                        "{}/{}/{}",
-                        pkg::INSTALL_ROOT,
-                        installed.name,
-                        installed.version
-                    );
-                    crate::kprintln!(
-                        "[pkg] install    {} {} | files: {} | installed in {}",
-                        installed.name,
-                        installed.version,
-                        join_list(&installed.files),
-                        directory
-                    );
-                    if let Some(program) = installed.files.first() {
-                        crate::kprintln!(
-                            "[pkg] path       {} added to the program search path (run '{}')",
-                            directory,
-                            program
-                        );
-                    }
+            let mirror = match load_mirror() {
+                Ok(mirror) => mirror,
+                Err(error) => {
+                    print_error(&error);
+                    return;
                 }
+            };
+            let result = match mirror {
+                Some(mirror) => {
+                    let key = match pkg_net::release_public_key() {
+                        Ok(key) => key,
+                        Err(error) => {
+                            print_error(&format!(
+                                "the release public key in this image is invalid: {}",
+                                error.text()
+                            ));
+                            return;
+                        }
+                    };
+                    let mut fetcher = KernelFetcher;
+                    let mut confirmer = ShellConfirmer;
+                    pkg_net::install(
+                        &mut volume,
+                        &mut fetcher,
+                        &mirror,
+                        &key,
+                        &mut confirmer,
+                        name,
+                        version,
+                        users::shell_is_root(),
+                    )
+                    .map_err(|error| error.text())
+                }
+                None => pkg::install(&mut volume, name, version, users::shell_is_root()).map(
+                    |installed| pkg_net::InstallOutcome {
+                        installed,
+                        from_mirror: false,
+                        mirror: None,
+                        index_signed: false,
+                        package_signed: false,
+                        warning: None,
+                        transfer: pkg_net::Transfer::new(0, 0),
+                    },
+                ),
+            };
+            match result {
+                Ok(outcome) => print_install(&outcome),
                 Err(error) => print_error(&error),
             }
         }
