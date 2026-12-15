@@ -1,9 +1,9 @@
 name: integrate-prep
 
 # A merge that needs work before the gates: a patch series applied with git am
-# (mode=series) or the shell.rs split of feat/editor (mode=editor). The merge
-# itself is scripts/integrate-merge.sh. Mode=plain is a plain merge. The last
-# step moves main only after four zero gates, the same rule as integrate.yml.
+# (mode=series) or a branch script in scripts/prep/<branch>.sh (mode=prep). The
+# merge itself is scripts/integrate-merge.sh. Mode=plain is a plain merge. The
+# last step moves main only after four zero gates, the same as integrate.yml.
 
 on:
   workflow_dispatch:
@@ -71,14 +71,17 @@ jobs:
             patches/0007-usb-storage-tests.patch
           git log --oneline -6
 
-      - name: split the shell
-        if: inputs.mode == 'editor'
+      - name: prep the merge
+        if: inputs.mode == 'prep'
         timeout-minutes: 5
         run: |
           set -euo pipefail
-          python3 scripts/prep-editor.py
+          slug=$(echo "$BRANCH" | tr '/' '-')
+          test -f "scripts/prep/$slug.sh"
+          bash "scripts/prep/$slug.sh"
           git add -A
-          git commit -q -m "$MESSAGE (shell split)"
+          git commit -q -m "$MESSAGE (prep)"
+          git show --stat --oneline HEAD | head -10
 
       - name: gates
         timeout-minutes: 45
