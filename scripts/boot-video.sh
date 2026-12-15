@@ -306,7 +306,6 @@ echo "$DRIVER_LOG"
 FRAME_COUNT="$(sed -n 's/^frames=//p' "$CAPTURE")"
 SCREEN="$(sed -n 's/^screen=//p' "$CAPTURE")"
 FIRST="$(sed -n 's/^first=//p' "$CAPTURE")"
-SECONDS_CAPTURED="$(sed -n 's/^seconds=//p' "$CAPTURE")"
 [ -n "$FRAME_COUNT" ] || { echo "[video] the capture report has no frame count" >&2; exit 1; }
 [ -s "$LIST" ] || { echo "[video] no frame list was written" >&2; exit 1; }
 
@@ -358,12 +357,17 @@ grep -qE 'root@angelos:[^ ]*#' "$CLEAN" ||
     { echo "[video] the shell prompt is not in the serial log" >&2; exit 1; }
 
 BOOT_LINES="$(awk '
-    /AngelOS! 0\.1\.0/ && !banner { print; banner=1; next }
-    banner && /^  target/ { print; next }
-    banner && /^  build/ { print; next }
-    banner && /^  ownership/ { print; next }
-    /\[ boot \] ready/ { print; ready=1; next }
-    ready && /root@angelos:/ { print; exit }
+    /AngelOS! 0\.1\.0/ { block = $0 ORS; in_block = 1; next }
+    in_block && /^  target/ { block = block $0 ORS; next }
+    in_block && /^  build/ { block = block $0 ORS; next }
+    in_block && /^  ownership/ { block = block $0 ORS; in_block = 0; next }
+    /\[ boot \] ready/ { ready = $0 }
+    /root@angelos:/ { prompt = $0 }
+    END {
+        if (block != "") printf "%s", block
+        if (ready != "") print ready
+        if (prompt != "") print prompt
+    }
 ' "$CLEAN")"
 [ -n "$BOOT_LINES" ] || { echo "[video] no boot lines were found in the serial log" >&2; exit 1; }
 
