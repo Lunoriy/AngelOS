@@ -225,7 +225,7 @@ pub fn format_versions() -> (u32, u32, u32) {
 fn read_records(base: u64, buffer: &mut [u8; RECORD_BYTES]) -> bool {
     let mut sector = [0u8; 512];
     for index in 0..RECORD_SECTORS {
-        if !block::read_sector(block::Device::Ahci, base + 2 + index as u64, &mut sector) {
+        if !block::read_sector(block::boot_device(), base + 2 + index as u64, &mut sector) {
             return false;
         }
         buffer[index * 512..(index + 1) * 512].copy_from_slice(&sector);
@@ -262,12 +262,12 @@ pub fn load() -> Option<Vec<Record>> {
         return None;
     }
     let mut super_sector = [0u8; 512];
-    if !block::read_sector(block::Device::Ahci, base + SUPER_SECTOR, &mut super_sector) {
+    if !block::read_sector(block::boot_device(), base + SUPER_SECTOR, &mut super_sector) {
         return None;
     }
     let mut parsed = parse_super(&super_sector);
     if parsed.is_none() {
-        if !block::read_sector(block::Device::Ahci, base + SUPER_BACKUP_SECTOR, &mut super_sector) {
+        if !block::read_sector(block::boot_device(), base + SUPER_BACKUP_SECTOR, &mut super_sector) {
             return None;
         }
         parsed = parse_super(&super_sector);
@@ -324,7 +324,7 @@ fn write_records(base: u64, records: &[u8; RECORD_BYTES]) -> bool {
     let mut sector = [0u8; 512];
     for index in 0..RECORD_SECTORS {
         sector.copy_from_slice(&records[index * 512..(index + 1) * 512]);
-        if !block::write_sector(block::Device::Ahci, base + 2 + index as u64, &sector) {
+        if !block::write_sector(block::boot_device(), base + 2 + index as u64, &sector) {
             return false;
         }
     }
@@ -336,6 +336,10 @@ fn write_records(base: u64, records: &[u8; RECORD_BYTES]) -> bool {
 pub fn save(records: &[Record]) -> bool {
     let mut state = STORE.lock();
     if !state.ready {
+        return false;
+    }
+    if block::boot_read_only() {
+        state.error = "read-only media (CD-ROM)";
         return false;
     }
     if records.len() > MAX_RECORDS {
@@ -373,15 +377,15 @@ pub fn save(records: &[Record]) -> bool {
     superblock[12..16].copy_from_slice(&generation.to_le_bytes());
     superblock[16..20].copy_from_slice(&(records.len() as u32).to_le_bytes());
     superblock[20..24].copy_from_slice(&crc.to_le_bytes());
-    if !block::write_sector(block::Device::Ahci, base + SUPER_SECTOR, superblock) {
+    if !block::write_sector(block::boot_device(), base + SUPER_SECTOR, superblock) {
         state.error = "superblock write failed";
         return false;
     }
-    if !block::write_sector(block::Device::Ahci, base + SUPER_BACKUP_SECTOR, superblock) {
+    if !block::write_sector(block::boot_device(), base + SUPER_BACKUP_SECTOR, superblock) {
         state.error = "backup superblock write failed";
         return false;
     }
-    if block::flush(block::Device::Ahci).is_err() {
+    if block::flush(block::boot_device()).is_err() {
         state.error = "flush after commit failed";
         return false;
     }
@@ -410,7 +414,7 @@ fn parse_file_super(sector: &[u8; 512]) -> Option<(u32, usize, u32)> {
 fn read_file_record_sectors(base: u64, buffer: &mut [u8; FILE_RECORD_BYTES]) -> bool {
     let mut sector = [0u8; 512];
     for index in 0..FILE_RECORD_SECTORS {
-        if !block::read_sector(block::Device::Ahci, base + FILE_RECORD_START + index as u64, &mut sector) {
+        if !block::read_sector(block::boot_device(), base + FILE_RECORD_START + index as u64, &mut sector) {
             return false;
         }
         buffer[index * 512..(index + 1) * 512].copy_from_slice(&sector);
@@ -422,7 +426,7 @@ fn read_file_content(base: u64, slot: usize, buffer: &mut [u8; FILE_MAX]) -> boo
     let mut sector = [0u8; 512];
     let start = base + FILE_CONTENT_START + (slot * FILE_CONTENT_SECTORS) as u64;
     for index in 0..FILE_CONTENT_SECTORS {
-        if !block::read_sector(block::Device::Ahci, start + index as u64, &mut sector) {
+        if !block::read_sector(block::boot_device(), start + index as u64, &mut sector) {
             return false;
         }
         buffer[index * 512..(index + 1) * 512].copy_from_slice(&sector);
@@ -442,12 +446,12 @@ pub fn load_files() -> Option<Vec<FileRecord>> {
         return None;
     }
     let mut header = [0u8; 512];
-    if !block::read_sector(block::Device::Ahci, base + FILE_SUPER_SECTOR, &mut header) {
+    if !block::read_sector(block::boot_device(), base + FILE_SUPER_SECTOR, &mut header) {
         return None;
     }
     let mut parsed = parse_file_super(&header);
     if parsed.is_none() {
-        if !block::read_sector(block::Device::Ahci, base + FILE_BACKUP_SECTOR, &mut header) {
+        if !block::read_sector(block::boot_device(), base + FILE_BACKUP_SECTOR, &mut header) {
             return None;
         }
         parsed = parse_file_super(&header);
@@ -516,7 +520,7 @@ fn write_file_content(base: u64, slot: usize, content: &[u8]) -> bool {
     let mut sector = [0u8; 512];
     for index in 0..FILE_CONTENT_SECTORS {
         sector.copy_from_slice(&buffer[index * 512..(index + 1) * 512]);
-        if !block::write_sector(block::Device::Ahci, start + index as u64, &sector) {
+        if !block::write_sector(block::boot_device(), start + index as u64, &sector) {
             return false;
         }
     }
@@ -527,7 +531,7 @@ fn write_file_record_sectors(base: u64, records: &[u8; FILE_RECORD_BYTES]) -> bo
     let mut sector = [0u8; 512];
     for index in 0..FILE_RECORD_SECTORS {
         sector.copy_from_slice(&records[index * 512..(index + 1) * 512]);
-        if !block::write_sector(block::Device::Ahci, base + FILE_RECORD_START + index as u64, &sector) {
+        if !block::write_sector(block::boot_device(), base + FILE_RECORD_START + index as u64, &sector) {
             return false;
         }
     }
@@ -544,6 +548,10 @@ pub fn save_files(files: &[FileRecord]) -> bool {
     }
     let mut state = FILE_STORE.lock();
     if !state.ready {
+        return false;
+    }
+    if block::boot_read_only() {
+        state.error = "read-only media (CD-ROM)";
         return false;
     }
     if files.len() > MAX_FILES {
@@ -587,15 +595,15 @@ pub fn save_files(files: &[FileRecord]) -> bool {
     header[12..16].copy_from_slice(&generation.to_le_bytes());
     header[16..20].copy_from_slice(&(files.len() as u32).to_le_bytes());
     header[20..24].copy_from_slice(&crc.to_le_bytes());
-    if !block::write_sector(block::Device::Ahci, base + FILE_SUPER_SECTOR, header) {
+    if !block::write_sector(block::boot_device(), base + FILE_SUPER_SECTOR, header) {
         state.error = "file superblock write failed";
         return false;
     }
-    if !block::write_sector(block::Device::Ahci, base + FILE_BACKUP_SECTOR, header) {
+    if !block::write_sector(block::boot_device(), base + FILE_BACKUP_SECTOR, header) {
         state.error = "file backup superblock write failed";
         return false;
     }
-    if block::flush(block::Device::Ahci).is_err() {
+    if block::flush(block::boot_device()).is_err() {
         state.error = "flush after file commit failed";
         return false;
     }
@@ -628,7 +636,7 @@ fn parse_account_super(sector: &[u8; 512]) -> Option<(usize, u32)> {
 fn read_account_records(base: u64, buffer: &mut [u8; ACCOUNT_BYTES]) -> bool {
     let mut sector = [0u8; 512];
     for index in 0..ACCOUNT_RECORD_SECTORS {
-        if !block::read_sector(block::Device::Ahci, base + ACCOUNT_RECORD_START + index as u64, &mut sector) {
+        if !block::read_sector(block::boot_device(), base + ACCOUNT_RECORD_START + index as u64, &mut sector) {
             return false;
         }
         buffer[index * 512..(index + 1) * 512].copy_from_slice(&sector);
@@ -644,12 +652,12 @@ pub fn load_accounts() -> Option<Vec<AccountRecord>> {
         return None;
     }
     let mut header = [0u8; 512];
-    if !block::read_sector(block::Device::Ahci, base + ACCOUNT_SECTOR, &mut header) {
+    if !block::read_sector(block::boot_device(), base + ACCOUNT_SECTOR, &mut header) {
         return None;
     }
     let mut parsed = parse_account_super(&header);
     if parsed.is_none() {
-        if !block::read_sector(block::Device::Ahci, base + ACCOUNT_BACKUP_SECTOR, &mut header) {
+        if !block::read_sector(block::boot_device(), base + ACCOUNT_BACKUP_SECTOR, &mut header) {
             return None;
         }
         parsed = parse_account_super(&header);
@@ -699,7 +707,7 @@ fn write_account_records(base: u64, records: &[u8; ACCOUNT_BYTES]) -> bool {
     let mut sector = [0u8; 512];
     for index in 0..ACCOUNT_RECORD_SECTORS {
         sector.copy_from_slice(&records[index * 512..(index + 1) * 512]);
-        if !block::write_sector(block::Device::Ahci, base + ACCOUNT_RECORD_START + index as u64, &sector) {
+        if !block::write_sector(block::boot_device(), base + ACCOUNT_RECORD_START + index as u64, &sector) {
             return false;
         }
     }
@@ -710,6 +718,10 @@ fn write_account_records(base: u64, records: &[u8; ACCOUNT_BYTES]) -> bool {
 pub fn save_accounts(records: &[AccountRecord]) -> bool {
     let mut state = STORE.lock();
     if !state.ready {
+        return false;
+    }
+    if block::boot_read_only() {
+        state.error = "read-only media (CD-ROM)";
         return false;
     }
     if records.len() > ACCOUNT_MAX {
@@ -748,15 +760,15 @@ pub fn save_accounts(records: &[AccountRecord]) -> bool {
     header[8..12].copy_from_slice(&ACCOUNT_VERSION.to_le_bytes());
     header[12..16].copy_from_slice(&(records.len() as u32).to_le_bytes());
     header[16..20].copy_from_slice(&crc.to_le_bytes());
-    if !block::write_sector(block::Device::Ahci, base + ACCOUNT_SECTOR, header) {
+    if !block::write_sector(block::boot_device(), base + ACCOUNT_SECTOR, header) {
         state.error = "account superblock write failed";
         return false;
     }
-    if !block::write_sector(block::Device::Ahci, base + ACCOUNT_BACKUP_SECTOR, header) {
+    if !block::write_sector(block::boot_device(), base + ACCOUNT_BACKUP_SECTOR, header) {
         state.error = "account backup superblock write failed";
         return false;
     }
-    if block::flush(block::Device::Ahci).is_err() {
+    if block::flush(block::boot_device()).is_err() {
         state.error = "flush after account commit failed";
         return false;
     }

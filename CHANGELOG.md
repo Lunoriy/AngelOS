@@ -38,6 +38,7 @@ a new `## [<version>] - <date>` section.
   transfers for the removed slot; `usbdev` lists port, slot, class and state,
   and `docs/architecture/usb.md` documents the plug and pull path, slot rules
   and limits. Host tests are in `tests/usb_hotplug.rs`, 12 cases.
+- The hybrid ISO carries a 17 MiB `AngelData` GPT partition with an empty preformatted AngelFS v2 volume: a USB stick written with `dd` keeps files across reboots, a CD boot marks the partition read-only and the shell refuses writes with `read-only media (CD-ROM)`, `scripts/make-iso.sh` patches the GPT label and checks its label and size in `iso-layout.txt`, and `scripts/iso-boot-proof.sh` proves the CD refusal, USB write and USB reboot/delete/free-space in three timed QEMU runs.
 - The Files window can copy, rename and delete. Delete asks `y/n` first, F2 and
   F5 open a name line, and one status line reports done or the error. Copy and
   rename are a host-tested tree walk over the calls AngelFS already has; the

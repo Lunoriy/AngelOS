@@ -5,10 +5,8 @@
 //! bytes a USB stick answers, the parsers for the few replies the driver reads,
 //! and the error classification of one bulk-only exchange.
 //!
-//! `kernel/src/xhci.rs` moves the bytes. It owns the rings, the transfer TRBs
-//! and the deadlines; this file owns the wire format and the decision what a
-//! reply means. `tests/usb_storage.rs` compiles this file into a host binary
-//! unchanged.
+//! `kernel/src/ehci.rs` moves the bytes over bulk and control endpoints;
+//! this file owns the wire format and the decision what a reply means.
 
 // ------------------------------- constants --------------------------------
 
@@ -272,14 +270,17 @@ pub fn inquiry(allocation: u16) -> Command {
     if allocation < INQUIRY_BYTES as u16 {
         return Command::new([0; CB_LEN_MAX], 6, true, 0);
     }
+    if allocation > u8::MAX as u16 {
+        return Command::new([0; CB_LEN_MAX], 6, true, 0);
+    }
     Command::new(
         [
             0x12,
             0,
             0,
             0,
-            (allocation >> 8) as u8,
             allocation as u8,
+            0,
             0,
             0,
             0,
@@ -340,6 +341,51 @@ pub fn read_10(lba: u32, blocks: u16, block_bytes: u32) -> Result<Command, Error
         true,
         bytes as u32,
     ))
+}
+
+/// WRITE(10) (0x2A) of whole blocks. The payload goes device-ward in one data
+/// stage and carries the same block length READ CAPACITY reported.
+pub fn write_10(lba: u32, blocks: u16, block_bytes: u32) -> Result<Command, Error> {
+    if blocks == 0 || block_bytes == 0 {
+        return Err(Error::Range);
+    }
+    let bytes = blocks as u64 * block_bytes as u64;
+    if bytes > u32::MAX as u64 {
+        return Err(Error::Range);
+    }
+    Ok(Command::new(
+        [
+            0x2A,
+            0,
+            (lba >> 24) as u8,
+            (lba >> 16) as u8,
+            (lba >> 8) as u8,
+            lba as u8,
+            0,
+            (blocks >> 8) as u8,
+            blocks as u8,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ],
+        10,
+        false,
+        bytes as u32,
+    ))
+}
+
+/// SYNCHRONIZE CACHE(10) (0x35). No data; makes prior writes durable.
+pub fn synchronize_cache_10() -> Command {
+    Command::new(
+        [0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        10,
+        false,
+        0,
+    )
 }
 
 // --------------------------- setup packets --------------------------------
