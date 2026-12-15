@@ -215,6 +215,9 @@ fn node(name: String, is_dir: bool, size: usize) -> vfs::Entry {
         children: 0,
         size,
         is_dir,
+        atime: 0,
+        mtime: 0,
+        ctime: 0,
     }
 }
 
