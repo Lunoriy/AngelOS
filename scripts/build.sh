@@ -10,6 +10,9 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export PATH="$HOME/.cargo/bin:$PATH"
 
+# Date the About page reports. A build without it says "not recorded" there.
+export ANGEL_BUILD_DATE="${ANGEL_BUILD_DATE:-$(date -u +%Y-%m-%d)}"
+
 PROFILE="${ANGEL_PROFILE:-release}"
 case "$PROFILE" in
     release | dev) ;;

@@ -198,6 +198,13 @@ impl Shell {
                     serial::write_str("\x1b[2J\x1b[1H");
                     redraw(len);
                 }
+                0x13 => {
+                    // Ctrl+S: the settings window, from the middle of a line.
+                    // The line is kept; the prompt is redrawn when the window
+                    // closes.
+                    command_settings();
+                    redraw(len);
+                }
                 0x15 => {
                     len = 0;
                     redraw(len);
@@ -357,6 +364,7 @@ const COMMANDS: &[CommandHelp] = &[
     CommandHelp { name: "dns", argument: Some("<name>"), description: "resolve a name over UDP port 53" },
     CommandHelp { name: "dhcp", argument: None, description: "request an address over DHCP and adopt the lease" },
     CommandHelp { name: "install", argument: None, description: "copy the running boot payload to another AHCI disk (root)" },
+    CommandHelp { name: "settings", argument: None, description: "settings window: appearance, display, network, account, about" },
     CommandHelp { name: "uptime", argument: None, description: "time since boot" },
     CommandHelp { name: "history", argument: None, description: "command history" },
     CommandHelp { name: "version", argument: None, description: "kernel identification" },
@@ -2819,6 +2827,23 @@ fn command_reboot(args: &[&str]) {
     power::reboot()
 }
 
+/// `settings` and Ctrl+S: the settings window on the compositor.
+fn command_settings() {
+    match crate::settings::window::open() {
+        Ok(summary) => crate::kprintln!(
+            "[settings] window    closed after {} action(s)",
+            summary.actions
+        ),
+        Err(reason) => crate::kprintln!("[settings] unavailable: {}", reason),
+    }
+}
+
+/// The password prompt the login work already has. The Account page of the
+/// settings window calls this, so there is one prompt, not two.
+pub fn password_prompt() {
+    command_passwd(&[]);
+}
+
 fn execute(text: &str) {
     let mut args = [""; 8];
     let mut count = 0usize;
@@ -2904,6 +2929,7 @@ fn execute(text: &str) {
         "vm" => command_vm(args),
         "profile" => command_profile(args),
         "bench" | "perf" => command_bench(args),
+        "settings" => command_settings(),
         "uptime" => print_uptime(),
         "history" => print_history(),
         "version" => print_version(),

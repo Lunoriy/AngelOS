@@ -394,6 +394,23 @@ else
     FAILED_HOST=1
 fi
 
+# Host test for the settings model: the page list and its order, every control
+# and the setting or action behind it, the transparency range, the persistence
+# round trip, and what the About, Display and Network pages report for a known
+# state. It compiles the model alone, so a control that only looks real fails
+# here and not only in the emulator.
+SETTINGS_HOST_LOG="$ROOT/build/settings-host.log"
+echo "[test] settings host test"
+if "$RUSTC" --edition 2021 --test "$ROOT/tests/settings.rs" -o "$ROOT/build/settings_test" \
+    >"$SETTINGS_HOST_LOG" 2>&1 && "$ROOT/build/settings_test" >>"$SETTINGS_HOST_LOG" 2>&1; then
+    if ! host_result "settings host test" "$SETTINGS_HOST_LOG" "$ROOT/tests/settings.rs"; then
+        FAILED_HOST=1
+    fi
+else
+    echo "  FAIL  settings host test did not build or run, see build/settings-host.log"
+    FAILED_HOST=1
+fi
+
 # Independent host-side proof that the guest's NVMe Write/Flush reached the
 # backing image, not just a RAM buffer. LBA 1 carries the documented pattern.
 echo "[test] NVMe host readback"

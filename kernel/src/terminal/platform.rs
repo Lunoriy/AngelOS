@@ -176,7 +176,12 @@ pub fn init() -> bool {
     let content_height = window.height - TITLE_HEIGHT - 2 * BORDER;
     // The accent from this module drives the cursor and the selection, so the
     // widget and the chrome cannot drift apart.
-    let style = Style { accent: ACCENT, ..Style::DEFAULT };
+    // The accent from this module drives the cursor and the selection, so the
+    // widget and the chrome cannot drift apart. The opacity is the stored
+    // transparency, the same value the settings window writes.
+    let mut style = Style { accent: ACCENT, ..Style::DEFAULT };
+    let stored = crate::settings::load(&mut crate::settings::FileStore);
+    style.opacity = stored.terminal_opacity();
     let Some(mut widget) = Terminal::for_surface(
         content_width,
         content_height,
@@ -363,6 +368,54 @@ pub fn show() -> bool {
 /// scrolling show up without waiting for the next line end.
 pub fn flush() -> bool {
     show()
+}
+
+/// Put the stored transparency, in percent, into the live widget.
+///
+/// The value lives in the background pixels of the grid, so the whole surface is
+/// painted again. Returns false when the terminal window does not exist; the
+/// caller has already saved the value for the next start.
+pub fn apply_transparency(percent: u8) -> bool {
+    let Some(widget) = terminal() else {
+        return false;
+    };
+    let percent = percent
+        .clamp(crate::settings::MIN_TRANSPARENCY, crate::settings::MAX_TRANSPARENCY)
+        as u32;
+    let opacity = (255 - percent * 255 / 100) as u8;
+    let mut style = widget.style();
+    if style.opacity == opacity {
+        return true;
+    }
+    style.opacity = opacity;
+    widget.set_style(style);
+    repaint();
+    true
+}
+
+/// Paint the whole window again: the chrome, then the grid. Used after the
+/// wallpaper wrote a full frame over the screen below the window.
+pub fn repaint() -> bool {
+    let Some(compositor) = gfx::platform::compositor() else {
+        return false;
+    };
+    let Some(frame) = *frame_id() else {
+        return false;
+    };
+    let Some(id) = *surface_id() else {
+        return false;
+    };
+    let Some(widget) = terminal() else {
+        return false;
+    };
+    if let Some(surface) = compositor.surface_mut(frame) {
+        paint_chrome(surface);
+    }
+    if let Some(surface) = compositor.surface_mut(id) {
+        widget.redraw(surface);
+    }
+    widget.take_damage();
+    compositor.frame() > 0
 }
 
 /// Push one byte into the terminal window and present what it changed.
