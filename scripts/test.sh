@@ -401,6 +401,28 @@ else
     FAILED_HOST=1
 fi
 
+# Host test for the DNS client: query and answer parsing, compressed names,
+# CNAME chains, pointer loops, malformed packets, the 1 s/3 s retry state
+# machine and the 32-entry TTL cache. It builds the no_std codec as a host rlib
+# and feeds it fake packets, so no NIC or emulator is involved.
+DNS_HOST_LOG="$ROOT/build/dns-host.log"
+DNS_RLIB="$ROOT/build/libangeldns.rlib"
+echo "[test] dns host test"
+if "$RUSTC" --edition 2021 --crate-name angeldns --crate-type rlib \
+    "$ROOT/libs/angeldns/src/lib.rs" -o "$DNS_RLIB" \
+    >"$DNS_HOST_LOG" 2>&1 \
+    && "$RUSTC" --edition 2021 --test "$ROOT/tests/dns.rs" \
+        --extern angeldns="$DNS_RLIB" -o "$ROOT/build/dns_test" \
+        >>"$DNS_HOST_LOG" 2>&1 \
+    && "$ROOT/build/dns_test" >>"$DNS_HOST_LOG" 2>&1; then
+    if ! host_result "dns host test" "$DNS_HOST_LOG" "$ROOT/tests/dns.rs"; then
+        FAILED_HOST=1
+    fi
+else
+    echo "  FAIL  dns host test did not build or run, see build/dns-host.log"
+    FAILED_HOST=1
+fi
+
 # Host tests for the password hash and the login prompt. tests/crypto.rs checks
 # SHA-256, HMAC-SHA-256 and PBKDF2 against the published vectors; tests/login.rs
 # checks the password rules, the lockout counter and that the prompt never

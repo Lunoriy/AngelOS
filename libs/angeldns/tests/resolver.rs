@@ -7,8 +7,9 @@
 //!   cargo test -p angeldns --target x86_64-unknown-linux-gnu
 
 use angeldns::{
-    build_query, parse_answer, query_id, Answer, Cache, DnsError, Name, CLASS_IN, FLAG_RD,
-    HEADER_LEN, MAX_CACHE_ENTRIES, MAX_CNAME_HOPS, RCODE_NXDOMAIN, RCODE_SERVFAIL, TYPE_A,
+    build_query, parse_answer, query_id, Answer, Cache, DnsError, Name, Query, QueryTick,
+    ResolverState, ATTEMPTS, CLASS_IN, FLAG_RD, HEADER_LEN, MAX_CACHE_ENTRIES, MAX_CNAME_HOPS,
+    QUERY_TIMEOUT_MS, RCODE_NXDOMAIN, RCODE_SERVFAIL, RETRY_TIMEOUTS_MS, TOTAL_TIMEOUT_MS, TYPE_A,
     TYPE_AAAA, TYPE_CNAME,
 };
 
@@ -504,18 +505,38 @@ fn cache_holds_at_most_32_entries() {
 }
 
 #[test]
-fn cache_keeps_a_long_lived_entry() {
+fn cache_replaces_the_oldest_entry() {
     let mut cache = Cache::new();
     assert!(cache.insert("long.example", TYPE_A, [10, 0, 0, 1], 3_600, 0));
-    for index in 0..40u16 {
+    for index in 1..MAX_CACHE_ENTRIES {
         let name = format!("short{}.example", index);
         assert!(cache.insert(&name, TYPE_A, [10, 0, 0, 2], 1, 0));
     }
     assert_eq!(
         cache.lookup("long.example", TYPE_A, 500),
         Some([10, 0, 0, 1]),
-        "the entry with the latest expiry survives the burst"
+        "the oldest entry survives while the table has room"
     );
+    assert!(cache.insert("newest.example", TYPE_A, [10, 0, 0, 3], 60, 0));
+    assert_eq!(
+        cache.lookup("long.example", TYPE_A, 500),
+        None,
+        "the oldest insertion is replaced when the table is full"
+    );
+    assert_eq!(
+        cache.lookup("newest.example", TYPE_A, 500),
+        Some([10, 0, 0, 3])
+    );
+    let mut found = false;
+    for index in 0..MAX_CACHE_ENTRIES {
+        if let Some(entry) = cache.at(index, 1_000) {
+            if entry.name == Name::parse("newest.example").expect("name") {
+                assert_eq!(entry.remaining_ms, 59_000);
+                found = true;
+            }
+        }
+    }
+    assert!(found, "the cache lists the remaining TTL");
 }
 
 #[test]
@@ -544,4 +565,60 @@ fn cache_is_keyed_by_name_and_type() {
         Some([10, 0, 2, 8])
     );
     assert_eq!(cache.lookup("angel.example", TYPE_AAAA, 0), None);
+}
+
+// --- State machine --------------------------------------------------------
+
+#[test]
+fn query_retries_twice_with_one_and_three_second_timeouts() {
+    assert_eq!(ATTEMPTS, 3);
+    assert_eq!(QUERY_TIMEOUT_MS, 1_000);
+    assert_eq!(RETRY_TIMEOUTS_MS, [1_000, 3_000]);
+    assert_eq!(TOTAL_TIMEOUT_MS, 5_000);
+    let mut query = Query::new();
+    assert_eq!(query.state(), ResolverState::Idle);
+    assert_eq!(query.tick(0), QueryTick::Idle);
+    query
+        .start("angel.example", TYPE_A, 0x1234, 0)
+        .expect("start");
+    assert_eq!(query.tick(0), QueryTick::Send);
+    query.on_sent(true, 0);
+    assert_eq!(query.tick(999), QueryTick::Waiting);
+    assert_eq!(query.tick(1_000), QueryTick::Send);
+    assert_eq!(query.attempt(), 1);
+    query.on_sent(true, 1_000);
+    assert_eq!(query.tick(1_999), QueryTick::Waiting);
+    assert_eq!(query.tick(2_000), QueryTick::Send);
+    assert_eq!(query.attempt(), 2);
+    query.on_sent(true, 2_000);
+    assert_eq!(query.tick(4_999), QueryTick::Waiting);
+    assert_eq!(
+        query.tick(5_000),
+        QueryTick::Finished(Err(DnsError::Timeout))
+    );
+    assert_eq!(query.state(), ResolverState::Error);
+}
+
+#[test]
+fn query_accepts_a_fake_answer_and_rejects_a_pointer_loop() {
+    let mut query = Query::new();
+    query
+        .start("angel.example", TYPE_A, 0x1234, 0)
+        .expect("start");
+    query.on_sent(true, 0);
+    assert!(query.on_packet(GOOD_A));
+    assert_eq!(query.state(), ResolverState::Done);
+    match query.tick(10) {
+        QueryTick::Finished(Ok(answer)) => assert_eq!(answer.address, Some([93, 184, 216, 34])),
+        other => panic!("unexpected result: {other:?}"),
+    }
+    let mut query = Query::new();
+    query.start("loop.test", TYPE_A, 0x4444, 0).expect("start");
+    query.on_sent(true, 0);
+    let cycle = loop_packet([0xc0, 0x1d], [0xc0, 0x1b], 2);
+    assert!(query.on_packet(&cycle));
+    assert_eq!(
+        query.tick(10),
+        QueryTick::Finished(Err(DnsError::Malformed))
+    );
 }

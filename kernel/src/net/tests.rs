@@ -562,6 +562,14 @@ pub fn run() -> (usize, usize) {
         super::dns::cache_status().capacity == angeldns::MAX_CACHE_ENTRIES,
         "dns: cache is capped at 32 entries",
     );
+    let mut query = angeldns::Query::new();
+    let _ = query.start("angel.example", angeldns::TYPE_A, 0x1234, 0);
+    report.check(
+        query.tick(0) == angeldns::QueryTick::Send
+            && angeldns::RETRY_TIMEOUTS_MS == [1_000, 3_000]
+            && angeldns::ATTEMPTS == 3,
+        "dns: state machine starts with the 1 s/3 s retry schedule",
+    );
     report.check(
         config::parse("address=10.0.2.20/24\ngateway=10.0.2.2\ndns=10.0.2.9\n")
             .map(|parsed| parsed.dns == [10, 0, 2, 9])

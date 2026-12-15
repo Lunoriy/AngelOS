@@ -55,7 +55,7 @@ const COMMANDS: &[CommandHelp] = &[
     CommandHelp { name: "bench", argument: Some("[tsc|mem|alu|alloc|all]"), description: "live measurements" },
     CommandHelp { name: "date", argument: None, description: "calendar date from the CMOS real-time clock (UTC)" },
     CommandHelp { name: "time", argument: None, description: "clock time from the CMOS real-time clock (UTC)" },
-    CommandHelp { name: "dns", argument: Some("<name>"), description: "resolve a name over UDP port 53" },
+    CommandHelp { name: "dns", argument: Some("<name>|cache"), description: "resolve a name over UDP port 53 or list the TTL cache" },
     CommandHelp { name: "dhcp", argument: None, description: "request an address over DHCP and adopt the lease" },
     CommandHelp { name: "install", argument: None, description: "copy the running boot payload to another AHCI disk (root)" },
     CommandHelp { name: "uptime", argument: None, description: "time since boot" },

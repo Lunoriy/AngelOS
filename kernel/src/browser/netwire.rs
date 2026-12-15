@@ -11,8 +11,7 @@
 //! for the peer is resolved before the first byte is sent, so a page transfer
 //! does not need another one.
 
-use super::dns;
-use super::tcp::{self, Wire};
+use super::tcp::Wire;
 use crate::net::{e1000, ethernet, ipv4, packet::Packet};
 use alloc::vec::Vec;
 
@@ -106,45 +105,12 @@ impl Wire for KernelWire {
     }
 }
 
-/// Ask one resolver for `host`. The query goes to the QEMU user-mode resolver
-/// first and to the configured gateway second, because a machine that sets a
-/// gateway but no resolver still usually has a resolving gateway.
-pub fn resolve(host: &str, budget_ms: u64) -> Result<[u8; 4], dns::DnsError> {
+/// Resolve `host` through the kernel resolver, including its TTL cache and the
+/// server address from DHCP or the network configuration. A dotted-decimal
+/// literal is returned without a lookup.
+pub fn resolve(host: &str) -> Result<[u8; 4], crate::net::dns::DnsError> {
     if let Some(ip) = ipv4::parse_text(host) {
         return Ok(ip);
     }
-    let configuration = crate::net::configuration();
-    let servers = [dns::DEFAULT_SERVER, configuration.gateway];
-    for index in 0..servers.len() {
-        if index == 1 && servers[1] == servers[0] {
-            continue;
-        }
-        let server = servers[index];
-        if let Some(ip) = query(server, host, budget_ms) {
-            return Ok(ip);
-        }
-    }
-    Err(dns::DnsError::NoAddress)
-}
-
-fn query(server: [u8; 4], host: &str, budget_ms: u64) -> Option<[u8; 4]> {
-    if !crate::net::ready() {
-        return None;
-    }
-    let mac = crate::net::resolve(server, 1500)?;
-    let id = (crate::net::now_ms() as u16) ^ 0x414E;
-    let request = dns::build_query(host, id).ok()?;
-    let local_port = 49152u16.wrapping_add((crate::net::now_ms() & 0x3FFF) as u16);
-    let mut wire = KernelWire::new(server, mac);
-    let answer = tcp::udp_exchange(
-        &mut wire,
-        server,
-        dns::DEFAULT_PORT,
-        local_port,
-        &request,
-        budget_ms,
-        &|payload| dns::parse_address(payload, id).is_ok(),
-    )
-    .ok()?;
-    dns::parse_address(&answer, id).ok()
+    crate::net::dns::resolve4(host)
 }

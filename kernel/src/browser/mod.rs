@@ -64,8 +64,6 @@ Enter or / returns to the address bar, q leaves the browser.";
 
 /// Budget for one page transfer, including the handshake.
 const FETCH_BUDGET_MS: u64 = 6_000;
-/// Budget for the address resolution of one host name.
-const DNS_BUDGET_MS: u64 = 2_000;
 /// Budget for the ARP exchange with the resolved peer.
 const ARP_BUDGET_MS: u64 = 1_500;
 
@@ -198,10 +196,10 @@ fn fetch(target: &address::Target, session: &mut Session) {
         );
         return;
     }
-    let peer = match netwire::resolve(&host, DNS_BUDGET_MS) {
+    let peer = match netwire::resolve(&host) {
         Ok(ip) => ip,
         Err(error) => {
-            let line = dns::error_text(error, &host);
+            let line = alloc::format!("DNS: '{}' failed: {}", host, error.as_str());
             session.message("name not resolved", &line);
             return;
         }

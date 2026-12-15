@@ -14,6 +14,7 @@ a new `## [<version>] - <date>` section.
 
 ### Added
 
+- DNS: a network-tick-driven resolver state machine with 1 s/3 s retries, a 32-entry oldest-replaced TTL cache, `dns cache` listing and browser/package lookups through the kernel resolver.
 - Boot splash: the loader and first kernel steps draw the AngelOS mark, wordmark, four-step progress line and `Starting ...` from code with the existing 13x15 font, and clear the surface before the normal console; see `docs/media/splash/`.
 - Refreshed the angel and ush prompts, welcome banner and grouped help.
 

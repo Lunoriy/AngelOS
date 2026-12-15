@@ -119,7 +119,7 @@ impl Name {
                     return Err(DnsError::InvalidName);
                 }
             }
-            if name.len + 1 + label.len() + 1 > MAX_NAME + 1 {
+            if name.len + 1 + label.len() + 1 > MAX_NAME {
                 return Err(DnsError::InvalidName);
             }
             name.bytes[name.len] = label.len() as u8;
@@ -129,7 +129,7 @@ impl Name {
                 name.len += 1;
             }
         }
-        if name.len + 1 > MAX_NAME + 1 {
+        if name.len + 1 > MAX_NAME {
             return Err(DnsError::InvalidName);
         }
         name.bytes[name.len] = 0;
@@ -142,10 +142,55 @@ impl Name {
         &self.bytes[..self.len]
     }
 
+    /// Write the presentation form (labels separated by dots, no trailing dot)
+    /// into `out`. Returns the number of bytes written, or `None` when the
+    /// buffer is too small or the stored wire name is malformed.
+    pub fn write_text(&self, out: &mut [u8]) -> Option<usize> {
+        let wire = self.as_wire();
+        let mut index = 0usize;
+        let mut written = 0usize;
+        if wire.len() == 1 && wire[0] == 0 {
+            if out.is_empty() {
+                return None;
+            }
+            out[0] = b'.';
+            return Some(1);
+        }
+        loop {
+            let length = *wire.get(index)? as usize;
+            index += 1;
+            if length == 0 {
+                break;
+            }
+            let end = index.checked_add(length)?;
+            if end > wire.len() {
+                return None;
+            }
+            if written != 0 {
+                if written >= out.len() {
+                    return None;
+                }
+                out[written] = b'.';
+                written += 1;
+            }
+            if written.checked_add(length)? > out.len() {
+                return None;
+            }
+            out[written..written + length].copy_from_slice(&wire[index..end]);
+            written += length;
+            index = end;
+        }
+        if written == 0 {
+            None
+        } else {
+            Some(written)
+        }
+    }
+
     fn push_label(&mut self, label: &[u8]) -> Result<(), DnsError> {
         // One length byte, the label, and room for the root label that is
         // appended later. A name that would not fit is refused, never cut.
-        if self.len + 1 + label.len() + 1 > MAX_NAME + 1 {
+        if self.len + 1 + label.len() + 1 > MAX_NAME {
             return Err(DnsError::Malformed);
         }
         self.bytes[self.len] = label.len() as u8;
@@ -156,7 +201,7 @@ impl Name {
     }
 
     fn push_root(&mut self) -> Result<(), DnsError> {
-        if self.len + 1 > MAX_NAME + 1 {
+        if self.len + 1 > MAX_NAME {
             return Err(DnsError::Malformed);
         }
         self.bytes[self.len] = 0;
@@ -230,9 +275,10 @@ pub fn read_name(bytes: &[u8], offset: usize) -> Result<(Name, usize), DnsError>
                     return Err(DnsError::Malformed);
                 }
                 let target = (((first & 0x3F) as usize) << 8) | bytes[cursor + 1] as usize;
-                // Backwards only. A forward or self pointer is refused before
-                // it is followed, so no chain of pointers can cycle.
-                if target >= cursor {
+                // Backwards only, and never into the fixed header. A forward
+                // or self pointer is refused before it is followed, so no
+                // chain of pointers can cycle.
+                if target < HEADER_LEN || target >= cursor {
                     return Err(DnsError::Malformed);
                 }
                 if next.is_none() {
@@ -294,6 +340,7 @@ pub fn build_query(name: &str, qtype: u16, id: u16, out: &mut [u8]) -> Result<us
 #[derive(Clone, Copy)]
 struct RecordRef {
     rtype: u16,
+    class: u16,
     ttl: u32,
     rdata_start: usize,
     rdata_len: usize,
@@ -310,20 +357,23 @@ fn find_record(
     for _ in 0..count {
         let (name, after) = read_name(bytes, cursor)?;
         cursor = after;
-        if cursor + 10 > bytes.len() {
+        let header_end = cursor.checked_add(10).ok_or(DnsError::Malformed)?;
+        if header_end > bytes.len() {
             return Err(DnsError::Malformed);
         }
         let rtype = be16(bytes, cursor);
+        let class = be16(bytes, cursor + 2);
         let ttl = be32(bytes, cursor + 4);
         let rdata_len = be16(bytes, cursor + 8) as usize;
         let rdata_start = cursor + 10;
-        let rdata_end = match rdata_start.checked_add(rdata_len) {
-            Some(end) if end <= bytes.len() => end,
-            _ => return Err(DnsError::Malformed),
-        };
+        let rdata_end = rdata_start
+            .checked_add(rdata_len)
+            .filter(|end| *end <= bytes.len())
+            .ok_or(DnsError::Malformed)?;
         if &name == owner {
             return Ok(Some(RecordRef {
                 rtype,
+                class,
                 ttl,
                 rdata_start,
                 rdata_len,
@@ -378,10 +428,11 @@ pub fn parse_answer(bytes: &[u8], expected_id: u16, qtype: u16) -> Result<Answer
     }
     let answers = be16(bytes, 6);
     let (question, cursor) = read_name(bytes, HEADER_LEN)?;
-    if cursor + 4 > bytes.len() {
+    let question_end = cursor.checked_add(4).ok_or(DnsError::Malformed)?;
+    if question_end > bytes.len() {
         return Err(DnsError::Malformed);
     }
-    if be16(bytes, cursor) != qtype {
+    if be16(bytes, cursor) != qtype || be16(bytes, cursor + 2) != CLASS_IN {
         return Err(DnsError::Malformed);
     }
     let answers_start = cursor + 4;
@@ -393,8 +444,15 @@ pub fn parse_answer(bytes: &[u8], expected_id: u16, qtype: u16) -> Result<Answer
             Some(record) => record,
             None => return Err(DnsError::Malformed),
         };
+        if record.class != CLASS_IN {
+            return Err(DnsError::Malformed);
+        }
         if record.rtype == qtype {
-            let end = record.rdata_start + record.rdata_len;
+            let end = record
+                .rdata_start
+                .checked_add(record.rdata_len)
+                .filter(|end| *end <= bytes.len())
+                .ok_or(DnsError::Malformed)?;
             let rdata = &bytes[record.rdata_start..end];
             let mut answer = Answer {
                 address: None,
@@ -431,9 +489,14 @@ pub fn parse_answer(bytes: &[u8], expected_id: u16, qtype: u16) -> Result<Answer
             return Err(DnsError::Malformed);
         }
         let (target, consumed) = read_name(bytes, record.rdata_start)?;
-        // A compressed target is two bytes; an uncompressed one must stay
-        // inside the record it was announced in.
-        if consumed > record.rdata_start + record.rdata_len {
+        // The CNAME rdata is exactly one name: a compressed pointer costs two
+        // bytes, an uncompressed name ends at its root label. It must finish
+        // exactly where the announced record length ends.
+        let rdata_end = record
+            .rdata_start
+            .checked_add(record.rdata_len)
+            .ok_or(DnsError::Malformed)?;
+        if consumed != rdata_end {
             return Err(DnsError::Malformed);
         }
         current = target;
@@ -447,6 +510,16 @@ struct Entry {
     qtype: u16,
     address: [u8; 4],
     expires_at: u64,
+    order: u64,
+}
+
+/// One live cache entry as the shell reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CacheEntry {
+    pub name: Name,
+    pub qtype: u16,
+    pub address: [u8; 4],
+    pub remaining_ms: u64,
 }
 
 /// Counters and occupancy of the cache, for a status line.
@@ -465,12 +538,13 @@ pub struct CacheStats {
 
 /// A fixed table of name to address mappings that expire from the record TTL.
 ///
-/// At most [`MAX_CACHE_ENTRIES`] entries. A full table evicts the entry that
-/// expires first, so a name with a long TTL survives a burst of short ones. An
+/// At most [`MAX_CACHE_ENTRIES`] entries. A full table evicts the oldest
+/// insertion, so the cache replacement order is predictable and bounded. An
 /// entry expires at `now >= stored_at + ttl * 1000 ms`; a TTL of zero is a
 /// record the server does not want cached and is counted, not stored.
 pub struct Cache {
     entries: [Option<Entry>; MAX_CACHE_ENTRIES],
+    next_order: u64,
     hits: u64,
     misses: u64,
     inserts: u64,
@@ -483,6 +557,7 @@ impl Cache {
     pub const fn new() -> Self {
         Cache {
             entries: [None; MAX_CACHE_ENTRIES],
+            next_order: 0,
             hits: 0,
             misses: 0,
             inserts: 0,
@@ -532,28 +607,42 @@ impl Cache {
         ttl: u32,
         now_ms: u64,
     ) -> bool {
-        if ttl == 0 {
-            self.zero_ttl += 1;
-            return false;
-        }
         let key = match Name::parse(name) {
             Ok(key) => key,
             Err(_) => return false,
         };
+        self.insert_name(&key, qtype, address, ttl, now_ms)
+    }
+
+    /// Store one address using an already decoded name. The cache keeps at
+    /// most [`MAX_CACHE_ENTRIES`] entries and replaces the oldest insertion
+    /// when the table is full.
+    pub fn insert_name(
+        &mut self,
+        key: &Name,
+        qtype: u16,
+        address: [u8; 4],
+        ttl: u32,
+        now_ms: u64,
+    ) -> bool {
+        if ttl == 0 {
+            self.zero_ttl += 1;
+            return false;
+        }
         let expires_at = now_ms.saturating_add((ttl as u64).saturating_mul(1000));
         let mut slot = None;
-        let mut soonest = 0usize;
-        let mut soonest_at = u64::MAX;
+        let mut oldest = 0usize;
+        let mut oldest_order = u64::MAX;
         for index in 0..MAX_CACHE_ENTRIES {
             match self.entries[index] {
                 Some(entry) => {
-                    if entry.name == key && entry.qtype == qtype {
+                    if entry.name == *key && entry.qtype == qtype {
                         slot = Some(index);
                         break;
                     }
-                    if entry.expires_at < soonest_at {
-                        soonest_at = entry.expires_at;
-                        soonest = index;
+                    if entry.order < oldest_order {
+                        oldest_order = entry.order;
+                        oldest = index;
                     }
                 }
                 None => {
@@ -566,17 +655,34 @@ impl Cache {
             Some(index) => index,
             None => {
                 self.evictions += 1;
-                soonest
+                oldest
             }
         };
+        let order = self.next_order;
+        self.next_order = self.next_order.saturating_add(1);
         self.entries[index] = Some(Entry {
-            name: key,
+            name: *key,
             qtype,
             address,
             expires_at,
+            order,
         });
         self.inserts += 1;
         true
+    }
+
+    /// One live entry at `index`, with the TTL still remaining at `now_ms`.
+    pub fn at(&self, index: usize, now_ms: u64) -> Option<CacheEntry> {
+        let entry = self.entries.get(index)?.as_ref()?;
+        if now_ms >= entry.expires_at {
+            return None;
+        }
+        Some(CacheEntry {
+            name: entry.name,
+            qtype: entry.qtype,
+            address: entry.address,
+            remaining_ms: entry.expires_at - now_ms,
+        })
     }
 
     /// Live entries at `now_ms`.
@@ -605,5 +711,243 @@ impl Cache {
 
     pub fn clear(&mut self) {
         self.entries = [None; MAX_CACHE_ENTRIES];
+        self.next_order = 0;
+    }
+}
+
+/// The DNS client state machine, driven by the kernel's network tick.
+///
+/// One query moves through `Idle -> Sending -> Waiting -> Done | Error`.
+/// `Sending` asks the caller to transmit the stored query; after a successful
+/// send `on_sent` moves it to `Waiting`. If an attempt times out, `tick` either
+/// returns `Send` for the next retry or finishes with `Timeout` after the last
+/// attempt. A malformed response or a server error finishes immediately.
+///
+/// Time schedule: the first attempt waits [`QUERY_TIMEOUT_MS`] (1 s), then the
+/// two retries wait 1 s and 3 s ([`RETRY_TIMEOUTS_MS`]). The total is bounded by
+/// [`TOTAL_TIMEOUT_MS`] (5 s).
+pub const QUERY_TIMEOUT_MS: u64 = 1_000;
+/// Timeouts for the two retries: 1 s, then 3 s.
+pub const RETRY_TIMEOUTS_MS: [u64; 2] = [1_000, 3_000];
+/// First attempt plus two retries.
+pub const ATTEMPTS: usize = 3;
+/// Worst-case wall time of one query.
+pub const TOTAL_TIMEOUT_MS: u64 = QUERY_TIMEOUT_MS + RETRY_TIMEOUTS_MS[0] + RETRY_TIMEOUTS_MS[1];
+/// Largest query packet the state machine stores.
+pub const QUERY_MAX: usize = 512;
+
+/// Timeout for attempt `attempt`, zero-based.
+pub const fn attempt_timeout_ms(attempt: usize) -> u64 {
+    match attempt {
+        0 => QUERY_TIMEOUT_MS,
+        1 => RETRY_TIMEOUTS_MS[0],
+        2 => RETRY_TIMEOUTS_MS[1],
+        _ => RETRY_TIMEOUTS_MS[1],
+    }
+}
+
+/// States of the DNS query state machine.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ResolverState {
+    Idle,
+    Sending,
+    Waiting,
+    Done,
+    Error,
+}
+
+/// What the state machine wants the network tick to do next.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum QueryTick {
+    Idle,
+    Send,
+    Waiting,
+    Finished(Result<Answer, DnsError>),
+}
+
+/// One DNS query: packet bytes, transaction id, deadline and result.
+pub struct Query {
+    state: ResolverState,
+    id: u16,
+    qtype: u16,
+    question: Name,
+    packet: [u8; QUERY_MAX],
+    packet_len: usize,
+    attempt: usize,
+    deadline_ms: u64,
+    result: Option<Result<Answer, DnsError>>,
+}
+
+impl Query {
+    pub const fn new() -> Self {
+        Query {
+            state: ResolverState::Idle,
+            id: 0,
+            qtype: TYPE_A,
+            question: Name::empty(),
+            packet: [0; QUERY_MAX],
+            packet_len: 0,
+            attempt: 0,
+            deadline_ms: 0,
+            result: None,
+        }
+    }
+
+    pub fn state(&self) -> ResolverState {
+        self.state
+    }
+
+    pub fn id(&self) -> u16 {
+        self.id
+    }
+
+    pub fn qtype(&self) -> u16 {
+        self.qtype
+    }
+
+    pub fn question(&self) -> Name {
+        self.question
+    }
+
+    pub fn query_bytes(&self) -> &[u8] {
+        &self.packet[..self.packet_len]
+    }
+
+    pub fn attempt(&self) -> usize {
+        self.attempt
+    }
+
+    pub fn deadline_ms(&self) -> u64 {
+        self.deadline_ms
+    }
+
+    pub fn result(&self) -> Option<Result<Answer, DnsError>> {
+        self.result
+    }
+
+    fn finish(&mut self, result: Result<Answer, DnsError>) {
+        self.result = Some(result);
+        self.state = if result.is_ok() {
+            ResolverState::Done
+        } else {
+            ResolverState::Error
+        };
+    }
+
+    /// Start a query and move to `Sending`. An invalid name finishes in
+    /// `Error` and returns the reason.
+    pub fn start(&mut self, name: &str, qtype: u16, id: u16, now_ms: u64) -> Result<(), DnsError> {
+        let question = match Name::parse(name) {
+            Ok(question) => question,
+            Err(error) => {
+                self.finish(Err(error));
+                return Err(error);
+            }
+        };
+        let mut packet = [0u8; QUERY_MAX];
+        let length = match build_query(name, qtype, id, &mut packet) {
+            Ok(length) => length,
+            Err(error) => {
+                self.finish(Err(error));
+                return Err(error);
+            }
+        };
+        self.id = id;
+        self.qtype = qtype;
+        self.question = question;
+        self.packet = packet;
+        self.packet_len = length;
+        self.attempt = 0;
+        self.deadline_ms = now_ms.saturating_add(attempt_timeout_ms(0));
+        self.result = None;
+        self.state = ResolverState::Sending;
+        Ok(())
+    }
+
+    /// Advance the state machine to `now_ms`. `Send` means the caller should
+    /// transmit [`Self::query_bytes`] and then call [`Self::on_sent`].
+    pub fn tick(&mut self, now_ms: u64) -> QueryTick {
+        match self.state {
+            ResolverState::Idle => QueryTick::Idle,
+            ResolverState::Sending => {
+                if now_ms >= self.deadline_ms {
+                    self.advance_attempt(now_ms)
+                } else {
+                    QueryTick::Send
+                }
+            }
+            ResolverState::Waiting => {
+                if now_ms >= self.deadline_ms {
+                    self.advance_attempt(now_ms)
+                } else {
+                    QueryTick::Waiting
+                }
+            }
+            ResolverState::Done | ResolverState::Error => {
+                QueryTick::Finished(self.result.unwrap_or(Err(DnsError::Malformed)))
+            }
+        }
+    }
+
+    fn advance_attempt(&mut self, now_ms: u64) -> QueryTick {
+        if self.attempt + 1 >= ATTEMPTS {
+            self.finish(Err(DnsError::Timeout));
+            return QueryTick::Finished(Err(DnsError::Timeout));
+        }
+        self.attempt += 1;
+        self.deadline_ms = now_ms.saturating_add(attempt_timeout_ms(self.attempt));
+        self.state = ResolverState::Sending;
+        QueryTick::Send
+    }
+
+    /// Outcome of one transmit from `Sending`. A failed transmit ends the query
+    /// as `Unavailable`; a sent query waits for its answer or deadline.
+    pub fn on_sent(&mut self, ok: bool, _now_ms: u64) {
+        if self.state != ResolverState::Sending {
+            return;
+        }
+        if ok {
+            self.state = ResolverState::Waiting;
+        } else {
+            self.finish(Err(DnsError::Unavailable));
+        }
+    }
+
+    /// Handle one received datagram. Returns `true` when it matched this query
+    /// (a matching answer, a matching server error, or a malformed packet with
+    /// our identification). A datagram for another id is ignored.
+    pub fn on_packet(&mut self, payload: &[u8]) -> bool {
+        match self.state {
+            ResolverState::Idle | ResolverState::Done | ResolverState::Error => return false,
+            ResolverState::Sending | ResolverState::Waiting => {}
+        }
+        if payload.len() < HEADER_LEN {
+            if payload.len() >= 2 && be16(payload, 0) != self.id {
+                return false;
+            }
+            self.finish(Err(DnsError::Malformed));
+            return true;
+        }
+        if be16(payload, 0) != self.id {
+            return false;
+        }
+        match parse_answer(payload, self.id, self.qtype) {
+            Ok(answer) => {
+                if answer.question != self.question {
+                    self.finish(Err(DnsError::Malformed));
+                    return true;
+                }
+                self.finish(Ok(answer));
+                true
+            }
+            Err(error @ (DnsError::NameNotFound | DnsError::ServerFailure)) => {
+                self.finish(Err(error));
+                true
+            }
+            Err(_) => {
+                self.finish(Err(DnsError::Malformed));
+                true
+            }
+        }
     }
 }

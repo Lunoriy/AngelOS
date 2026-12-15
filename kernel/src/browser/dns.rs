@@ -1,22 +1,14 @@
-//! ANGEL BROWSER DNS — one A query over UDP, and the answer.
+//! ANGEL BROWSER DNS — the small query/answer helper kept for host tests.
 //!
-//! There is no resolver in this kernel: the network stack stops at ICMP today
-//! (`kernel/src/net/`), the address of the resolver is not in
-//! `/etc/network.conf`, and the browser should not invent one. The default is
-//! therefore the QEMU user-mode DNS server at `10.0.2.3`, which is the same
-//! host-forwarding address the network stack already uses for its default
-//! configuration; a machine with a real resolver passes its address in.
+//! The browser and package fetch paths resolve names through
+//! `crate::net::dns::resolve4`, which owns the server address, retries and
+//! cache. This module keeps the standalone wire helpers used by `tests/browser.rs`.
 //!
 //! The query is a single question (type A, class IN) with recursion desired. The
 //! parser accepts compressed names, walks the answer section and returns the
 //! first A record. Anything else is a named failure, not an empty address.
 
 use alloc::vec::Vec;
-
-/// QEMU user-mode networking forwards DNS here.
-pub const DEFAULT_SERVER: [u8; 4] = [10, 0, 2, 3];
-/// The resolver port. Named, because the transport is by then a UDP datagram.
-pub const DEFAULT_PORT: u16 = 53;
 
 pub const TYPE_A: u16 = 1;
 pub const CLASS_IN: u16 = 1;

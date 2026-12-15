@@ -88,7 +88,6 @@ impl pkg::Volume for VfsVolume {
     }
 }
 
-const DNS_BUDGET_MS: u64 = 2_000;
 const ARP_BUDGET_MS: u64 = 1_500;
 const LOCAL_PORT_BASE: u16 = 49152;
 
@@ -114,11 +113,11 @@ impl pkg_net::Fetcher for KernelFetcher {
         if !crate::net::ready() {
             return Err(pkg_net::FetchError::NoNetwork);
         }
-        let peer = browser::netwire::resolve(&url.host, DNS_BUDGET_MS).map_err(|error| {
+        let peer = browser::netwire::resolve(&url.host).map_err(|error| {
             pkg_net::FetchError::Network(format!(
                 "cannot resolve '{}': {}; nothing was downloaded",
                 url.host,
-                browser::dns::error_text(error, &url.host)
+                error.as_str()
             ))
         })?;
         let Some(mac) = crate::net::resolve(peer, ARP_BUDGET_MS) else {

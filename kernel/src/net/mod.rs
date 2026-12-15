@@ -43,6 +43,7 @@ const ARP_RETRY_MS: u64 = 250;
 
 static CONFIG: SpinLock<Config> = SpinLock::new(config::DEFAULT);
 static CACHE: SpinLock<arp::Cache> = SpinLock::new(arp::Cache::new());
+static ARP_LAST_REQUEST: SpinLock<(Ipv4, u64)> = SpinLock::new(([0, 0, 0, 0], u64::MAX));
 
 static RX_FRAMES: AtomicU64 = AtomicU64::new(0);
 static RX_DROPPED: AtomicU64 = AtomicU64::new(0);
@@ -258,7 +259,8 @@ pub fn arp_table() -> [Option<ArpRow>; arp::MAX_ENTRIES] {
     rows
 }
 
-/// Drain up to [`POLL_BATCH`] received frames. Returns how many were handled.
+/// Drain up to [`POLL_BATCH`] received frames, then advance the DNS client
+/// state machine. Returns how many frames were handled.
 pub fn poll() -> usize {
     let mut packet = Packet::new();
     let mut handled = 0usize;
@@ -275,7 +277,15 @@ pub fn poll() -> usize {
             }
         }
     }
+    dns::tick(now_ms());
     handled
+}
+
+/// One network tick: drain the receive ring and drive the DNS state machine
+/// through [`poll`]. The shell's wait loop calls this so a query never blocks
+/// on a raw receive or transmit operation.
+pub fn tick() -> usize {
+    poll()
 }
 
 fn handle_frame(frame: &[u8]) {
@@ -406,13 +416,15 @@ fn handle_ipv4(source_mac: Mac, payload: &[u8]) {
 
 /// One received datagram. The DNS client is the listener here; DHCP datagrams
 /// were already taken by [`dhcp::handle_datagram`], and a datagram for another
-/// port is counted and dropped.
+/// port or from another source port is counted and dropped.
 fn handle_udp(source: Ipv4, payload: &[u8]) {
     let config = *CONFIG.lock();
     match udp::parse(payload, source, config.address) {
         Ok((datagram, body)) => {
             UDP_RECEIVED.fetch_add(1, Ordering::Relaxed);
-            if dns::receive(source, datagram.destination_port, body) {
+            if datagram.source_port == dns::SERVER_PORT
+                && dns::receive(source, datagram.destination_port, body)
+            {
                 UDP_DELIVERED.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -484,30 +496,47 @@ pub fn resolve(target: Ipv4, timeout_ms: u64) -> Option<Mac> {
     }
 }
 
-/// ARP budget for one datagram, the same as the boot probe's.
+/// ARP budget for one blocking datagram, the same as the boot probe's.
 pub const UDP_ARP_TIMEOUT_MS: u64 = 1500;
 
-/// Send one UDP datagram to `destination`. The frame is built here, not by the
-/// caller: Ethernet, IPv4 and UDP in one packet, then one transmit. Returns
-/// whether the frame left the controller; an address that does not resolve over
-/// ARP and a failed transmit both return `false`.
-pub fn udp_send(
+/// Outcome of the non-blocking UDP transmit used by the DNS state machine.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum UdpSend {
+    /// The frame left the controller.
+    Sent,
+    /// The ARP entry is not ready yet; an ARP request was sent and the caller
+    /// should try again on the next network tick.
+    Pending,
+    /// No adapter, no room in the frame or a failed transmit.
+    Failed,
+}
+
+/// Next hop for a destination: the destination itself on the local subnet,
+/// otherwise the configured gateway. There is no routing table beyond this.
+fn next_hop(destination: Ipv4, config: &Config) -> Ipv4 {
+    if destination == [255, 255, 255, 255] {
+        return destination;
+    }
+    if destination == config.address || ipv4::same_subnet(config.address, destination, config.prefix)
+    {
+        destination
+    } else {
+        config.gateway
+    }
+}
+
+fn transmit_udp(
+    target_mac: Mac,
     destination: Ipv4,
-    destination_port: u16,
     source_port: u16,
+    destination_port: u16,
     payload: &[u8],
 ) -> bool {
-    if !e1000::is_ready() {
-        return false;
-    }
-    let Some(target) = resolve(destination, UDP_ARP_TIMEOUT_MS) else {
-        return false;
-    };
     let config = *CONFIG.lock();
     let mut frame = Packet::new();
     let built = ethernet::write(
         &mut frame,
-        target,
+        target_mac,
         our_mac(),
         ethernet::ETHERTYPE_IPV4,
     ) && ipv4::write(
@@ -531,6 +560,77 @@ pub fn udp_send(
     }
     UDP_SENT.fetch_add(1, Ordering::Relaxed);
     send(frame.as_slice())
+}
+
+fn request_arp(target: Ipv4, config: &Config) -> bool {
+    let now = now_ms();
+    {
+        let mut last = ARP_LAST_REQUEST.lock();
+        if last.0 == target && last.1 != u64::MAX && now.saturating_sub(last.1) < ARP_RETRY_MS
+        {
+            return true;
+        }
+        *last = (target, now);
+    }
+    let mut request = Packet::new();
+    if !arp::write_request(&mut request, our_mac(), config.address, target) {
+        return false;
+    }
+    if !send(request.as_slice()) {
+        return false;
+    }
+    ARP_SENT.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+/// Send one UDP datagram without waiting for ARP. The DNS client uses this
+/// from its state machine so the shell's wait loop stays bounded and can poll
+/// the receive ring between ticks.
+pub fn udp_try_send(
+    destination: Ipv4,
+    destination_port: u16,
+    source_port: u16,
+    payload: &[u8],
+) -> UdpSend {
+    if !e1000::is_ready() {
+        return UdpSend::Failed;
+    }
+    let config = *CONFIG.lock();
+    let target = next_hop(destination, &config);
+    let now = now_ms();
+    if let Some(mac) = CACHE.lock().lookup(target, now) {
+        return if transmit_udp(mac, destination, source_port, destination_port, payload) {
+            UdpSend::Sent
+        } else {
+            UdpSend::Failed
+        };
+    }
+    if request_arp(target, &config) {
+        UdpSend::Pending
+    } else {
+        UdpSend::Failed
+    }
+}
+
+/// Send one UDP datagram to `destination`. The frame is built here, not by the
+/// caller: Ethernet, IPv4 and UDP in one packet, then one transmit. Returns
+/// whether the frame left the controller; an address that does not resolve over
+/// ARP and a failed transmit both return `false`.
+pub fn udp_send(
+    destination: Ipv4,
+    destination_port: u16,
+    source_port: u16,
+    payload: &[u8],
+) -> bool {
+    if !e1000::is_ready() {
+        return false;
+    }
+    let config = *CONFIG.lock();
+    let target_ip = next_hop(destination, &config);
+    let Some(target) = resolve(target_ip, UDP_ARP_TIMEOUT_MS) else {
+        return false;
+    };
+    transmit_udp(target, destination, source_port, destination_port, payload)
 }
 
 /// Send `count` echo requests and wait for the matching replies. Every wait is
