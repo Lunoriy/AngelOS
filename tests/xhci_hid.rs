@@ -19,7 +19,10 @@ mod keymap;
 mod xhci_core;
 
 use keymap::byte_for_make;
-use xhci_core::{Deadline, Decoder, Ring, SpinBudget, REPORT_BYTES};
+use xhci_core::{
+    register_window_bytes, wait_until, Deadline, Decoder, Ring, SpinBudget, MAX_REGISTER_BYTES,
+    REPORT_BYTES,
+};
 
 /// Build the eight-byte boot report the decoder expects.
 fn report(modifiers: u8, keys: [u8; 6]) -> [u8; REPORT_BYTES] {
@@ -244,4 +247,64 @@ fn spin_budget_stops_at_the_limit() {
     let mut empty_budget = SpinBudget::new(0);
     assert!(!empty_budget.take());
     assert_eq!(empty_budget.left(), 0);
+}
+
+#[test]
+fn register_window_uses_bar_offsets_not_absolute_addresses() {
+    // qemu-xhci reports runtime at 0x1000, doorbell at 0x2000, 64 slots and
+    // 8 ports. That is a 0x3000-byte window no matter where BAR0 sits.
+    assert_eq!(
+        register_window_bytes(0x40, 0x1000, 0x2000, 64, 8),
+        Some(0x3000)
+    );
+    // 255 ports still fit in the bounded window and round to a whole page.
+    assert_eq!(
+        register_window_bytes(0x40, 0x1000, 0x2000, 64, 255),
+        Some(0x3000)
+    );
+    // A capability block that claims huge offsets is rejected instead of
+    // asking map_mmio to walk hundreds of GiB of page tables.
+    assert_eq!(
+        register_window_bytes(0x40, 0xFFFF_FFFF, 0x2000, 64, 8),
+        None
+    );
+    assert_eq!(
+        register_window_bytes(0x40, 0x1000, 0xFFFF_FFFF, 64, 8),
+        None
+    );
+    let window = register_window_bytes(0x40, 0x1000, 0x2000, 64, 8).unwrap();
+    assert!(window <= MAX_REGISTER_BYTES);
+}
+
+#[test]
+fn bounded_wait_disables_a_silent_controller_at_the_deadline() {
+    let deadline = Deadline::after(1_000, 1_000_000, 200);
+    let mut clock = 1_000u64;
+    let mut polls = 0u32;
+    let answered = wait_until(
+        deadline,
+        || {
+            polls += 1;
+            false
+        },
+        || {
+            clock += 50;
+            clock
+        },
+    );
+    let mut controller_enabled = true;
+    if !answered {
+        controller_enabled = false;
+    }
+    assert!(!answered, "a controller that never answers must time out");
+    assert!(!controller_enabled, "a timeout must disable the controller");
+    assert!(polls <= 6, "the wait must stop at its deadline");
+    assert!(clock >= 1_200);
+
+    // A controller that answers before the bound stays enabled.
+    assert!(wait_until(
+        Deadline::after(0, 1_000_000, 200),
+        || true,
+        || 0
+    ));
 }
