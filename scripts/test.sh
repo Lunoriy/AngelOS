@@ -410,6 +410,23 @@ else
     FAILED_HOST=1
 fi
 
+# Host test for the keyboard layouts: the complete US and DE tables for every
+# scancode and all three planes, runtime switching and the Ctrl+Alt+L combo,
+# saving the layout in /etc/settings.conf while keeping the other lines, the
+# UTF-8 decoder and terminal slots, the masked password path, and the editor
+# round trip with German in the file name and in the file.
+KEYMAP_HOST_LOG="$ROOT/build/keymap-host.log"
+echo "[test] keymap host test"
+if "$RUSTC" --edition 2021 --test "$ROOT/tests/keymap.rs" -o "$ROOT/build/keymap_test" \
+    >"$KEYMAP_HOST_LOG" 2>&1 && "$ROOT/build/keymap_test" >>"$KEYMAP_HOST_LOG" 2>&1; then
+    if ! host_result "keymap host test" "$KEYMAP_HOST_LOG" "$ROOT/tests/keymap.rs"; then
+        FAILED_HOST=1
+    fi
+else
+    echo "  FAIL  keymap host test did not build or run, see build/keymap-host.log"
+    FAILED_HOST=1
+fi
+
 # Independent host-side proof that the guest's NVMe Write/Flush reached the
 # backing image, not just a RAM buffer. LBA 1 carries the documented pattern.
 echo "[test] NVMe host readback"
