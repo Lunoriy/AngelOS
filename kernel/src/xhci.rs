@@ -29,7 +29,9 @@ use crate::cpu;
 use crate::paging;
 use crate::pci;
 use crate::xhci_core::{
-    decode_mouse_report, Consumer, Deadline, Decoder, MouseEvent, MouseQueue, Ring, REPORT_BYTES,
+    command_completion, command_ring_crcr, command_trb_control, decode_mouse_report,
+    event_trb_ready, register_window_bytes, wait_until, Consumer, Deadline, Decoder, MouseEvent,
+    MouseQueue, Ring, PORT_BASE, PORT_STRIDE, REPORT_BYTES,
 };
 
 // ------------------------------- registers --------------------------------
@@ -48,13 +50,13 @@ const DNCTRL: u64 = 0x14;
 const CRCR: u64 = 0x18;
 const DCBAAP: u64 = 0x30;
 const CONFIG: u64 = 0x38;
-const PORT_BASE: u64 = 0x400;
-const PORT_STRIDE: u64 = 0x10;
 
-const IMAN: u64 = 0x00;
-const ERSTSZ: u64 = 0x08;
-const ERSTBA: u64 = 0x10;
-const ERDP: u64 = 0x18;
+// Runtime register offsets from RTSOFF. The first 0x20 bytes are MFINDEX and
+// reserved space; interrupter 0 starts at 0x20.
+const IMAN: u64 = 0x20;
+const ERSTSZ: u64 = 0x28;
+const ERSTBA: u64 = 0x30;
+const ERDP: u64 = 0x38;
 
 const USBCMD_RS: u32 = 1 << 0;
 const USBCMD_HCRST: u32 = 1 << 1;
@@ -146,6 +148,10 @@ static mut DEV_CTX: [Page; MAX_DEVICES] = [const { Page([0; 4096]) }; MAX_DEVICE
 static mut EP0_RING: Page = Page([0; 4096]);
 static mut EPIN_RING: [Page; MAX_DEVICES] = [const { Page([0; 4096]) }; MAX_DEVICES];
 static mut DATA: Page = Page([0; 4096]);
+/// Copy of the last descriptor DMA write read with volatile loads. The device
+/// updates `DATA` behind the compiler's back, so descriptor parsing must not
+/// reuse a cached non-volatile load from an earlier device or request.
+static mut DESCRIPTORS: [u8; 512] = [0; 512];
 static mut REPORTS: [Page; MAX_DEVICES] = [const { Page([0; 4096]) }; MAX_DEVICES];
 static mut SCRATCH_ARRAY: Page = Page([0; 4096]);
 static mut SCRATCH: [Page; MAX_SCRATCHPAD] = [const { Page([0; 4096]) }; MAX_SCRATCHPAD];
@@ -222,6 +228,17 @@ fn trb_event_slot(trb: &Trb) -> u8 {
 /// Device Context Index carried by a Transfer event, in bits 20:16.
 fn trb_event_endpoint(trb: &Trb) -> u8 {
     ((trb.control >> 16) & 0x1F) as u8
+}
+
+/// Name of a command TRB type for the timeout diagnostic line.
+fn command_name(kind: u32) -> &'static str {
+    match kind {
+        TRB_ENABLE_SLOT => "Enable Slot",
+        TRB_ADDRESS_DEVICE => "Address Device",
+        TRB_CONFIGURE_ENDPOINT => "Configure Endpoint",
+        TRB_RESET_DEVICE => "Reset Device",
+        _ => "unknown command",
+    }
 }
 
 /// Push one TRB on a producer ring and write the Link TRB when it wraps.
@@ -346,6 +363,22 @@ fn fail(error: &'static str) {
     kprintln!("[ xhci ] error      {}", error);
 }
 
+/// Disable the controller after a bounded wait expired or the register window
+/// could not be mapped. Stop the run state with a bounded wait, then mark USB
+/// unavailable so the machine keeps booting to the login prompt and the shell.
+fn disable(ctl: &mut Controller, state: &'static str, error: &'static str) -> Info {
+    ctl.ready = false;
+    ctl.enumerated = true;
+    ctl.halt();
+    unsafe {
+        INFO.running = false;
+    }
+    set_state(state);
+    fail(error);
+    kprintln!("[ xhci ] disabled   controller off; USB is unavailable and the boot continues");
+    info()
+}
+
 // ------------------------------ controller --------------------------------
 
 struct Controller {
@@ -375,10 +408,16 @@ struct Controller {
     keyboard: u8,
     mouse_device: u8,
     ready: bool,
+    /// True once the root-port scan has run (or the controller was disabled).
+    enumerated: bool,
     live: bool,
     mouse_live: bool,
     command_code: u32,
     command_slot: u8,
+    /// Last event TRB this driver consumed, for command timeout diagnostics.
+    last_event: Trb,
+    last_event_index: u16,
+    last_event_valid: bool,
 }
 
 impl Controller {
@@ -406,10 +445,14 @@ impl Controller {
             keyboard: NO_DEVICE,
             mouse_device: NO_DEVICE,
             ready: false,
+            enumerated: false,
             live: false,
             mouse_live: false,
             command_code: 0,
             command_slot: 0,
+            last_event: Trb::empty(),
+            last_event_index: 0,
+            last_event_valid: false,
         }
     }
 
@@ -457,14 +500,15 @@ impl Controller {
     fn wait_bits(&self, base: u64, offset: u64, mask: u32, set: bool, micros: u64) -> Option<u64> {
         let start = tsc();
         let deadline = Deadline::after(start, cpu::info().tsc_hz, micros);
-        loop {
-            if (self.read32(base, offset) & mask != 0) == set {
-                return Some(elapsed_us(start));
-            }
-            if deadline.reached(tsc()) {
-                return None;
-            }
-            core::hint::spin_loop();
+        let ready = wait_until(
+            deadline,
+            || (self.read32(base, offset) & mask != 0) == set,
+            tsc,
+        );
+        if ready {
+            Some(elapsed_us(start))
+        } else {
+            None
         }
     }
 
@@ -484,12 +528,14 @@ impl Controller {
     fn poll_event(&mut self) -> Option<Trb> {
         let (index, cycle) = self.events.slot();
         let trb = read_trb(page_address(ptr::addr_of_mut!(EVT_RING)), index);
-        let trb_cycle = trb.control & TRB_CYCLE != 0;
-        if trb_cycle != cycle {
+        if !event_trb_ready(trb.control, cycle) {
             return None;
         }
         self.events.advance();
         let (next, _) = self.events.slot();
+        self.last_event = trb;
+        self.last_event_index = index;
+        self.last_event_valid = true;
         self.update_erdp(next);
         Some(trb)
     }
@@ -537,12 +583,20 @@ impl Controller {
     }
 
     fn command(&mut self, trb: Trb) -> Result<(u32, u8), &'static str> {
+        let command_ring = page_address(ptr::addr_of_mut!(CMD_RING));
+        let (trb_index, _) = self.cmd.slot();
+        let trb_address = command_ring + trb_index as u64 * 16;
+        let kind = trb_type(&trb);
         self.queue(0, trb);
+        // Doorbell 0 targets the host controller command ring.
         self.doorbell(0, 0);
         let start = tsc();
         let deadline = Deadline::after(start, cpu::info().tsc_hz, CMD_TIMEOUT_US);
         loop {
             while let Some(event) = self.poll_event() {
+                if let Some((code, slot)) = command_completion(event.status, event.control) {
+                    return Ok((code, slot));
+                }
                 match trb_type(&event) {
                     EVT_COMMAND => {
                         let code = event.status >> 24;
@@ -558,9 +612,52 @@ impl Controller {
                 }
             }
             if deadline.reached(tsc()) {
+                kprintln!(
+                    "[ xhci ] cmd timeout {} (type {}) | ring {:#x} | TRB {:#x} | doorbell0 0x0 | db {:#x} | CRCR {:#x}",
+                    command_name(kind),
+                    kind,
+                    command_ring,
+                    trb_address,
+                    self.db,
+                    self.read64(self.op, CRCR)
+                );
+                if self.last_event_valid {
+                    kprintln!(
+                        "[ xhci ] last event  index {} | param {:#x} | status {:#x} | control {:#x} | type {} | code {}",
+                        self.last_event_index,
+                        self.last_event.param,
+                        self.last_event.status,
+                        self.last_event.control,
+                        trb_type(&self.last_event),
+                        self.last_event.status >> 24
+                    );
+                } else {
+                    kprintln!("[ xhci ] last event  none consumed since reset");
+                }
                 return Err("no Command Completion event arrived in time");
             }
             core::hint::spin_loop();
+        }
+    }
+
+    /// Stop the controller and wait a bounded time for USBSTS.HCH. A timeout
+    /// leaves the boot alive; `disable` still marks the driver unavailable.
+    fn halt(&mut self) {
+        if self.op == 0 || self.status() & USBSTS_HCH != 0 {
+            return;
+        }
+        let command = self.usbcmd();
+        self.write32(self.op, USBCMD, command & !USBCMD_RS);
+        match self.wait_bits(self.op, USBSTS, USBSTS_HCH, true, RESET_TIMEOUT_US) {
+            Some(elapsed) => kprintln!(
+                "[ xhci ] halt        USBCMD.RS=0 | HCH=1 after {} us | USBSTS {:#x}",
+                elapsed,
+                self.status()
+            ),
+            None => kprintln!(
+                "[ xhci ] halt        USBCMD.RS=0 but USBSTS.HCH stayed 0 | USBSTS {:#x}",
+                self.status()
+            ),
         }
     }
 
@@ -805,10 +902,20 @@ impl HidInterface {
 }
 
 fn descriptor_bytes(length: usize) -> &'static [u8] {
-    let pointer = ptr::addr_of!(DATA) as *const u8;
-    // SAFETY: the control transfer wrote `length` bytes into this page, and the
-    // length is clamped to the page before the slice is built.
-    unsafe { core::slice::from_raw_parts(pointer, length.min(4096)) }
+    let length = length.min(512);
+    let source = ptr::addr_of!(DATA) as *const u8;
+    let copy = ptr::addr_of_mut!(DESCRIPTORS) as *mut u8;
+    // SAFETY: the control transfer wrote `length` bytes into the DATA page and
+    // the copy buffer holds 512 bytes, the largest configuration descriptor
+    // this driver accepts. Volatile loads cover DMA writes to `DATA`.
+    unsafe {
+        let mut index = 0usize;
+        while index < length {
+            ptr::write_volatile(copy.add(index), ptr::read_volatile(source.add(index)));
+            index += 1;
+        }
+        core::slice::from_raw_parts(copy, length)
+    }
 }
 
 /// The HID boot protocols this driver decodes.
@@ -1007,6 +1114,15 @@ fn program_structures(ctl: &mut Controller, scratchpad: u32) -> Result<(), &'sta
     ctl.write32(ctl.op, CONFIG, ctl.max_slots as u32);
     ctl.write32(ctl.op, DNCTRL, 0);
 
+    // Command Ring Control Register: the command ring base address in bits
+    // 63:4 (bits 3:0 are reserved) and RCS=1, the initial producer cycle state.
+    // HCRST resets CRCR to zero; without this write every command stays unseen.
+    ctl.write64(
+        ctl.op,
+        CRCR,
+        command_ring_crcr(page_address(ptr::addr_of_mut!(CMD_RING))),
+    );
+
     // Event Ring Segment Table: one segment of EVT_TRBS TRBs.
     let erst = page_address(ptr::addr_of_mut!(ERST));
     // SAFETY: the ERST page is driver-owned and one entry is used.
@@ -1018,7 +1134,7 @@ fn program_structures(ctl: &mut Controller, scratchpad: u32) -> Result<(), &'sta
     ctl.write32(ctl.rt, ERSTSZ, 1);
     ctl.write64(ctl.rt, ERSTBA, erst);
     // Interrupts stay masked; the shell thread polls the event ring.
-    ctl.write32(ctl.rt, IMAN, 2);
+    ctl.write32(ctl.rt, IMAN, 0);
     ctl.erase_events();
     Ok(())
 }
@@ -1089,7 +1205,7 @@ fn enable_slot(ctl: &mut Controller) -> Result<u8, &'static str> {
     let (code, slot) = ctl.command(Trb {
         param: 0,
         status: 0,
-        control: TRB_ENABLE_SLOT << TRB_TYPE_SHIFT,
+        control: command_trb_control(TRB_ENABLE_SLOT, 0),
     })?;
     if code != CC_SUCCESS || slot == 0 {
         return Err("Enable Slot did not return a slot id");
@@ -1117,6 +1233,11 @@ fn address_device(
             device_ctx,
         )
     };
+    // Each device starts its control ring at slot zero with cycle 1. The page
+    // is shared by the enumerations, so old TRBs from the previous device must
+    // be cleared: otherwise the controller keeps following those TRBs after the
+    // new device's control transfer and overwrites its descriptor buffer.
+    zero_page(ptr::addr_of_mut!(EP0_RING));
     ctl.ep0 = Ring::new(EP0_TRBS);
     write_trb(
         ep0_ring,
@@ -1138,7 +1259,7 @@ fn address_device(
     let (code, completed_slot) = ctl.command(Trb {
         param: context,
         status: 0,
-        control: (TRB_ADDRESS_DEVICE << TRB_TYPE_SHIFT) | ((slot as u32) << 24),
+        control: command_trb_control(TRB_ADDRESS_DEVICE, slot),
     })?;
     if code != CC_SUCCESS {
         return Err("Address Device failed");
@@ -1160,7 +1281,7 @@ fn reset_device(ctl: &mut Controller, slot: u8) -> Result<(), &'static str> {
     let (code, _) = ctl.command(Trb {
         param: 0,
         status: 0,
-        control: (TRB_RESET_DEVICE << TRB_TYPE_SHIFT) | ((slot as u32) << 24),
+        control: command_trb_control(TRB_RESET_DEVICE, slot),
     })?;
     if code != CC_SUCCESS {
         return Err("Reset Device failed on a USB 2 port");
@@ -1204,7 +1325,7 @@ fn configure_endpoint(
     let (code, _) = ctl.command(Trb {
         param: context,
         status: 0,
-        control: (TRB_CONFIGURE_ENDPOINT << TRB_TYPE_SHIFT) | ((slot as u32) << 24),
+        control: command_trb_control(TRB_CONFIGURE_ENDPOINT, slot),
     })?;
     if code != CC_SUCCESS {
         return Err("Configure Endpoint failed");
@@ -1263,17 +1384,17 @@ pub fn init() -> Info {
         INFO.bar = bar;
     }
     if device.bar_io[0] || bar == 0 {
-        set_state("no register window");
-        fail("xHCI BAR0 is not a memory BAR");
-        return info();
+        return disable(ctl, "no register window", "xHCI BAR0 is not a memory BAR");
     }
     enable_bus_master(&device);
     // The capability block is the first page; the rest is mapped after the
     // controller has told us how large it is.
     if !paging::map_mmio(bar, CONFIG_BYTES as usize) {
-        set_state("not mapped");
-        fail("xHCI register window could not be mapped uncached");
-        return info();
+        return disable(
+            ctl,
+            "not mapped",
+            "xHCI register window could not be mapped uncached",
+        );
     }
 
     let base = bar;
@@ -1281,27 +1402,41 @@ pub fn init() -> Info {
     let hcsparams1 = ctl.read32(base, HCSPARAMS1);
     let max_slots = (hcsparams1 & 0xFF) as u8;
     let max_intrs = ((hcsparams1 >> 8) & 0xFF) as u8;
-    let ports = ((hcsparams1 >> 16) & 0xFF) as u8;
+    // xHCI HCSPARAMS1: MaxSlots [7:0], MaxIntrs [15:8], MaxPorts [31:24].
+    let ports = ((hcsparams1 >> 24) & 0xFF) as u8;
     let hcsparams2 = ctl.read32(base, HCSPARAMS2);
     let scratchpad = (hcsparams2 >> 16) & 0x1F | (((hcsparams2 >> 21) & 0x1F) << 5);
-    let dboff = ctl.read32(base, DBOFF) as u64;
-    let rtsoff = ctl.read32(base, RTSOFF) as u64;
+    let dboff_raw = ctl.read32(base, DBOFF);
+    let rtsoff_raw = ctl.read32(base, RTSOFF);
+    let dboff = dboff_raw as u64;
+    let rtsoff = rtsoff_raw as u64;
     let version = ctl.read32(base, HCIVERSION) as u16;
     let op = base + caplength;
     let rt = base + rtsoff;
     let db = base + dboff;
 
-    let needed = core::cmp::max(
-        core::cmp::max(rt + 0x40, db + (max_slots as u64 + 1) * 4),
-        PORT_BASE + ports as u64 * PORT_STRIDE + 0x10,
-    );
-    let needed = (needed + 0xFFF) & !0xFFF;
+    // `rtsoff` and `dboff` are offsets from BAR0, not addresses. Adding `base`
+    // first and then using the result as a byte count made a 64-bit BAR ask
+    // map_mmio to walk hundreds of GiB of page tables. Keep the calculation in
+    // BAR-relative bytes and reject an offset block outside the bounded window.
+    let needed = match register_window_bytes(caplength as u8, rtsoff_raw, dboff_raw, max_slots, ports) {
+        Some(needed) => needed,
+        None => {
+            return disable(
+                ctl,
+                "bad register window",
+                "xHCI capability block reports offsets outside the bounded MMIO window",
+            )
+        }
+    };
     if needed > CONFIG_BYTES
         && !paging::map_mmio(base + CONFIG_BYTES, (needed - CONFIG_BYTES) as usize)
     {
-        set_state("not mapped");
-        fail("xHCI register window above the first page could not be mapped");
-        return info();
+        return disable(
+            ctl,
+            "not mapped",
+            "xHCI register window above the first page could not be mapped",
+        );
     }
 
     ctl.base = base;
@@ -1333,11 +1468,7 @@ pub fn init() -> Info {
 
     let status = match reset_controller(ctl) {
         Ok(status) => status,
-        Err(error) => {
-            set_state("reset failed");
-            fail(error);
-            return info();
-        }
+        Err(error) => return disable(ctl, "reset failed", error),
     };
     let halted = status & USBSTS_HCH != 0;
     unsafe {
@@ -1355,25 +1486,20 @@ pub fn init() -> Info {
     );
 
     if let Err(error) = program_structures(ctl, scratchpad) {
-        set_state("structures failed");
-        fail(error);
-        return info();
+        return disable(ctl, "structures failed", error);
     }
     kprintln!(
-        "[ xhci ] memory      command ring {:#x} | event ring {:#x} | ERST {:#x} | DCBAA {:#x}",
+        "[ xhci ] memory      command ring {:#x} | event ring {:#x} | ERST {:#x} | DCBAA {:#x} | CRCR {:#x}",
         page_address(ptr::addr_of_mut!(CMD_RING)),
         page_address(ptr::addr_of_mut!(EVT_RING)),
         page_address(ptr::addr_of_mut!(ERST)),
-        page_address(ptr::addr_of_mut!(DCBAA))
+        page_address(ptr::addr_of_mut!(DCBAA)),
+        ctl.read64(ctl.op, CRCR)
     );
 
     let elapsed = match start_controller(ctl) {
         Ok(elapsed) => elapsed,
-        Err(error) => {
-            set_state("not running");
-            fail(error);
-            return info();
-        }
+        Err(error) => return disable(ctl, "not running", error),
     };
     ctl.ready = true;
     unsafe {
@@ -1385,15 +1511,27 @@ pub fn init() -> Info {
         ctl.status()
     );
 
-    set_state("running");
+    set_state("running, enumerate deferred");
+    // Root-port enumeration is deliberately off the boot path: a controller
+    // that answers reset but stalls on a port can only delay the first input
+    // poll after boot, never the boot log, the login prompt or the scheduler.
+    // Every wait inside the scan has a deadline; a timeout disables the
+    // controller and returns, so the shell still starts.
+    kprintln!("[ xhci ] deferred    root-port enumeration runs on the first input poll");
+    info()
+}
 
-    let mut port = 1u8;
+/// Walk the root ports once, after boot, and arm at most one keyboard and one
+/// mouse. A timeout disables the controller and returns; boot continues.
+fn scan_ports(ctl: &mut Controller) -> Info {
+    let mut port = 1u16;
     let mut connected = 0u8;
     let mut devices = 0usize;
     let mut keyboard: Option<usize> = None;
     let mut mouse: Option<usize> = None;
-    while port <= ctl.ports {
-        let status = ctl.read32(ctl.op, ctl.port_offset(port));
+    while port <= ctl.ports as u16 {
+        let port_u8 = port as u8;
+        let status = ctl.read32(ctl.op, ctl.port_offset(port_u8));
         if status & PORTSC_CCS != 0 {
             connected += 1;
             kprintln!(
@@ -1411,18 +1549,18 @@ pub fn init() -> Info {
                 port += 1;
                 continue;
             }
-            match attach_port(ctl, port, devices) {
+            match attach_port(ctl, port_u8, devices) {
                 Ok(Some(attachment)) => {
                     let index = devices;
                     ctl.slots[index] = attachment.slot;
                     ctl.dcis[index] = attachment.dci;
-                    ctl.device_ports[index] = port;
+                    ctl.device_ports[index] = port_u8;
                     match attachment.role {
                         Role::Keyboard => {
                             keyboard = Some(index);
                             unsafe {
                                 INFO.keyboard = true;
-                                INFO.keyboard_port = port;
+                                INFO.keyboard_port = port_u8;
                                 INFO.address = attachment.address;
                                 INFO.endpoint = attachment.endpoint;
                                 INFO.endpoint_mps = attachment.max_packet;
@@ -1443,7 +1581,7 @@ pub fn init() -> Info {
                             mouse = Some(index);
                             unsafe {
                                 INFO.mouse = true;
-                                INFO.mouse_port = port;
+                                INFO.mouse_port = port_u8;
                                 INFO.mouse_address = attachment.address;
                                 INFO.mouse_endpoint = attachment.endpoint;
                                 INFO.mouse_endpoint_mps = attachment.max_packet;
@@ -1473,7 +1611,7 @@ pub fn init() -> Info {
                     );
                 }
                 Err(error) => {
-                    fail(error);
+                    return disable(ctl, "disabled", error);
                 }
             }
         }
@@ -1507,6 +1645,18 @@ pub fn init() -> Info {
     info()
 }
 
+/// Run the deferred root-port scan on the first input poll after boot. The
+/// boot path only resets and starts the controller; nothing here can hold the
+/// login prompt or the scheduler, and a controller that fails during the scan
+/// is disabled by `disable`.
+fn ensure_enumerated(ctl: &mut Controller) {
+    if !ctl.ready || ctl.enumerated {
+        return;
+    }
+    ctl.enumerated = true;
+    scan_ports(ctl);
+}
+
 /// What one attached root port turned out to be. The caller stores it under the
 /// device index that the context page, ring and report page were taken from.
 struct Attachment {
@@ -1538,7 +1688,7 @@ fn attach_port(
 
     let slot = enable_slot(ctl)?;
     ctl.slot = slot;
-    let address = address_device(ctl, device, slot, speed, port)?;
+    let mut address = address_device(ctl, device, slot, speed, port)?;
     kprintln!(
         "[ xhci ] slot {}      enabled | device address {}",
         slot,
@@ -1546,9 +1696,17 @@ fn attach_port(
     );
 
     // A USB 2 device needs the device-level reset after it has been addressed;
-    // the port itself was reset before Address Device.
+    // the port itself was reset before Address Device. Reset Device returns the
+    // slot to Default, so the slot must be addressed again before Configure
+    // Endpoint accepts it.
     if (1..=3).contains(&speed) {
         reset_device(ctl, slot)?;
+        address = address_device(ctl, device, slot, speed, port)?;
+        kprintln!(
+            "[ xhci ] reset       slot {} reset | addressed again as {}",
+            slot,
+            address
+        );
     }
 
     let length = ctl.get_descriptor(1, 18)?;
@@ -1671,6 +1829,12 @@ fn drain(ctl: &mut Controller) {
                 if ctl.keyboard == device as u8 {
                     ctl.decoder.feed(&report);
                 } else if let Some(mouse) = decode_mouse_report(&report[..length]) {
+                    if !ctl.mouse_live {
+                        kprintln!(
+                            "[ xhci ] mouse       report received | dx {} dy {} buttons {:#x}",
+                            mouse.dx, mouse.dy, mouse.buttons
+                        );
+                    }
                     ctl.mouse.push(mouse);
                     ctl.mouse_live = true;
                     unsafe {
@@ -1725,15 +1889,19 @@ pub fn try_read() -> Option<u8> {
     if !ctl.ready {
         return None;
     }
-    if let Some(byte) = ctl.decoder.pop() {
-        ctl.live = true;
-        unsafe {
-            INFO.live = true;
-        }
-        return Some(byte);
+    ensure_enumerated(ctl);
+    if !ctl.ready {
+        return None;
     }
-    drain(ctl);
-    if let Some(byte) = ctl.decoder.pop() {
+    let mut byte = ctl.decoder.pop();
+    if byte.is_none() {
+        drain(ctl);
+        byte = ctl.decoder.pop();
+    }
+    if let Some(byte) = byte {
+        if !ctl.live {
+            kprintln!("[ xhci ] keyboard    key press received | USB HID boot keyboard is live");
+        }
         ctl.live = true;
         unsafe {
             INFO.live = true;
@@ -1750,6 +1918,10 @@ pub fn try_read() -> Option<u8> {
 /// calls. Reports shorter than three bytes are counted and dropped.
 pub fn try_mouse() -> Option<MouseEvent> {
     let ctl = controller();
+    if !ctl.ready {
+        return None;
+    }
+    ensure_enumerated(ctl);
     if !ctl.ready || ctl.mouse_device == NO_DEVICE {
         return None;
     }

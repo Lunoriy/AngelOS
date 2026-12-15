@@ -485,13 +485,24 @@ pub fn map_page(va: u64, pa: u64, writable: bool) -> bool {
     true
 }
 
+/// Largest MMIO window a driver may map in one call: 256 MiB. A faulty caller
+/// with an oversized length must fail fast instead of allocating page-table
+/// frames in a long loop and starving the heap and the rest of the boot.
+const MAX_MMIO_PAGES: usize = 1 << 16;
+
 /// Identity-map a device MMIO window: writable, non-executable and uncached
 /// (`PCD`/`PWT`). Used for LAPIC, IOAPIC and HPET registers.
 pub fn map_mmio(pa: u64, bytes: usize) -> bool {
     if pa % PAGE != 0 || bytes == 0 {
         return false;
     }
-    let pages = (bytes + PAGE as usize - 1) / PAGE as usize;
+    let Some(rounded) = bytes.checked_add(PAGE as usize - 1) else {
+        return false;
+    };
+    let pages = rounded / PAGE as usize;
+    if pages > MAX_MMIO_PAGES {
+        return false;
+    }
     for index in 0..pages {
         let address = pa + index as u64 * PAGE;
         let slot = match unsafe { walk(address, true) } {
