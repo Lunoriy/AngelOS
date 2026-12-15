@@ -307,6 +307,10 @@ The following are planned, not implemented:
 
 * a pointer driver: `input.rs` handles the PS/2 keyboard only, so the cursor is
   moved by the `gfx move <dx> <dy>` test hook until a mouse driver exists;
+* blur, behind and around a surface;
+* more of the pointer: a USB boot mouse moves the cursor (see
+  `docs/architecture/usb.md`), but there is no wheel, no extra buttons, no PS/2
+  mouse and no hit testing against a window;
 * the terminal on screen. The widget exists as a surface
   (`kernel/src/terminal/`), but nothing creates it at boot and the boot console
   still writes the framebuffer directly through `splash.rs`, so the log and the

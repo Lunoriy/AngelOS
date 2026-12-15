@@ -1,4 +1,5 @@
-//! ANGEL INPUT — serial first, PS/2 keyboard second, USB HID keyboard third.
+//! ANGEL INPUT — serial first, PS/2 keyboard second, USB HID keyboard third,
+//! USB HID mouse for the pointer.
 //!
 //! The shell has always been serial-first, which is ideal in QEMU and on
 //! servers with a management UART. On a normal UEFI laptop or desktop there is
@@ -7,11 +8,18 @@
 //! (`xhci.rs`). Both keyboards reduce their key to a set-1 make code and go
 //! through the one ASCII table in `keymap.rs`.
 //!
-//! Every keyboard is polled from the shell thread; neither driver installs an
-//! IRQ handler and therefore neither can race the scheduler or the timer.
+//! The same queue carries the USB mouse. Its reports become movement and
+//! button edges here ([`pump_pointer`]), the compositor moves the cursor by the
+//! sum and presents only the damage that move produced, and a button press is
+//! reported at the position the cursor has now — the place the keyboard input
+//! goes to. A click never takes a separate path around this file.
+//!
+//! Every device is polled from the shell thread; no driver installs an IRQ
+//! handler and therefore none of them can race the scheduler or the timer.
 
 use crate::keymap;
 use crate::serial;
+use crate::xhci_core::{MouseEvent, Pointer};
 
 const STATUS: u16 = 0x64;
 const DATA: u16 = 0x60;
@@ -20,31 +28,20 @@ static mut SHIFT: bool = false;
 static mut CONTROL: bool = false;
 static mut CAPS: bool = false;
 static mut EXTENDED: bool = false;
-static mut PENDING: [u8; 6] = [0; 6];
+static mut PENDING: [u8; 3] = [0; 3];
 static mut PENDING_INDEX: usize = 0;
 static mut PENDING_LEN: usize = 0;
-/// A byte a panel read but does not own. Returned before any device byte.
-static mut UNREAD: i16 = -1;
+/// Movement and button state of the USB mouse between two frames.
+static mut POINTER: Pointer = Pointer::new();
+/// Presses already reported, so a held button is one click and not one per
+/// report.
+static mut CLICKS: u32 = 0;
 
-/// Give one byte back to the reader. The Files window uses this when a key it
-/// does not handle closes it, so the shell still receives that key.
-pub fn unread(byte: u8) {
-    // SAFETY: only the boot/shell thread calls the input driver.
-    unsafe {
-        UNREAD = byte as i16;
-    }
-}
-
-fn pop_unread() -> Option<u8> {
-    // SAFETY: only the boot/shell thread calls the input driver.
-    unsafe {
-        if UNREAD < 0 {
-            return None;
-        }
-        let byte = UNREAD as u8;
-        UNREAD = -1;
-        Some(byte)
-    }
+/// The one pointer state. Only the shell thread touches it.
+fn pointer() -> &'static mut Pointer {
+    // SAFETY: single writer, the shell thread, as with the keyboard state
+    // above. No interrupt handler calls into this module.
+    unsafe { &mut *core::ptr::addr_of_mut!(POINTER) }
 }
 
 fn status() -> u8 {
@@ -75,12 +72,12 @@ fn pending(sequence: &[u8]) -> Option<u8> {
     }
     // SAFETY: only the shell thread calls the input driver.
     unsafe {
-        PENDING = [0; 6];
-        for (index, byte) in sequence.iter().take(6).enumerate() {
+        PENDING = [0; 3];
+        for (index, byte) in sequence.iter().take(3).enumerate() {
             PENDING[index] = *byte;
         }
         PENDING_INDEX = 1;
-        PENDING_LEN = sequence.len().min(6);
+        PENDING_LEN = sequence.len().min(3);
     }
     Some(sequence[0])
 }
@@ -123,7 +120,6 @@ fn translate(code: u8) -> Option<u8> {
                 0x50 => pending(&[0x1B, b'[', b'B']),
                 0x4B => pending(&[0x1B, b'[', b'D']),
                 0x4D => pending(&[0x1B, b'[', b'C']),
-                0x53 => pending(&[0x1B, b'[', b'3', b'~']),
                 0x1C => Some(b'\r'),
                 0x35 => Some(b'/'),
                 _ => None,
@@ -149,9 +145,6 @@ fn translate(code: u8) -> Option<u8> {
         if released {
             return None;
         }
-        if let Some(sequence) = keymap::sequence_for_make(make) {
-            return pending(sequence);
-        }
         keymap::byte_for_make(make, SHIFT, CAPS, CONTROL)
     }
 }
@@ -175,9 +168,6 @@ fn poll_keyboard() -> Option<u8> {
 /// machine whose USB controller has no keyboard attached exactly as it was, and
 /// the USB path is still polled last so the first USB key can start it.
 pub fn try_read() -> Option<u8> {
-    if let Some(byte) = pop_unread() {
-        return Some(byte);
-    }
     if let Some(byte) = pop_pending() {
         return Some(byte);
     }
@@ -198,8 +188,13 @@ pub fn try_read() -> Option<u8> {
 
 /// Blocking read used by the shell. `hlt` keeps the machine idle between polls;
 /// the timer interrupt wakes it even when no keyboard IRQ is installed.
+///
+/// The pointer is polled in this loop because this is where the shell waits
+/// between keys. A mouse that moves on its own therefore needs no key press: the
+/// move is composed and presented before the machine goes back to sleep.
 pub fn read_byte() -> u8 {
     loop {
+        pump_pointer();
         if let Some(byte) = try_read() {
             return byte;
         }
@@ -212,168 +207,45 @@ pub fn keyboard_present() -> bool {
     status() != 0xFF
 }
 
-/// Bit 5 of the status register marks a byte from the auxiliary device, which
-/// on a PC is the PS/2 mouse.
-const AUX_BYTE: u8 = 0x20;
-
-/// Movement and button state of one polled mouse packet.
-#[derive(Clone, Copy)]
-pub struct Mouse {
-    pub dx: i32,
-    /// Positive is down the screen.
-    pub dy: i32,
-    /// Bit 0 left, bit 1 right, bit 2 middle.
-    pub buttons: u8,
+/// One mouse report, in arrival order. `None` when the mouse has sent nothing.
+pub fn try_mouse() -> Option<MouseEvent> {
+    crate::xhci::try_mouse()
 }
 
-const MOUSE_LEFT: u8 = 0x01;
-
-impl Mouse {
-    pub fn left(&self) -> bool {
-        self.buttons & MOUSE_LEFT != 0
+/// Take every mouse report that has arrived, move the cursor by their sum and
+/// report a button press.
+///
+/// The sum goes through `Pointer`, so a burst of reports becomes one cursor move
+/// and one damaged rectangle instead of one per report. The compositor clamps
+/// the result to the screen, so a large delta stops at the edge.
+pub fn pump_pointer() {
+    let mut received = false;
+    while let Some(event) = try_mouse() {
+        pointer().feed(event);
+        received = true;
     }
-}
-
-static mut MOUSE_READY: bool = false;
-static mut MOUSE_PACKET: [u8; 3] = [0; 3];
-static mut MOUSE_INDEX: usize = 0;
-
-fn wait_write() -> bool {
-    for _ in 0..100_000 {
-        if status() & 0x02 == 0 {
-            return true;
-        }
+    if !received {
+        return;
     }
-    false
-}
-
-fn wait_read() -> bool {
-    for _ in 0..100_000 {
-        if status() & 0x01 != 0 {
-            return true;
-        }
+    let (dx, dy) = pointer().take_motion();
+    if dx != 0 || dy != 0 {
+        crate::gfx::platform::move_cursor(dx, dy);
     }
-    false
-}
-
-fn controller_command(byte: u8) -> bool {
-    if !wait_write() {
-        return false;
+    let presses = pointer().presses();
+    // SAFETY: only the shell thread reads and writes this counter.
+    let reported = unsafe { CLICKS };
+    if presses == reported {
+        return;
     }
-    // SAFETY: port 0x64 is the 8042 command register.
-    unsafe { serial::outb(STATUS, byte) }
-    true
-}
-
-fn aux_write(byte: u8) -> bool {
-    // 0xD4 routes the next data byte to the auxiliary device.
-    if !controller_command(0xD4) || !wait_write() {
-        return false;
-    }
-    // SAFETY: port 0x60 is the 8042 data register, now aimed at the mouse.
-    unsafe { serial::outb(DATA, byte) }
-    true
-}
-
-fn aux_ack() -> bool {
-    if !wait_read() {
-        return false;
-    }
-    // SAFETY: the controller signalled a byte in the data register.
-    unsafe { serial::inb(DATA) == 0xFA }
-}
-
-/// Bring the auxiliary PS/2 port up and start data reporting. A machine with no
-/// controller or no mouse returns false, and the panel then stays keyboard-only.
-/// Nothing here installs an interrupt: packets are polled, like the keyboard.
-pub fn init_mouse() -> bool {
-    if status() == 0xFF {
-        return false;
-    }
-    // Drop a byte firmware may have left behind.
-    while status() & 0x01 != 0 {
-        // SAFETY: draining the data register.
-        unsafe { serial::inb(DATA) };
-    }
-    // 0xA8 enables the auxiliary port, 0xF6 resets the device to defaults and
-    // 0xF4 turns data reporting on.
-    if !controller_command(0xA8) {
-        return false;
-    }
-    if !aux_write(0xF6) || !aux_ack() {
-        return false;
-    }
-    if !aux_write(0xF4) || !aux_ack() {
-        return false;
-    }
-    // SAFETY: only the boot/shell thread drives the mouse.
     unsafe {
-        MOUSE_READY = true;
-        MOUSE_INDEX = 0;
+        CLICKS = presses;
     }
-    true
-}
-
-pub fn mouse_ready() -> bool {
-    // SAFETY: written once by `init_mouse` on the boot/shell thread.
-    unsafe { MOUSE_READY }
-}
-
-/// Read the mouse packets that arrived since the last call. Movement is summed;
-/// the button state is the last packet's. A packet with an overflow bit is
-/// dropped instead of moving the pointer to a wrong place.
-pub fn poll_mouse() -> Option<Mouse> {
-    if !mouse_ready() {
-        return None;
-    }
-    let mut total = Mouse {
-        dx: 0,
-        dy: 0,
-        buttons: 0,
-    };
-    let mut seen = false;
-    for _ in 0..64 {
-        let flags = status();
-        if flags == 0xFF || flags & 0x01 == 0 || flags & AUX_BYTE == 0 {
-            break;
-        }
-        // SAFETY: the controller signalled a byte in the data register.
-        let byte = unsafe { serial::inb(DATA) };
-        // SAFETY: only the boot/shell thread drives the mouse.
-        unsafe {
-            // The first byte of a packet always has bit 3 set; anything else is
-            // a resynchronisation byte and is dropped.
-            if MOUSE_INDEX == 0 && byte & 0x08 == 0 {
-                continue;
-            }
-            MOUSE_PACKET[MOUSE_INDEX] = byte;
-            MOUSE_INDEX += 1;
-            if MOUSE_INDEX < 3 {
-                continue;
-            }
-            MOUSE_INDEX = 0;
-            let control = MOUSE_PACKET[0];
-            if control & 0xC0 != 0 {
-                continue;
-            }
-            let mut dx = MOUSE_PACKET[1] as i32;
-            let mut dy = MOUSE_PACKET[2] as i32;
-            if control & 0x10 != 0 {
-                dx -= 256;
-            }
-            if control & 0x20 != 0 {
-                dy -= 256;
-            }
-            total.dx += dx;
-            // The device reports up as positive; the screen counts down.
-            total.dy -= dy;
-            total.buttons = control & 0x07;
-            seen = true;
-        }
-    }
-    if seen {
-        Some(total)
-    } else {
-        None
-    }
+    let (x, y) = crate::gfx::platform::cursor().unwrap_or((0, 0));
+    crate::kprintln!(
+        "[mouse] click      buttons 0x{:02x} at {},{} | {} report(s)",
+        pointer().buttons(),
+        x,
+        y,
+        pointer().events()
+    );
 }
