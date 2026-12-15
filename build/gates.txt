@@ -32,3 +32,5 @@ head is now 06cac0a
 stage gates
 gate check=0 build=0 docs=0 smoke=0
 stage record
+stage gates
+gate check=0 build=0 docs=0 smoke=0
