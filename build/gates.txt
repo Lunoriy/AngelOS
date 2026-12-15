@@ -1,17 +1,24 @@
-branch=windows
-base=2fd53ff2e16f2fda5cfe12c4b4f10b5ab0522eae
+branch=docs/wiki
+base=61fe72c5577fb14c5f42e5807735653e3e14906c
 reapply=false
-Switched to a new branch 'integrate/windows'
+Switched to a new branch 'integrate/docs/wiki'
 M	build/gates.txt
-branch 'integrate/windows' set up to track 'origin/main'.
+branch 'integrate/docs/wiki' set up to track 'origin/main'.
 checkout code=0
-Automatic merge went well; stopped before committing as requested
-merge code=0
-unmerged: 
+Auto-merging CHANGELOG.md
+CONFLICT (content): Merge conflict in CHANGELOG.md
+Auto-merging README.md
+Auto-merging docs/wiki/FAQ.md
+CONFLICT (content): Merge conflict in docs/wiki/FAQ.md
+Automatic merge failed; fix conflicts and then commit the result.
+merge code=1
+unmerged: CHANGELOG.md docs/wiki/FAQ.md
 main.rs: no conflict
+md union CHANGELOG.md code=0
+md union docs/wiki/FAQ.md code=0
 commit code=0
-head is now 9324da7
-9324da7 feat: add the windows manager
+head is now 98f1b89
+98f1b89 docs: add the wiki pages
 stage gates
 gate check=0 build=0 docs=0 smoke=0
 stage record
