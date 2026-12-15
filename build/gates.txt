@@ -1,19 +1,17 @@
-branch=docs/readme-v2
-base=71d1ab7accd68db6e21901ec517d5e34d44309f2
+branch=feat/terminal-transparent
+base=0bfca661ba0bdc8725ef32b37d97a143f769cb48
 reapply=false
-From https://github.com/Lunoriy/AngelOS
-   d0475bd..e9a21db  feat/login-screen -> origin/feat/login-screen
-Switched to a new branch 'integrate/docs/readme-v2'
+Switched to a new branch 'integrate/feat/terminal-transparent'
 M	build/gates.txt
-branch 'integrate/docs/readme-v2' set up to track 'origin/main'.
+branch 'integrate/feat/terminal-transparent' set up to track 'origin/main'.
 checkout code=0
 Automatic merge went well; stopped before committing as requested
 merge code=0
 unmerged: 
 main.rs: no conflict
 commit code=0
-head is now 2fcd891
-2fcd891 docs: the new public README with the logo and screenshots
+head is now 65948f2
+65948f2 feat: let the terminal show the screen behind it
 stage gates
 gate check=0 build=0 docs=0 smoke=0
 stage record
