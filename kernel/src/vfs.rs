@@ -529,7 +529,11 @@ pub fn init() -> bool {
         && ensure_dir(&mut state, "/etc", 0, 0, MODE_DIR)
         && ensure_dir(&mut state, "/bin", 0, 0, MODE_DIR)
         && ensure_dir(&mut state, "/dev", 0, 0, MODE_DIR)
-        && ensure_dir(&mut state, "/mnt", 0, 0, MODE_DIR);
+        && ensure_dir(&mut state, "/mnt", 0, 0, MODE_DIR)
+        && ensure_dir(&mut state, "/usr", 0, 0, MODE_DIR)
+        && ensure_dir(&mut state, "/usr/pkgs", 0, 0, MODE_DIR)
+        && ensure_dir(&mut state, "/system", 0, 0, MODE_DIR)
+        && ensure_dir(&mut state, "/system/packages", 0, 0, MODE_DIR);
     if defaults {
         if let Some(root) = resolve_in(&state, "/root") {
             state.cwd = root;
@@ -660,6 +664,72 @@ pub fn rmdir(path: &str, uid: u32, gid: u32) -> Result<(), &'static str> {
         let _ = persist();
     }
     result
+}
+
+/// Move or rename a file or directory inside the VFS. The package manager
+/// stages an install in a temporary directory and commits it with one rename.
+/// Paths inside a mounted AngelFS volume are refused because that mirror has
+/// no rename operation.
+pub fn rename(from: &str, to: &str, uid: u32, gid: u32) -> Result<(), &'static str> {
+    let mut state = TREE.lock();
+    if let Some(point) = state.mount.as_ref() {
+        if under_path(point, from) || under_path(point, to) {
+            return Err("rename is not supported inside a mounted volume");
+        }
+    }
+    let (from_parent_path, _from_name) = split_parent(from)?;
+    let (to_parent_path, to_name) = split_parent(to)?;
+    let from_parent = resolve_in(&state, from_parent_path).ok_or("source parent directory does not exist")?;
+    let to_parent = resolve_in(&state, to_parent_path).ok_or("destination parent directory does not exist")?;
+    let source = resolve_in(&state, from).ok_or("source does not exist")?;
+    if source == 0 {
+        return Err("cannot rename the root directory");
+    }
+    if !live(&state, source) {
+        return Err("source does not exist");
+    }
+    if !live(&state, from_parent) || !state.nodes[from_parent].is_dir {
+        return Err("source parent is not a directory");
+    }
+    if !live(&state, to_parent) || !state.nodes[to_parent].is_dir {
+        return Err("destination parent is not a directory");
+    }
+    if !permitted(&state.nodes[from_parent], uid, gid, ACCESS_WRITE | ACCESS_EXEC)
+        || !permitted(&state.nodes[to_parent], uid, gid, ACCESS_WRITE | ACCESS_EXEC)
+    {
+        return Err("permission denied");
+    }
+    if state.nodes[to_parent]
+        .children
+        .iter()
+        .any(|child| {
+            state
+                .nodes
+                .get(*child)
+                .map(|node| node.alive && node.name == to_name)
+                .unwrap_or(false)
+        })
+    {
+        return Err("destination already exists");
+    }
+    let mut cursor = to_parent;
+    loop {
+        if cursor == source {
+            return Err("cannot move a directory into itself");
+        }
+        if cursor == 0 {
+            break;
+        }
+        cursor = state.nodes[cursor].parent;
+    }
+    state.nodes[from_parent].children.retain(|child| *child != source);
+    state.nodes[to_parent].children.push(source);
+    state.nodes[source].parent = to_parent;
+    state.nodes[source].name = String::from(to_name);
+    drop(state);
+    let _ = persist();
+    let _ = persist_files();
+    Ok(())
 }
 
 pub fn create_file(

@@ -66,6 +66,8 @@ mod net;
 mod nvme;
 mod paging;
 mod pci;
+mod pkg;
+mod pkg_shell;
 mod power;
 mod process;
 mod profile;

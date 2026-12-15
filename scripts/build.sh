@@ -22,6 +22,7 @@ esac
 cd "$ROOT"
 python3 "$ROOT/scripts/build-splash.py"
 bash "$ROOT/scripts/build-user.sh"
+bash "$ROOT/scripts/build-packages.sh"
 cargo build --target x86_64-unknown-none --profile "$PROFILE" -p angelos-kernel
 cp "$ROOT/target/x86_64-unknown-none/$PROFILE/angelos" "$ROOT/build/kernel.elf"
 cargo build --target x86_64-unknown-uefi --profile "$PROFILE" -p angel-boot
