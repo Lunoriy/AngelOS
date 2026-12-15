@@ -3,6 +3,10 @@
 #
 #   bash scripts/installer-boot-proof.sh
 #
+# The installer image is the standalone UEFI installer from Route 2c of
+# docs/handbook/04-install-on-hardware.md. It boots straight into its own
+# `installer>` prompt and reads its commands from COM1.
+#
 # Four QEMU runs, each with its own serial log in build/installer-boot/:
 #
 #   01-refuse-boot-disk  `install 0` is refused: disk 0 is the installer medium
@@ -24,10 +28,10 @@ cd "$ROOT"
 OUT="$ROOT/build/installer-boot"
 INSTALLER_IMG="$ROOT/build/AngelOS-installer.img"
 TARGET="$OUT/target.img"
-# The installer reads a full 64 MiB ESP from LBA 2048 to find its own payload, so
-# the medium it runs from must be larger than 65 MiB. The 64 MiB default of
-# make-installer.sh is too small for that read and reports no boot payload.
-INSTALLER_MB="${ANGEL_INSTALLER_MB:-96}"
+# 160 MiB on purpose: the medium must be large enough to be a target, so the
+# refusal of disk 0 in run 01 can only come from its boot signature and not
+# from its size.
+INSTALLER_MB="${ANGEL_INSTALLER_MB:-160}"
 TARGET_MB="${ANGEL_TARGET_MB:-128}"
 
 mkdir -p "$OUT"
@@ -71,9 +75,9 @@ write_proof() {
         for name in 01-refuse-boot-disk 02-refuse-no-erase 03-install 04-boot-installed; do
             echo "== ${name}"
             if [ -f "$OUT/${name}.log" ]; then
-                sed 's/\x1b\[[0-9;]*m//g' "$OUT/${name}.log" |
+                sed -e 's/\x1b\[[0-9;]*m//g' -e 's/\r$//' "$OUT/${name}.log" |
                     grep -E \
-                        '^\[installer\] (disks|disk [0-9]|source|error|target|aborted|write|verify|install)|^\[loader\]|^\[ boot \] ready|^\[ vfs \] store|^\[ pm *\] power|^root@angelos' ||
+                        '^\[installer\] (disks|disk [0-9]|confirm|error|aborted|write|verify|install|next)|^\[loader\]|^\[ boot \] ready|^\[ vfs \] store|^\[ pm *\] power|^root@angelos' ||
                     true
             else
                 echo "(no log)"
@@ -122,12 +126,17 @@ send() {
     printf '%s\r' "$*" >&"$QEMU_IN" || die "could not type '$*' into the guest; it stopped"
 }
 
-# Serial output is coloured, so every match runs on a stripped copy.
+# Serial output is coloured and ends its lines with CR, so every match and
+# every stored copy runs through strip_to.
+strip_to() { # $1 destination file
+    sed -e 's/\x1b\[[0-9;]*m//g' -e 's/\r$//' "$LOG" >"$1"
+}
+
 wait_for() { # $1 extended regex, $2 timeout in seconds, $3 what it proves
     local pattern="$1" budget="$2" label="$3"
     local deadline=$((SECONDS + budget))
     while [ "$SECONDS" -lt "$deadline" ]; do
-        sed 's/\x1b\[[0-9;]*m//g' "$LOG" >"$OUT/.poll.txt" 2>/dev/null || true
+        strip_to "$OUT/.poll.txt" 2>/dev/null || true
         if grep -qE -- "$pattern" "$OUT/.poll.txt"; then
             return 0
         fi
@@ -137,12 +146,8 @@ wait_for() { # $1 extended regex, $2 timeout in seconds, $3 what it proves
     return 1
 }
 
-# The striped copy is refreshed before every check, so checks can run while the
-# guest is still up.
-strip() { sed 's/\x1b\[[0-9;]*m//g' "$LOG" >"$LOG.txt"; }
-
 check_log() { # $1 extended regex, $2 what it proves
-    strip
+    strip_to "$LOG.txt"
     if grep -qE -- "$1" "$LOG.txt"; then
         ok "$2"
     else
@@ -151,7 +156,7 @@ check_log() { # $1 extended regex, $2 what it proves
 }
 
 check_absent() { # $1 extended regex, $2 what it proves
-    strip
+    strip_to "$LOG.txt"
     if grep -qE -- "$1" "$LOG.txt"; then
         bad "$2"
     else
@@ -161,8 +166,13 @@ check_absent() { # $1 extended regex, $2 what it proves
 
 finish_run() {
     stop_guest
-    strip
+    strip_to "$LOG.txt"
     write_proof
+}
+
+installer_prompt() { # $1 run name
+    wait_for 'installer> ' 120 "the installer prompt in run $1" ||
+        die "run $1 did not reach the installer prompt"
 }
 
 note "building the installer image (${INSTALLER_MB} MiB)"
@@ -170,6 +180,7 @@ if ! ANGEL_INSTALLER_MB="$INSTALLER_MB" bash "$ROOT/scripts/make-installer.sh" >
     die "scripts/make-installer.sh failed; see $OUT/make-installer.log"
 fi
 [ -f "$INSTALLER_IMG" ] || die "no $INSTALLER_IMG after make-installer.sh"
+note "installer image: $(stat -c%s "$INSTALLER_IMG") bytes"
 
 if [ "$TARGET_MB" -lt 128 ]; then
     die "the target must be at least 128 MiB, but ANGEL_TARGET_MB=$TARGET_MB"
@@ -186,19 +197,17 @@ note "run 01: the boot disk must be refused as a target"
 start_guest 01-refuse-boot-disk \
     -drive if=ide,index=0,format=raw,file="$INSTALLER_IMG" \
     -drive if=ide,index=1,format=raw,file="$TARGET"
-wait_for 'root@angelos:.*# ' 120 "the shell prompt on the installer medium" ||
-    die "the installer medium did not reach the shell prompt"
-send install
-wait_for 'installer> ' 60 "the installer prompt" ||
-    die "the shell command 'install' did not start the installer"
-check_log '\[installer\] disk 0[[:space:]]+.*BOOT DISK' "the list marks disk 0 as BOOT DISK"
-check_log '\[installer\] disk 1[[:space:]]+.*target candidate' "the list marks disk 1 as target candidate"
+installer_prompt 01
+check_log '\[installer\] disk 0[[:space:]]+.*writable \| BOOT DISK$' \
+    "disk 0 is listed as a writable BOOT DISK, so only its signature can refuse it"
+check_log '\[installer\] disk 1[[:space:]]+.*writable \| target candidate$' \
+    "disk 1 is listed as a writable target candidate"
 send install 0
-wait_for '\[installer\] error[[:space:]]+disk 0 carries the running AngelOS boot signature' 60 \
+wait_for '\[installer\] error[[:space:]]+disk 0 is not a writable 128\+ MiB target \(or is the boot disk\)' 60 \
     "the refusal of disk 0" ||
-    die "install 0 was not refused by the boot signature"
-check_log '\[installer\] error[[:space:]]+disk 0 carries the running AngelOS boot signature' \
-    "refusal 1/2: disk 0 carries the running AngelOS boot signature"
+    die "install 0 was not refused"
+check_log '\[installer\] error[[:space:]]+disk 0 is not a writable 128\+ MiB target \(or is the boot disk\)' \
+    "refusal 1/2: disk 0 is refused, and it is not a size refusal"
 finish_run
 if [ "$(sha "$TARGET")" = "$BLANK_SHA" ]; then
     ok "the target is unchanged after the boot-disk refusal"
@@ -211,19 +220,16 @@ note "run 02: a missing ERASE word must write nothing"
 start_guest 02-refuse-no-erase \
     -drive if=ide,index=0,format=raw,file="$INSTALLER_IMG" \
     -drive if=ide,index=1,format=raw,file="$TARGET"
-wait_for 'root@angelos:.*# ' 120 "the shell prompt on the installer medium" ||
-    die "the installer medium did not reach the shell prompt"
-send install
-wait_for 'installer> ' 60 "the installer prompt" ||
-    die "the shell command 'install' did not start the installer"
+installer_prompt 02
 send install 1
-wait_for 'Type ERASE to destroy this disk' 60 "the typed confirmation prompt" ||
+wait_for '\[installer\] confirm[[:space:]]+type ERASE to replace the partition table' 60 \
+    "the typed confirmation prompt" ||
     die "install 1 did not ask for the confirmation word"
 send yes
 wait_for '\[installer\] aborted[[:space:]]+confirmation was not ERASE' 60 \
     "the abort after a wrong word" ||
     die "a wrong confirmation word was not refused"
-check_log 'Type ERASE to destroy this disk: yes' "the wrong word reached the installer"
+check_log 'confirm> yes' "the wrong word reached the installer"
 check_log '\[installer\] aborted[[:space:]]+confirmation was not ERASE' \
     "refusal 2/2: confirmation was not ERASE"
 finish_run
@@ -238,24 +244,23 @@ note "run 03: the installer writes the empty second disk"
 start_guest 03-install \
     -drive if=ide,index=0,format=raw,file="$INSTALLER_IMG" \
     -drive if=ide,index=1,format=raw,file="$TARGET"
-wait_for 'root@angelos:.*# ' 120 "the shell prompt on the installer medium" ||
-    die "the installer medium did not reach the shell prompt"
-send install
-wait_for 'installer> ' 60 "the installer prompt" ||
-    die "the shell command 'install' did not start the installer"
+installer_prompt 03
 send install 1
-wait_for 'Type ERASE to destroy this disk' 60 "the typed confirmation prompt" ||
+wait_for '\[installer\] confirm[[:space:]]+type ERASE to replace the partition table' 60 \
+    "the typed confirmation prompt" ||
     die "install 1 did not ask for the confirmation word"
 send ERASE
 wait_for '\[installer\] install[[:space:]]+disk 1: PASS' 300 "the finished install" ||
     die "the installer did not report 'install disk 1: PASS'"
-check_log 'Type ERASE to destroy this disk: ERASE' "the word ERASE reached the installer"
-check_log '\[installer\] verify[[:space:]]+GPT, FAT32, BOOTX64.EFI' \
-    "the installer read both files back from disk 1"
+check_log 'confirm> ERASE' "the word ERASE reached the installer"
+check_log '\[installer\] verify[[:space:]]+GPT primary\+backup, FAT32, BOOTX64.EFI' \
+    "the installer read the partition table, the ESP and the loader back"
+check_log '\[installer\] verify[[:space:]]+.*KERNEL.ELF.*: PASS' \
+    "the installer read the kernel back with a matching payload"
 check_log '\[installer\] install[[:space:]]+disk 1: PASS' "install 1: PASS"
 # The installer has no power-off command: it returns to its own prompt. The
-# flush and the CRC readback above happened before PASS, so stopping QEMU here
-# is the power-off of this run, and run 04 is the proof that nothing was lost.
+# flush and the readback above happened before PASS, so stopping QEMU here is
+# the power-off of this run, and run 04 is the proof that nothing was lost.
 finish_run
 if [ "$(sha "$TARGET")" != "$BLANK_SHA" ]; then
     ok "the target changed: the installer wrote to disk 1"
