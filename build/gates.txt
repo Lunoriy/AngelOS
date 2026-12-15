@@ -1,20 +1,205 @@
-branch=shell-design
-base=9c569823a4cebd70fbf19a13d4672897d002f486
+branch=feat/keymap
+base=c43f436bd9b63672968db16571fb0f1a02660281
 reapply=false
-Switched to a new branch 'integrate/shell-design'
+Switched to a new branch 'integrate/feat/keymap'
 M	build/gates.txt
-branch 'integrate/shell-design' set up to track 'origin/main'.
+branch 'integrate/feat/keymap' set up to track 'origin/main'.
 checkout code=0
-Auto-merging CHANGELOG.md
-CONFLICT (content): Merge conflict in CHANGELOG.md
+Auto-merging kernel/src/input.rs
+CONFLICT (content): Merge conflict in kernel/src/input.rs
+Auto-merging kernel/src/shell/part01.rs
+CONFLICT (content): Merge conflict in kernel/src/shell/part01.rs
+Auto-merging kernel/src/shell/part02.rs
+Auto-merging kernel/src/shell/part05.rs
+Auto-merging kernel/src/shell/part12.rs
+CONFLICT (content): Merge conflict in kernel/src/shell/part12.rs
+Auto-merging kernel/src/terminal/mod.rs
+CONFLICT (content): Merge conflict in kernel/src/terminal/mod.rs
+Auto-merging scripts/test.sh
 Automatic merge failed; fix conflicts and then commit the result.
 merge code=1
-unmerged: CHANGELOG.md
+unmerged: kernel/src/input.rs kernel/src/shell/part01.rs kernel/src/shell/part12.rs kernel/src/terminal/mod.rs
 main.rs: no conflict
-md union CHANGELOG.md code=0
+Updated 1 path from the index
+theirs kernel/src/input.rs code=0
+Updated 1 path from the index
+theirs kernel/src/shell/part01.rs code=0
+Updated 1 path from the index
+theirs kernel/src/shell/part12.rs code=0
+Updated 1 path from the index
+theirs kernel/src/terminal/mod.rs code=0
 commit code=0
-head is now a3a0125
-a3a0125 shell: share the login prompt with ush and test palette and line widths
+head is now 71f5525
+71f5525 feat: add the keymap and its host test
 stage gates
-gate check=0 build=0 docs=0 smoke=0
+gate check=101 build=101 docs=0 smoke=1
+--- check tail
+[1m[92m    Checking[0m angel-bootinfo v0.1.0 (/home/runner/work/AngelOS/AngelOS/libs/angel-bootinfo)
+[1m[92m    Checking[0m angeldhcp v0.1.0 (/home/runner/work/AngelOS/AngelOS/libs/angeldhcp)
+[1m[92m    Checking[0m files-view v0.1.0 (/home/runner/work/AngelOS/AngelOS/libs/files-view)
+[1m[92m    Checking[0m angeldns v0.1.0 (/home/runner/work/AngelOS/AngelOS/libs/angeldns)
+[1m[92m    Checking[0m angel-splash v0.1.0 (/home/runner/work/AngelOS/AngelOS/libs/angel-splash)
+[1m[92m    Checking[0m angelfs v0.1.0 (/home/runner/work/AngelOS/AngelOS/libs/angelfs)
+[1m[92m    Checking[0m angel-installer v0.1.0 (/home/runner/work/AngelOS/AngelOS/boot/angel-installer)
+[1m[92m    Checking[0m angel-boot v0.1.0 (/home/runner/work/AngelOS/AngelOS/boot/angel-boot)
+[1m[91merror[0m[1m: couldn't read `boot/angel-installer/src/../../../build/esp/EFI/BOOT/BOOTX64.EFI`: No such file or directory (os error 2)[0m
+  [1m[94m--> [0mboot/angel-installer/src/main.rs:21:23
+   [1m[94m|[0m
+[1m[94m21[0m [1m[94m|[0m const LOADER: &[u8] = include_bytes!("../../../build/esp/EFI/BOOT/BOOTX64.EFI");
+   [1m[94m|[0m                       [1m[91m^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^[0m
+
+[1m[91merror[0m[1m: couldn't read `boot/angel-installer/src/../../../build/esp/EFI/BOOT/KERNEL.ELF`: No such file or directory (os error 2)[0m
+  [1m[94m--> [0mboot/angel-installer/src/main.rs:22:23
+   [1m[94m|[0m
+[1m[94m22[0m [1m[94m|[0m const KERNEL: &[u8] = include_bytes!("../../../build/esp/EFI/BOOT/KERNEL.ELF");
+   [1m[94m|[0m                       [1m[91m^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^[0m
+
+[1m[91merror[0m: could not compile `angel-installer` (bin "angel-installer") due to 2 previous errors
+[1m[33mwarning[0m: build failed, waiting for other jobs to finish...
+--- build tail
+[splash] asset docs/images/banner-light.jpg -> build/splash/angelos.rgba (1672x595 RGBA8, inverted to white-on-black)
+[user] built 30 ELF images in /home/runner/work/AngelOS/AngelOS/build/user
+[packages] built hello, id and broken in /home/runner/work/AngelOS/AngelOS/build/packages
+-rw-r--r-- 1 runner runner 3584 Dec 15 23:32 /home/runner/work/AngelOS/AngelOS/build/packages/broken-1.0.0.tar
+-rw-r--r-- 1 runner runner 3584 Dec 15 23:32 /home/runner/work/AngelOS/AngelOS/build/packages/hello-1.0.0.tar
+-rw-r--r-- 1 runner runner 3584 Dec 15 23:32 /home/runner/work/AngelOS/AngelOS/build/packages/id-1.0.0.tar
+-rw-r--r-- 1 runner runner  295 Dec 15 23:32 /home/runner/work/AngelOS/AngelOS/build/packages/index
+[1m[92m   Compiling[0m angel-bootinfo v0.1.0 (/home/runner/work/AngelOS/AngelOS/libs/angel-bootinfo)
+[1m[92m   Compiling[0m angeldns v0.1.0 (/home/runner/work/AngelOS/AngelOS/libs/angeldns)
+[1m[92m   Compiling[0m angeldhcp v0.1.0 (/home/runner/work/AngelOS/AngelOS/libs/angeldhcp)
+[1m[92m   Compiling[0m angelfs v0.1.0 (/home/runner/work/AngelOS/AngelOS/libs/angelfs)
+[1m[92m   Compiling[0m angel-splash v0.1.0 (/home/runner/work/AngelOS/AngelOS/libs/angel-splash)
+[1m[92m   Compiling[0m files-view v0.1.0 (/home/runner/work/AngelOS/AngelOS/libs/files-view)
+[1m[92m   Compiling[0m angelos-kernel v0.1.0 (/home/runner/work/AngelOS/AngelOS/kernel)
+[1m[91merror[E0432][0m[1m: unresolved import `crate::terminal::palette`[0m
+ [1m[94m--> [0mkernel/src/shell/ui.rs:2:22
+  [1m[94m|[0m
+[1m[94m2[0m [1m[94m|[0m use crate::terminal::palette::*;
+  [1m[94m|[0m                      [1m[91m^^^^^^^[0m [1m[91mcould not find `palette` in `terminal`[0m
+
+[1m[91merror[E0432][0m[1m: unresolved import `crate::terminal::palette`[0m
+  [1m[94m--> [0mkernel/src/shell.rs:13:22
+   [1m[94m|[0m
+[1m[94m13[0m [1m[94m|[0m use crate::terminal::palette::*;
+   [1m[94m|[0m                      [1m[91m^^^^^^^[0m [1m[91mcould not find `palette` in `terminal`[0m
+
+[1m[33mwarning[0m[1m: unused imports: `EFFECTIVE_CAP`, `flush`, and `path`[0m
+   [1m[94m--> [0mkernel/src/log.rs:470:32
+    [1m[94m|[0m
+[1m[94m470[0m [1m[94m|[0m pub use kernel_side::{capture, flush, init, path, EFFECTIVE_CAP};
+    [1m[94m|[0m                                [1m[33m^^^^^[0m        [1m[33m^^^^[0m  [1m[33m^^^^^^^^^^^^^[0m
+    [1m[94m|[0m
+    [1m[94m= [0m[1mnote[0m: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+[1m[91merror[E0609][0m[1m: no field `ink` on type `&mut terminal::Terminal`[0m
+  [1m[94m--> [0mkernel/src/shell/ui.rs:11:54
+   [1m[94m|[0m
+[1m[94m11[0m [1m[94m|[0m             .map(|term| core::mem::replace(&mut term.ink, self.0));
+   [1m[94m|[0m                                                      [1m[91m^^^[0m [1m[91munknown field[0m
+
+[1m[91merror[E0609][0m[1m: no field `ink` on type `&mut terminal::Terminal`[0m
+  [1m[94m--> [0mkernel/src/shell/ui.rs:16:22
+   [1m[94m|[0m
+[1m[94m16[0m [1m[94m|[0m                 term.ink = old;
+   [1m[94m|[0m                      [1m[91m^^^[0m [1m[91munknown field[0m
+
+[1m[91merror[E0609][0m[1m: no field `show_banner` on type `&'static Shell`[0m
+  [1m[94m--> [0mkernel/src/shell/part04.rs:44:32
+   [1m[94m|[0m
+[1m[94m44[0m [1m[94m|[0m                 if shell_ref().show_banner {
+   [1m[94m|[0m                                [1m[91m^^^^^^^^^^^[0m [1m[91munknown field[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: available fields are: `history`, `history_len`, `history_count`, `history_pos`
+
+[1m[33mwarning[0m[1m: value assigned to `block` is never read[0m
+   [1m[94m--> [0mkernel/src/browser/crypto.rs:446:25
+    [1m[94m|[0m
+[1m[94m446[0m [1m[94m|[0m         let mut block = [0u8; 16];
+    [1m[94m|[0m                         [1m[33m^^^^^^^^^[0m [1m[33mthis value is reassigned later and never used[0m
+[1m[94m...[0m
+[1m[94m450[0m [1m[94m|[0m             block = counter;
+    [1m[94m|[0m             [1m[94m---------------[0m [1m[94m`block` is overwritten here before the previous value is read[0m
+    [1m[94m|[0m
+    [1m[94m= [0m[1mnote[0m: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+[1m[33mwarning[0m[1m: value assigned to `block` is never read[0m
+   [1m[94m--> [0mkernel/src/browser/crypto.rs:479:25
+    [1m[94m|[0m
+[1m[94m479[0m [1m[94m|[0m         let mut block = [0u8; 16];
+    [1m[94m|[0m                         [1m[33m^^^^^^^^^[0m [1m[33mthis value is reassigned later and never used[0m
+[1m[94m...[0m
+[1m[94m483[0m [1m[94m|[0m             block = counter;
+    [1m[94m|[0m             [1m[94m---------------[0m [1m[94m`block` is overwritten here before the previous value is read[0m
+
+[1mSome errors have detailed explanations: E0432, E0609.[0m
+[1mFor more information about an error, try `rustc --explain E0432`.[0m
+[1m[33mwarning[0m: `angelos-kernel` (bin "angelos") generated 3 warnings
+[1m[91merror[0m: could not compile `angelos-kernel` (bin "angelos") due to 5 previous errors; 3 warnings emitted
+--- smoke tail
+[1m[92m   Compiling[0m angelos-kernel v0.1.0 (/home/runner/work/AngelOS/AngelOS/kernel)
+[1m[91merror[E0432][0m[1m: unresolved import `crate::terminal::palette`[0m
+ [1m[94m--> [0mkernel/src/shell/ui.rs:2:22
+  [1m[94m|[0m
+[1m[94m2[0m [1m[94m|[0m use crate::terminal::palette::*;
+  [1m[94m|[0m                      [1m[91m^^^^^^^[0m [1m[91mcould not find `palette` in `terminal`[0m
+
+[1m[91merror[E0432][0m[1m: unresolved import `crate::terminal::palette`[0m
+  [1m[94m--> [0mkernel/src/shell.rs:13:22
+   [1m[94m|[0m
+[1m[94m13[0m [1m[94m|[0m use crate::terminal::palette::*;
+   [1m[94m|[0m                      [1m[91m^^^^^^^[0m [1m[91mcould not find `palette` in `terminal`[0m
+
+[1m[33mwarning[0m[1m: unused imports: `EFFECTIVE_CAP`, `flush`, and `path`[0m
+   [1m[94m--> [0mkernel/src/log.rs:470:32
+    [1m[94m|[0m
+[1m[94m470[0m [1m[94m|[0m pub use kernel_side::{capture, flush, init, path, EFFECTIVE_CAP};
+    [1m[94m|[0m                                [1m[33m^^^^^[0m        [1m[33m^^^^[0m  [1m[33m^^^^^^^^^^^^^[0m
+    [1m[94m|[0m
+    [1m[94m= [0m[1mnote[0m: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+[1m[91merror[E0609][0m[1m: no field `ink` on type `&mut terminal::Terminal`[0m
+  [1m[94m--> [0mkernel/src/shell/ui.rs:11:54
+   [1m[94m|[0m
+[1m[94m11[0m [1m[94m|[0m             .map(|term| core::mem::replace(&mut term.ink, self.0));
+   [1m[94m|[0m                                                      [1m[91m^^^[0m [1m[91munknown field[0m
+
+[1m[91merror[E0609][0m[1m: no field `ink` on type `&mut terminal::Terminal`[0m
+  [1m[94m--> [0mkernel/src/shell/ui.rs:16:22
+   [1m[94m|[0m
+[1m[94m16[0m [1m[94m|[0m                 term.ink = old;
+   [1m[94m|[0m                      [1m[91m^^^[0m [1m[91munknown field[0m
+
+[1m[91merror[E0609][0m[1m: no field `show_banner` on type `&'static Shell`[0m
+  [1m[94m--> [0mkernel/src/shell/part04.rs:44:32
+   [1m[94m|[0m
+[1m[94m44[0m [1m[94m|[0m                 if shell_ref().show_banner {
+   [1m[94m|[0m                                [1m[91m^^^^^^^^^^^[0m [1m[91munknown field[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: available fields are: `history`, `history_len`, `history_count`, `history_pos`
+
+[1m[33mwarning[0m[1m: value assigned to `block` is never read[0m
+   [1m[94m--> [0mkernel/src/browser/crypto.rs:446:25
+    [1m[94m|[0m
+[1m[94m446[0m [1m[94m|[0m         let mut block = [0u8; 16];
+    [1m[94m|[0m                         [1m[33m^^^^^^^^^[0m [1m[33mthis value is reassigned later and never used[0m
+[1m[94m...[0m
+[1m[94m450[0m [1m[94m|[0m             block = counter;
+    [1m[94m|[0m             [1m[94m---------------[0m [1m[94m`block` is overwritten here before the previous value is read[0m
+    [1m[94m|[0m
+    [1m[94m= [0m[1mnote[0m: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+[1m[33mwarning[0m[1m: value assigned to `block` is never read[0m
+   [1m[94m--> [0mkernel/src/browser/crypto.rs:479:25
+    [1m[94m|[0m
+[1m[94m479[0m [1m[94m|[0m         let mut block = [0u8; 16];
+    [1m[94m|[0m                         [1m[33m^^^^^^^^^[0m [1m[33mthis value is reassigned later and never used[0m
+[1m[94m...[0m
+[1m[94m483[0m [1m[94m|[0m             block = counter;
+    [1m[94m|[0m             [1m[94m---------------[0m [1m[94m`block` is overwritten here before the previous value is read[0m
+
+[1mSome errors have detailed explanations: E0432, E0609.[0m
+[1mFor more information about an error, try `rustc --explain E0432`.[0m
+[1m[33mwarning[0m: `angelos-kernel` (bin "angelos") generated 3 warnings
+[1m[91merror[0m: could not compile `angelos-kernel` (bin "angelos") due to 5 previous errors; 3 warnings emitted
+[smoke] build failed
 stage record
