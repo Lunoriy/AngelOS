@@ -26,7 +26,7 @@ path = "kernel/src/vfs.rs"
 base = subprocess.run(["git", "merge-base", "origin/main", "origin/feat/hotplug"],
                       check=True, capture_output=True, text=True).stdout.strip()
 work = pathlib.Path("/tmp/vfs-merge")
-work.mkddir(exist_ok=True)
+work.mkdir(exist_ok=True)
 (work / "main.rs").write_bytes(show("origin/main", path))
 (work / "base.rs").write_bytes(show(base, path))
 (work / "branch.rs").write_bytes(show("origin/feat/hotplug", path))
@@ -35,9 +35,9 @@ subprocess.run(["git", "merge-file", "-L", "main", "-L", "base", "-L", "branch",
                 str(work / "branch.rs")], check=False)
 text = (work / "main.rs").read_text()
 
-pen_mark = "<<<<<<< main\n"
+open_mark = "<<<<<<< main\n"
 mid_mark = "=======\n"
-ezd_mark = ">>>>>>> branch\n"
+end_mark = ">>>>>>> branch\n"
 start = text.index(open_mark)
 mid = text.index(mid_mark, start)
 end = text.index(end_mark, mid)
