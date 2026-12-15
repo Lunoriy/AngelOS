@@ -5,7 +5,7 @@ kernel. The package manager lives in `kernel/src/pkg.rs` and the shell glue in
 `kernel/src/pkg_shell.rs`. The format is plain: a directory with a manifest
 and the program files, packed as a ustar tar, with a `.sha256` file next to it.
 
-Packages can come from the persistent VFS store on the `AngelData`partition or
+Packages can come from the persistent VFS store on the `AngelData` partition or
 from one HTTP/HTTPS mirror. The local path stays first: a machine with no
 network still installs from files on disk. The mirror path adds a signed index,
 size and sha256 checks, an optional package signature, bounded downloads and a
@@ -84,7 +84,7 @@ The `.sha256` sidecar holds the archive digest as its first word, the same
 shape `sha256sum` writes:
 
 ```text
-c8591e5e6780c5e6fd46e71be9ed57da04c1eaae6d13dea90333e59cdbcbdda  hello-1.0.0.tar
+c8591e5e6780c5e6fd46e71be9ed57da04c1eaae6d13dea90333e59cdbcbddda  hello-1.0.0.tar
 ```
 
 Because the archive is stored in the VFS file table, the archive and every
@@ -142,8 +142,8 @@ volume cannot satisfy the request.
 signature, and writes the index to `/system/packages/index`. `pkg install`
 first uses the local index, archive and `.sha256` sidecar exactly as before.
 Only when one of those is missing does it fetch the mirror index, then
-``<mirror>/<name>-<version>.tar` and, if present,
-``<mirror>/<name>-<version>.tar.minisig`. A machine with no `/etc/pkg.conf`
+`<mirror>/<name>-<version>.tar` and, if present,
+`<mirror>/<name>-<version>.tar.minisig`. A machine with no `/etc/pkg.conf`
 keeps the local-only behaviour.
 
 HTTPS uses the browser's TLS 1.3 client. That client trusts only leaf
@@ -195,7 +195,7 @@ lookup.
 ## Signing and trust
 
 The index signature is minisign/Ed25519. The public key is
-@docs/keys/angelos-release.pub`, key ID `528903C2D3F6CC92`, compiled into the
+`docs/keys/angelos-release.pub`, key ID `528903C2D3F6CC92`, compiled into the
 kernel with `include_str!`. The private key is not in this repository.
 
 What this proves: the index bytes match the release key in this image. What it
