@@ -22,3 +22,6 @@ theirs kernel/src/input.rs code=0
 commit code=0
 head is now 807ad87
 807ad87 feat: add the shell editor
+stage gates
+gate check=0 build=0 docs=0 smoke=0
+stage record
