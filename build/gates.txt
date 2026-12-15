@@ -1,20 +1,17 @@
-branch=shell-design
-base=9c569823a4cebd70fbf19a13d4672897d002f486
+branch=p0-auth-gate
+base=c43f436bd9b63672968db16571fb0f1a02660281
 reapply=false
-Switched to a new branch 'integrate/shell-design'
+Switched to a new branch 'integrate/p0-auth-gate'
 M	build/gates.txt
-branch 'integrate/shell-design' set up to track 'origin/main'.
+branch 'integrate/p0-auth-gate' set up to track 'origin/main'.
 checkout code=0
-Auto-merging CHANGELOG.md
-CONFLICT (content): Merge conflict in CHANGELOG.md
-Automatic merge failed; fix conflicts and then commit the result.
-merge code=1
-unmerged: CHANGELOG.md
+Automatic merge went well; stopped before committing as requested
+merge code=0
+unmerged: 
 main.rs: no conflict
-md union CHANGELOG.md code=0
 commit code=0
-head is now a3a0125
-a3a0125 shell: share the login prompt with ush and test palette and line widths
+head is now 5c59319
+5c59319 kernel: gate user files and desktop surfaces behind login
 stage gates
 gate check=0 build=0 docs=0 smoke=0
 stage record
