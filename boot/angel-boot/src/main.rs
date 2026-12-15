@@ -23,6 +23,8 @@ use core::ptr;
 
 use angel_bootinfo::{BootInfo, Screen, MAGIC, VERSION};
 
+mod menu;
+
 const KERNEL_LINK_BASE: u64 = 0x0400_0000;
 const KERNEL_PATH: &[u16] = &[
     0x5c, 0x45, 0x46, 0x49, 0x5c, 0x42, 0x4f, 0x4f, 0x54, 0x5c, 0x4b, 0x45, 0x52, 0x4e, 0x45,
@@ -44,8 +46,16 @@ const IDX_ALLOCATE_POOL: usize = 5;
 const IDX_FREE_POOL: usize = 6;
 const IDX_HANDLE_PROTOCOL: usize = 16;
 const IDX_EXIT_BOOT_SERVICES: usize = 26;
+const IDX_STALL: usize = 28;
 const IDX_LOCATE_PROTOCOL: usize = 37;
 const EFI_FILE_MODE_READ: u64 = 1;
+const EFI_FILE_MODE_WRITE: u64 = 2;
+const EFI_FILE_MODE_CREATE: u64 = 0x8000_0000_0000_0000;
+const CONFIG_FALLBACK: &[u16] = &[
+    0x5c, 0x45, 0x46, 0x49, 0x5c, 0x42, 0x4f, 0x4f, 0x54, 0x5c,
+    // ANGELBOOT.CFG
+    0x41, 0x4e, 0x47, 0x45, 0x4c, 0x42, 0x4f, 0x4f, 0x54, 0x2e, 0x43, 0x46, 0x47, 0x00,
+];
 
 const MM_BUF_BYTES: usize = 128 * 1024;
 static mut MM_BUF: [u8; MM_BUF_BYTES] = [0; MM_BUF_BYTES];
@@ -177,6 +187,20 @@ struct LoadedImage {
 struct SimpleFileSystem {
     revision: u64,
     open_volume: usize,
+}
+
+#[repr(C)]
+struct SimpleTextInput {
+    reset: usize,
+    read_key_stroke: usize,
+    wait_for_key: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct InputKey {
+    scan_code: u16,
+    unicode_char: u16,
 }
 
 #[repr(C)]
@@ -427,6 +451,347 @@ fn read_kernel_file(boot: &BootServices, image: Handle) -> Result<(*mut u8, usiz
     Ok((buffer, file_size))
 }
 
+fn open_esp_root(boot: &BootServices, image: Handle) -> Option<*mut FileProtocol> {
+    let loaded = handle_protocol(boot, image, &LOADED_IMAGE_GUID)?;
+    let device = unsafe { (*(loaded as *const LoadedImage)).device_handle };
+    if device.is_null() {
+        return None;
+    }
+    let fs = handle_protocol(boot, device, &SIMPLE_FS_GUID)?;
+    let open_volume: extern "efiapi" fn(*mut SimpleFileSystem, *mut *mut FileProtocol) -> Status =
+        unsafe { core::mem::transmute((*(fs as *const SimpleFileSystem)).open_volume) };
+    let mut root = ptr::null_mut();
+    if open_volume(fs as *mut SimpleFileSystem, &mut root) != EFI_SUCCESS || root.is_null() {
+        None
+    } else {
+        Some(root)
+    }
+}
+
+/// Build the config path in the loader's own directory from the Loaded Image
+/// file path. Falls back to `\EFI\BOOT\ANGELBOOT.CFG` when the device path is
+/// absent or unusual.
+fn fill_config_path(boot: &BootServices, image: Handle, out: &mut [u16; 128]) {
+    const NAME: &[u8] = b"ANGELBOOT.CFG";
+    if let Some(loaded) = handle_protocol(boot, image, &LOADED_IMAGE_GUID) {
+        let path_pointer = unsafe { (*(loaded as *const LoadedImage)).file_path } as *const u8;
+        if !path_pointer.is_null() {
+            let mut path = [0u16; 96];
+            let mut path_len = 0usize;
+            let mut node = path_pointer;
+            let mut nodes = 0usize;
+            while nodes < 32 {
+                let ty = unsafe { ptr::read(node) };
+                let sub = unsafe { ptr::read(node.add(1)) };
+                let len = u16::from_le_bytes(unsafe { [ptr::read(node.add(2)), ptr::read(node.add(3))] }) as usize;
+                if len < 4 {
+                    break;
+                }
+                if ty == 0x7f && sub == 0xff {
+                    break;
+                }
+                if ty == 0x04 && sub == 0x04 {
+                    let data = len - 4;
+                    let mut offset = 0usize;
+                    while offset + 1 < data && path_len < path.len() {
+                        let ch = u16::from_le_bytes(unsafe {
+                            [ptr::read(node.add(4 + offset)), ptr::read(node.add(4 + offset + 1))]
+                        });
+                        if ch == 0 {
+                            break;
+                        }
+                        path[path_len] = ch;
+                        path_len += 1;
+                        offset += 2;
+                    }
+                    break;
+                }
+                node = unsafe { node.add(len) };
+                nodes += 1;
+            }
+            let mut dir_len = 0usize;
+            let mut index = 0usize;
+            while index < path_len {
+                if path[index] == b'\\' as u16 {
+                    dir_len = index + 1;
+                }
+                index += 1;
+            }
+            if dir_len > 0 && dir_len + NAME.len() + 1 <= out.len() {
+                let mut index = 0usize;
+                while index < dir_len {
+                    out[index] = path[index];
+                    index += 1;
+                }
+                let mut name_index = 0usize;
+                while name_index < NAME.len() {
+                    out[dir_len + name_index] = NAME[name_index] as u16;
+                    name_index += 1;
+                }
+                out[dir_len + NAME.len()] = 0;
+                return;
+            }
+        }
+    }
+    let mut index = 0usize;
+    while index < CONFIG_FALLBACK.len() && index < out.len() {
+        out[index] = CONFIG_FALLBACK[index];
+        index += 1;
+    }
+    if index == out.len() {
+        out[out.len() - 1] = 0;
+    }
+}
+
+fn read_config_mode(
+    boot: &BootServices,
+    image: Handle,
+    path: &[u16; 128],
+) -> Option<menu::BootMode> {
+    let root = open_esp_root(boot, image)?;
+    let open: extern "efiapi" fn(*mut FileProtocol, *mut *mut FileProtocol, *const u16, u64, u64) -> Status =
+        unsafe { core::mem::transmute((*root).open) };
+    let close: extern "efiapi" fn(*mut FileProtocol) -> Status =
+        unsafe { core::mem::transmute((*root).close) };
+    let mut file = ptr::null_mut();
+    if open(root, &mut file, path.as_ptr(), EFI_FILE_MODE_READ, 0) != EFI_SUCCESS || file.is_null() {
+        let _ = close(root);
+        return None;
+    }
+    let read: extern "efiapi" fn(*mut FileProtocol, *mut usize, *mut u8) -> Status =
+        unsafe { core::mem::transmute((*file).read) };
+    let mut buffer = [0u8; 64];
+    let mut size = buffer.len();
+    let status = read(file, &mut size, buffer.as_mut_ptr());
+    let _ = close(file);
+    let _ = close(root);
+    if status != EFI_SUCCESS {
+        return None;
+    }
+    menu::parse_config(&buffer[..size.min(buffer.len())])
+}
+
+fn write_config_mode(
+    boot: &BootServices,
+    image: Handle,
+    path: &[u16; 128],
+    mode: menu::BootMode,
+) -> Result<(), Status> {
+    let root = open_esp_root(boot, image).ok_or(1usize)?;
+    let open: extern "efiapi" fn(*mut FileProtocol, *mut *mut FileProtocol, *const u16, u64, u64) -> Status =
+        unsafe { core::mem::transmute((*root).open) };
+    let close: extern "efiapi" fn(*mut FileProtocol) -> Status =
+        unsafe { core::mem::transmute((*root).close) };
+    let delete: extern "efiapi" fn(*mut FileProtocol) -> Status =
+        unsafe { core::mem::transmute((*root).delete) };
+    let mut old = ptr::null_mut();
+    if open(
+        root,
+        &mut old,
+        path.as_ptr(),
+        EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE,
+        0,
+    ) == EFI_SUCCESS
+        && !old.is_null()
+    {
+        let _ = delete(old);
+    }
+    let mut file = ptr::null_mut();
+    let status = open(
+        root,
+        &mut file,
+        path.as_ptr(),
+        EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE,
+        0,
+    );
+    if status != EFI_SUCCESS || file.is_null() {
+        let _ = close(root);
+        return Err(status);
+    }
+    let write: extern "efiapi" fn(*mut FileProtocol, *mut usize, *mut u8) -> Status =
+        unsafe { core::mem::transmute((*file).write) };
+    let flush: extern "efiapi" fn(*mut FileProtocol) -> Status =
+        unsafe { core::mem::transmute((*file).flush) };
+    let bytes = mode.config_bytes();
+    let mut size = bytes.len();
+    let status = write(file, &mut size, bytes.as_ptr() as *mut u8);
+    let flush_status = flush(file);
+    let _ = close(file);
+    let _ = close(root);
+    if status != EFI_SUCCESS || size != bytes.len() {
+        return Err(status);
+    }
+    if flush_status != EFI_SUCCESS {
+        return Err(flush_status);
+    }
+    Ok(())
+}
+
+fn stall(boot: &BootServices, micros: usize) -> bool {
+    let stall_fn: extern "efiapi" fn(usize) -> Status =
+        unsafe { core::mem::transmute(boot.function(IDX_STALL)) };
+    stall_fn(micros) == EFI_SUCCESS
+}
+
+fn poll_key(table: &SystemTable) -> Option<InputKey> {
+    if table.con_in.is_null() {
+        return None;
+    }
+    let input = table.con_in as *mut SimpleTextInput;
+    if unsafe { (*input).read_key_stroke } == 0 {
+        return None;
+    }
+    let read: extern "efiapi" fn(*mut SimpleTextInput, *mut InputKey) -> Status =
+        unsafe { core::mem::transmute((*input).read_key_stroke) };
+    let mut key = InputKey {
+        scan_code: 0,
+        unicode_char: 0,
+    };
+    if read(input, &mut key) == EFI_SUCCESS && (key.scan_code != 0 || key.unicode_char != 0) {
+        Some(key)
+    } else {
+        None
+    }
+}
+
+/// Show the boot menu. Any failure returns the normal mode immediately; a
+/// failed config write only logs and never stops the start.
+fn boot_menu(
+    boot: &BootServices,
+    table: &SystemTable,
+    image: Handle,
+    screen: Screen,
+) -> (Screen, menu::BootMode) {
+    let mut path = [0u16; 128];
+    fill_config_path(boot, image, &mut path);
+    let saved = read_config_mode(boot, image, &path);
+    let preset = saved.unwrap_or(menu::BootMode::Normal);
+    if saved.is_some() {
+        bootln!(
+            "[loader] bootmenu   preset  {} (remembered in ANGELBOOT.CFG)",
+            preset.log_name()
+        );
+    } else {
+        bootln!("[loader] bootmenu   preset  normal (no saved choice)");
+    }
+    if !menu::available(&screen) {
+        bootln!("[loader] bootmenu   unavailable (no usable framebuffer); normal start, no delay");
+        return (screen, menu::BootMode::Normal);
+    }
+    let mut selected = preset.index();
+    let mut remaining = menu::COUNTDOWN_SECONDS * 100;
+    let mut elapsed = 0u32;
+    let mut stopped = false;
+    let mut confirmed = false;
+    bootln!("[loader] bootmenu   entries 1=\"AngelOS\" 2=\"AngelOS, no splash\" 3=\"Serial console\"");
+    bootln!(
+        "[loader] bootmenu   keys    arrows+Enter or 1-3 | {} s countdown",
+        menu::COUNTDOWN_SECONDS
+    );
+    if !menu::draw(&screen, selected, menu::COUNTDOWN_SECONDS, false) {
+        bootln!("[loader] bootmenu   unavailable (font); normal start, no delay");
+        return (screen, menu::BootMode::Normal);
+    }
+    bootln!(
+        "[loader] bootmenu   shown   countdown {} s",
+        menu::COUNTDOWN_SECONDS
+    );
+    let mut last_secs = menu::COUNTDOWN_SECONDS;
+    loop {
+        if let Some(key) = poll_key(table) {
+            if !stopped {
+                stopped = true;
+                bootln!(
+                    "[loader] bootmenu   stop    key pressed at {} ms",
+                    elapsed * 10
+                );
+            }
+            match menu::decode_key(key.scan_code, key.unicode_char) {
+                menu::MenuKey::Up => {
+                    selected = (selected + menu::MODE_COUNT - 1) % menu::MODE_COUNT;
+                }
+                menu::MenuKey::Down => {
+                    selected = (selected + 1) % menu::MODE_COUNT;
+                }
+                menu::MenuKey::Pick(index) => {
+                    selected = index;
+                    confirmed = true;
+                }
+                menu::MenuKey::Confirm => {
+                    confirmed = true;
+                }
+                menu::MenuKey::Other => {}
+            }
+            if confirmed {
+                break;
+            }
+            let _ = menu::draw(&screen, selected, (remaining + 99) / 100, true);
+        }
+        if remaining == 0 {
+            break;
+        }
+        if !stall(boot, 10_000) {
+            bootln!(
+                "[loader] bootmenu   stall   unavailable at {} ms; choosing highlighted entry",
+                elapsed * 10
+            );
+            break;
+        }
+        remaining -= 1;
+        elapsed += 1;
+        if !stopped {
+            let secs = (remaining + 99) / 100;
+            if secs != last_secs && secs > 0 {
+                let _ = menu::draw_countdown(&screen, secs, false);
+                last_secs = secs;
+            }
+        }
+    }
+    let chosen = menu::BootMode::from_index(selected).unwrap_or(menu::BootMode::Normal);
+    let why = if confirmed {
+        "confirmed"
+    } else if stopped {
+        "timeout after key"
+    } else if chosen == preset && saved.is_some() {
+        "remembered preset"
+    } else {
+        "countdown expired"
+    };
+    bootln!(
+        "[loader] bootmenu   choice  {} \"{}\" | {} | {} ms",
+        chosen.log_name(),
+        chosen.title(),
+        why,
+        elapsed * 10
+    );
+    if confirmed || chosen != preset {
+        match write_config_mode(boot, image, &path, chosen) {
+            Ok(()) => bootln!(
+                "[loader] bootmenu   saved   {} to ANGELBOOT.CFG",
+                chosen.log_name()
+            ),
+            Err(status) => bootln!(
+                "[loader] bootmenu   save failed ({:#x}); menu continues, next start uses the default",
+                status
+            ),
+        }
+    }
+    bootln!(
+        "[loader] boot mode  {} ({} ms in menu)",
+        chosen.log_name(),
+        elapsed * 10
+    );
+    if chosen == menu::BootMode::Serial {
+        bootln!("[loader] framebuffer unused for serial console mode");
+        (Screen::EMPTY, chosen)
+    } else {
+        if chosen == menu::BootMode::NoSplash {
+            bootln!("[loader] splash off for this start");
+        }
+        (screen, chosen)
+    }
+}
+
 fn acpi_rsdp(table: &SystemTable) -> u64 {
     if table.configuration_table.is_null() || table.number_of_table_entries == 0 {
         return 0;
@@ -620,6 +985,7 @@ pub extern "efiapi" fn efi_main(image: Handle, system_table: *mut SystemTable) -
         screen.stride,
         screen.base
     );
+    let (screen, _mode) = boot_menu(boot, table, image, screen);
     let rsdp = acpi_rsdp(table);
     bootln!("[loader] rsdp       {:#x}", rsdp);
 
