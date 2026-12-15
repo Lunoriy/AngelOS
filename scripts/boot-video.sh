@@ -356,19 +356,7 @@ grep -q 'to shell prompt' "$CLEAN" ||
 grep -qE 'root@angelos:[^ ]*#' "$CLEAN" ||
     { echo "[video] the shell prompt is not in the serial log" >&2; exit 1; }
 
-BOOT_LINES="$(awk '
-    /AngelOS! 0\.1\.0/ { block = $0 ORS; in_block = 1; next }
-    in_block && /^  target/ { block = block $0 ORS; next }
-    in_block && /^  build/ { block = block $0 ORS; next }
-    in_block && /^  ownership/ { block = block $0 ORS; in_block = 0; next }
-    /\[ boot \] ready/ { ready = $0 }
-    /root@angelos:/ { prompt = $0 }
-    END {
-        if (block != "") printf "%s", block
-        if (ready != "") print ready
-        if (prompt != "") print prompt
-    }
-' "$CLEAN")"
+BOOT_LINES="$(grep -E '^\[ init \]|^\[ svc \]|^\[ boot \]|^AngelOS!|^  (kernel|profile|uptime|boot|cpu|memory|interrupts|cpus)|^root@angelos:' "$CLEAN" | tail -n 20 || true)"
 [ -n "$BOOT_LINES" ] || { echo "[video] no boot lines were found in the serial log" >&2; exit 1; }
 
 mib="$(awk -v b="$size" 'BEGIN { printf "%.1f", b / 1048576 }')"
