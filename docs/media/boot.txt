@@ -1,33 +1,46 @@
-AngelOS! boot recording (reference clip)
+AngelOS! boot recordings
 
-The clip was recorded from commit 8872effc098c79e152079c9a5ab31c33614f6023
-on branch ci/boot-video. The MP4 is not in the repository: the boot video
-workflow rebuilds it and uploads it as the boot-video artifact.
+Two clips from the boot-video artifact of workflow run 49448966208 are
+committed in docs/media/clips/. Both were recorded on branch feat/login-screen
+at commit cef3df809b2b3583aad77144a25b94427217f2a7 in QEMU with OVMF and
+QEMU TCG.
 
-resolution  1280x800
-frames      128
-fps         10
-duration    12.800 s
-codec       h264, yuv420p
-capture     QEMU screendump every 0.1 s, OVMF, QEMU TCG
-size        245661 bytes (0.2 MiB)
-cover       frame at 11.30 s
+angelos-boot.mp4
+  length      12.900 s, 129 frames at 10 fps, 1280x800 (first frame 640x480)
+  size        249628 bytes (0.2 MiB)
+  codec       h264, yuv420p
+  capture     QEMU screendump every 0.1 s, OVMF, QEMU TCG
+  cover       angelos-boot-cover.png (frame at 11.40 s)
 
-The clip shows the AngelOS! banner, the boot lines below it, the shell prompt
-and the output of `sysinfo`:
+angelos-login.mp4
+  length      12.600 s, 126 frames at 10 fps, 1280x800
+  size        368574 bytes (0.4 MiB)
+  codec       h264, yuv420p
+  capture     12.514 s of screen, 126 frames after the card appeared
+  cover       angelos-login-cover.png (frame at 3.00 s)
 
-  AngelOS! 0.1.0
-    target    x86_64-unknown-none
-    build     release / no_std / panic=abort
-    ownership firmware released; no firmware services after handoff
+The boot clip shows the AngelOS! banner, the boot lines below it, the shell
+prompt and the output of `sysinfo`:
+
   root@angelos:/root# sysinfo
   AngelOS! 0.1.0  (release build, x86_64-unknown-none)
-    kernel    AngelOS! 0.1.0
-    profile   ANGEL MAX PERFORMANCE (250 Hz tick)
-    uptime    6.256 s (1564 ticks)
-    boot      271 ms from firmware entry to shell prompt
-    cpu       QEMU TCG CPU version 2.5+ 1C/1T
-    memory    447 MiB usable | 113083 / 131072 frames free | bitmap 16 KiB
-    interrupts own IDT, PIC remapped to 0x20, clock LAPIC timer, idle path sti;hlt
-    cpus      0 online AP(s), 0 failed, BSP + AP workers
+    kernel      AngelOS! 0.1.0
+    profile     ANGEL MAX PERFORMANCE (250 Hz tick)
+    uptime      6.776 s  (1694 ticks)
+    boot        369 ms from firmware entry to shell prompt
+    cpu         QEMU TCG CPU version 2.5+  1C/1T
+    memory      446 MiB usable | 112022 / 131072 frames free | bitmap 16 KiB
+    interrupts  own IDT, PIC remapped to 0x20, clock LAPIC timer, idle path sti;hlt
+    cpus        0 online AP(s), 0 failed, BSP + AP workers
   root@angelos:/root# [init] supervisor alive
+
+The login clip shows the card over the blurred, darkened wallpaper:
+
+  0.0s        the card over the blurred, darkened wallpaper
+  0.7s        user name typed, password dots after the wrong one
+  1.51s       error line: wrong user or password
+  9.51s       the shell prompt is back after the fade
+  card        card 437x320 at 421,240
+
+The boot video workflow rebuilds the clips and uploads them as the boot-video
+artifact.

@@ -41,14 +41,23 @@ At the prompt, type `help`.
 
 ## Boot video
 
-The `boot video` workflow records a real boot in QEMU and uploads the clip as
+The `boot video` workflow records a real boot in QEMU and uploads the clips as
 the `boot-video` artifact. It runs on demand and every night. The job fails
 when the boot does not reach the shell prompt, so a clip without a real boot
 cannot exist.
 
-The MP4 is not committed. To make your own, run `bash scripts/boot-video.sh`
-with QEMU, OVMF, ffmpeg and Pillow installed; the clip lands in
-`build/boot-video/`. The reference clip and its facts are in
+Two clips are committed under `docs/media/clips/`:
+
+- [angelos-boot.mp4](docs/media/clips/angelos-boot.mp4) (12.9 s): the boot
+  banner, the boot lines and the shell prompt, with the output of `sysinfo`.
+- [angelos-login.mp4](docs/media/clips/angelos-login.mp4) (12.6 s): the login
+  card over the wallpaper, a wrong password with its error line, and the shell
+  prompt after the fade.
+
+Their covers are `docs/media/clips/angelos-boot-cover.png` and
+`docs/media/clips/angelos-login-cover.png`. To make your own, run
+`bash scripts/boot-video.sh` with QEMU, OVMF, ffmpeg and Pillow installed; the
+clip lands in `build/boot-video/`. The facts of both clips are in
 [docs/media/boot.txt](docs/media/boot.txt).
 
 AngelOS is released under the MIT license. See [LICENSE](LICENSE).

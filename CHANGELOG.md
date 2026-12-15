@@ -12,6 +12,9 @@ a new `## [<version>] - <date>` section.
 
 ### Added
 
+- Two clips of the running system are committed in `docs/media/clips/`:
+  `angelos-boot.mp4` (12.9 s) and `angelos-login.mp4` (12.6 s), with their
+  covers; the README links both and `docs/media/boot.txt` lists them.
 - The Files window can copy, rename and delete. Delete asks `y/n` first, F2 and
   F5 open a name line, and one status line reports done or the error. Copy and
   rename are a host-tested tree walk over the calls AngelFS already has; the
