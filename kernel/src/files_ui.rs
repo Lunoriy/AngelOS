@@ -28,7 +28,7 @@ use files_view::{
     binary_notice, fit_name, is_text, join, leaf, parent, sort_entries, step_selection,
     visible_window, wrap_text, Action, Actions, Command, Entry, FileSystem, Node, MAX_VIEW_LINES,
 };
-use crate::{fs_mount, input, splash};
+use crate::{auth_gate, fs_mount, input, splash};
 
 /// Rows 0 and 1 are the title and the rule; the body starts at row 2.
 const BODY_TOP: u32 = 2;
@@ -508,9 +508,13 @@ fn read_escape() -> Key {
 }
 
 /// Open the window and take over the screen until it closes. A machine without
-/// a framebuffer keeps its serial console: the call returns at once.
+/// a framebuffer keeps its serial console: the call returns at once. Before a
+/// successful login the gate refuses both the user files and the surface.
 pub fn start() {
-    let Some(surface) = splash::surface() else {
+    if auth_gate::authorize(auth_gate::Scope::UserFiles).is_err() {
+        return;
+    }
+    let Ok(Some(surface)) = auth_gate::desktop_surface(splash::surface) else {
         return;
     };
     // A missing mouse is not an error; the window stays keyboard-only.
