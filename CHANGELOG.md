@@ -10,6 +10,8 @@ a new `## [<version>] - <date>` section.
 
 ## [Unreleased]
 
+- Design: specify the native monochrome glass desktop, tiling, browser, login, shell, ORBITAL and low-resource fallback; documentation only (docs/design/desktop-glass-spec.md).
+
 ### Added
 
 - Boot splash: the loader and first kernel steps draw the AngelOS mark, wordmark, four-step progress line and `Starting ...` from code with the existing 13x15 font, and clear the surface before the normal console; see `docs/media/splash/`.

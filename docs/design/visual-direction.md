@@ -1,5 +1,9 @@
 # Visual direction
 
+**Historical brief:** desktop, terminal and browser visual targets are superseded by
+[Desktop glass and tiling specification](desktop-glass-spec.md). The media-player
+proposal remains separate. Current implementation facts must be checked against code.
+
 Read from commit `e091c09`.
 
 **Status: not built.** This page is a design brief. A compositor core and a

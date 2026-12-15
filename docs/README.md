@@ -100,7 +100,8 @@ decision, alternatives rejected and consequences.
 
 | Page | Covers |
 | --- | --- |
-| [Visual direction](design/visual-direction.md) | the plain interface the owner wants, with numbers. Not built. |
+| [Desktop glass and tiling specification](design/desktop-glass-spec.md) | native desktop, browser, login, shell, ORBITAL and fallback implementation targets; proposed, not built. |
+| [Visual direction](design/visual-direction.md) | historical interface brief, superseded for desktop targets. |
 
 ## Older pages in this directory
 
