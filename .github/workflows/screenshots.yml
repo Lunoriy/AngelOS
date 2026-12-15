@@ -9,6 +9,11 @@ name: screenshots
 # The settings screens and the editor screen need the window that shows them.
 # They sit behind a flag and are skipped, with a message, when the branch does
 # not have that window.
+#
+# A run on a branch also keeps the four checked pictures in docs/media/screens
+# and commits them there, so the pictures the README shows come from the same
+# boot as the artifact. A run on the default branch only uploads the artifact:
+# CI does not write the default branch.
 
 on:
   push:
@@ -27,7 +32,7 @@ on:
     - cron: '47 3 * * *'
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: screenshots
@@ -122,6 +127,29 @@ jobs:
           path: build/screenshots/*.png
           if-no-files-found: error
           retention-days: 30
+
+      - name: keep the checked pictures in the repository
+        if: github.ref_name != github.event.repository.default_branch
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          git config user.name "Lunoriy"
+          git config user.email "297418407+Lunoriy@users.noreply.github.com"
+          mkdir -p docs/media/screens
+          names=(01-boot 02-files 03-shell-sysinfo 04-shell-help \
+                 05-settings-appearance 06-settings-network 07-editor)
+          for name in "${names[@]}"; do
+            if [ -f "build/screenshots/$name.png" ]; then
+              cp "build/screenshots/$name.png" "docs/media/screens/${name#??-}.png"
+            fi
+          done
+          git add docs/media/screens
+          if git diff --cached --quiet; then
+            echo "[screens] docs/media/screens is already up to date"
+            exit 0
+          fi
+          git commit -q -m "docs: refresh the screenshots from this run [skip ci]"
+          git push
 
       - name: summary
         if: success()
