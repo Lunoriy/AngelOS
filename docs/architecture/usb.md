@@ -9,8 +9,13 @@ the compositor.
 
 | File | Role |
 | --- | --- |
-| `kernel/src/xhci.rs` | xHCI controller, rings, enumeration, one interrupt IN endpoint per device |
+| `kernel/src/xhci.rs` | xHCI controller, per-device rings, enumeration, one interrupt IN endpoint per HID device, the bulk-only transport of a stick |
 | `kernel/src/xhci_core.rs` | ring pointers, bounded waits, HID boot-report decoders, pointer state |
+| `kernel/src/usb_endpoints.rs` | per-device endpoint table: slot, kind, port, endpoint indices, attached flag |
+| `kernel/src/usb_msc.rs` | bulk-only wire format and the SCSI commands a stick answers |
+| `kernel/src/usb_block.rs` | block layer over a transport: INQUIRY, READ CAPACITY(10), whole-block reads |
+| `kernel/src/usb_storage.rs` | the block sink for the stick: geometry, state, 512-byte sector reads |
+| `kernel/src/usb_mount.rs` | read-only FAT32 mount of a stick at `/usb` |
 | `kernel/src/keymap.rs` | set-1 make code to byte; shared with PS/2 |
 | `kernel/src/input.rs` | console order, the PS/2 scancode path and the pointer pump |
 | `kernel/src/gfx/platform.rs` | moves the cursor and presents only the damage of the move |
@@ -22,6 +27,11 @@ and `tests/xhci_mouse.rs` compiles the same two files plus the compositor core:
     ./build/xhci_hid_test
     rustc --edition 2021 --test tests/xhci_mouse.rs -o build/xhci_mouse_test
     ./build/xhci_mouse_test
+
+The same controller also takes mass-storage sticks on any root port, with the
+bulk-only transport, the block layer and the read-only mount at `/usb`. That
+path is described in [USB storage](usb-storage.md), including the per-device
+endpoint table and the class change that arms the keyboard only after the scan.
 
 ## Controller states
 
@@ -37,22 +47,26 @@ prints one line per state it reaches:
    base address array and, when requested, the scratchpad array.
 4. `running` — `USBCMD.RS` was set and `USBSTS.HCH` cleared within the deadline.
 5. `port N` — a root port reported a device, and its reset produced
-   `PORTSC.PRC` and `PORTSC.PED` with a speed.
-6. `slot` — Enable Slot returned a slot and Address Device produced the address.
+   `PORTSC.PRC` and `PORTSC.PED` with a speed. The configuration descriptor
+   decides what the device is: a HID boot keyboard, a HID boot mouse, or a
+   mass-storage interface with class 8, subclass 6, protocol 0x50.
+6. `slot` — Enable Slot returned a slot and Address Device produced the address,
+   on that device's own endpoint-0 ring.
 7. `config` / `endpoint` — a HID boot interface was selected, set to boot
-   protocol, and its interrupt IN endpoint was configured.
-8. `keyboard` or `mouse` — the endpoint is armed on its first report buffer.
+   protocol, and its interrupt IN endpoint was configured; a stick gets its
+   bulk endpoints instead, and its `storage` line.
+8. `keyboard` or `mouse` — the endpoint is armed on its first report buffer,
+   after every root port was probed. A stick is never armed.
 
 Every wait has a deadline in microseconds (`RESET_TIMEOUT_US` and friends in
 `kernel/src/xhci.rs`). A timeout prints which register did not change, the value
 that was expected and the bound that expired, then the boot continues with PS/2
 and the console.
 
-The port scan does not stop at the first HID device. It walks every root port,
-because the keyboard and the mouse are two devices on two ports. Both are kept;
-a third device is reported as ignored, because this driver serves exactly one
-keyboard and one mouse (`MAX_DEVICES`). When no mouse is found the boot log has
-one line for it —
+The port scan does not stop at the first device. It walks every root port and
+keeps each device that fits the table: a keyboard, a mouse and up to two sticks
+(`MAX_DEVICES` = 4). A further device on a root port is logged and ignored.
+When no mouse is found the boot log has one line for it —
 
     [ xhci ] hid         no HID boot mouse found; the keyboard keeps working
 
@@ -61,11 +75,23 @@ before.
 
 ## Device and endpoint ownership
 
-Each of the two devices owns a device context page, an interrupt IN ring and a
-report page. A Transfer Event names its slot id in bits 31:24 of the control
-dword and its endpoint id in bits 20:16. Both have to match a device before a
-report is read, because a keyboard and a mouse normally use the same endpoint
-number (0x81, Device Context Index 3) in different slots.
+Every device owns its pages by device index: a device context page, an
+endpoint-0 ring, an interrupt IN ring and a report page for a HID device, and
+two bulk rings, a CBW/CSW page and a data page for a stick. `usb_endpoints::Table`
+holds the slot id, the kind, the port, the device context indices and whether
+the device is still attached; `tests/usb_storage.rs` pins those rules on a host.
+
+A Transfer Event names its slot id in bits 31:24 of the control dword and its
+endpoint id in bits 20:16. Both have to match a device before a report or a
+block is read, because a keyboard, a mouse and a stick normally use the same
+endpoint number (0x81, Device Context Index 3) in different slots. A control
+transfer on a stick uses the stick's endpoint-0 ring and slot, so it cannot move
+the keyboard's producer state.
+
+The class change: the keyboard and the mouse are armed only after the port scan
+finished. An armed interrupt IN transfer stays pending, and its event arriving
+during a storage wait would be taken by the wrong caller. A storage device is
+never armed; its bulk rings are only used while one command is in flight.
 
 ## The boot mouse report
 
@@ -140,20 +166,28 @@ the cursor stops at the right and bottom edge and at the top-left corner, that a
 step at the edge changes nothing, that a small negative step moves back, and that
 the damage of an edge move stays inside the framebuffer.
 
+Proven on a host for the storage side (`tests/usb_storage.rs`, 42 tests): the
+per-device endpoint table, including that slot and endpoint must both match and
+that only HID devices are armed and only after the scan, the bulk-only wire
+format, and the block layer over a fake transport. What is still unproven for a
+stick, and what is proven there, is in [USB storage](usb-storage.md).
+
 Not proven: anything that needs the controller. No xHCI hardware was available,
 so the register sequence, the port reset, enumeration, the interrupt IN transfer,
-the three-byte short packet and the click line are unverified. Expect the first
-real boot to need fixes in the TRB flags, the port power sequence and the report
+the three-byte short packet and the click line are unverified. The same holds for
+the bulk endpoints and the bulk-only transport of a stick. Expect the first real
+boot to need fixes in the TRB flags, the port power sequence and the report
 length of the mouse.
 
 ## Limits
 
-* Root ports only: no hub support, so a keyboard or mouse behind a hub is not
-  found.
-* No hot-plug: a device must be attached before boot. A disconnect after boot
-  only disarms that one endpoint; a new device needs a reboot.
-* One keyboard and one mouse. A third device on a root port is logged and
-  ignored.
+* Root ports only: no hub support, so a keyboard, mouse or stick behind a hub is
+  not found.
+* No hot-plug insertion: a device must be attached before boot; a new device
+  needs a reboot. A disconnect after boot disarms that HID device and marks a
+  stick gone, so its reads fail and `usb` shows it.
+* Four tracked devices (`MAX_DEVICES`): one keyboard, one mouse and up to two
+  sticks. A further device on a root port is logged and ignored.
 * Boot protocol only: an interface with protocol 0 (report protocol) is skipped.
 * Three buttons and movement. The wheel, extra buttons, double-click timing and
   pointer acceleration are not implemented.
@@ -182,3 +216,7 @@ apart.
 Only after the USB keyboard has delivered its first key byte does it outrank
 PS/2; before that, PS/2 is asked first. `input.rs` decides that with
 `xhci::keyboard_live()`.
+
+A stick that is not readable is a separate question, answered in
+[USB storage](usb-storage.md): `usb` and `block info` say whether a stick was
+found, whether it is ready and whether it was removed.
