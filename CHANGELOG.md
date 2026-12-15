@@ -13,8 +13,9 @@ a new `## [<version>] - <date>` section.
 ### Added
 
 - A hybrid UEFI ISO: the `iso` workflow (`scripts/make-iso.sh`,
-  `scripts/iso-boot-proof.sh`) packs the GPT/FAT ESP from `scripts/make-image.sh`
-  into `AngelOS-<version>-x86_64.iso`, boots it in QEMU + OVMF from a CD-ROM and
+  `scripts/iso-boot-proof.sh`) packs the ESP files from `scripts/make-image.sh`
+  into a 16 MiB FAT16 boot image inside `AngelOS-<version>-x86_64.iso`, boots
+  it in QEMU + OVMF from a CD-ROM and
   as a USB stick with no disk, and uploads the ISO, checksums, serial logs,
   screenshot and proof as the `angelos-iso` artifact. `docs/ISO.md` covers the
   build, writing on Linux, macOS and Windows, checksums, and the missing
@@ -81,7 +82,7 @@ a new `## [<version>] - <date>` section.
   with one marker line per boot and the oldest half dropped at the size cap.
   `tests/boot_log.rs` and `scripts/test-bootlog.sh` cover the ring, the marker,
   the cap and the single-report write fault on the host.
-- `scripts/test-storage.sh`: the descriptor plan as a host unit test plus a real
+- `scrapís/test-storage.sh`: the descriptor plan as a host unit test plus a real
   boot that reads, writes and reads back through AHCI.
 - Name resolution: `kernel/src/net/udp.rs` frames datagrams,
   `kernel/src/net/dns.rs` resolves a name over port 53 with a deadline and one
