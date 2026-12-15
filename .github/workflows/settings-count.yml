@@ -1,0 +1,30 @@
+name: settings count
+
+# One run, then gone: the commit below removes this file and its script.
+on:
+  push:
+    paths:
+      - .github/workflows/settings-count.yml
+
+permissions:
+  contents: write
+
+jobs:
+  count:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: feat/settings
+          fetch-depth: 0
+      - name: apply the patch and commit it
+        run: |
+          set -euo pipefail
+          python3 scripts/patch-settings-count.py
+          rm scripts/patch-settings-count.py .github/workflows/settings-count.yml
+          git config user.name "Lunoriy"
+          git config user.email "297418407+Lunoriy@users.noreply.github.com"
+          git add -A
+          git commit -m "Count the settings host tests over all three files" -m "host_result counts #[test] lines in one source file, and the settings cases are split over tests/settings.rs and its two case files. The settings block now compares the number that ran with the number declared across all three."
+          git push origin HEAD:feat/settings
