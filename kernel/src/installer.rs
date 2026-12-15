@@ -23,7 +23,9 @@
 //! needs the bare-metal build and a machine with two SATA disks.
 
 #[path = "installer_plan.rs"]
-mod plan;
+// Public so the desktop image reader opens the ESP through this one GPT and
+// FAT32 path instead of growing a second one.
+pub mod plan;
 
 use alloc::vec::Vec;
 
