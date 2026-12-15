@@ -10,6 +10,7 @@ a new `## [<version>] - <date>` section.
 
 ## [Unreleased]
 
+- Files: AngelFS v3 stores created, modified and accessed times per inode, the VFS keeps and shows them, and the shell adds `stat <path>` and `ls -l` times.
 - Design: specify the native monochrome glass desktop, tiling, browser, login, shell, ORBITAL and low-resource fallback; documentation only (docs/design/desktop-glass-spec.md).
 
 ### Added

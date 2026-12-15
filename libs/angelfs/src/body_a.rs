@@ -10,7 +10,9 @@ pub const MAGIC: [u8; 8] = *b"ANGELFS\0";
 /// Metadata snapshot header magic.
 pub const META_MAGIC: [u8; 8] = *b"ANGELMD\0";
 /// On-disk format version written by [`Volume::format`].
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
+/// Version 2 layout: same geometry as version 3, no inode timestamps.
+pub const VERSION_2: u32 = 2;
 /// Old on-disk format version; a reader accepts it and mounts it as before.
 pub const VERSION_1: u32 = 1;
 
@@ -116,6 +118,20 @@ const GEO_V1: Geometry = Geometry {
 };
 
 const GEO_V2: Geometry = Geometry {
+    version: VERSION_2,
+    inode_blocks: INODE_BLOCKS,
+    inode_count: INODE_COUNT,
+    dir_blocks: DIR_BLOCKS,
+    meta_blocks: META_BLOCKS,
+    data_first_block: DATA_FIRST_BLOCK,
+    min_blocks: MIN_BLOCKS,
+    direct_blocks: DIRECT_BLOCKS,
+    max_file_blocks: MAX_FILE_BLOCKS,
+    max_file_bytes: MAX_FILE_BYTES,
+    directory_chains: true,
+};
+
+const GEO_V3: Geometry = Geometry {
     version: VERSION,
     inode_blocks: INODE_BLOCKS,
     inode_count: INODE_COUNT,
@@ -132,7 +148,8 @@ const GEO_V2: Geometry = Geometry {
 fn geometry(version: u32) -> Option<Geometry> {
     match version {
         VERSION_1 => Some(GEO_V1),
-        VERSION => Some(GEO_V2),
+        VERSION_2 => Some(GEO_V2),
+        VERSION => Some(GEO_V3),
         _ => None,
     }
 }
@@ -425,6 +442,9 @@ pub struct Inode {
     pub blocks: u32,
     pub dir_slot: u32,
     pub parent: u32,
+    pub created: u64,
+    pub modified: u64,
+    pub accessed: u64,
     pub pointers: [u32; 16],
     pub indirect: u32,
 }
@@ -439,6 +459,9 @@ impl Inode {
         blocks: 0,
         dir_slot: NONE,
         parent: 0,
+        created: 0,
+        modified: 0,
+        accessed: 0,
         pointers: [NONE; 16],
         indirect: NONE,
     };
@@ -478,6 +501,11 @@ fn encode_inode(inode: &Inode, out: &mut [u8], version: u32) {
             put32(out, 32 + index * 4, inode.pointers[index]);
             index += 1;
         }
+        if version >= VERSION {
+            put64(out, 64, inode.created);
+            put64(out, 72, inode.modified);
+            put64(out, 80, inode.accessed);
+        }
         put32(out, 96, inode.indirect);
     }
     let crc = crc32(&out[..INODE_SIZE - 4]);
@@ -494,6 +522,9 @@ fn decode_inode(bytes: &[u8], version: u32) -> Result<Inode, Error> {
     }
     let mut pointers = [NONE; 16];
     let indirect;
+    let created;
+    let modified;
+    let accessed;
     if version == VERSION_1 {
         let mut index = 0usize;
         while index < V1_DIRECT_BLOCKS {
@@ -501,11 +532,23 @@ fn decode_inode(bytes: &[u8], version: u32) -> Result<Inode, Error> {
             index += 1;
         }
         indirect = NONE;
+        created = 0;
+        modified = 0;
+        accessed = 0;
     } else {
         let mut index = 0usize;
         while index < DIRECT_BLOCKS {
             pointers[index] = le32(bytes, 32 + index * 4);
             index += 1;
+        }
+        if version >= VERSION {
+            created = le64(bytes, 64);
+            modified = le64(bytes, 72);
+            accessed = le64(bytes, 80);
+        } else {
+            created = 0;
+            modified = 0;
+            accessed = 0;
         }
         indirect = le32(bytes, 96);
     }
@@ -518,6 +561,9 @@ fn decode_inode(bytes: &[u8], version: u32) -> Result<Inode, Error> {
         blocks: le32(bytes, 16),
         dir_slot: le32(bytes, 20),
         parent: le32(bytes, 24),
+        created,
+        modified,
+        accessed,
         pointers,
         indirect,
     })
@@ -577,7 +623,7 @@ fn encode_dir_block(entries: &DirBlock, version: u32) -> [u8; BLOCK_SIZE] {
         }
         index += 1;
     }
-    if version >= VERSION {
+    if version >= VERSION_2 {
         put32(&mut block, DIR_ENTRIES * DIR_ENTRY_SIZE, entries.next);
     }
     set_block_crc(&mut block);
@@ -602,7 +648,7 @@ fn decode_dir_block(block: &[u8; BLOCK_SIZE], version: u32) -> Result<DirBlock, 
         };
         slot += 1;
     }
-    let next = if version >= VERSION {
+    let next = if version >= VERSION_2 {
         le32(block, DIR_ENTRIES * DIR_ENTRY_SIZE)
     } else {
         NONE
@@ -1048,7 +1094,7 @@ fn analyze<D: BlockDevice>(
                 }
                 index += 1;
             }
-            if geo.version >= VERSION {
+            if geo.version >= VERSION_2 {
                 let indirect_expected = expected.saturating_sub(geo.direct_blocks);
                 if expected > geo.direct_blocks {
                     let indirect = node.indirect;
@@ -1454,6 +1500,12 @@ pub struct EntryInfo {
     pub uid: u32,
     pub gid: u32,
     pub mode: u16,
+    /// Creation (birth) time, seconds since the UNIX epoch.
+    pub created: u64,
+    /// Last modification time, seconds since the UNIX epoch.
+    pub modified: u64,
+    /// Last access time, seconds since the UNIX epoch.
+    pub accessed: u64,
 }
 
 /// Runtime information about an opened volume.

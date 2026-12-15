@@ -24,6 +24,8 @@ rustc --edition 2021 --test "$ROOT/tests/browser.rs" -o "$ROOT/build/browser-tes
 "$ROOT/build/browser-test" || exit 1
 rustc --edition 2021 --test "$ROOT/tests/tls13.rs" -o "$ROOT/build/tls13-test" || exit 1
 "$ROOT/build/tls13-test" || exit 1
+rustc --edition 2021 --test "$ROOT/tests/fs_times.rs" -o "$ROOT/build/fs_times-test" || exit 1
+"$ROOT/build/fs_times-test" || exit 1
 
 "$ROOT/scripts/build.sh" >/dev/null || exit 1
 # Boot from the real GPT/FAT image so AHCI and the GPT parser run against the
