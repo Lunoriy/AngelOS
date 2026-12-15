@@ -26,7 +26,7 @@ fn command_splash(args: &[&str]) {
                 "[splash] self-test    {} checks, {} failures: {}",
                 checks,
                 failures,
-                if failures == 0 { "\x1b[38;5;82mPASS\x1b[0m" } else { "\x1b[38;5;203mFAIL\x1b[0m" }
+                status(failures == 0)
             );
         }
         other => crate::kprintln!("[splash] usage       splash [info|test]  (got '{}')", other),

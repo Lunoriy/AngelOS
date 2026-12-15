@@ -137,7 +137,7 @@ fn command_irq(args: &[&str]) {
                 report.free_after,
                 if report.reused { "yes" } else { "no" },
                 if report.unique { "yes" } else { "no" },
-                if report.ok { "\x1b[38;5;82mPASS\x1b[0m" } else { "\x1b[38;5;203mFAIL\x1b[0m" }
+                status(report.ok)
             );
             if !report.ok {
                 crate::kprintln!("[irq] error       {}", report.error);
@@ -181,7 +181,7 @@ fn command_irq(args: &[&str]) {
                 report.handler_apic,
                 report.interrupts,
                 if report.sector_read { "yes" } else { "no" },
-                if report.ok { "\x1b[38;5;82mPASS\x1b[0m" } else { "\x1b[38;5;203mFAIL\x1b[0m" }
+                status(report.ok)
             );
             if !report.ok {
                 crate::kprintln!("[irq] error       {}", report.error);
@@ -206,7 +206,7 @@ fn command_smp(args: &[&str]) {
                 "[smp] parallel   {} AP(s), {} worker increments: {}",
                 count,
                 delta,
-                if ok { "\x1b[38;5;82mPASS\x1b[0m" } else { "\x1b[38;5;203mFAIL\x1b[0m" }
+                status(ok)
             );
             let (ok, count, cycles, failures) = smp::alloc_test();
             crate::kprintln!(
@@ -214,7 +214,7 @@ fn command_smp(args: &[&str]) {
                 count,
                 cycles,
                 failures,
-                if ok { "\x1b[38;5;82mPASS\x1b[0m" } else { "\x1b[38;5;203mFAIL\x1b[0m" }
+                status(ok)
             );
             let ipi = smp::ipi_test();
             crate::kprintln!(
@@ -227,7 +227,7 @@ fn command_smp(args: &[&str]) {
                 ipi.tlb_acked,
                 ipi.tlb_sent,
                 ipi.elapsed_us,
-                if ipi.passed() { "\x1b[38;5;82mPASS\x1b[0m" } else { "\x1b[38;5;203mFAIL\x1b[0m" }
+                status(ipi.passed())
             );
         }
         "ipi" => {
@@ -242,7 +242,7 @@ fn command_smp(args: &[&str]) {
                 ipi.tlb_acked,
                 ipi.tlb_sent,
                 ipi.elapsed_us,
-                if ipi.passed() { "\x1b[38;5;82mPASS\x1b[0m" } else { "\x1b[38;5;203mFAIL\x1b[0m" }
+                status(ipi.passed())
             );
         }
         "alloc" => {
@@ -252,7 +252,7 @@ fn command_smp(args: &[&str]) {
                 count,
                 cycles,
                 failures,
-                if ok { "\x1b[38;5;82mPASS\x1b[0m" } else { "\x1b[38;5;203mFAIL\x1b[0m" }
+                status(ok)
             );
         }
         other => crate::kprintln!("[smp] usage      smp [info|test|ipi|alloc]  (got '{}')", other),

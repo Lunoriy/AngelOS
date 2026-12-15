@@ -94,7 +94,7 @@ fn command_mem(args: &[&str]) {
         "test" => {
             let frames = parse_usize(args.get(1).copied().unwrap_or("16"), 16).clamp(1, 1024);
             let ok = memmap::frame_self_test(frames);
-            crate::kprintln!("[mem] self-test    {} frames written and verified: {}", frames, if ok { "\x1b[38;5;82mPASS\x1b[0m" } else { "\x1b[38;5;203mFAIL\x1b[0m" });
+            crate::kprintln!("[mem] self-test    {} frames written and verified: {}", frames, status(ok));
         }
         "stress" => {
             let cycles = parse_usize(args.get(1).copied().unwrap_or("100000"), 100000).clamp(1, 5_000_000);
@@ -103,7 +103,7 @@ fn command_mem(args: &[&str]) {
             crate::kprintln!(
                 "[mem] stress       {} alloc/free cycles, 1000 coalescing rounds: {}",
                 cycles,
-                if ok { "\x1b[38;5;82mPASS\x1b[0m" } else { "\x1b[38;5;203mFAIL\x1b[0m" }
+                status(ok)
             );
             if !ok {
                 crate::kprintln!("[mem] failures     alloc={} coalesce={}", alloc_failures, coalesce_failures);
@@ -205,7 +205,7 @@ fn command_sched(args: &[&str]) {
                 report.spawned,
                 report.switches,
                 report.minimum,
-                if pass { "\x1b[38;5;82mPASS\x1b[0m" } else { "\x1b[38;5;203mFAIL\x1b[0m" }
+                status(pass)
             );
         }
         "steal" => {
@@ -218,7 +218,7 @@ fn command_sched(args: &[&str]) {
                 report.spawned,
                 report.stolen,
                 report.attempts,
-                if pass { "\x1b[38;5;82mPASS\x1b[0m" } else { "\x1b[38;5;203mFAIL\x1b[0m" }
+                status(pass)
             );
         }
         other => crate::kprintln!("[sched] usage     sched [info|stats|test|steal|bench]  (got '{}')", other),

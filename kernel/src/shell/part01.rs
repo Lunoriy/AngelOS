@@ -275,20 +275,13 @@ fn redraw(len: usize) {
 
 fn print_prompt() {
     let account = users::shell_account();
-    serial::write_str("\x1b[38;5;51m");
-    serial::write_str(account.name());
-    serial::write_str("\x1b[0m\x1b[38;5;244m@angelos:\x1b[0m\x1b[38;5;213m");
     let mut cwd = [0u8; vfs::PATH_MAX];
     let cwd_text = vfs::cwd_into(&mut cwd)
         .and_then(|len| core::str::from_utf8(&cwd[..len]).ok())
         .unwrap_or("/");
-    serial::write_str(cwd_text);
-    serial::write_str("\x1b[0m");
-    if account.is_root() {
-        serial::write_str("\x1b[38;5;203m#\x1b[0m ");
-    } else {
-        serial::write_str("\x1b[38;5;244m$\x1b[0m ");
-    }
+    crate::kprint!("{}", ui::Prompt {
+        name: account.name(), path: cwd_text, root: account.is_root(), layout: "US",
+    });
 }
 
 fn ask_secret(label: &str) -> Option<usize> {

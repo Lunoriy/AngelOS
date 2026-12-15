@@ -260,8 +260,8 @@ fn execute(text: &str) {
             if crate::pkg_shell::run_if_installed(other, args) {
                 return;
             }
-            crate::kprintln!("\x1b[38;5;203mangel: command not found: {}\x1b[0m", other);
-            crate::kprintln!("       type 'help' for the command list");
+            crate::kprintln!("{}", Ink(ERROR, format_args!("angel: command not found: {}", other)));
+            crate::kprintln!("{}", Ink(DIM, "       type 'help' for the command list"));
         }
     }
 }

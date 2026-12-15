@@ -29,6 +29,7 @@ use alloc::vec::Vec;
 use crate::gfx::{self, Rect, Surface};
 
 pub mod font8x16;
+pub mod palette;
 
 // ---------------------------------------------------------------------------
 // The look: every default in one place
@@ -49,10 +50,10 @@ pub const DEFAULT_BACKGROUND: u32 = 0x0010_1418;
 
 /// Text colour, `0xRRGGBB`. Glyphs are always written opaque, whatever the
 /// background alpha is.
-pub const DEFAULT_TEXT: u32 = 0x00E6_E6E6;
+pub const DEFAULT_TEXT: u32 = palette::TEXT;
 
 /// Accent colour, `0xRRGGBB`: the cursor, the selection fill and nothing else.
-pub const DEFAULT_ACCENT: u32 = 0x00FF_C14D;
+pub const DEFAULT_ACCENT: u32 = palette::GOLD;
 
 /// Alpha of the selection fill, applied over the background.
 pub const SELECTION_ALPHA: u8 = 192;
@@ -76,7 +77,7 @@ pub const DEFAULT_SCROLLBACK_LINES: u16 = 512;
 pub const ATTR_INVERSE: u8 = 0x01;
 /// Attribute bit: the cell is drawn with the accent colour instead of the text
 /// colour. Used by the selection.
-pub const ATTR_ACCENT: u8 = 0x02;
+pub const ATTR_ACCENT: u8 = palette::ACCENT;
 
 // ---------------------------------------------------------------------------
 // Cells
@@ -295,6 +296,7 @@ pub struct Terminal {
     cells: Vec<Cell>,
     scrollback: Scrollback,
     style: Style,
+    pub(crate) ink: u8,
     column: u16,
     row: u16,
     cursor_visible: bool,
@@ -331,6 +333,7 @@ impl Terminal {
             cells,
             scrollback,
             style,
+            ink: palette::NORMAL,
             column: 0,
             row: 0,
             cursor_visible: true,
@@ -535,7 +538,7 @@ impl Terminal {
             self.wrap();
         }
         let index = self.index(self.row, self.column);
-        self.cells[index] = Cell::new(byte, 0);
+        self.cells[index] = Cell::new(byte, self.ink);
         self.pending = self.pending.union(&self.cell_rect(self.row, self.column));
         if self.column + 1 >= self.columns {
             self.wrap_pending = true;
@@ -800,10 +803,8 @@ impl Terminal {
     }
 
     fn paint_glyph(&self, surface: &mut Surface, clip: Rect, cell: Cell, origin: Rect) {
-        let text = self.style.text | 0xFF00_0000;
-        let accent = self.style.accent | 0xFF00_0000;
         let inverse = cell.has(ATTR_INVERSE);
-        let colour = if cell.has(ATTR_ACCENT) { accent } else { text };
+        let colour = palette::rgb(cell.attr, self.style.text, self.style.accent) | 0xFF00_0000;
         if inverse {
             // Inverse video: the cell is a solid block and the glyph is cut out
             // of it in the background colour.

@@ -9,6 +9,10 @@
 //! one shell state, one line buffer, one command table, and one `execute` that
 //! every command is dispatched from.
 
+mod ui;
+use crate::terminal::palette::*;
+use ui::{Ink, status};
+
 include!("shell/part01.rs");
 include!("shell/part02.rs");
 include!("shell/part03.rs");

@@ -140,13 +140,13 @@ fn command_vm(args: &[&str]) {
             let ok = paging::self_test();
             crate::kprintln!(
                 "[vm ] page test    map/translate/unmap: {}",
-                if ok { "\x1b[38;5;82mPASS\x1b[0m" } else { "\x1b[38;5;203mFAIL\x1b[0m" }
+                status(ok)
             );
             let wx = paging::wx_self_test();
             crate::kprintln!(
                 "[vm ] wx test      NX/W^X: {} checks: {}",
                 wx.checks,
-                if wx.failures == 0 { "\x1b[38;5;82mPASS\x1b[0m" } else { "\x1b[38;5;203mFAIL\x1b[0m" }
+                status(wx.failures == 0)
             );
             if wx.failures != 0 {
                 crate::kprintln!("[vm ] failures     {} of {} W^X checks", wx.failures, wx.checks);

@@ -39,7 +39,7 @@ fn command_apic(args: &[&str]) {
             crate::kprintln!(
                 "[apic] delivery    {} Hz over 5 ticks: {}",
                 measured,
-                if ok { "\x1b[38;5;82mPASS\x1b[0m" } else { "\x1b[38;5;203mFAIL\x1b[0m" }
+                status(ok)
             );
             crate::kprintln!("[apic] source      {} | {} Hz", interrupts::clock_source_name(), interrupts::tick_hz());
         }
@@ -52,7 +52,7 @@ fn command_apic(args: &[&str]) {
                 report.destination,
                 report.delivered,
                 report.elapsed_us,
-                if report.ok { "\x1b[38;5;82mPASS\x1b[0m" } else { "\x1b[38;5;203mFAIL\x1b[0m" }
+                status(report.ok)
             );
             if !report.ok {
                 crate::kprintln!("[apic] irq        error: {}", report.error);
@@ -67,7 +67,7 @@ fn command_apic(args: &[&str]) {
                 report.delivered,
                 report.elapsed_us,
                 report.hpet_us,
-                if report.ok { "\x1b[38;5;82mPASS\x1b[0m" } else { "\x1b[38;5;203mFAIL\x1b[0m" }
+                status(report.ok)
             );
             if !report.ok {
                 crate::kprintln!("[apic] oneshot    error: {}", report.error);
@@ -102,7 +102,7 @@ fn command_apic(args: &[&str]) {
                 expected,
                 measured,
                 error_permille,
-                if error_permille <= 50 { "\x1b[38;5;82mPASS\x1b[0m" } else { "\x1b[38;5;203mFAIL\x1b[0m" }
+                status(error_permille <= 50)
             );
         }
         other => crate::kprintln!("[apic] usage       apic [info|test|route|oneshot|pit|drift <seconds>]  (got '{}')", other),
@@ -137,7 +137,7 @@ fn command_heap(args: &[&str]) {
             crate::kprintln!(
                 "[heap] self-test    {} checks: {}",
                 result.checks,
-                if result.failures == 0 { "\x1b[38;5;82mPASS\x1b[0m" } else { "\x1b[38;5;203mFAIL\x1b[0m" }
+                status(result.failures == 0)
             );
             if result.failures != 0 {
                 crate::kprintln!("[heap] failures     {} of {} checks", result.failures, result.checks);
@@ -155,7 +155,7 @@ fn command_heap(args: &[&str]) {
                 "[heap] audit        {} slabs, {} invariant errors: {}",
                 slabs,
                 errors,
-                if errors == 0 { "\x1b[38;5;82mPASS\x1b[0m" } else { "\x1b[38;5;203mFAIL\x1b[0m" }
+                status(errors == 0)
             );
         }
         other => crate::kprintln!("[heap] usage        heap [info|test|trim|audit]  (got '{}')", other),

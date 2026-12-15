@@ -213,7 +213,7 @@ fn command_nvme(args: &[&str]) {
             print_nvme();
             crate::kprintln!(
                 "[nvme] self-test  read-only LBA-0 path: {}",
-                if ok.read_ok { "\x1b[38;5;82mPASS\x1b[0m" } else { "\x1b[38;5;203mFAIL\x1b[0m" }
+                status(ok.read_ok)
             );
         }
         "write" => {
@@ -231,7 +231,7 @@ fn command_nvme(args: &[&str]) {
             );
             crate::kprintln!(
                 "[nvme] self-test  write/readback LBA 1: {} ({})",
-                if report.ok { "\x1b[38;5;82mPASS\x1b[0m" } else { "\x1b[38;5;203mFAIL\x1b[0m" },
+                status(report.ok),
                 report.error
             );
             let _ = ok;
@@ -336,11 +336,7 @@ fn command_block(args: &[&str]) {
                 "[block] self-test  {} checks, {} failures: {}",
                 checks,
                 failures,
-                if failures == 0 {
-                    "\x1b[38;5;82mPASS\x1b[0m"
-                } else {
-                    "\x1b[38;5;203mFAIL\x1b[0m"
-                }
+                status(failures == 0)
             );
         }
         other => crate::kprintln!("[block] usage     block [info|stats|queue|test]  (got '{}')", other),
