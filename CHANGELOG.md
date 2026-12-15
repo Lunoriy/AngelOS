@@ -100,6 +100,14 @@ a new `## [<version>] - <date>` section.
 
 ### Changed
 
+- AngelFS format version 2 raises the filesystem limits to 620 inodes, 32
+  chained directory blocks and 256 KiB per file with an 8-entry direct map plus
+  an indirect block; version 1 images still mount with their old geometry. The
+  VFS accepts 1024 nodes, 620 files and 256 KiB per file, mirrors mounted files
+  without loading their content, and reads them block-wise. Host tests cover the
+  block map, limits, 512 files, version 1 compatibility, free-space accounting,
+  out-of-space handling and crashes; a real boot with the new format is still
+  open. The legacy `ANGELFIL` fallback keeps 16 files of 4096 bytes.
 - `reboot`, `shutdown`, `halt` and `poweroff` in the kernel shell need the word
   `now` after the command name, so a stray line cannot reset or halt the
   machine.

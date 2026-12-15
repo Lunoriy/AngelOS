@@ -45,7 +45,7 @@ SESSIONS = {
     "vfs": [
         ("wait", 20), ("cmd", "clear"), ("wait", 1), ("cmd", "vfs test"),
         ("wait", 2), ("cmd", "vfs format"), ("wait", 1),
-        ("cmd", "write /readme.txt built on AngelFS"), ("wait", 1),
+        ("cmd", "write /readme.txt built on AngelFS files up to 256 KiB"), ("wait", 1),
         ("cmd", "cat /readme.txt"), ("wait", 1), ("cmd", "ls /"),
         ("wait", 2), ("shot", "screenshot-angelfs"),
     ],

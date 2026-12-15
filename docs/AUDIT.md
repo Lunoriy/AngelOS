@@ -120,13 +120,14 @@ The working copy used for reading was hash-checked against the GitHub blob ids o
 | GPT parse: protective MBR, header CRC, entry CRC, 128 entries | `IMPLEMENTED` | `kernel/src/gpt.rs` |
 | Backup GPT fallback | `ABSENT` | `kernel/src/gpt.rs` records `backup_lba`, never reads it |
 | AHCI capacity via IDENTIFY DEVICE | `ABSENT` | block layer reports `sectors: 0` for AHCI |
-| Persistent store on `AngelData`: `ANGELDIR` 64 dir records, `ANGELUSR` 8 accounts, `ANGELFIL` 16 files × 4096 B, CRC32 per table, superblock + one backup sector | `IMPLEMENTED` | `kernel/src/store.rs:47,48`; `kernel/src/vfs.rs:225,229` |
+| Persistent store on `AngelData`: legacy `ANGELDIR` 64 dir records, `ANGELUSR` 8 accounts, `ANGELFIL` 16 files × 4096 B fallback, CRC32 per table, superblock + one backup sector | `IMPLEMENTED` | `kernel/src/store.rs`; `docs/ANGELFS.md` |
 | VFS: directory tree, parent/child, owner/mode, permission checks, path resolution | `IMPLEMENTED` | `kernel/src/vfs.rs` |
-| Files larger than 4096 B, >16 files, >64 directories, rename, hard links, timestamps, append | `ABSENT` | `kernel/src/store.rs:47-48`, `kernel/src/vfs.rs:225-229` |
+| AngelFS version 2 on `AngelData`: 620 inodes, 32 chained directory blocks, 8 direct + indirect block map, 256 KiB files, free-space bitmap, checksums, offline checker, version 1 compatibility | `IMPLEMENTED` | `libs/angelfs/src/lib.rs`; `docs/ANGELFS.md` |
+| Rename inside a filesystem call, hard links, timestamps, user-space file syscalls | `ABSENT` | `kernel/src/vfs.rs`, `libs/angelfs/src/lib.rs` |
 | Journal, A/B record banks, atomic multi-sector commit | `ABSENT` | `kernel/src/store.rs:36-38` |
 | File content checksums | `ABSENT` | only table-level CRC32 |
 | Mount/unmount, second filesystem, multi-device store | `ABSENT` | AHCI device is hard-coded in `kernel/src/store.rs`, `kernel/src/gpt.rs` |
-| AngelFS (as designed in `docs/FILESYSTEM_DESIGN.md`) | `PLANNED` | no file, no symbol; `docs/adr/0007` says "not implemented" |
+| Legacy unmounted persistence beyond 16 files or 4096 B per file | `ABSENT` | `kernel/src/store.rs` keeps the old fixed `ANGELFIL` slots; the VFS warns and keeps larger unmounted files in RAM only |
 
 ### 1.7 Devices, console, graphics
 
@@ -252,7 +253,7 @@ Nothing. `TESTED ON HARDWARE` would apply to zero items.
 | Blocking | `PARTIAL` | Only `sleep_ms` blocks. `wait` busy-idles with a 5 s timeout; `read` cannot block; there is no wait queue |
 | Process model | `PARTIAL` | One thread per process, 16 slots, no `fork`/`exec`, no orphan reaper; a `wait` frees the slot while the thread object is still alive |
 | File descriptors | `PARTIAL` | fds 0..2 are a bitmask; 1 and 2 both mean "serial"; `close` is irreversible |
-| Storage | `PARTIAL` | Sector layer and a fixed-size record store; 16 files × 4096 B, 64 directories; AHCI-only write path; NVMe has a block layer but no partition or store use |
+| Storage | `PARTIAL` | Sector layer, legacy fixed record store (16 files × 4096 B, 64 directories) and AngelFS version 2 in `libs/angelfs` (620 inodes, 32 chained directory blocks, 256 KiB files, offline checker); AHCI-only write path for the store and volume; NVMe has a block layer but no partition or store use |
 | Crash consistency | `PARTIAL` | One backup sector per table; a torn record write outside the superblock loses the tree and resets to defaults |
 | GPT | `PARTIAL` | Primary header only; the backup header is parsed but never used |
 | AHCI | `PARTIAL` | One port, one command at a time, polling, no capacity read, no NCQ, no error recovery, no reset |
@@ -343,7 +344,7 @@ Ordered by risk. Each entry names the file and line where I could pin it.
 1. **The interactive shell is a kernel thread in ring 0** (`kernel/src/sched.rs`, `kernel/src/shell.rs`). Every VFS and account operation runs with full privilege, so the user/kernel boundary protects nothing that the shell uses. It also makes the shell the only real user of the filesystem.
 2. **Executables are kernel `include_bytes!` data** (`kernel/src/elf.rs`). Nothing can be installed, updated or run from disk; `spawn` is name lookup into a table. Every userland package is blocked behind this.
 3. **No file descriptor layer anywhere.** The process holds a 3-bit mask; the VFS is path-based and called from ring 0. Adding pipes, redirection or coreutils requires an fd table first.
-4. **Fixed-size tables everywhere**: 16 processes, 32 run-queue entries, 32 zombies, 32 sleepers, 64 directories, 16 files, 8 accounts, 128 PCI functions, 30 embedded images. Each one is a silent ceiling: overflow drops work rather than returning an error.
+4. **Fixed-size tables everywhere**: 16 processes, 32 run-queue entries, 32 zombies, 32 sleepers, 128 PCI functions, 30 embedded images, the VFS 1024-node/620-file table and the legacy 64-directory/16-file/8-account tables. Each one is a ceiling; most overflow paths return an error, but several still drop work silently.
 5. **Blocking is a special case, not a primitive.** One 32-entry global sleep list scanned by every CPU on every tick, no wait queues. `wait`, `read` and any future IPC cannot block properly.
 6. **The store format is a set of fixed record tables, not a filesystem.** `docs/FILESYSTEM_DESIGN.md` designs AngelFS around it, but the current layout (superblock + records + 16 content slots on one partition, AHCI-only) constrains every later step. Retrofitting extents/journal means a format break.
 7. **Configuration is in the code, not in data.** Profile (tick rate), account defaults, device choice and image table are compile-time; there is no kernel command line, no config file, no boot entry parsing.

@@ -4,7 +4,15 @@ Read from commit `e091c09`. Line numbers refer to that tree.
 
 `kernel/src/vfs.rs` is the path, node and permission layer. It keeps one
 directory tree in RAM and writes a full snapshot to the AngelData partition
-after every successful mutation. The shell and the kernel use the same tree, so
+after every successful mutation.
+
+> **Current update (AngelFS format version 2):** the VFS now accepts 1024 nodes,
+> 620 files and 256 KiB per file. Files below a mounted AngelFS volume keep only
+> name, owner, mode and size in the mirror; their content stays on the volume and
+> is read block-wise (`vfs::read_at` -> `fs_mount::read_at` -> `Volume::read_at`).
+> The legacy `ANGELFIL` table still persists at most 16 unmounted files of 4096
+> bytes each and reports a warning otherwise. The filesystem layout is in
+> `docs/ANGELFS.md`. The shell and the kernel use the same tree, so
 `/root` and `/home/<user>` are real directories with owner and mode, not display
 strings. The on-disk side is [AngelFS](angelfs.md); this page is the tree.
 
@@ -93,7 +101,7 @@ directory can unlink any file in it that they can see.
 | `list` | `kernel/src/vfs.rs:567` | sorted by name, live children only |
 | `mkdir` | `kernel/src/vfs.rs:583` | mode is always `0755`, ignoring the caller |
 | `rmdir` | `kernel/src/vfs.rs:595` | refuses non-empty, root, and any directory on the cwd chain |
-| `create_file` | `kernel/src/vfs.rs:606` | mode is always `0644`, content up to 4096 bytes |
+| `create_file` | `kernel/src/vfs.rs:606` | mode is always `0644`, content up to 256 KiB (`vfs::FILE_CONTENT_MAX`) |
 | `write_file` | `kernel/src/vfs.rs:638` | replaces the whole content, no offset and no append |
 | `read_file` | `kernel/src/vfs.rs:664` | returns a copy of the content |
 | `unlink` | `kernel/src/vfs.rs:676` | files only, permission checked on the parent |
@@ -192,8 +200,7 @@ filesystem lets the shell do.
 
 ## Limits
 
-- 64 nodes per boot, dead nodes included; 16 files; 4096 bytes per file; 32
-  bytes per name; 160 bytes per path.
+- 1024 nodes per boot, dead nodes included; 620 files; 256 KiB per file (`vfs::FILE_CONTENT_MAX`, matching AngelFS version 2); 32 bytes per name; 160 bytes per path. Unmounted files still persist only through the legacy store's 16 slots of 4096 bytes each, with a warning when they do not fit.
 - One lock for the whole tree. Every mutation takes it, and `persist` runs after
   the lock is released but still synchronously, so a `mkdir` costs a 12 KiB
   rewrite before the prompt returns.

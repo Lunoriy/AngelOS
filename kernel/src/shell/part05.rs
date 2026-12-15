@@ -90,30 +90,28 @@ fn command_write(args: &[&str]) {
         crate::kprintln!("[vfs] usage     write <path> [text...]");
         return;
     };
-    let mut content = [0u8; 4096];
-    let mut length = 0usize;
+    let limit = vfs::FILE_CONTENT_MAX;
+    let mut content = Vec::new();
     for (index, word) in args.iter().skip(1).enumerate() {
         if index > 0 {
-            if length == content.len() {
-                crate::kprintln!("[vfs] error     write {}: text exceeds 4096 bytes", path);
+            if content.len() == limit {
+                crate::kprintln!("[vfs] error     write {}: text exceeds {} bytes", path, limit);
                 return;
             }
-            content[length] = b' ';
-            length += 1;
+            content.push(b' ');
         }
         let bytes = word.as_bytes();
-        if length + bytes.len() > content.len() {
-            crate::kprintln!("[vfs] error     write {}: text exceeds 4096 bytes", path);
+        if content.len() + bytes.len() > limit {
+            crate::kprintln!("[vfs] error     write {}: text exceeds {} bytes", path, limit);
             return;
         }
-        content[length..length + bytes.len()].copy_from_slice(bytes);
-        length += bytes.len();
+        content.extend_from_slice(bytes);
     }
     let account = users::shell_account();
     let result = if vfs::stat(path).is_some() {
-        vfs::write_file(path, &content[..length], account.uid, account.gid)
+        vfs::write_file(path, &content, account.uid, account.gid)
     } else {
-        vfs::create_file(path, &content[..length], account.uid, account.gid)
+        vfs::create_file(path, &content, account.uid, account.gid)
     };
     match result {
         Ok(entry) => {
@@ -124,28 +122,58 @@ fn command_write(args: &[&str]) {
     }
 }
 
+fn print_cat_chunk(bytes: &[u8]) {
+    match core::str::from_utf8(bytes) {
+        Ok(text) => serial::write_str(text),
+        Err(_) => {
+            for byte in bytes {
+                serial::write_byte(if byte.is_ascii_graphic() || *byte == b' ' { *byte } else { b'.' });
+            }
+        }
+    }
+}
+
 fn command_cat(args: &[&str]) {
     let Some(path) = args.first().copied() else {
         crate::kprintln!("[vfs] usage     cat <path>");
         return;
     };
     let account = users::shell_account();
-    match vfs::read_file(path, account.uid, account.gid) {
-        Ok(content) => {
-            crate::kprintln!("[vfs] cat       {} ({} bytes)", path, content.len());
-            match core::str::from_utf8(&content) {
-                Ok(text) => serial::write_str(text),
-                Err(_) => {
-                    for byte in &content {
-                        serial::write_byte(if byte.is_ascii_graphic() || *byte == b' ' { *byte } else { b'.' });
-                    }
-                }
-            }
-            if !content.ends_with(b"\n") {
-                serial::write_str("\n");
-            }
+    let mut buffer = [0u8; 4096];
+    let first = match vfs::read_at(path, 0, &mut buffer, account.uid, account.gid) {
+        Ok(amount) => amount,
+        Err(error) => {
+            crate::kprintln!("[vfs] error     cat {}: {}", path, error);
+            return;
         }
-        Err(error) => crate::kprintln!("[vfs] error     cat {}: {}", path, error),
+    };
+    let size = vfs::stat(path).map(|entry| entry.size).unwrap_or(first);
+    crate::kprintln!("[vfs] cat       {} ({} bytes)", path, size);
+    let mut offset = 0usize;
+    let mut amount = first;
+    let mut last = b'\n';
+    if amount > 0 {
+        print_cat_chunk(&buffer[..amount]);
+        offset += amount;
+        last = buffer[amount - 1];
+    }
+    while amount > 0 {
+        amount = match vfs::read_at(path, offset, &mut buffer, account.uid, account.gid) {
+            Ok(amount) => amount,
+            Err(error) => {
+                crate::kprintln!("[vfs] error     cat {}: {}", path, error);
+                return;
+            }
+        };
+        if amount == 0 {
+            break;
+        }
+        print_cat_chunk(&buffer[..amount]);
+        offset += amount;
+        last = buffer[amount - 1];
+    }
+    if last != b'\n' {
+        serial::write_str("\n");
     }
 }
 

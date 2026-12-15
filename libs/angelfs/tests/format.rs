@@ -5,7 +5,7 @@ mod common;
 use angelfs::{
     check, crc32, Volume, BLOCK_SIZE, DATA_FIRST_BLOCK, DIR_BLOCKS, DIR_ENTRIES, INODE_COUNT,
     MAGIC, MAX_FILE_BYTES, MAX_FILE_BLOCKS, MAX_BLOCKS, MIN_BLOCKS, META_BLOCKS, SECTOR_SIZE,
-    snapshot_base,
+    VERSION, snapshot_base,
 };
 use common::{
     crash_matrix, fresh_ram_disk, patch_inode, populated_ram_disk, read_block_bytes, FileDisk,
@@ -22,7 +22,7 @@ fn format_writes_a_versioned_superblock_with_checksum() {
     let mut disk = fresh_ram_disk();
     let block = read_block_bytes(&mut disk, 0);
     assert_eq!(&block[0..8], &MAGIC);
-    assert_eq!(u32::from_le_bytes(block[8..12].try_into().unwrap()), 1);
+    assert_eq!(u32::from_le_bytes(block[8..12].try_into().unwrap()), VERSION);
     assert_eq!(
         u32::from_le_bytes(block[12..16].try_into().unwrap()),
         BLOCK_SIZE as u32
@@ -183,18 +183,23 @@ fn limits_are_enforced_and_reported() {
     let too_large = vec![0u8; MAX_FILE_BYTES + 1];
     assert!(volume.write_file("/big/data", &too_large).is_err());
     let largest = vec![0x42u8; MAX_FILE_BYTES];
-    volume.write_file("/big/data", &largest).expect("16 blocks fit");
+    volume.write_file("/big/data", &largest).expect("64 blocks fit");
     assert_eq!(volume.read_file("/big/data").unwrap(), largest);
     assert_eq!(volume.stat("/big/data").unwrap().size as usize, MAX_FILE_BYTES);
     assert_eq!(MAX_FILE_BYTES, MAX_FILE_BLOCKS * BLOCK_SIZE);
 
-    // A directory entry block holds 63 entries.
+    // The first directory block holds 63 entries; version 2 chains another
+    // directory block instead of returning DirectoryFull.
     for index in 0..(DIR_ENTRIES + 4) {
         let path = format!("/big/f{}", index);
-        let _ = volume.create_file(&path, 0, 0, 0o644);
+        volume.create_file(&path, 0, 0, 0o644).expect("create chained entry");
     }
     let listed = volume.list("/big").unwrap().len();
-    assert_eq!(listed, DIR_ENTRIES, "directory block must fill at 63 entries");
+    assert_eq!(
+        listed,
+        DIR_ENTRIES + 5,
+        "directory must continue in a second block"
+    );
     assert!(volume.check().clean());
 }
 
@@ -202,24 +207,26 @@ fn limits_are_enforced_and_reported() {
 fn inode_table_limit_is_reported() {
     let disk = fresh_ram_disk();
     let mut volume = Volume::mount(disk).expect("mount");
-    // Four directories of 30 files: 125 candidates, 124 inodes in total.
+    // Root plus 619 files fill the table; further creates report TableFull.
+    let attempts = INODE_COUNT + 20;
     let mut created = 0usize;
     let mut rejected = 0usize;
-    for dir in 0..4 {
-        let path = format!("/d{}", dir);
-        volume.mkdir(&path, 0, 0, 0o755).expect("mkdir");
-        for file in 0..30 {
-            match volume.create_file(&format!("{}/f{}", path, file), 0, 0, 0o644) {
-                Ok(_) => created += 1,
-                Err(error) => {
-                    assert_eq!(error, angelfs::Error::TableFull);
-                    rejected += 1;
-                }
+    for file in 0..attempts {
+        match volume.create_file(&format!("/f{}", file), 0, 0, 0o644) {
+            Ok(_) => created += 1,
+            Err(error) => {
+                assert_eq!(error, angelfs::Error::TableFull);
+                rejected += 1;
             }
         }
     }
-    assert_eq!(created + 4 + 1, INODE_COUNT, "inode table must stop at 124 inodes");
-    assert_eq!(rejected, 1);
+    assert_eq!(
+        created + 1,
+        INODE_COUNT,
+        "inode table must stop at the version 2 inode count"
+    );
+    assert_eq!(rejected, attempts - created);
+    assert_eq!(volume.list("/").unwrap().len(), created);
     assert!(volume.check().clean());
 }
 

@@ -2,6 +2,15 @@
 
 Read from commit `e091c09`. Line numbers refer to that tree.
 
+> **Current status:** this page documents the legacy fixed-table store
+> (`ANGELDIR`, `ANGELUSR`, `ANGELFIL`) on the `AngelData` partition. The
+> current on-disk filesystem is AngelFS format version 2 in `libs/angelfs`,
+> documented in [`docs/ANGELFS.md`](../ANGELFS.md): 620 inodes, 32 chained
+> directory blocks, 8 direct plus one indirect block pointer per file (256 KiB),
+> checksummed copy-on-write snapshots and an offline checker. The legacy tables
+> remain the unmounted VFS fallback (16 files of 4096 bytes) and print a warning
+> when a file does not fit them.
+
 The code does not call this AngelFS. `kernel/src/store.rs:1` calls it the
 "Angel directory store", and that name is accurate: three fixed tables with
 fixed record sizes on one GPT partition. `docs/wiki/AngelFS.md` describes a
@@ -214,9 +223,11 @@ there is no upgrade path.
 
 ## Limits
 
-- 64 directory records, 16 files, 8 accounts, 4096 bytes per file. The VFS caps
-  nodes at 64 in total (`kernel/src/vfs.rs:22`), so a tree cannot use all 64
-  directory slots and files at the same time.
+- Legacy store limits: 64 directory records, 16 files, 8 accounts, 4096 bytes
+  per file. The VFS now holds 1024 nodes and 620 files, and mounted AngelFS
+  version 2 volumes hold up to 256 KiB per file; these legacy caps only apply
+  to paths outside a mount, where the shell reports a warning when a file does
+  not fit.
 - No journal, no copy-on-write, no per-record checksum, no rename, no
   timestamps, no links, no permissions beyond a 16-bit mode.
 - The whole table is rewritten on every change. A directory create rewrites
@@ -225,9 +236,10 @@ there is no upgrade path.
   sector, written when the first copy is unreadable but the second is intact.
 - The store always talks to `block::Device::Ahci` (`kernel/src/store.rs:214`).
   An NVMe-only machine has no persistent store.
-- Nothing outside the copy-on-write design in `docs/wiki/AngelFS.md` exists:
-  no 4096-byte blocks, no inode table, no extents, no free-block bitmap, no
-  generation-based commit, no `fsck`.
+- The legacy store has no 4096-byte blocks, inode table, extents, free-block
+  bitmap, generation-based metadata commit or `fsck`. Those pieces exist in the
+  separate AngelFS version 2 implementation in `libs/angelfs`; see
+  `docs/ANGELFS.md`.
 - A file table commit is not atomic with the directory table. Two separate
   commits can disagree after a crash.
 

@@ -21,6 +21,14 @@ pub fn fresh_ram_disk() -> RamDisk {
     disk
 }
 
+/// Version 1 image with the old geometry (124 inodes, 16 direct pointers,
+/// 16 directory blocks).
+pub fn fresh_ram_disk_v1() -> RamDisk {
+    let mut disk = RamDisk::new(TEST_BLOCKS as u64 * 8);
+    Volume::format_legacy(&mut disk, TEST_BLOCKS).expect("format version 1 image");
+    disk
+}
+
 /// Image with one directory, one small file and one nested path, committed.
 pub fn populated_ram_disk() -> RamDisk {
     let disk = fresh_ram_disk();
@@ -197,7 +205,7 @@ pub fn patch_dir_entry<D: BlockDevice>(
     }
 }
 
-fn read_inode<D: BlockDevice>(disk: &mut D, slot: u8, ino: usize) -> [u8; INODE_SIZE] {
+pub fn read_inode<D: BlockDevice>(disk: &mut D, slot: u8, ino: usize) -> [u8; INODE_SIZE] {
     let block_index = ino / INODES_PER_BLOCK;
     let slot_index = ino % INODES_PER_BLOCK;
     let block_lba = (snapshot_base(slot) + 1 + block_index as u32) as u64 * 8;

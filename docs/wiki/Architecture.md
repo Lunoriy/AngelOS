@@ -65,10 +65,15 @@ against the process page table and not against the active kernel view.
 unlink, read, write, `stat`. It sits above the storage code and owns the
 permission check. Nodes carry an explicit directory-or-file field.
 
-Below it, `kernel/src/store.rs` keeps three fixed tables on the `AngelData`
+Below it, `kernel/src/store.rs` keeps the legacy fixed tables on the `AngelData`
 partition: `ANGELDIR` (up to 64 directory records), `ANGELFIL` (up to 16 files of
 4096 bytes) and `ANGELUSR` (up to 8 accounts). Each table has a primary and a
-backup superblock with CRC32.
+backup superblock with CRC32. The VFS itself accepts 1024 nodes, 620 files and
+256 KiB per file; persistent files of that size live on a mounted AngelFS
+version 2 volume (`libs/angelfs`), where a snapshot has 620 inodes, 32 chained
+directory blocks, 8 direct plus one indirect block pointer per file and a
+256 KiB file limit. The legacy tables remain the fallback for paths outside a
+mount and report a warning when a file exceeds their smaller slots.
 
 `kernel/src/block.rs` is a synchronous 512-byte sector layer with typed errors, a
 DMA pool and a small write-through cache. It drives `kernel/src/ahci.rs` and
@@ -76,9 +81,12 @@ DMA pool and a small write-through cache. It drives `kernel/src/ahci.rs` and
 
 ## 5. AngelFS
 
-There is no AngelFS on disk yet. The format is designed in
-`docs/FILESYSTEM_DESIGN.md` and summarized in [AngelFS](AngelFS); what runs today
-is the fixed-table store above.
+AngelFS version 2 is implemented in `libs/angelfs` and mounted through
+`kernel/src/fs_mount.rs`. It uses two superblock slots, two checksummed
+snapshots of 54 metadata blocks, 620 inodes, 32 chained directory blocks, direct
+and indirect file blocks (64 blocks, 256 KiB per file) and copy-on-write
+commits with a free-space bitmap. Version 1 images still mount with their old
+geometry. See [AngelFS](AngelFS) and `docs/ANGELFS.md` for the exact layout.
 
 ## 6. Syscalls
 

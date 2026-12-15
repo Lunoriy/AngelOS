@@ -30,9 +30,14 @@ Secure Boot.
 
 ### Is AngelFS finished?
 
-No. The VFS runs on three fixed tables on the `AngelData` partition, with limits
-of 64 directories, 16 files of 4096 bytes and 8 accounts. AngelFS as a format is
-designed in `docs/FILESYSTEM_DESIGN.md` and not implemented. See [AngelFS](AngelFS).
+Not finished, but the core is implemented. The VFS accepts 1024 nodes, 620 files
+and 256 KiB per file; the persistent format is AngelFS version 2 on the
+`AngelData` partition (620 inodes, 32 chained directory blocks, 8 direct plus one
+indirect block pointer per file, free-space bitmap, checksummed copy-on-write
+commits, offline checker). The old fixed `ANGELFIL` table stays as a fallback
+for files written outside a mount and still holds at most 16 files of 4096 bytes
+each, with a warning when a file does not fit. Version 1 AngelFS images still
+mount. See [AngelFS](AngelFS) and `docs/ANGELFS.md`.
 
 ### Can it run Linux or POSIX programs?
 

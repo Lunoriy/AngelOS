@@ -69,7 +69,7 @@ Root-only: `useradd`, `userdel`, `reboot`, `shutdown`, `halt`, `poweroff` and
 | `ls` | `ls /` | list a directory |
 | `mkdir` | `mkdir /work` | create a directory |
 | `rmdir` | `rmdir /work` | remove an empty directory |
-| `write` | `write /work/note hello` | create or overwrite a file, at most 4096 bytes |
+| `write` | `write /work/note hello` | create or overwrite a file, at most 256 KiB on a mounted AngelFS volume |
 | `cat` | `cat /work/note` | print a file |
 | `rm` | `rm /work/note` | remove a file |
 | `cd` | `cd /work` | change the working directory |
