@@ -244,6 +244,23 @@ fn spawn_as_priority_affinity(
     pinned: bool,
 ) -> Option<u32> {
     let bytes = image(name)?;
+    spawn_bytes_priority_affinity(
+        bytes, name, parent_pid, cpu, uid, gid, argv, envp, priority, pinned,
+    )
+}
+
+fn spawn_bytes_priority_affinity(
+    bytes: &[u8],
+    name: &str,
+    parent_pid: u32,
+    cpu: usize,
+    uid: u32,
+    gid: u32,
+    argv: &[&[u8]],
+    envp: &[&[u8]],
+    priority: u8,
+    pinned: bool,
+) -> Option<u32> {
     // Validate before allocating the process root so malformed input cannot
     // even create an address space.
     let _entry_check = elf::validate(bytes).ok()?;
@@ -328,6 +345,51 @@ pub fn run_with_args_as(
 
 pub fn run(name: &str) -> bool {
     run_as(name, 0, 0)
+}
+
+/// Run an ELF image stored in the VFS, such as an installed package program.
+/// The bytes are read with the caller's credentials and then pass through the
+/// same validation and loader path as the embedded images.
+pub fn run_file_as(
+    path: &str,
+    name: &str,
+    uid: u32,
+    gid: u32,
+    argv: &[&[u8]],
+    envp: &[&[u8]],
+) -> bool {
+    let bytes = match crate::vfs::read_file(path, uid, gid) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            crate::kprintln!("  user        '{}' cannot be loaded from {}: {}", name, path, error);
+            return false;
+        }
+    };
+    let Some(pid) = spawn_bytes_priority_affinity(
+        &bytes,
+        name,
+        0,
+        smp::current_index(),
+        uid,
+        gid,
+        argv,
+        envp,
+        0,
+        true,
+    ) else {
+        crate::kprintln!(
+            "  user        '{}' rejected (malformed ELF or out of memory)",
+            name
+        );
+        return false;
+    };
+    let code = process::wait(0, pid);
+    if code == 0 {
+        true
+    } else {
+        crate::kprintln!("  user        '{}' exited with status {}", name, code);
+        false
+    }
 }
 
 /// Run a user image under a shell login identity.

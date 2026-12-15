@@ -199,6 +199,7 @@ fn execute(text: &str) {
         "user" => command_user(args),
         "users" => command_users(args),
         "ps" => command_ps(),
+        "pkg" => crate::pkg_shell::command(args),
         "vfs" => command_vfs(args),
         "angelfs" => command_angelfs(args),
         "ls" => command_ls(args),
@@ -253,6 +254,9 @@ fn execute(text: &str) {
         "dhcp" => command_dhcp(),
         "install" => installer::run(),
         other => {
+            if crate::pkg_shell::run_if_installed(other, args) {
+                return;
+            }
             crate::kprintln!("\x1b[38;5;203mangel: command not found: {}\x1b[0m", other);
             crate::kprintln!("       type 'help' for the command list");
         }

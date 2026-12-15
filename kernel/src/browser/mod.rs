@@ -24,15 +24,15 @@
 //! message format and the TCP client are all host-tested by `tests/browser.rs`.
 
 mod address;
-mod crypto;
-mod dns;
-mod http;
-mod netwire;
+pub(crate) mod crypto;
+pub(crate) mod dns;
+pub(crate) mod http;
+pub(crate) mod netwire;
 mod render;
 mod session;
-mod tcp;
+pub(crate) mod tcp;
 mod text;
-mod tls;
+pub(crate) mod tls;
 
 use crate::splash::{self, Screen};
 use alloc::string::{String, ToString};
@@ -419,7 +419,7 @@ impl tls::Transport for tcp::Connection<netwire::KernelWire> {
 /// Fill `out` from RDRAND. False means the CPU could not: there is no fallback,
 /// because a made-up random value would make the key exchange look encrypted
 /// while it is not.
-fn entropy(out: &mut [u8]) -> bool {
+pub(crate) fn entropy(out: &mut [u8]) -> bool {
     let mut filled = 0usize;
     while filled < out.len() {
         let Some(value) = rdrand64() else {

@@ -4,8 +4,9 @@ The kernel shell is `angel`. It splits a line into a command word and up to
 eight arguments. This page lists every command the match accepts, with one
 example each.
 
-Root-only: `useradd`, `userdel`, `reboot`, `shutdown`, `halt`, `poweroff` and
-`fault`. Without root the shell prints
+Root-only: `useradd`, `userdel`, `reboot`, `shutdown`, `halt`, `poweroff`,
+`fault`, `pkg update`, `pkg install <name>` and `pkg remove <name>`. Without root the shell
+prints
 `angel: permission denied: '<command>' requires root (try fly <command>)`.
 
 ## System
@@ -75,6 +76,12 @@ Root-only: `useradd`, `userdel`, `reboot`, `shutdown`, `halt`, `poweroff` and
 | `cd` | `cd /work` | change the working directory |
 | `pwd` | `pwd` | print the working directory |
 
+## Packages
+
+| Command | Example | Purpose |
+| --- | --- | --- |
+| `pkg` | `pkg update` | packages: `list`, `available`, `update`, `install <name> [version]`, `remove <name>`, `info <name>`; update, install and remove need root; install uses local files first, then the mirror in `/etc/pkg.conf` |
+
 ## Accounts
 
 | Command | Example | Purpose |
@@ -122,7 +129,7 @@ hello world
 
 ## Notes
 
-- `help` prints 51 entries. `sched` and `echo` are implemented and are not in
+- `help` prints 58 entries. `sched` and `echo` are implemented and are not in
   that list.
 - `reboot`, `shutdown`, `halt` and `poweroff` do nothing without the word `now`
   after the command name; a bare name prints one line and leaves the machine

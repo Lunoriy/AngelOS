@@ -25,7 +25,7 @@ DIST    := dist
 export PATH := $(HOME)/.cargo/bin:$(PATH)
 
 .PHONY: help all build check run smoke test test-installer test-persistence \
-        test-recovery fmt fmt-check clippy image installer-image release \
+        test-recovery packages test-packages fmt fmt-check clippy image installer-image release \
         screenshot print-version clean
 
 help:
@@ -39,6 +39,8 @@ help:
 	@echo "  make test-installer     installer image, install and two reboots"
 	@echo "  make test-persistence   file and account persistence over 4 boots"
 	@echo "  make test-recovery      superblock recovery over 2 boots"
+	@echo "  make packages           example packages and index in build/packages"
+	@echo "  make test-packages      host package manager tests (tests/packages.rs)"
 	@echo "  make fmt                format the Rust sources"
 	@echo "  make fmt-check          fail if the Rust sources are not formatted"
 	@echo "  make clippy             lint kernel and UEFI binaries"
@@ -78,6 +80,12 @@ test-persistence:
 
 test-recovery:
 	@bash scripts/test-recovery.sh
+
+packages:
+	@bash scripts/build-packages.sh
+
+test-packages:
+	@bash scripts/test-packages.sh
 
 fmt:
 	@cargo fmt --all

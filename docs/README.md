@@ -36,6 +36,7 @@ and line, the control flow, the invariants and the known limits.
 | [Storage](architecture/storage.md) | block layer, AHCI, NVMe, PCI, GPT, cache |
 | [AngelFS](architecture/angelfs.md) | on-disk tables, superblocks, commit order, recovery, limits |
 | [VFS](architecture/vfs.md) | nodes, paths, permissions, the store behind it |
+| [Packages](PACKAGES.md) | package archive, index, `pkg` commands, verification and limits |
 | [System calls](architecture/syscalls.md) | the ABI: numbers, registers, returns, errors, limits |
 | [Processes](architecture/process.md) | process table, address space, stack, exit, `wait`, faults |
 | [Userland](architecture/userland.md) | `ush`, `init`, the 27 images, the C runtime |
