@@ -123,7 +123,7 @@ elif mode == "usb-stick":
     command += [
         "-drive", "if=none,id=usbstick,format=raw,readonly=on,file=" + iso,
         "-device", "qemu-xhci,id=xhci",
-        "-device", "usb-storage,drive=usbstick,bus=xhci.0,removable=on",
+        "-device", "usb-storage,drive=usbstick,bus=xhci.0,removable=on,bootindex=1",
     ]
 else:
     raise SystemExit("unknown boot mode: " + mode)
