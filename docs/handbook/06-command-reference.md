@@ -5,7 +5,7 @@ eight arguments. This page lists every command the match accepts, with one
 example each.
 
 Root-only: `useradd`, `userdel`, `reboot`, `shutdown`, `halt`, `poweroff`,
-`fault`, `pkg install <name>` and `pkg remove <name>`. Without root the shell
+`fault`, `pkg update`, `pkg install <name>` and `pkg remove <name>`. Without root the shell
 prints
 `angel: permission denied: '<command>' requires root (try fly <command>)`.
 
@@ -80,7 +80,7 @@ prints
 
 | Command | Example | Purpose |
 | --- | --- | --- |
-| `pkg` | `pkg install hello` | packages: `list`, `available`, `install <name> [version]`, `remove <name>`, `info <name>`; install and remove need root |
+| `pkg` | `pkg update` | packages: `list`, `available`, `update`, `install <name> [version]`, `remove <name>`, `info <name>`; update, install and remove need root; install uses local files first, then the mirror in `/etc/pkg.conf` |
 
 ## Accounts
 
