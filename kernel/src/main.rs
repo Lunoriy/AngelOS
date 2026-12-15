@@ -741,6 +741,12 @@ fn kernel_main() -> usize {
     }
     users::init();
     kprintln!("[users] accounts   root uid=0 home=/root | angel uid=1000 home=/home/angel (persistent store when AngelData is available, real VFS directories)");
+    kprintln!(
+        "[login] gate       password prompt before the shell | PBKDF2-HMAC-SHA256, {} iterations, {} wrong tries then {} s | first boot asks for the root password",
+        login::PBKDF2_ITERATIONS,
+        login::MAX_FAILURES,
+        login::LOCKOUT_SECS
+    );
 
     // M6a: the first network slice. PCI discovery already ran; this brings one
     // supported NIC up, loads the static address from the store and leaves the
@@ -851,6 +857,24 @@ fn kernel_main() -> usize {
     // once when there is no framebuffer.
     files_ui::start();
 
+    // The login gate: the one block of this file that comes from a branch
+    // besides its `mod` and `use` lines. feat/login cannot work without it,
+    // and it only wraps the handoff to the shell, so the merge rule allows
+    // this single exception. Everything else here stays main's own code.
+    // The login gate. Nothing below this line runs until somebody logs in: the
+    // shell thread is not started, and `sched::start_shell` is not called, until
+    // `login::run` returns true. A cancelled prompt (Ctrl-C) asks again instead
+    // of opening the shell.
+    let mut console = login::TerminalConsole::new();
+    let mut accounts = users::Session;
+    while !login::run(
+        &mut console,
+        &mut accounts,
+        users::now_secs,
+        |seconds| sched::sleep_ms(seconds.saturating_mul(1000)),
+    ) {
+        kprintln!("[login] cancelled; the shell stays closed");
+    }
     // Hand the BSP to the scheduler. The shell continues as a real kernel
     // thread; the shell thread is created here so the console is never idle.
     sched::start_shell()

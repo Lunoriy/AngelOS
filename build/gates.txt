@@ -1,23 +1,31 @@
-branch=ci/installer-boot
-base=11bd7f5d55b5cdc30d85dcadc04a8ebe71989c9f
+branch=feat/login
+base=3fa7e9307a9ae87dc0ea0e4c148042101bb89553
 reapply=false
-Switched to a new branch 'integrate/ci/installer-boot'
+From https://github.com/Lunoriy/AngelOS
+   e5dca8b..3477ec8  ci/iso2    -> origin/ci/iso2
+Switched to a new branch 'integrate/feat/login'
 M	build/gates.txt
-branch 'integrate/ci/installer-boot' set up to track 'origin/main'.
+branch 'integrate/feat/login' set up to track 'origin/main'.
 checkout code=0
-Automatic merge went well; stopped before committing as requested
-merge code=0
-unmerged: 
-main.rs: no conflict
+Auto-merging CHANGELOG.md
+CONFLICT (content): Merge conflict in CHANGELOG.md
+Auto-merging docs/README.md
+CONFLICT (content): Merge conflict in docs/README.md
+Auto-merging kernel/src/main.rs
+CONFLICT (content): Merge conflict in kernel/src/main.rs
+Auto-merging scripts/test.sh
+CONFLICT (content): Merge conflict in scripts/test.sh
+Automatic merge failed; fix conflicts and then commit the result.
+merge code=1
+unmerged: CHANGELOG.md docs/README.md kernel/src/main.rs scripts/test.sh
+main.rs added: 2 line(s)
+  mod crypto;
+  mod login;
+main.rs code=0
+md union CHANGELOG.md code=0
+md union docs/README.md code=0
+Updated 1 path from the index
+theirs scripts/test.sh code=0
 commit code=0
-head is now 55918ae
-55918ae ci: boot the installer in the nightly
-stage gates
-gate check=0 build=0 docs=0 smoke=0
-stage record
-stage gates
-gate check=0 build=0 docs=0 smoke=0
-stage gates
-gate check=0 build=0 docs=0 smoke=0
-stage gates
-gate check=0 build=0 docs=0 smoke=0
+head is now 06cac0a
+06cac0a feat: add the login gate before the shell
