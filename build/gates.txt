@@ -22,3 +22,6 @@ theirs kernel/src/vfs.rs code=0
 commit code=0
 head is now b8f6fd4
 b8f6fd4 usb: handle connect and disconnect events at run time
+stage gates
+gate check=0 build=0 docs=0 smoke=0
+stage record
