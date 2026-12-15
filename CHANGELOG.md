@@ -10,6 +10,8 @@ a new `## [<version>] - <date>` section.
 
 ## [Unreleased]
 
+- Design: specify the native monochrome glass desktop, tiling, browser, login, shell, ORBITAL and low-resource fallback; documentation only (docs/design/desktop-glass-spec.md).
+
 ### Added
 
 - Package management: `pkg list`, `pkg available`, `pkg install <name>`,
