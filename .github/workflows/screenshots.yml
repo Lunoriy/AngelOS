@@ -11,6 +11,8 @@ name: screenshots
 # not have that window.
 
 on:
+  push:
+    branches: [ci/screenshots]
   workflow_dispatch:
     inputs:
       settings:
