@@ -739,6 +739,23 @@ pub fn write_file(path: &str, content: &[u8], uid: u32, gid: u32) -> Result<Entr
     result
 }
 
+/// True when `uid`/`gid` may overwrite `path` through [`write_file`].
+///
+/// The editor asks this before it opens a file, so a file the shell account
+/// cannot write is marked read-only in the status row instead of failing at
+/// save time. The check reads the same permission bits `write_file` enforces;
+/// write_file still wins if the two disagree.
+pub fn writable(path: &str, uid: u32, gid: u32) -> bool {
+    let state = TREE.lock();
+    let Some(index) = resolve_in(&state, path) else {
+        return false;
+    };
+    if !live(&state, index) || state.nodes[index].is_dir {
+        return false;
+    }
+    permitted(&state.nodes[index], uid, gid, ACCESS_WRITE)
+}
+
 pub fn read_file(path: &str, uid: u32, gid: u32) -> Result<Vec<u8>, &'static str> {
     let state = TREE.lock();
     let index = resolve_in(&state, path).ok_or("file does not exist")?;

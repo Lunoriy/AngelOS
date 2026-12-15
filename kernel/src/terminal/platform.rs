@@ -95,6 +95,7 @@ static mut WINDOW: Rect = Rect::EMPTY;
 static mut ERROR: &'static str = "not started";
 static mut ESCAPE: u8 = 0;
 static mut CSI_PARAM: u32 = 0;
+static mut CSI_ROW: u32 = 0;
 
 fn state() -> &'static mut Option<Terminal> {
     // SAFETY: written once during boot and afterwards only by the shell thread,
@@ -288,6 +289,11 @@ fn draw_title(surface: &mut Surface) {
 /// Returns false when the window does not exist, so the caller keeps the direct
 /// console. ANSI colour and cursor sequences are consumed here the same way the
 /// direct console consumes them, so a colour code never lands in a cell.
+///
+/// Three cursor commands are applied rather than dropped, because a full-screen
+/// program cannot work without them: `ESC[2J` clears the grid, `ESC[K` erases to
+/// the end of the row and `ESC[r;cH` places the cursor. Every other sequence,
+/// colours included, is still consumed and ignored.
 pub fn console_byte(byte: u8) -> bool {
     let Some(widget) = terminal() else {
         return false;
@@ -295,6 +301,7 @@ pub fn console_byte(byte: u8) -> bool {
     // SAFETY: same single writer as the widget: the boot and shell thread.
     let escape = unsafe { &mut *core::ptr::addr_of_mut!(ESCAPE) };
     let csi = unsafe { &mut *core::ptr::addr_of_mut!(CSI_PARAM) };
+    let row = unsafe { &mut *core::ptr::addr_of_mut!(CSI_ROW) };
     match *escape {
         1 => {
             *escape = if byte == b'[' {
@@ -310,9 +317,13 @@ pub fn console_byte(byte: u8) -> bool {
             if byte.is_ascii_digit() {
                 *csi = csi.saturating_mul(10).saturating_add((byte - b'0') as u32);
             } else if byte == b';' {
+                *row = *csi;
                 *csi = 0;
             } else if (0x40..=0x7e).contains(&byte) {
                 *escape = 0;
+                apply(widget, byte, *row, *csi);
+                *row = 0;
+                *csi = 0;
             }
             return true;
         }
@@ -326,6 +337,8 @@ pub fn console_byte(byte: u8) -> bool {
     }
     if byte == 0x1B {
         *escape = 1;
+        *row = 0;
+        *csi = 0;
         return true;
     }
     widget.feed(byte);
@@ -334,6 +347,39 @@ pub fn console_byte(byte: u8) -> bool {
         show();
     }
     true
+}
+
+/// Apply one complete CSI sequence to the grid.
+///
+/// `first` is the parameter before a `;`, `second` the one after it. A sequence
+/// with a single parameter leaves that number in `second`, which is why the
+/// row and the column are picked up from either slot.
+fn apply(widget: &mut Terminal, final_byte: u8, first: u32, second: u32) {
+    let single = if first == 0 { second } else { first };
+    match final_byte {
+        b'H' | b'f' => {
+            let (row, column) = if first == 0 {
+                (second, 1)
+            } else {
+                (first, second)
+            };
+            let row = row.clamp(1, u16::MAX as u32) as u16;
+            let column = column.clamp(1, u16::MAX as u32) as u16;
+            widget.move_to(row - 1, column - 1);
+        }
+        b'J' => {
+            // 2 and 3 both mean "blank the whole grid" here.
+            if single == 2 || single == 3 {
+                widget.clear();
+            }
+        }
+        b'K' => {
+            if single == 0 {
+                widget.erase_to_end_of_line();
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Paint the damaged area and present the frame. Returns false when nothing

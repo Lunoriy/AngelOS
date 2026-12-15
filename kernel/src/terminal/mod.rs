@@ -585,6 +585,35 @@ impl Terminal {
         self.pending = Rect::new(0, 0, self.width(), self.height());
     }
 
+    /// Place the cursor at `(row, column)`, clamped to the grid.
+    ///
+    /// This is what a full-screen program uses instead of scrolling text: the
+    /// cursor is part of the widget, so moving it damages only the two cells it
+    /// leaves and enters, and the block cursor is drawn where the program asked
+    /// for it.
+    pub fn move_to(&mut self, row: u16, column: u16) {
+        let before = self.cursor_rect();
+        self.row = row.min(self.rows.saturating_sub(1));
+        self.column = column.min(self.columns.saturating_sub(1));
+        self.wrap_pending = false;
+        self.pending = self.pending.union(&before).union(&self.cursor_rect());
+    }
+
+    /// Blank the cells from the cursor to the end of its row.
+    pub fn erase_to_end_of_line(&mut self) {
+        if self.row >= self.rows || self.column >= self.columns {
+            return;
+        }
+        for column in self.column..self.columns {
+            let index = self.index(self.row, column);
+            self.cells[index] = Cell::BLANK;
+        }
+        self.wrap_pending = false;
+        let start = self.cell_rect(self.row, self.column);
+        let end = self.cell_rect(self.row, self.columns - 1);
+        self.pending = self.pending.union(&start).union(&end);
+    }
+
     /// Blank every cell and home the cursor.
     pub fn clear(&mut self) {
         for cell in &mut self.cells {

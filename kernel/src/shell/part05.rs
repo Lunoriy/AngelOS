@@ -1,0 +1,274 @@
+fn print_cwd() {
+    let mut cwd = [0u8; vfs::PATH_MAX];
+    if let Some(len) = vfs::cwd_into(&mut cwd) {
+        if let Ok(text) = core::str::from_utf8(&cwd[..len]) {
+            crate::kprintln!("[vfs] cwd       {}", text);
+            return;
+        }
+    }
+    crate::kprintln!("[vfs] cwd       ?");
+}
+
+fn vfs_list(args: &[&str]) {
+    let account = users::shell_account();
+    let path = args.first().copied().unwrap_or(".");
+    match vfs::list(path, account.uid, account.gid) {
+        Ok(entries) => {
+            crate::kprintln!("[vfs] list      {} ({} entries)", path, entries.len());
+            for entry in entries {
+                crate::kprintln!(
+                    "[vfs] entry     {:<16} uid={} gid={} mode={:#o} {} size={}",
+                    entry.name,
+                    entry.uid,
+                    entry.gid,
+                    entry.mode,
+                    if entry.is_dir() { "dir" } else { "file" },
+                    entry.size
+                );
+            }
+        }
+        Err(error) => crate::kprintln!("[vfs] error     ls {}: {}", path, error),
+    }
+}
+
+fn command_ls(args: &[&str]) {
+    vfs_list(args);
+}
+
+fn store_warning() {
+    let (directory_ready, _, _, directory_error) = crate::store::status();
+    let (file_ready, _, file_error) = crate::store::file_status();
+    if directory_ready && directory_error != "ok" {
+        crate::kprintln!(
+            "[vfs] warning   tree changed in RAM but not on disk: {}",
+            directory_error
+        );
+    }
+    if file_ready && file_error != "ok" {
+        crate::kprintln!(
+            "[vfs] warning   files changed in RAM but not on disk: {}",
+            file_error
+        );
+    }
+}
+
+fn command_mkdir(args: &[&str]) {
+    let Some(path) = args.first().copied() else {
+        crate::kprintln!("[vfs] usage     mkdir <path>");
+        return;
+    };
+    let account = users::shell_account();
+    match vfs::mkdir(path, account.uid, account.gid) {
+        Ok(entry) => {
+            crate::kprintln!(
+                "[vfs] mkdir     {} owner={}:{} mode={:#o}",
+                path, entry.uid, entry.gid, entry.mode
+            );
+            store_warning();
+        }
+        Err(error) => crate::kprintln!("[vfs] error     mkdir {}: {}", path, error),
+    }
+}
+
+fn command_rmdir(args: &[&str]) {
+    let Some(path) = args.first().copied() else {
+        crate::kprintln!("[vfs] usage     rmdir <path>");
+        return;
+    };
+    let account = users::shell_account();
+    match vfs::rmdir(path, account.uid, account.gid) {
+        Ok(()) => {
+            crate::kprintln!("[vfs] rmdir     {}", path);
+            store_warning();
+        }
+        Err(error) => crate::kprintln!("[vfs] error     rmdir {}: {}", path, error),
+    }
+}
+
+fn command_write(args: &[&str]) {
+    let Some(path) = args.first().copied() else {
+        crate::kprintln!("[vfs] usage     write <path> [text...]");
+        return;
+    };
+    let mut content = [0u8; 4096];
+    let mut length = 0usize;
+    for (index, word) in args.iter().skip(1).enumerate() {
+        if index > 0 {
+            if length == content.len() {
+                crate::kprintln!("[vfs] error     write {}: text exceeds 4096 bytes", path);
+                return;
+            }
+            content[length] = b' ';
+            length += 1;
+        }
+        let bytes = word.as_bytes();
+        if length + bytes.len() > content.len() {
+            crate::kprintln!("[vfs] error     write {}: text exceeds 4096 bytes", path);
+            return;
+        }
+        content[length..length + bytes.len()].copy_from_slice(bytes);
+        length += bytes.len();
+    }
+    let account = users::shell_account();
+    let result = if vfs::stat(path).is_some() {
+        vfs::write_file(path, &content[..length], account.uid, account.gid)
+    } else {
+        vfs::create_file(path, &content[..length], account.uid, account.gid)
+    };
+    match result {
+        Ok(entry) => {
+            crate::kprintln!("[vfs] write     {} ({} bytes, mode={:#o})", path, entry.size, entry.mode);
+            store_warning();
+        }
+        Err(error) => crate::kprintln!("[vfs] error     write {}: {}", path, error),
+    }
+}
+
+fn command_cat(args: &[&str]) {
+    let Some(path) = args.first().copied() else {
+        crate::kprintln!("[vfs] usage     cat <path>");
+        return;
+    };
+    let account = users::shell_account();
+    match vfs::read_file(path, account.uid, account.gid) {
+        Ok(content) => {
+            crate::kprintln!("[vfs] cat       {} ({} bytes)", path, content.len());
+            match core::str::from_utf8(&content) {
+                Ok(text) => serial::write_str(text),
+                Err(_) => {
+                    for byte in &content {
+                        serial::write_byte(if byte.is_ascii_graphic() || *byte == b' ' { *byte } else { b'.' });
+                    }
+                }
+            }
+            if !content.ends_with(b"\n") {
+                serial::write_str("\n");
+            }
+        }
+        Err(error) => crate::kprintln!("[vfs] error     cat {}: {}", path, error),
+    }
+}
+
+fn command_edit(args: &[&str]) {
+    let Some(path) = args.first().copied() else {
+        crate::kprintln!("[edit] usage     edit <path>");
+        return;
+    };
+    crate::editor::platform::run(path);
+}
+
+fn command_rm(args: &[&str]) {
+    let Some(path) = args.first().copied() else {
+        crate::kprintln!("[vfs] usage     rm <path>");
+        return;
+    };
+    let account = users::shell_account();
+    match vfs::unlink(path, account.uid, account.gid) {
+        Ok(()) => {
+            crate::kprintln!("[vfs] rm        {}", path);
+            store_warning();
+        }
+        Err(error) => crate::kprintln!("[vfs] error     rm {}: {}", path, error),
+    }
+}
+
+fn command_cd(args: &[&str]) {
+    let account = users::shell_account();
+    let path = args.first().copied().unwrap_or_else(|| account.home());
+    match vfs::chdir(path, account.uid, account.gid) {
+        Ok(_) => print_cwd(),
+        Err(error) => crate::kprintln!("[vfs] error     cd {}: {}", path, error),
+    }
+}
+
+fn command_pwd() {
+    print_cwd();
+}
+
+fn command_vfs(args: &[&str]) {
+    match args.first().copied().unwrap_or("info") {
+        "info" => {
+            let (store_ready, store_lba, store_generation, store_error) = crate::store::status();
+            if store_ready {
+                crate::kprintln!(
+                    "[vfs] info      {} directories, {} files | persistent on AngelData LBA {} generation {}",
+                    vfs::dir_count(),
+                    vfs::file_count(),
+                    store_lba,
+                    store_generation
+                );
+            } else {
+                crate::kprintln!(
+                    "[vfs] info      {} directories, {} files | memory-only: {}",
+                    vfs::dir_count(),
+                    vfs::file_count(),
+                    store_error
+                );
+            }
+            for (path, entry) in vfs::tree() {
+                crate::kprintln!(
+                    "[vfs] node      {:<14} owner={}:{} mode={:#o} entries={}",
+                    path, entry.uid, entry.gid, entry.mode, entry.children
+                );
+            }
+            print_cwd();
+        }
+        "test" => {
+            let (checks, failures) = vfs::self_test();
+            crate::kprintln!(
+                "[vfs] self-test {} checks, {} failures: {}",
+                checks,
+                failures,
+                if failures == 0 { "PASS" } else { "FAIL" }
+            );
+        }
+        "format" => {
+            let (dir, files, accounts) = crate::store::format_versions();
+            crate::kprintln!(
+                "[vfs] format    dir v{} | files v{} | accounts v{} | backup superblocks yes | migration no",
+                dir, files, accounts
+            );
+        }
+        "inodes" => {
+            crate::kprintln!("[vfs] inode     ino ppid type  name | live VFS table");
+            for (ino, parent, name, is_dir, size) in vfs::inode_table() {
+                crate::kprintln!(
+                    "[vfs] inode     {:<3} {:<4} {:<4} {} | size {}",
+                    ino,
+                    parent,
+                    if is_dir { "dir" } else { "file" },
+                    name,
+                    size
+                );
+            }
+        }
+        "mount" => command_angelfs_mount(&args[1..]),
+        "unmount" | "umount" => command_angelfs_unmount(&args[1..]),
+        "fsck" => print_angelfs_check(),
+        "ls" | "list" => vfs_list(&args[1..]),
+        "mkdir" => command_mkdir(&args[1..]),
+        "rmdir" => command_rmdir(&args[1..]),
+        "write" => command_write(&args[1..]),
+        "cat" => command_cat(&args[1..]),
+        "rm" => command_rm(&args[1..]),
+        "cd" => command_cd(&args[1..]),
+        "pwd" => command_pwd(),
+        other => crate::kprintln!(
+            "[vfs] usage     vfs [info|test|format|inodes|mount|unmount|fsck|ls|mkdir|rmdir|write|cat|rm|cd|pwd]  (got '{}')",
+            other
+        ),
+    }
+}
+
+fn angelfs_require_root(operation: &str) -> bool {
+    if users::shell_is_root() {
+        return true;
+    }
+    crate::kprintln!(
+        "\x1b[38;5;203mangel: permission denied\x1b[0m: 'angelfs {}' requires root (try fly angelfs {})",
+        operation,
+        operation
+    );
+    false
+}
+
