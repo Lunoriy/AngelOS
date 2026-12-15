@@ -61,6 +61,7 @@ mod interrupts;
 mod irq;
 mod log;
 mod login;
+mod login_screen;
 mod memmap;
 mod net;
 mod nvme;
@@ -813,17 +814,28 @@ fn kernel_main() -> usize {
 
     // The login gate. Nothing below this line runs until somebody logs in: the
     // shell thread is not started, and `sched::start_shell` is not called, until
-    // `login::run` returns true. A cancelled prompt (Ctrl-C) asks again instead
-    // of opening the shell.
+    // a login succeeds. The card is drawn first; when it cannot be drawn, or Esc
+    // leaves it, the plain text prompt asks instead, so the boot never blocks on
+    // the screen. A cancelled prompt (Ctrl-C) asks again instead of opening the
+    // shell.
     let mut console = login::TerminalConsole::new();
     let mut accounts = users::Session;
-    while !login::run(
-        &mut console,
-        &mut accounts,
-        users::now_secs,
-        |seconds| sched::sleep_ms(seconds.saturating_mul(1000)),
-    ) {
-        kprintln!("[login] cancelled; the shell stays closed");
+    let mut signed_in = false;
+    while !signed_in {
+        match login_screen::paint::run(VERSION, &mut accounts, users::now_secs) {
+            login_screen::paint::Outcome::Signed => signed_in = true,
+            login_screen::paint::Outcome::Fallback => {
+                signed_in = login::run(
+                    &mut console,
+                    &mut accounts,
+                    users::now_secs,
+                    |seconds| sched::sleep_ms(seconds.saturating_mul(1000)),
+                );
+                if !signed_in {
+                    kprintln!("[login] cancelled; the shell stays closed");
+                }
+            }
+        }
     }
 
     // Hand the BSP to the scheduler. The shell continues as a real kernel
