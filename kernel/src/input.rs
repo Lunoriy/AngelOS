@@ -5,7 +5,7 @@
 //! no serial console, so the same shell is also fed by the 8042/PS/2 keyboard
 //! and, when the machine has an xHCI controller, by a USB HID boot keyboard
 //! (`xhci.rs`). Both keyboards reduce their key to a set-1 make code and go
-//! through the one ASCII table in `keymap.rs`.
+//! through the one layout table in `keymap.rs`.
 //!
 //! Every keyboard is polled from the shell thread; neither driver installs an
 //! IRQ handler and therefore neither can race the scheduler or the timer.
@@ -19,8 +19,13 @@ const DATA: u16 = 0x60;
 
 static mut SHIFT: bool = false;
 static mut CONTROL: bool = false;
-static mut ALT: bool = false;
 static mut CAPS: bool = false;
+/// Left Alt (make 0x38). Ctrl+Alt+L uses it; it is not AltGr.
+static mut LEFT_ALT: bool = false;
+/// Right Alt, the AltGr of the German layout (`E0 38`).
+static mut ALTGR: bool = false;
+/// Set while L is held, so a typematic repeat switches only once.
+static mut L_DOWN: bool = false;
 static mut EXTENDED: bool = false;
 static mut PENDING: [u8; 6] = [0; 6];
 static mut PENDING_INDEX: usize = 0;
@@ -131,7 +136,7 @@ fn translate(code: u8) -> Option<u8> {
         if EXTENDED {
             EXTENDED = false;
             if make == 0x38 {
-                ALT = !released;
+                ALTGR = !released;
                 return None;
             }
             if released {
@@ -152,6 +157,10 @@ fn translate(code: u8) -> Option<u8> {
                 _ => None,
             };
         }
+        if make == 0x38 {
+            LEFT_ALT = !released;
+            return None;
+        }
         match make {
             0x2A | 0x36 => {
                 SHIFT = !released;
@@ -159,10 +168,6 @@ fn translate(code: u8) -> Option<u8> {
             }
             0x1D => {
                 CONTROL = !released;
-                return None;
-            }
-            0x38 => {
-                ALT = !released;
                 return None;
             }
             0x3A => {
@@ -173,33 +178,39 @@ fn translate(code: u8) -> Option<u8> {
             }
             _ => {}
         }
+        if make == 0x26 {
+            if released {
+                L_DOWN = false;
+            } else {
+                let was_down = L_DOWN;
+                L_DOWN = true;
+                if !was_down
+                    && keymap::is_switch_combo(make, CONTROL, LEFT_ALT, ALTGR)
+                {
+                    keymap::toggle_and_save();
+                    return None;
+                }
+            }
+        }
         if released {
             return None;
-        }
-        // Window-layer keys. The layer is told about the event here, from the
-        // keyboard driver that owns the scancodes; it never polls the keyboard
-        // itself. A consumed chord is not passed on to the console reader.
-        if ALT {
-            match make {
-                0x0F => {
-                    crate::gfx::platform::window_alt_tab(SHIFT);
-                    return None;
-                }
-                0x3E => {
-                    crate::gfx::platform::window_close_active();
-                    return None;
-                }
-                0x02 | 0x03 | 0x04 => {
-                    crate::gfx::platform::open_demo_window((make - 0x02) as u32 + 1);
-                    return None;
-                }
-                _ => {}
-            }
         }
         if let Some(sequence) = keymap::sequence_for_make(make) {
             return pending(sequence);
         }
-        keymap::byte_for_make(make, SHIFT, CAPS, CONTROL)
+        let mods = keymap::Mods {
+            shift: SHIFT,
+            caps: CAPS,
+            control: CONTROL,
+            altgr: ALTGR,
+        };
+        let mut encoded = [0u8; 4];
+        let count = keymap::encode_key(keymap::current(), make, mods, &mut encoded);
+        match count {
+            0 => None,
+            1 => Some(encoded[0]),
+            _ => pending(&encoded[..count]),
+        }
     }
 }
 
@@ -259,7 +270,6 @@ pub fn read_byte() -> u8 {
     }
 }
 
-
 /// True when the 8042 reports a keyboard controller. This is diagnostic only.
 pub fn keyboard_present() -> bool {
     status() != 0xFF
@@ -282,18 +292,6 @@ pub fn pump_pointer() {
         pointer().feed(event);
         received = true;
     }
-    // The PS/2 mouse is polled here too when it exists: the window layer needs
-    // clicks and movement even on a machine with no USB mouse.
-    if mouse_ready() {
-        while let Some(mouse) = poll_mouse() {
-            pointer().feed(MouseEvent {
-                buttons: mouse.buttons,
-                dx: mouse.dx,
-                dy: mouse.dy,
-            });
-            received = true;
-        }
-    }
     if !received {
         return;
     }
@@ -311,9 +309,6 @@ pub fn pump_pointer() {
         CLICKS = presses;
     }
     let (x, y) = crate::gfx::platform::cursor().unwrap_or((0, 0));
-    if presses > reported && pointer().buttons() & MOUSE_LEFT != 0 {
-        crate::gfx::platform::window_pointer_click(x, y);
-    }
     crate::kprintln!(
         "[mouse] click      buttons 0x{:02x} at {},{} | {} report(s)",
         pointer().buttons(),

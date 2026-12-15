@@ -1,6 +1,5 @@
 
 use alloc::string::String;
-use alloc::vec::Vec;
 
 use crate::{acpi, ahci, apic, bench, bluetooth, bootinfo, clock, cpu, fs_mount, gpt, heap, input, installer, interrupts, irq, memmap, net, nvme, paging, pci, power, process, profile, sched, serial, smp, splash, user, users, vfs, xhci, CODENAME, VERSION};
 
@@ -11,7 +10,6 @@ const HISTORY_LEN: usize = 128;
 static mut LINE: [u8; LINE_MAX] = [0; LINE_MAX];
 
 struct Shell {
-    show_banner: bool,
     history: [[u8; HISTORY_LEN]; HISTORY_MAX],
     history_len: [usize; HISTORY_MAX],
     history_count: usize,
@@ -21,7 +19,6 @@ struct Shell {
 impl Shell {
     const fn new() -> Shell {
         Shell {
-            show_banner: true,
             history: [[0; HISTORY_LEN]; HISTORY_MAX],
             history_len: [0; HISTORY_MAX],
             history_count: 0,
@@ -151,18 +148,30 @@ impl Shell {
 
     /// Read a credential without recording it in history or echoing it. The
     /// caller must consume the returned bytes before the next shell command.
+    ///
+    /// Input is UTF-8 bytes and the line keeps the exact code points the
+    /// keyboard produced; each code point is masked by one `*` and removed as
+    /// a whole character on Backspace.
     fn read_secret(&mut self) -> Option<usize> {
         let mut len = 0usize;
+        let mut utf8 = crate::keymap::text::Utf8Decoder::new();
         loop {
             let byte = input::read_byte();
+            if utf8.is_pending() || byte >= 0x80 {
+                if let Some(ch) = utf8.feed(byte) {
+                    if !ch.is_control() && push_line_char(&mut len, ch) {
+                        serial::write_byte(b'*');
+                    }
+                }
+                continue;
+            }
             match byte {
                 b'\r' | b'\n' => {
                     serial::write_str("\n");
                     return Some(len);
                 }
                 0x7F | 0x08 => {
-                    if len > 0 {
-                        len -= 1;
+                    if pop_line_char(&mut len).is_some() {
                         serial::write_str("\x08 \x08");
                     }
                 }
@@ -171,9 +180,7 @@ impl Shell {
                     return None;
                 }
                 0x20..=0x7E => {
-                    if len < LINE_MAX {
-                        write_line_byte(len, byte);
-                        len += 1;
+                    if push_line_char(&mut len, byte as char) {
                         serial::write_byte(b'*');
                     }
                 }
@@ -184,18 +191,26 @@ impl Shell {
 
     fn read_line(&mut self) -> Option<usize> {
         let mut len = 0usize;
+        let mut utf8 = crate::keymap::text::Utf8Decoder::new();
         self.history_pos = self.history_count;
 
         loop {
             let byte = input::read_byte();
+            if utf8.is_pending() || byte >= 0x80 {
+                if let Some(ch) = utf8.feed(byte) {
+                    if !ch.is_control() && push_line_char(&mut len, ch) {
+                        echo_char(ch);
+                    }
+                }
+                continue;
+            }
             match byte {
                 b'\r' | b'\n' => {
                     serial::write_str("\n");
                     return Some(len);
                 }
                 0x7F | 0x08 => {
-                    if len > 0 {
-                        len -= 1;
+                    if pop_line_char(&mut len).is_some() {
                         serial::write_str("\x08 \x08");
                     }
                 }
@@ -209,6 +224,7 @@ impl Shell {
                 }
                 0x15 => {
                     len = 0;
+                    utf8.reset();
                     redraw(len);
                 }
                 b'\t' => {
@@ -220,9 +236,7 @@ impl Shell {
                     redraw(len);
                 }
                 0x20..=0x7E => {
-                    if len < LINE_MAX {
-                        write_line_byte(len, byte);
-                        len += 1;
+                    if push_line_char(&mut len, byte as char) {
                         serial::write_byte(byte);
                     }
                 }
@@ -258,6 +272,28 @@ fn write_line_byte(index: usize, byte: u8) {
     }
 }
 
+fn line_slice() -> &'static mut [u8] {
+    // SAFETY: only the shell thread touches LINE, exactly as with the helpers
+    // above; the slice points at the static buffer itself.
+    unsafe { core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(LINE) as *mut u8, LINE_MAX) }
+}
+
+fn push_line_char(len: &mut usize, ch: char) -> bool {
+    crate::keymap::text::append_char(line_slice(), len, ch) > 0
+}
+
+fn pop_line_char(len: &mut usize) -> Option<char> {
+    crate::keymap::text::pop_char(line_slice(), len)
+}
+
+fn echo_char(ch: char) {
+    let mut encoded = [0u8; 4];
+    let count = crate::keymap::text::encode_char(ch, &mut encoded);
+    for byte in &encoded[..count] {
+        serial::write_byte(*byte);
+    }
+}
+
 fn line_text(len: usize) -> &'static str {
     let len = len.min(LINE_MAX);
     let pointer = core::ptr::addr_of!(LINE) as *const u8;
@@ -275,17 +311,24 @@ fn redraw(len: usize) {
     }
 }
 
-fn prompt<'a>(account: &'a users::Account, cwd: &'a mut [u8; vfs::PATH_MAX], ush: bool) -> ui::Prompt<'a> {
-    let cwd_text = vfs::cwd_into(cwd)
+fn print_prompt() {
+    let account = users::shell_account();
+    serial::write_str("\x1b[38;5;51m");
+    serial::write_str(account.name());
+    serial::write_str("\x1b[0m\x1b[38;5;244m@angelos:\x1b[0m\x1b[38;5;213m");
+    let mut cwd = [0u8; vfs::PATH_MAX];
+    let cwd_text = vfs::cwd_into(&mut cwd)
         .and_then(|len| core::str::from_utf8(&cwd[..len]).ok())
         .unwrap_or("/");
-    ui::Prompt {
-        name: account.name(), path: cwd_text, root: account.is_root(), layout: "US", ush,
+    serial::write_str(cwd_text);
+    serial::write_str("\x1b[0m\x1b[38;5;244m[");
+    serial::write_str(crate::keymap::current().label());
+    serial::write_str("]\x1b[0m");
+    if account.is_root() {
+        serial::write_str("\x1b[38;5;203m#\x1b[0m ");
+    } else {
+        serial::write_str("\x1b[38;5;244m$\x1b[0m ");
     }
-}
-
-fn print_prompt() {
-    crate::kprint!("{}", prompt(&users::shell_account(), &mut [0; vfs::PATH_MAX], false));
 }
 
 fn ask_secret(label: &str) -> Option<usize> {
@@ -294,5 +337,17 @@ fn ask_secret(label: &str) -> Option<usize> {
 }
 
 fn print_welcome() {
-    crate::kprint!("{}", ui::Banner(VERSION, "angel"));
+    // Do not clear the framebuffer console here: the banner stays in the
+    // background and the boot log remains visible above the first prompt on a
+    // real display. Serial terminals still get a compact separator.
+    crate::kprintln!("");
+    crate::kprintln!("  profile  \x1b[38;5;213m{}\x1b[0m   tick {} Hz", profile::current().name(), interrupts::tick_hz());
+    crate::kprintln!("  boot     {} ms to prompt", crate::boot_time_ms());
+    crate::kprintln!(
+        "  layout   \x1b[38;5;213m{}\x1b[0m (Ctrl+Alt+L switches; layout [us|de])",
+        crate::keymap::current().label()
+    );
+    crate::kprintln!("  shell    type \x1b[1mhelp\x1b[0m for the command list");
+    crate::kprintln!("");
 }
+
