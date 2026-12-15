@@ -24,7 +24,7 @@ static RAW: &[u8] = include_bytes!("../../build/splash/angelos.rgba");
 /// Generated once by `scripts/gen-font.py`; the boot path only expands alpha
 /// cells, so there is no font engine in the kernel.
 static FONT: &[u8] = include_bytes!("../../assets/font/angel-13x15.fnt");
-const FONT_MAGIC: [u8; 8] = *b"ANGLFONT";
+const FONT_MAGIC: &[u8; 8] = b"ANGLFONT";
 const FONT_HEADER: usize = 12;
 const CONSOLE_MARGIN: u32 = 16;
 const BANNER_TOP: u32 = 8;
@@ -957,3 +957,4 @@ pub fn self_test() -> (usize, usize) {
 
     (checks, failures)
 }
+
