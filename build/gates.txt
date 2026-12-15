@@ -1,26 +1,24 @@
-branch=ci/iso2
-base=d853b9f8b14c9739fcde167cb5595144afff5c3a
+branch=feat/hotplug
+base=bd5b08bd5fb8c6ad60c3db0d143491cb96ce97be
 reapply=false
 From https://github.com/Lunoriy/AngelOS
- * [new branch]      ci/iso-bootstrap -> origin/ci/iso-bootstrap
-Switched to a new branch 'integrate/ci/iso2'
+   07dfab1..9ecf4be  freebuff/a6332a3642d70f050111b53d -> origin/freebuff/a6332a3642d70f050111b53d
+Switched to a new branch 'integrate/feat/hotplug'
 M	build/gates.txt
-branch 'integrate/ci/iso2' set up to track 'origin/main'.
+branch 'integrate/feat/hotplug' set up to track 'origin/main'.
 checkout code=0
 Auto-merging CHANGELOG.md
 CONFLICT (content): Merge conflict in CHANGELOG.md
+Auto-merging kernel/src/shell/part12.rs
+Auto-merging kernel/src/vfs.rs
+CONFLICT (content): Merge conflict in kernel/src/vfs.rs
 Automatic merge failed; fix conflicts and then commit the result.
 merge code=1
-unmerged: CHANGELOG.md
+unmerged: CHANGELOG.md kernel/src/vfs.rs
 main.rs: no conflict
 md union CHANGELOG.md code=0
+Updated 1 path from the index
+theirs kernel/src/vfs.rs code=0
 commit code=0
-head is now a576bae
-a576bae ci: add the ISO build workflow and documentation
-stage gates
-gate check=0 build=0 docs=0 smoke=0
-stage record
-stage gates
-gate check=0 build=0 docs=0 smoke=0
-stage gates
-gate check=0 build=0 docs=0 smoke=0
+head is now b8f6fd4
+b8f6fd4 usb: handle connect and disconnect events at run time

@@ -7,12 +7,15 @@
 //! to the `AngelData` partition through `store.rs`; without that partition the
 //! tree remains RAM-only and reports that honestly.
 //!
-//! Files are real VFS nodes with owner/mode and up to 4 KiB of content. The
+//! Files are real VFS nodes with owner/mode and up to 256 KiB of content. The
 //! persistent file table is independent of the directory table. When an
 //! AngelFS volume is mounted on a directory, that subtree is a mirror of the
-//! volume: mutations below the mount point are committed to AngelFS first and
-//! then applied to the tree, and the legacy store stops recording the mirrored
-//! nodes. Without a mount every path behaves exactly as before.
+//! volume: the mirror keeps names, owners, modes and sizes, mutations below
+//! the mount point are committed to AngelFS first and then applied to the
+//! tree, reads of file content go through AngelFS block-wise, and the legacy
+//! store stops recording the mirrored nodes. Without a mount every path is
+//! RAM-backed and the legacy store still persists files up to its own smaller
+//! limit (16 files, 4096 bytes each), reporting a warning when it cannot.
 //!
 //! A USB stick is the one read-only window: `stat`, `list` and `read_file` ask
 //! `usb_mount` first, and a path below `/usb` is answered from the stick's
@@ -29,8 +32,13 @@ use crate::sync::SpinLock;
 
 pub const NAME_MAX: usize = 32;
 pub const PATH_MAX: usize = 160;
-pub const MAX_NODES: usize = 64;
-pub const FILE_CONTENT_MAX: usize = store::FILE_MAX;
+/// Node table size. One fully loaded AngelFS volume (620 inodes) plus the
+/// default directories fits, with room for dead nodes that are not compacted.
+pub const MAX_NODES: usize = 1024;
+/// Live files the VFS accepts, matching the AngelFS inode count.
+pub const MAX_FILES: usize = angelfs::INODE_COUNT;
+/// Per-file limit, matching the AngelFS version 2 file limit.
+pub const FILE_CONTENT_MAX: usize = angelfs::MAX_FILE_BYTES;
 
 const MODE_DIR: u16 = 0o755;
 const MODE_PRIVATE: u16 = 0o700;
@@ -75,6 +83,9 @@ struct Node {
     mode: u16,
     alive: bool,
     is_dir: bool,
+    /// File size in bytes. For a mirrored file this is the size in AngelFS;
+    /// the content itself stays on disk and is read block-wise.
+    size: usize,
     content: Vec<u8>,
 }
 
@@ -206,7 +217,7 @@ fn entry(state: &State, index: usize) -> Option<Entry> {
         gid: node.gid,
         mode: node.mode,
         children: node.children.iter().filter(|child| live(state, **child)).count(),
-        size: node.content.len(),
+        size: node.size,
         is_dir: node.is_dir,
     })
 }
@@ -232,6 +243,7 @@ fn push_node(
         mode,
         alive: true,
         is_dir: true,
+        size: 0,
         content: Vec::new(),
     });
     state.nodes[parent].children.push(index);
@@ -246,7 +258,7 @@ fn live_file_count(state: &State) -> usize {
         .count()
 }
 
-fn push_file(
+fn push_file_node(
     state: &mut State,
     parent: usize,
     name: &str,
@@ -254,15 +266,17 @@ fn push_file(
     gid: u32,
     mode: u16,
     content: &[u8],
+    size: usize,
+    mirrored: bool,
 ) -> Result<usize, &'static str> {
     if state.nodes.len() >= MAX_NODES {
         return Err("VFS node table full");
     }
-    if live_file_count(state) >= store::MAX_FILES {
+    if live_file_count(state) >= MAX_FILES {
         return Err("file table full");
     }
-    if content.len() > FILE_CONTENT_MAX {
-        return Err("file content exceeds 4096 bytes");
+    if size > FILE_CONTENT_MAX || content.len() > FILE_CONTENT_MAX {
+        return Err("file content exceeds 262144 bytes");
     }
     let index = state.nodes.len();
     state.nodes.push(Node {
@@ -274,10 +288,38 @@ fn push_file(
         mode,
         alive: true,
         is_dir: false,
-        content: content.to_vec(),
+        size,
+        content: if mirrored { Vec::new() } else { content.to_vec() },
     });
     state.nodes[parent].children.push(index);
     Ok(index)
+}
+
+fn push_file(
+    state: &mut State,
+    parent: usize,
+    name: &str,
+    uid: u32,
+    gid: u32,
+    mode: u16,
+    content: &[u8],
+) -> Result<usize, &'static str> {
+    let size = content.len();
+    push_file_node(state, parent, name, uid, gid, mode, content, size, false)
+}
+
+/// A file inside a mounted volume keeps only its size in the mirror; its
+/// content is read from AngelFS through the block layer.
+fn push_mirrored_file(
+    state: &mut State,
+    parent: usize,
+    name: &str,
+    uid: u32,
+    gid: u32,
+    mode: u16,
+    size: usize,
+) -> Result<usize, &'static str> {
+    push_file_node(state, parent, name, uid, gid, mode, &[], size, true)
 }
 
 fn mkdir_at(
@@ -511,6 +553,7 @@ pub fn init() -> bool {
         mode: MODE_DIR,
         alive: true,
         is_dir: true,
+        size: 0,
         content: Vec::new(),
     });
     if let Some(mut records) = loaded {
@@ -534,7 +577,11 @@ pub fn init() -> bool {
         && ensure_dir(&mut state, "/etc", 0, 0, MODE_DIR)
         && ensure_dir(&mut state, "/bin", 0, 0, MODE_DIR)
         && ensure_dir(&mut state, "/dev", 0, 0, MODE_DIR)
-        && ensure_dir(&mut state, "/mnt", 0, 0, MODE_DIR);
+        && ensure_dir(&mut state, "/mnt", 0, 0, MODE_DIR)
+        && ensure_dir(&mut state, "/usr", 0, 0, MODE_DIR)
+        && ensure_dir(&mut state, "/usr/pkgs", 0, 0, MODE_DIR)
+        && ensure_dir(&mut state, "/system", 0, 0, MODE_DIR)
+        && ensure_dir(&mut state, "/system/packages", 0, 0, MODE_DIR);
     if defaults {
         if let Some(root) = resolve_in(&state, "/root") {
             state.cwd = root;
@@ -582,7 +629,7 @@ pub fn inode_table() -> Vec<(u64, u64, String, bool, usize)> {
             node.parent as u64,
             node.name.clone(),
             node.is_dir,
-            node.content.len(),
+            node.size,
         ));
     }
     result
@@ -676,6 +723,72 @@ pub fn rmdir(path: &str, uid: u32, gid: u32) -> Result<(), &'static str> {
     result
 }
 
+/// Move or rename a file or directory inside the VFS. The package manager
+/// stages an install in a temporary directory and commits it with one rename.
+/// Paths inside a mounted AngelFS volume are refused because that mirror has
+/// no rename operation.
+pub fn rename(from: &str, to: &str, uid: u32, gid: u32) -> Result<(), &'static str> {
+    let mut state = TREE.lock();
+    if let Some(point) = state.mount.as_ref() {
+        if under_path(point, from) || under_path(point, to) {
+            return Err("rename is not supported inside a mounted volume");
+        }
+    }
+    let (from_parent_path, _from_name) = split_parent(from)?;
+    let (to_parent_path, to_name) = split_parent(to)?;
+    let from_parent = resolve_in(&state, from_parent_path).ok_or("source parent directory does not exist")?;
+    let to_parent = resolve_in(&state, to_parent_path).ok_or("destination parent directory does not exist")?;
+    let source = resolve_in(&state, from).ok_or("source does not exist")?;
+    if source == 0 {
+        return Err("cannot rename the root directory");
+    }
+    if !live(&state, source) {
+        return Err("source does not exist");
+    }
+    if !live(&state, from_parent) || !state.nodes[from_parent].is_dir {
+        return Err("source parent is not a directory");
+    }
+    if !live(&state, to_parent) || !state.nodes[to_parent].is_dir {
+        return Err("destination parent is not a directory");
+    }
+    if !permitted(&state.nodes[from_parent], uid, gid, ACCESS_WRITE | ACCESS_EXEC)
+        || !permitted(&state.nodes[to_parent], uid, gid, ACCESS_WRITE | ACCESS_EXEC)
+    {
+        return Err("permission denied");
+    }
+    if state.nodes[to_parent]
+        .children
+        .iter()
+        .any(|child| {
+            state
+                .nodes
+                .get(*child)
+                .map(|node| node.alive && node.name == to_name)
+                .unwrap_or(false)
+        })
+    {
+        return Err("destination already exists");
+    }
+    let mut cursor = to_parent;
+    loop {
+        if cursor == source {
+            return Err("cannot move a directory into itself");
+        }
+        if cursor == 0 {
+            break;
+        }
+        cursor = state.nodes[cursor].parent;
+    }
+    state.nodes[from_parent].children.retain(|child| *child != source);
+    state.nodes[to_parent].children.push(source);
+    state.nodes[source].parent = to_parent;
+    state.nodes[source].name = String::from(to_name);
+    drop(state);
+    let _ = persist();
+    let _ = persist_files();
+    Ok(())
+}
+
 pub fn create_file(
     path: &str,
     content: &[u8],
@@ -704,7 +817,7 @@ pub fn create_file(
             if state.nodes.len() >= MAX_NODES {
                 return Err("VFS node table full");
             }
-            if live_file_count(&state) >= store::MAX_FILES {
+            if live_file_count(&state) >= MAX_FILES {
                 return Err("file table full");
             }
             fs_mount::create_file(&relative, uid, gid, MODE_FILE)?;
@@ -713,7 +826,11 @@ pub fn create_file(
             }
             mirrored = true;
         }
-        let index = push_file(&mut state, parent, name, uid, gid, MODE_FILE, content)?;
+        let index = if mirrored {
+            push_mirrored_file(&mut state, parent, name, uid, gid, MODE_FILE, content.len())?
+        } else {
+            push_file(&mut state, parent, name, uid, gid, MODE_FILE, content)?
+        };
         entry(&state, index).ok_or("file disappeared")
     };
     if result.is_ok() && !mirrored {
@@ -724,7 +841,7 @@ pub fn create_file(
 
 pub fn write_file(path: &str, content: &[u8], uid: u32, gid: u32) -> Result<Entry, &'static str> {
     if content.len() > FILE_CONTENT_MAX {
-        return Err("file content exceeds 4096 bytes");
+        return Err("file content exceeds 262144 bytes");
     }
     let mut mirrored = false;
     let result = {
@@ -741,10 +858,14 @@ pub fn write_file(path: &str, content: &[u8], uid: u32, gid: u32) -> Result<Entr
         }
         if let Some(relative) = mount_relative(&state, path) {
             fs_mount::write_file(&relative, content)?;
+            state.nodes[index].content.clear();
+            state.nodes[index].size = content.len();
             mirrored = true;
+        } else {
+            state.nodes[index].content.clear();
+            state.nodes[index].content.extend_from_slice(content);
+            state.nodes[index].size = content.len();
         }
-        state.nodes[index].content.clear();
-        state.nodes[index].content.extend_from_slice(content);
         entry(&state, index).ok_or("file disappeared")
     };
     if result.is_ok() && !mirrored {
@@ -782,7 +903,43 @@ pub fn read_file(path: &str, uid: u32, gid: u32) -> Result<Vec<u8>, &'static str
     if !permitted(&state.nodes[index], uid, gid, ACCESS_READ) {
         return Err("permission denied");
     }
+    if let Some(relative) = mount_relative(&state, path) {
+        drop(state);
+        return fs_mount::read_file(&relative);
+    }
     Ok(state.nodes[index].content.clone())
+}
+
+/// Read up to `out.len()` bytes starting at `offset`. Files in a mounted
+/// volume are read block-wise through AngelFS without loading the rest of
+/// the file; RAM-backed files copy directly from their buffer. Returns the
+/// number of bytes copied, 0 at EOF.
+pub fn read_at(
+    path: &str,
+    offset: usize,
+    out: &mut [u8],
+    uid: u32,
+    gid: u32,
+) -> Result<usize, &'static str> {
+    let state = TREE.lock();
+    let index = resolve_in(&state, path).ok_or("file does not exist")?;
+    if !live(&state, index) || state.nodes[index].is_dir {
+        return Err("not a regular file");
+    }
+    if !permitted(&state.nodes[index], uid, gid, ACCESS_READ) {
+        return Err("permission denied");
+    }
+    if let Some(relative) = mount_relative(&state, path) {
+        drop(state);
+        return fs_mount::read_at(&relative, offset, out);
+    }
+    let content = &state.nodes[index].content;
+    if offset >= content.len() || out.is_empty() {
+        return Ok(0);
+    }
+    let amount = out.len().min(content.len() - offset);
+    out[..amount].copy_from_slice(&content[offset..offset + amount]);
+    Ok(amount)
 }
 
 pub fn unlink(path: &str, uid: u32, gid: u32) -> Result<(), &'static str> {
@@ -803,6 +960,7 @@ pub fn unlink(path: &str, uid: u32, gid: u32) -> Result<(), &'static str> {
             mirrored = true;
         }
         state.nodes[index].alive = false;
+        state.nodes[index].size = 0;
         state.nodes[index].content.clear();
         state.nodes[parent].children.retain(|child| *child != index);
         Ok(())
@@ -910,7 +1068,7 @@ pub fn in_mount(path: &str) -> bool {
 /// Import one node from a mounted volume into the mirror tree. Permission
 /// checks were done once for the mount point; every imported node keeps the
 /// owner and mode stored in the volume.
-fn import_node(state: &mut State, path: &str, info: &EntryInfo, content: &[u8]) -> bool {
+fn import_node(state: &mut State, path: &str, info: &EntryInfo) -> bool {
     let Ok((parent_path, name)) = split_parent(path) else {
         return false;
     };
@@ -920,7 +1078,16 @@ fn import_node(state: &mut State, path: &str, info: &EntryInfo, content: &[u8]) 
     if info.is_dir {
         push_node(state, parent, name, info.uid, info.gid, info.mode).is_ok()
     } else {
-        push_file(state, parent, name, info.uid, info.gid, info.mode, content).is_ok()
+        push_mirrored_file(
+            state,
+            parent,
+            name,
+            info.uid,
+            info.gid,
+            info.mode,
+            info.size as usize,
+        )
+        .is_ok()
     }
 }
 
@@ -934,6 +1101,7 @@ fn detach_subtree(state: &mut State, index: usize) {
         if let Some(item) = state.nodes.get_mut(node) {
             item.alive = false;
             item.children.clear();
+            item.size = 0;
             item.content.clear();
         }
     }
@@ -985,13 +1153,13 @@ pub fn mount_angelfs(point: &str, uid: u32, gid: u32) -> Result<(), &'static str
         let _ = fs_mount::unmount();
         return Err("volume holds more nodes than the VFS mirror can hold");
     }
-    if files > store::MAX_FILES {
+    if files > MAX_FILES {
         let _ = fs_mount::unmount();
         return Err("volume holds more files than the VFS mirror supports");
     }
     if entries.iter().any(|(_, info)| info.size as usize > FILE_CONTENT_MAX) {
         let _ = fs_mount::unmount();
-        return Err("volume holds a file larger than the 4096-byte VFS mirror");
+        return Err("volume holds a file larger than the 256 KiB VFS mirror");
     }
 
     let baseline = state.nodes.len();
@@ -1000,15 +1168,7 @@ pub fn mount_angelfs(point: &str, uid: u32, gid: u32) -> Result<(), &'static str
     let mut imported = true;
     for (relative, info) in &entries {
         let path = alloc::format!("{}{}", canonical, relative);
-        let content = if info.is_dir {
-            Vec::new()
-        } else {
-            match fs_mount::read_file(relative) {
-                Ok(content) => content,
-                Err(_) => Vec::new(),
-            }
-        };
-        if !import_node(&mut state, &path, info, &content) {
+        if !import_node(&mut state, &path, info) {
             imported = false;
             break;
         }
