@@ -17,6 +17,8 @@
 
 ![AngelOS kernel self-tests passing at the shell](docs/images/screenshot-tests.png)
 
+![AngelOS boot splash and the login screen after it](docs/media/splash/splash.png) ![Login screen after the AngelOS splash](docs/media/splash/login-after-splash.png)
+
 ## What AngelOS is
 
 AngelOS is a small x86-64 operating system written from scratch. No Linux and no libc: the kernel is `no_std` Rust with its own page tables, scheduler, interrupts and drivers.

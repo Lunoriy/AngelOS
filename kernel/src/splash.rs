@@ -9,6 +9,7 @@
 //! validated raw RGBA asset. There is no PNG/JPEG decoder in the UEFI image.
 
 use crate::uefi::{self, BootServices, Guid, SystemTable};
+use angel_splash::{self, SplashStep};
 use core::ptr;
 
 const HEADER_BYTES: usize = 20;
@@ -77,6 +78,8 @@ struct GopModeInfo {
 pub use angel_bootinfo::Screen;
 
 static mut SCREEN: Screen = Screen::EMPTY;
+static mut BOOT_SPLASH_ACTIVE: bool = false;
+static mut BOOT_SPLASH_STEP: u8 = 0;
 
 /// Framebuffer geometry captured before `ExitBootServices`. Valid only if the
 /// GOP was available and the current mode has a directly addressable surface.
@@ -84,6 +87,24 @@ pub fn info() -> Screen {
     // SAFETY: written once during boot before the scheduler exists. After that
     // the field is read-only; `Screen` is a plain Copy aggregate.
     unsafe { SCREEN }
+}
+
+fn boot_splash_active() -> bool {
+    // SAFETY: single boot-time writer, read afterwards.
+    unsafe { BOOT_SPLASH_ACTIVE }
+}
+
+/// One repaint per milestone, in order, and only while the splash owns the
+/// screen. It never waits, retries or fails the boot.
+fn boot_splash_step(screen: &Screen, step: SplashStep) -> bool {
+    // SAFETY: single boot-time writer, no interrupts call here.
+    unsafe {
+        if !BOOT_SPLASH_ACTIVE || step as u8 <= BOOT_SPLASH_STEP {
+            return false;
+        }
+        BOOT_SPLASH_STEP = step as u8;
+    }
+    angel_splash::mark(screen, step)
 }
 
 #[derive(Clone, Copy)]
@@ -196,10 +217,29 @@ pub fn restore(screen: Screen) -> bool {
             return false;
         }
     }
+    let legacy_console = unsafe { CONSOLE.active };
     // SAFETY: BootInfo is the single boot-time writer; this runs once before
     // the scheduler starts and before the first mirrored framebuffer write.
     unsafe {
         SCREEN = screen;
+    }
+    if angel_splash::enabled() && angel_splash::available(&screen) {
+        // The memory map has just been re-parsed before this call. Repaint the
+        // step line once; the loader already painted the base frame.
+        unsafe {
+            BOOT_SPLASH_ACTIVE = true;
+            BOOT_SPLASH_STEP = 0;
+            CONSOLE.active = false;
+        }
+        if legacy_console {
+            let _ = angel_splash::paint(&screen, SplashStep::MemoryMap);
+            // SAFETY: single boot-time writer.
+            unsafe {
+                BOOT_SPLASH_STEP = SplashStep::MemoryMap as u8;
+            }
+        } else {
+            let _ = boot_splash_step(&screen, SplashStep::MemoryMap);
+        }
     }
     true
 }
@@ -220,15 +260,16 @@ pub fn map_framebuffer() -> bool {
     };
     let bytes = (end.saturating_sub(base)) as usize;
     if let Some(permissions) = crate::paging::permissions(base) {
-        if permissions.physical == base {
-            return true;
+        if permissions.physical != base && !crate::paging::map_mmio(base, bytes) {
+            return disable_console();
         }
+    } else if !crate::paging::map_mmio(base, bytes) {
+        return disable_console();
     }
-    if crate::paging::map_mmio(base, bytes) {
-        true
-    } else {
-        disable_console()
+    if boot_splash_active() {
+        let _ = boot_splash_step(&screen, SplashStep::Framebuffer);
     }
+    true
 }
 
 /// Paint the banner and initialize the live console after the kernel has
@@ -240,6 +281,10 @@ pub fn paint_after_handoff() -> bool {
     if !screen.valid || screen.base == 0 {
         return false;
     }
+    if boot_splash_active() {
+        let _ = boot_splash_step(&screen, SplashStep::Framebuffer);
+        return true;
+    }
     clear(&screen);
     let mut banner_bottom = 0u32;
     if let Ok(image) = load_logo() {
@@ -248,6 +293,24 @@ pub fn paint_after_handoff() -> bool {
         }
     }
     console_init(&screen, banner_bottom);
+    true
+}
+
+/// Light the last milestone, clear the complete surface and hand the display
+/// to the normal boot console. Called when the shell gate starts; a no-op when
+/// the splash never took the screen.
+pub fn finish_boot_splash() -> bool {
+    if !boot_splash_active() {
+        return false;
+    }
+    let screen = info();
+    let _ = boot_splash_step(&screen, SplashStep::StartingShell);
+    clear(&screen);
+    unsafe {
+        BOOT_SPLASH_ACTIVE = false;
+        BOOT_SPLASH_STEP = 0;
+    }
+    console_init(&screen, 0);
     true
 }
 
@@ -737,6 +800,9 @@ fn console_init(screen: &Screen, banner_bottom: u32) {
 /// `serial::write_byte`, so the live boot log and the shell both stay visible on
 /// a real display while the UART remains the primary diagnostic transport.
 pub fn console_byte(byte: u8) {
+    if boot_splash_active() {
+        return;
+    }
     // SAFETY: the console is written only by the boot/shell thread. Serial
     // output from interrupt handlers is limited to deliberate fatal dumps and
     // runs after the machine has already stopped.
@@ -854,6 +920,9 @@ pub struct Surface {
 /// The text grid as a drawing surface. `None` when there is no framebuffer or
 /// no font, so a panel leaves the display to the serial log.
 pub fn surface() -> Option<Surface> {
+    if boot_splash_active() {
+        return None;
+    }
     // SAFETY: the console fields are read, never written, here.
     let active = unsafe { CONSOLE.active };
     if !active {

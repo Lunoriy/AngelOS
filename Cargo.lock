@@ -7,6 +7,7 @@ name = "angel-boot"
 version = "0.1.0"
 dependencies = [
  "angel-bootinfo",
+ "angel-splash",
 ]
 
 [[package]]
@@ -16,6 +17,13 @@ version = "0.1.0"
 [[package]]
 name = "angel-installer"
 version = "0.1.0"
+
+[[package]]
+name = "angel-splash"
+version = "0.1.0"
+dependencies = [
+ "angel-bootinfo",
+]
 
 [[package]]
 name = "angeldhcp"
@@ -34,6 +42,7 @@ name = "angelos-kernel"
 version = "0.1.0"
 dependencies = [
  "angel-bootinfo",
+ "angel-splash",
  "angeldhcp",
  "angeldns",
  "angelfs",

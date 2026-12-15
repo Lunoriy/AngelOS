@@ -613,6 +613,9 @@ pub extern "efiapi" fn efi_main(image: Handle, system_table: *mut SystemTable) -
     }
 
     let screen = framebuffer(boot);
+    // Best effort first frame as soon as the loader owns the display geometry.
+    // A failed paint never changes the boot path or its result.
+    let _ = angel_splash::paint(&screen, angel_splash::SplashStep::None);
     bootln!(
         "[loader] framebuffer {}x{} stride {} base {:#x}",
         screen.width,
@@ -677,6 +680,8 @@ pub extern "efiapi" fn efi_main(image: Handle, system_table: *mut SystemTable) -
         usable / (1024 * 1024)
     );
 
+    // Mark the loader milestone before firmware is released. Best effort only.
+    let _ = angel_splash::mark(&screen, angel_splash::SplashStep::LoaderDone);
     bootln!("[loader] handoff    ExitBootServices");
     if let Err(status) = exit_boot_services(boot, image, map_key) {
         bootln!("[loader] fatal      ExitBootServices {:#x}", status);

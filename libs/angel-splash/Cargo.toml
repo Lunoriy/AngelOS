@@ -1,0 +1,9 @@
+[package]
+name = "angel-splash"
+version = "0.1.0"
+edition = "2021"
+description = "AngelOS! boot splash: code-drawn mark, wordmark, step line and status"
+publish = false
+
+[dependencies]
+angel-bootinfo = { path = "../angel-bootinfo" }

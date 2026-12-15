@@ -12,6 +12,7 @@ a new `## [<version>] - <date>` section.
 
 ### Added
 
+- Boot splash: the loader and first kernel steps draw the AngelOS mark, wordmark, four-step progress line and `Starting ...` from code with the existing 13x15 font, and clear the surface before the normal console; see `docs/media/splash/`.
 - Package management: `pkg list`, `pkg available`, `pkg install <name>`,
   `pkg remove <name>` and `pkg info <name>` install plain ustar packages from
   `/system/packages` into `/usr/pkgs/<name>/<version>/`, check the index

@@ -400,6 +400,10 @@ where
     N: Fn() -> u64,
     W: FnMut(u64),
 {
+    // The shell gate is the last boot milestone: clear the splash and hand the
+    // screen to the normal boot console before the first prompt is written.
+    #[cfg(any(target_os = "none", target_os = "uefi"))]
+    crate::splash::finish_boot_splash();
     if let Some(account) = verifier.setup_account() {
         if !first_boot(console, verifier, account) {
             return false;
