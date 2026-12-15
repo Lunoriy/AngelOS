@@ -1,18 +1,235 @@
-branch=boot-menu
-base=4b025b8cb0993f064be71ddc897a5510dcbc82ad
+branch=ci/iso-persist
+base=2fd53ff2e16f2fda5cfe12c4b4f10b5ab0522eae
 reapply=false
-Switched to a new branch 'integrate/boot-menu'
+Switched to a new branch 'integrate/ci/iso-persist'
 M	build/gates.txt
-branch 'integrate/boot-menu' set up to track 'origin/main'.
+branch 'integrate/ci/iso-persist' set up to track 'origin/main'.
 checkout code=0
-Auto-merging boot/angel-boot/src/main.rs
-Automatic merge went well; stopped before committing as requested
-merge code=0
-unmerged: 
+Auto-merging .github/workflows/iso.yml
+CONFLICT (add/add): Merge conflict in .github/workflows/iso.yml
+Auto-merging CHANGELOG.md
+CONFLICT (content): Merge conflict in CHANGELOG.md
+Auto-merging README.md
+CONFLICT (content): Merge conflict in README.md
+Auto-merging docs/ISO.md
+CONFLICT (add/add): Merge conflict in docs/ISO.md
+Auto-merging kernel/src/block.rs
+CONFLICT (content): Merge conflict in kernel/src/block.rs
+Auto-merging kernel/src/shell/part09.rs
+CONFLICT (content): Merge conflict in kernel/src/shell/part09.rs
+Auto-merging kernel/src/usb_msc.rs
+CONFLICT (add/add): Merge conflict in kernel/src/usb_msc.rs
+Auto-merging scripts/iso-boot-proof.sh
+CONFLICT (add/add): Merge conflict in scripts/iso-boot-proof.sh
+Auto-merging scripts/make-iso.sh
+CONFLICT (add/add): Merge conflict in scripts/make-iso.sh
+Automatic merge failed; fix conflicts and then commit the result.
+merge code=1
+unmerged: .github/workflows/iso.yml CHANGELOG.md README.md docs/ISO.md kernel/src/block.rs kernel/src/shell/part09.rs kernel/src/usb_msc.rs scripts/iso-boot-proof.sh scripts/make-iso.sh
 main.rs: no conflict
+Updated 1 path from the index
+theirs .github/workflows/iso.yml code=0
+md union CHANGELOG.md code=0
+md union README.md code=0
+md union docs/ISO.md code=0
+Updated 1 path from the index
+theirs kernel/src/block.rs code=0
+Updated 1 path from the index
+theirs kernel/src/shell/part09.rs code=0
+Updated 1 path from the index
+theirs kernel/src/usb_msc.rs code=0
+Updated 1 path from the index
+theirs scripts/iso-boot-proof.sh code=0
+Updated 1 path from the index
+theirs scripts/make-iso.sh code=0
 commit code=0
-head is now f61aa52
-f61aa52 feat: add the boot menu
+head is now 4424f7b
+4424f7b ci: add ISO build and boot proof workflow
 stage gates
-gate check=0 build=0 docs=0 smoke=0
+gate check=101 build=101 docs=0 smoke=1
+--- check tail
+[1m[92m    Checking[0m angel-bootinfo v0.1.0 (/home/runner/work/AngelOS/AngelOS/libs/angel-bootinfo)
+[1m[92m    Checking[0m angeldhcp v0.1.0 (/home/runner/work/AngelOS/AngelOS/libs/angeldhcp)
+[1m[92m    Checking[0m angeldns v0.1.0 (/home/runner/work/AngelOS/AngelOS/libs/angeldns)
+[1m[92m    Checking[0m angelfs v0.1.0 (/home/runner/work/AngelOS/AngelOS/libs/angelfs)
+[1m[92m    Checking[0m angel-splash v0.1.0 (/home/runner/work/AngelOS/AngelOS/libs/angel-splash)
+[1m[92m    Checking[0m files-view v0.1.0 (/home/runner/work/AngelOS/AngelOS/libs/files-view)
+[1m[92m    Checking[0m angel-installer v0.1.0 (/home/runner/work/AngelOS/AngelOS/boot/angel-installer)
+[1m[92m    Checking[0m angel-boot v0.1.0 (/home/runner/work/AngelOS/AngelOS/boot/angel-boot)
+[1m[91merror[0m[1m: couldn't read `boot/angel-installer/src/../../../build/esp/EFI/BOOT/BOOTX64.EFI`: No such file or directory (os error 2)[0m
+  [1m[94m--> [0mboot/angel-installer/src/main.rs:21:23
+   [1m[94m|[0m
+[1m[94m21[0m [1m[94m|[0m const LOADER: &[u8] = include_bytes!("../../../build/esp/EFI/BOOT/BOOTX64.EFI");
+   [1m[94m|[0m                       [1m[91m^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^[0m
+
+[1m[91merror[0m[1m: couldn't read `boot/angel-installer/src/../../../build/esp/EFI/BOOT/KERNEL.ELF`: No such file or directory (os error 2)[0m
+  [1m[94m--> [0mboot/angel-installer/src/main.rs:22:23
+   [1m[94m|[0m
+[1m[94m22[0m [1m[94m|[0m const KERNEL: &[u8] = include_bytes!("../../../build/esp/EFI/BOOT/KERNEL.ELF");
+   [1m[94m|[0m                       [1m[91m^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^[0m
+
+[1m[91merror[0m: could not compile `angel-installer` (bin "angel-installer") due to 2 previous errors
+[1m[33mwarning[0m: build failed, waiting for other jobs to finish...
+--- build tail
+    [1m[94m|[0m
+[1m[94m470[0m [1m[94m|[0m pub use kernel_side::{capture, flush, init, path, EFFECTIVE_CAP};
+    [1m[94m|[0m                                [1m[33m^^^^^[0m        [1m[33m^^^^[0m  [1m[33m^^^^^^^^^^^^^[0m
+    [1m[94m|[0m
+    [1m[94m= [0m[1mnote[0m: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+[1m[91merror[E0425][0m[1m: cannot find function `command_usb` in this scope[0m
+   [1m[94m--> [0mkernel/src/shell/part12.rs:191:18
+    [1m[94m|[0m
+[1m[94m191[0m [1m[94m|[0m         "usb" => command_usb(args),
+    [1m[94m|[0m                  [1m[91m^^^^^^^^^^^[0m [1m[91mnot found in this scope[0m
+    [1m[94m|[0m
+[1m[92mnote[0m: similarly named function `command_ls` defined here
+   [1m[94m--> [0mkernel/src/shell/part05.rs:34:1
+    [1m[94m|[0m
+[1m[94m 34[0m [1m[94m|[0m fn command_ls(args: &[&str]) {
+    [1m[94m|[0m [1m[92m^^^^^^^^^^^^^^^^^^^^^^^^^^^^[0m
+[1m[96mhelp[0m: a function with a similar name exists
+    [1m[94m|[0m
+[1m[94m191[0m [91m- [0m        "usb" => [91mcommand_usb[0m(args),
+[1m[94m191[0m [92m+ [0m        "usb" => [92mcommand_ls[0m(args),
+    [1m[94m|[0m
+
+[1m[91merror[E0425][0m[1m: cannot find function `command_usbdev` in this scope[0m
+   [1m[94m--> [0mkernel/src/shell/part12.rs:192:21
+    [1m[94m|[0m
+[1m[94m192[0m [1m[94m|[0m         "usbdev" => command_usbdev(args),
+    [1m[94m|[0m                     [1m[91m^^^^^^^^^^^^^^[0m [1m[91mnot found in this scope[0m
+    [1m[94m|[0m
+[1m[92mnote[0m: similarly named function `command_user` defined here
+   [1m[94m--> [0mkernel/src/shell/part04.rs:36:1
+    [1m[94m|[0m
+[1m[94m 36[0m [1m[94m|[0m fn command_user(args: &[&str]) {
+    [1m[94m|[0m [1m[92m^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^[0m
+[1m[96mhelp[0m: a function with a similar name exists
+    [1m[94m|[0m
+[1m[94m192[0m [91m- [0m        "usbdev" => [91mcommand_usbdev[0m(args),
+[1m[94m192[0m [92m+ [0m        "usbdev" => [92mcommand_user[0m(args),
+    [1m[94m|[0m
+
+[1m[91merror[E0425][0m[1m: cannot find function `command_mount` in this scope[0m
+   [1m[94m--> [0mkernel/src/shell/part12.rs:193:20
+    [1m[94m|[0m
+[1m[94m193[0m [1m[94m|[0m         "mount" => command_mount(args),
+    [1m[94m|[0m                    [1m[91m^^^^^^^^^^^^^[0m [1m[91mnot found in this scope[0m
+    [1m[94m|[0m
+[1m[92mnote[0m: similarly named function `command_cat` defined here
+   [1m[94m--> [0mkernel/src/shell/part05.rs:158:1
+    [1m[94m|[0m
+[1m[94m158[0m [1m[94m|[0m fn command_cat(args: &[&str]) {
+    [1m[94m|[0m [1m[92m^^^^^^^^^^^^^^^^^^^^^^^^^^^^^[0m
+[1m[96mhelp[0m: a function with a similar name exists
+    [1m[94m|[0m
+[1m[94m193[0m [91m- [0m        "mount" => [91mcommand_mount[0m(args),
+[1m[94m193[0m [92m+ [0m        "mount" => [92mcommand_cat[0m(args),
+    [1m[94m|[0m
+
+[1m[33mwarning[0m[1m: value assigned to `block` is never read[0m
+   [1m[94m--> [0mkernel/src/browser/crypto.rs:446:25
+    [1m[94m|[0m
+[1m[94m446[0m [1m[94m|[0m         let mut block = [0u8; 16];
+    [1m[94m|[0m                         [1m[33m^^^^^^^^^[0m [1m[33mthis value is reassigned later and never used[0m
+[1m[94m...[0m
+[1m[94m450[0m [1m[94m|[0m             block = counter;
+    [1m[94m|[0m             [1m[94m---------------[0m [1m[94m`block` is overwritten here before the previous value is read[0m
+    [1m[94m|[0m
+    [1m[94m= [0m[1mnote[0m: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+[1m[33mwarning[0m[1m: value assigned to `block` is never read[0m
+   [1m[94m--> [0mkernel/src/browser/crypto.rs:479:25
+    [1m[94m|[0m
+[1m[94m479[0m [1m[94m|[0m         let mut block = [0u8; 16];
+    [1m[94m|[0m                         [1m[33m^^^^^^^^^[0m [1m[33mthis value is reassigned later and never used[0m
+[1m[94m...[0m
+[1m[94m483[0m [1m[94m|[0m             block = counter;
+    [1m[94m|[0m             [1m[94m---------------[0m [1m[94m`block` is overwritten here before the previous value is read[0m
+
+[1mFor more information about this error, try `rustc --explain E0425`.[0m
+[1m[33mwarning[0m: `angelos-kernel` (bin "angelos") generated 3 warnings
+[1m[91merror[0m: could not compile `angelos-kernel` (bin "angelos") due to 3 previous errors; 3 warnings emitted
+--- smoke tail
+[1m[94m470[0m [1m[94m|[0m pub use kernel_side::{capture, flush, init, path, EFFECTIVE_CAP};
+    [1m[94m|[0m                                [1m[33m^^^^^[0m        [1m[33m^^^^[0m  [1m[33m^^^^^^^^^^^^^[0m
+    [1m[94m|[0m
+    [1m[94m= [0m[1mnote[0m: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+[1m[91merror[E0425][0m[1m: cannot find function `command_usb` in this scope[0m
+   [1m[94m--> [0mkernel/src/shell/part12.rs:191:18
+    [1m[94m|[0m
+[1m[94m191[0m [1m[94m|[0m         "usb" => command_usb(args),
+    [1m[94m|[0m                  [1m[91m^^^^^^^^^^^[0m [1m[91mnot found in this scope[0m
+    [1m[94m|[0m
+[1m[92mnote[0m: similarly named function `command_ls` defined here
+   [1m[94m--> [0mkernel/src/shell/part05.rs:34:1
+    [1m[94m|[0m
+[1m[94m 34[0m [1m[94m|[0m fn command_ls(args: &[&str]) {
+    [1m[94m|[0m [1m[92m^^^^^^^^^^^^^^^^^^^^^^^^^^^^[0m
+[1m[96mhelp[0m: a function with a similar name exists
+    [1m[94m|[0m
+[1m[94m191[0m [91m- [0m        "usb" => [91mcommand_usb[0m(args),
+[1m[94m191[0m [92m+ [0m        "usb" => [92mcommand_ls[0m(args),
+    [1m[94m|[0m
+
+[1m[91merror[E0425][0m[1m: cannot find function `command_usbdev` in this scope[0m
+   [1m[94m--> [0mkernel/src/shell/part12.rs:192:21
+    [1m[94m|[0m
+[1m[94m192[0m [1m[94m|[0m         "usbdev" => command_usbdev(args),
+    [1m[94m|[0m                     [1m[91m^^^^^^^^^^^^^^[0m [1m[91mnot found in this scope[0m
+    [1m[94m|[0m
+[1m[92mnote[0m: similarly named function `command_user` defined here
+   [1m[94m--> [0mkernel/src/shell/part04.rs:36:1
+    [1m[94m|[0m
+[1m[94m 36[0m [1m[94m|[0m fn command_user(args: &[&str]) {
+    [1m[94m|[0m [1m[92m^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^[0m
+[1m[96mhelp[0m: a function with a similar name exists
+    [1m[94m|[0m
+[1m[94m192[0m [91m- [0m        "usbdev" => [91mcommand_usbdev[0m(args),
+[1m[94m192[0m [92m+ [0m        "usbdev" => [92mcommand_user[0m(args),
+    [1m[94m|[0m
+
+[1m[91merror[E0425][0m[1m: cannot find function `command_mount` in this scope[0m
+   [1m[94m--> [0mkernel/src/shell/part12.rs:193:20
+    [1m[94m|[0m
+[1m[94m193[0m [1m[94m|[0m         "mount" => command_mount(args),
+    [1m[94m|[0m                    [1m[91m^^^^^^^^^^^^^[0m [1m[91mnot found in this scope[0m
+    [1m[94m|[0m
+[1m[92mnote[0m: similarly named function `command_cat` defined here
+   [1m[94m--> [0mkernel/src/shell/part05.rs:158:1
+    [1m[94m|[0m
+[1m[94m158[0m [1m[94m|[0m fn command_cat(args: &[&str]) {
+    [1m[94m|[0m [1m[92m^^^^^^^^^^^^^^^^^^^^^^^^^^^^^[0m
+[1m[96mhelp[0m: a function with a similar name exists
+    [1m[94m|[0m
+[1m[94m193[0m [91m- [0m        "mount" => [91mcommand_mount[0m(args),
+[1m[94m193[0m [92m+ [0m        "mount" => [92mcommand_cat[0m(args),
+    [1m[94m|[0m
+
+[1m[33mwarning[0m[1m: value assigned to `block` is never read[0m
+   [1m[94m--> [0mkernel/src/browser/crypto.rs:446:25
+    [1m[94m|[0m
+[1m[94m446[0m [1m[94m|[0m         let mut block = [0u8; 16];
+    [1m[94m|[0m                         [1m[33m^^^^^^^^^[0m [1m[33mthis value is reassigned later and never used[0m
+[1m[94m...[0m
+[1m[94m450[0m [1m[94m|[0m             block = counter;
+    [1m[94m|[0m             [1m[94m---------------[0m [1m[94m`block` is overwritten here before the previous value is read[0m
+    [1m[94m|[0m
+    [1m[94m= [0m[1mnote[0m: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+[1m[33mwarning[0m[1m: value assigned to `block` is never read[0m
+   [1m[94m--> [0mkernel/src/browser/crypto.rs:479:25
+    [1m[94m|[0m
+[1m[94m479[0m [1m[94m|[0m         let mut block = [0u8; 16];
+    [1m[94m|[0m                         [1m[33m^^^^^^^^^[0m [1m[33mthis value is reassigned later and never used[0m
+[1m[94m...[0m
+[1m[94m483[0m [1m[94m|[0m             block = counter;
+    [1m[94m|[0m             [1m[94m---------------[0m [1m[94m`block` is overwritten here before the previous value is read[0m
+
+[1mFor more information about this error, try `rustc --explain E0425`.[0m
+[1m[33mwarning[0m: `angelos-kernel` (bin "angelos") generated 3 warnings
+[1m[91merror[0m: could not compile `angelos-kernel` (bin "angelos") due to 3 previous errors; 3 warnings emitted
+[smoke] build failed
 stage record
