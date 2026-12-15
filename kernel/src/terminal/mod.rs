@@ -28,7 +28,11 @@ use alloc::vec::Vec;
 
 use crate::gfx::{self, Rect, Surface};
 
+#[path = "../keymap/text.rs"]
+mod text;
+
 pub mod font8x16;
+pub mod font8x16_ext;
 
 // ---------------------------------------------------------------------------
 // The look: every default in one place
@@ -305,6 +309,8 @@ pub struct Terminal {
     /// wraps. Deferring the wrap is what keeps a row that is exactly full from
     /// scrolling a blank line away.
     wrap_pending: bool,
+    /// Incremental UTF-8 decoder for the input byte stream.
+    utf8: text::Utf8Decoder,
     wraps: u64,
     scrolls: u64,
 }
@@ -342,6 +348,7 @@ impl Terminal {
                 rows as i32 * font8x16::HEIGHT + 2 * PADDING,
             ),
             wrap_pending: false,
+            utf8: text::Utf8Decoder::new(),
             wraps: 0,
             scrolls: 0,
         })
@@ -456,7 +463,7 @@ impl Terminal {
             return text;
         }
         for column in 0..self.columns {
-            text.push(self.cell(row, column).ch as char);
+            text.push(text::char_for_slot(self.cell(row, column).ch).unwrap_or('?'));
         }
         while text.ends_with(' ') {
             text.pop();
@@ -471,7 +478,7 @@ impl Terminal {
         };
         let mut text = String::new();
         for cell in line {
-            text.push(cell.ch as char);
+            text.push(text::char_for_slot(cell.ch).unwrap_or('?'));
         }
         while text.ends_with(' ') {
             text.pop();
@@ -479,7 +486,7 @@ impl Terminal {
         text
     }
 
-    /// Feed one byte: a printable character or a control code.
+    /// Feed one byte: an ASCII control code or part of a UTF-8 character.
     ///
     /// This is the function the shell and the keyboard driver call. Control
     /// codes understood here:
@@ -492,10 +499,26 @@ impl Terminal {
     /// | 0x0C | clear screen and home the cursor               |
     /// | 0x0D | carriage return: first column of this row      |
     ///
-    /// Every other byte below 0x20 is ignored. Codes above 0x7E are ignored
-    /// because the font has no glyph for them.
+    /// Input is UTF-8 bytes. Multi-byte sequences are decoded incrementally and
+    /// occupy one cell per code point. Every other ASCII control below 0x20 is
+    /// ignored. A printable code point with no cell slot is drawn as `?`.
     pub fn feed(&mut self, byte: u8) {
         let before = self.cursor_rect();
+        if self.utf8.is_pending() || byte >= 0x80 {
+            if let Some(ch) = self.utf8.feed(byte) {
+                if (ch as u32) < 0x20 || ch as u32 == 0x7F {
+                    self.feed_ascii(ch as u8);
+                } else {
+                    self.put_char(ch);
+                }
+            }
+        } else {
+            self.feed_ascii(byte);
+        }
+        self.pending = self.pending.union(&before).union(&self.cursor_rect());
+    }
+
+    fn feed_ascii(&mut self, byte: u8) {
         if byte < 0x20 {
             // A control code ends a full row: the wrap belongs to the row, not
             // to the next line.
@@ -514,7 +537,6 @@ impl Terminal {
             0x20..=0x7E => self.put(byte),
             _ => {}
         }
-        self.pending = self.pending.union(&before).union(&self.cursor_rect());
     }
 
     /// Feed every byte of a string.
@@ -524,18 +546,24 @@ impl Terminal {
         }
     }
 
-    /// Write one printable byte at the cursor and advance.
+    /// Write one Unicode code point as one cell, or `?` when it has no slot.
+    fn put_char(&mut self, ch: char) {
+        let slot = text::slot_for_char(ch).unwrap_or(b'?');
+        self.put(slot);
+    }
+
+    /// Write one printable cell slot at the cursor and advance.
     ///
     /// The cursor never moves past the last column. After a character lands in
     /// that column the widget marks the row full, and the next character wraps
     /// to the next row first. That is the behaviour a real terminal has: a line
     /// of exactly `columns` characters fills the row and scrolls nothing.
-    fn put(&mut self, byte: u8) {
+    fn put(&mut self, slot: u8) {
         if self.wrap_pending {
             self.wrap();
         }
         let index = self.index(self.row, self.column);
-        self.cells[index] = Cell::new(byte, 0);
+        self.cells[index] = Cell::new(slot, 0);
         self.pending = self.pending.union(&self.cell_rect(self.row, self.column));
         if self.column + 1 >= self.columns {
             self.wrap_pending = true;
@@ -622,6 +650,7 @@ impl Terminal {
         self.row = 0;
         self.column = 0;
         self.wrap_pending = false;
+        self.utf8.reset();
         self.pending = Rect::new(0, 0, self.width(), self.height());
     }
 
@@ -815,10 +844,18 @@ impl Terminal {
                 }
             }
         }
-        if cell.ch == b' ' || !font8x16::has_glyph(cell.ch) {
+        if cell.ch == b' ' {
             return;
         }
-        let glyph = font8x16::glyph(cell.ch);
+        let glyph = if font8x16::has_glyph(cell.ch) {
+            font8x16::glyph(cell.ch)
+        } else if let Some(glyph) = font8x16_ext::extended_glyph(cell.ch) {
+            glyph
+        } else if text::is_extended_slot(cell.ch) {
+            font8x16::glyph(b'?')
+        } else {
+            return;
+        };
         let ink = if inverse {
             self.style.background | 0xFF00_0000
         } else {
