@@ -82,7 +82,7 @@ a new `## [<version>] - <date>` section.
   with one marker line per boot and the oldest half dropped at the size cap.
   `tests/boot_log.rs` and `scripts/test-bootlog.sh` cover the ring, the marker,
   the cap and the single-report write fault on the host.
-- `scrapís/test-storage.sh`: the descriptor plan as a host unit test plus a real
+- `scripts/test-storage.sh`: the descriptor plan as a host unit test plus a real
   boot that reads, writes and reads back through AHCI.
 - Name resolution: `kernel/src/net/udp.rs` frames datagrams,
   `kernel/src/net/dns.rs` resolves a name over port 53 with a deadline and one
