@@ -696,6 +696,10 @@ pub struct Compositor {
     blur_scratch: Vec<u32>,
     surfaces: Vec<Surface>,
     damage: Damage,
+    /// Area left behind by removed surfaces since the last frame. It lives
+    /// outside `damage` because `compose` clears that list before collecting;
+    /// without this a closed window would leave its pixels on the display.
+    removed_damage: Rect,
     cursor_surface: Option<u32>,
     cursor_damage: Rect,
     cursor_x: i32,
@@ -769,6 +773,7 @@ impl Compositor {
             blur_scratch: Vec::new(),
             surfaces: Vec::new(),
             damage: Damage::new(),
+            removed_damage: Rect::EMPTY,
             cursor_surface: None,
             cursor_damage: Rect::EMPTY,
             cursor_x: 0,
@@ -837,7 +842,7 @@ impl Compositor {
     pub fn remove_surface(&mut self, id: u32) -> bool {
         if let Some(index) = self.surfaces.iter().position(|surface| surface.id == id) {
             let removed = self.surfaces.remove(index);
-            self.damage.add(removed.last_rect);
+            self.removed_damage = self.removed_damage.union(&removed.last_rect);
             if self.cursor_surface == Some(id) {
                 self.cursor_surface = None;
             }
@@ -926,6 +931,10 @@ impl Compositor {
             self.force_full = false;
         }
         let bounds = self.bounds();
+        if !self.removed_damage.is_empty() {
+            self.damage.add(self.removed_damage.intersect(&bounds));
+            self.removed_damage = Rect::EMPTY;
+        }
         for index in 0..self.surfaces.len() {
             let surface = &mut self.surfaces[index];
             let current = surface.visible_rect();
@@ -1341,8 +1350,10 @@ pub fn decode_pixel(format: u32, raw: u32) -> u32 {
 }
 
 // ---------------------------------------------------------------------------
-// Kernel integration
+// Window layer and kernel integration
 // ---------------------------------------------------------------------------
+
+pub mod windows;
 
 #[cfg(any(target_os = "none", target_os = "uefi"))]
 pub mod platform;
