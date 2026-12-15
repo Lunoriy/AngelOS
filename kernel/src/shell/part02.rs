@@ -26,7 +26,7 @@ const COMMANDS: &[CommandHelp] = &[
     CommandHelp { name: "user", argument: Some("[run <name>|test|badelf]"), description: "Ring-3 ELF processes and syscalls" },
     CommandHelp { name: "users", argument: Some("[list|test]"), description: "persistent accounts, UIDs and real home directories" },
     CommandHelp { name: "ps", argument: None, description: "user-space process listing (M5 coreutil)" },
-    CommandHelp { name: "pkg", argument: Some("[list|available|install <name>|remove <name>|info <name>]"), description: "packages: list, install from the index, run, remove" },
+    CommandHelp { name: "pkg", argument: Some("[list|available|update|install <name> [version]|remove <name>|info <name>]"), description: "packages: list, install from disk or mirror, run, remove" },
     CommandHelp { name: "vfs", argument: Some("[info|test|mount|unmount|fsck]"), description: "real persistent directory tree, permissions and self-test" },
     CommandHelp { name: "angelfs", argument: Some("[info|format|mount|unmount|fsck|test]"), description: "AngelFS volume: mount, unmount, offline checker, RAM self-test" },
     CommandHelp { name: "ls", argument: Some("[path]"), description: "list a directory in the VFS" },
