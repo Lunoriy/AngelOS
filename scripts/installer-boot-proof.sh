@@ -124,7 +124,8 @@ send() {
 
 # Serial output is coloured, so every match runs on a stripped copy.
 wait_for() { # $1 extended regex, $2 timeout in seconds, $3 what it proves
-    local pattern="$1" budget="$2" label="$3" deadline=$((SECONDS + budget))
+    local pattern="$1" budget="$2" label="$3"
+    local deadline=$((SECONDS + budget))
     while [ "$SECONDS" -lt "$deadline" ]; do
         sed 's/\x1b\[[0-9;]*m//g' "$LOG" >"$OUT/.poll.txt" 2>/dev/null || true
         if grep -qE -- "$pattern" "$OUT/.poll.txt"; then
@@ -136,7 +137,12 @@ wait_for() { # $1 extended regex, $2 timeout in seconds, $3 what it proves
     return 1
 }
 
+# The striped copy is refreshed before every check, so checks can run while the
+# guest is still up.
+strip() { sed 's/\x1b\[[0-9;]*m//g' "$LOG" >"$LOG.txt"; }
+
 check_log() { # $1 extended regex, $2 what it proves
+    strip
     if grep -qE -- "$1" "$LOG.txt"; then
         ok "$2"
     else
@@ -145,6 +151,7 @@ check_log() { # $1 extended regex, $2 what it proves
 }
 
 check_absent() { # $1 extended regex, $2 what it proves
+    strip
     if grep -qE -- "$1" "$LOG.txt"; then
         bad "$2"
     else
@@ -154,7 +161,7 @@ check_absent() { # $1 extended regex, $2 what it proves
 
 finish_run() {
     stop_guest
-    sed 's/\x1b\[[0-9;]*m//g' "$LOG" >"$LOG.txt"
+    strip
     write_proof
 }
 
