@@ -1,18 +1,17 @@
-branch=boot-menu
-base=4b025b8cb0993f064be71ddc897a5510dcbc82ad
+branch=windows
+base=2fd53ff2e16f2fda5cfe12c4b4f10b5ab0522eae
 reapply=false
-Switched to a new branch 'integrate/boot-menu'
+Switched to a new branch 'integrate/windows'
 M	build/gates.txt
-branch 'integrate/boot-menu' set up to track 'origin/main'.
+branch 'integrate/windows' set up to track 'origin/main'.
 checkout code=0
-Auto-merging boot/angel-boot/src/main.rs
 Automatic merge went well; stopped before committing as requested
 merge code=0
 unmerged: 
 main.rs: no conflict
 commit code=0
-head is now f61aa52
-f61aa52 feat: add the boot menu
+head is now 9324da7
+9324da7 feat: add the windows manager
 stage gates
 gate check=0 build=0 docs=0 smoke=0
 stage record
