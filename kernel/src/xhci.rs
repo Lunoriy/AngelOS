@@ -1,13 +1,20 @@
-//! ANGEL USB — xHCI bring-up and one HID boot keyboard.
+//! ANGEL USB — xHCI bring-up with a HID boot keyboard and a HID boot mouse.
 //!
 //! The PCI pass already listed the controllers; this module takes the first
 //! xHCI function, maps its register window, resets it, gives it a command ring,
 //! an event ring, a scratchpad array when it asks for one, and the doorbells.
-//! It then resets one root port with a device on it, addresses that device,
-//! reads its descriptors, selects a HID boot-protocol interface and keeps one
+//! It then walks the root ports, resets each one that has a device, addresses
+//! the device, reads its descriptors and selects a HID boot-protocol interface:
+//! protocol 1 is the keyboard, protocol 2 is the mouse. Each of them keeps one
 //! interrupt IN endpoint armed. Key bytes come out of the same decode path the
-//! PS/2 keyboard uses (`keymap.rs`), so the shell does not care which board is
-//! in the machine.
+//! PS/2 keyboard uses (`keymap.rs`); mouse reports become movement and button
+//! events in `xhci_core.rs`, so the shell does not care which board is in the
+//! machine.
+//!
+//! Every device owns its own context page, interrupt ring and report page, and
+//! a transfer event is matched to its device by slot id and endpoint id. The
+//! driver serves one keyboard and one mouse (`MAX_DEVICES`); a further device on
+//! a root port is reported and ignored.
 //!
 //! Everything is polled: the controller runs with interrupts masked and the
 //! shell thread drains the event ring. Every register wait has a deadline in
@@ -21,7 +28,9 @@ use core::ptr;
 use crate::cpu;
 use crate::paging;
 use crate::pci;
-use crate::xhci_core::{Consumer, Deadline, Decoder, Ring, REPORT_BYTES};
+use crate::xhci_core::{
+    decode_mouse_report, Consumer, Deadline, Decoder, MouseEvent, MouseQueue, Ring, REPORT_BYTES,
+};
 
 // ------------------------------- registers --------------------------------
 
@@ -111,6 +120,11 @@ const EP0_TRBS: u16 = 32;
 const EPIN_TRBS: u16 = 16;
 const REPORT_BUFFERS: usize = 4;
 const MAX_SCRATCHPAD: usize = 8;
+/// Devices this driver serves: one HID boot keyboard and one HID boot mouse.
+/// Each one gets its own context page, interrupt ring and report page.
+const MAX_DEVICES: usize = 2;
+/// Index that means "this driver has no device of that kind".
+const NO_DEVICE: u8 = 0xFF;
 
 const RESET_TIMEOUT_US: u64 = 100_000;
 const RUN_TIMEOUT_US: u64 = 100_000;
@@ -128,16 +142,28 @@ static mut EVT_RING: Page = Page([0; 4096]);
 static mut ERST: Page = Page([0; 4096]);
 static mut DCBAA: Page = Page([0; 4096]);
 static mut INPUT_CTX: Page = Page([0; 4096]);
-static mut DEV_CTX: Page = Page([0; 4096]);
+static mut DEV_CTX: [Page; MAX_DEVICES] = [const { Page([0; 4096]) }; MAX_DEVICES];
 static mut EP0_RING: Page = Page([0; 4096]);
-static mut EPDATA: Page = Page([0; 4096]);
+static mut EPIN_RING: [Page; MAX_DEVICES] = [const { Page([0; 4096]) }; MAX_DEVICES];
 static mut DATA: Page = Page([0; 4096]);
-static mut REPORTS: Page = Page([0; 4096]);
+static mut REPORTS: [Page; MAX_DEVICES] = [const { Page([0; 4096]) }; MAX_DEVICES];
 static mut SCRATCH_ARRAY: Page = Page([0; 4096]);
 static mut SCRATCH: [Page; MAX_SCRATCHPAD] = [const { Page([0; 4096]) }; MAX_SCRATCHPAD];
 
 fn page_address(page: *mut Page) -> u64 {
     page as u64
+}
+
+/// One of the per-device pages. `index` is clamped, so a bad caller cannot step
+/// outside the array.
+fn device_slot(pages: *mut [Page; MAX_DEVICES], index: usize) -> *mut Page {
+    // SAFETY: the cast keeps the base address, and `index` is clamped to the
+    // length of the array, so the result points inside it.
+    unsafe { (pages as *mut Page).add(index.min(MAX_DEVICES - 1)) }
+}
+
+fn device_page(pages: *mut [Page; MAX_DEVICES], index: usize) -> u64 {
+    page_address(device_slot(pages, index))
 }
 
 // -------------------------------- TRBs ------------------------------------
@@ -188,6 +214,35 @@ fn trb_type(trb: &Trb) -> u32 {
     (trb.control >> TRB_TYPE_SHIFT) & 0x3F
 }
 
+/// Slot id carried by a Transfer or Command Completion event.
+fn trb_event_slot(trb: &Trb) -> u8 {
+    (trb.control >> 24) as u8
+}
+
+/// Device Context Index carried by a Transfer event, in bits 20:16.
+fn trb_event_endpoint(trb: &Trb) -> u8 {
+    ((trb.control >> 16) & 0x1F) as u8
+}
+
+/// Push one TRB on a producer ring and write the Link TRB when it wraps.
+/// The control dword goes last: it carries the cycle bit, which publishes the
+/// TRB to the controller.
+fn push_trb(base: u64, ring: &mut Ring, mut trb: Trb) {
+    let (index, cycle) = ring.slot();
+    trb.control = (trb.control & !TRB_CYCLE) | if cycle { TRB_CYCLE } else { 0 };
+    write_trb(base, index, trb);
+    if let Some((link_index, link_cycle)) = ring.advance() {
+        let link = Trb {
+            param: base,
+            status: 0,
+            control: TRB_TC
+                | (TRB_LINK << TRB_TYPE_SHIFT)
+                | if link_cycle { TRB_CYCLE } else { 0 },
+        };
+        write_trb(base, link_index, link);
+    }
+}
+
 // ------------------------------ reporting ---------------------------------
 
 #[derive(Clone, Copy)]
@@ -214,6 +269,18 @@ pub struct Info {
     pub endpoint_mps: u16,
     pub interval: u8,
     pub live: bool,
+    pub mouse: bool,
+    pub mouse_port: u8,
+    pub mouse_vendor: u16,
+    pub mouse_product: u16,
+    pub mouse_address: u8,
+    pub mouse_endpoint: u8,
+    pub mouse_endpoint_mps: u16,
+    pub mouse_interval: u8,
+    pub mouse_live: bool,
+    /// Reports the mouse sent that were shorter than the three bytes a boot
+    /// report needs. A device that keeps doing this is not a boot mouse.
+    pub mouse_bad: u32,
     pub state: &'static str,
     pub error: &'static str,
 }
@@ -242,6 +309,16 @@ impl Info {
         endpoint_mps: 0,
         interval: 0,
         live: false,
+        mouse: false,
+        mouse_port: 0,
+        mouse_vendor: 0,
+        mouse_product: 0,
+        mouse_address: 0,
+        mouse_endpoint: 0,
+        mouse_endpoint_mps: 0,
+        mouse_interval: 0,
+        mouse_live: false,
+        mouse_bad: 0,
         state: "not initialised",
         error: "not initialised",
     };
@@ -280,16 +357,26 @@ struct Controller {
     ports: u8,
     cmd: Ring,
     ep0: Ring,
-    epin: Ring,
+    /// One interrupt IN ring per attached device.
+    epin: [Ring; MAX_DEVICES],
     events: Consumer,
     decoder: Decoder,
+    mouse: MouseQueue,
+    /// Slot id of the device being enumerated. Control transfers use it.
     slot: u8,
-    dci: u8,
-    epin_armed: bool,
-    report_index: u8,
-    armed_report: u8,
+    /// Slot id and endpoint index of every armed device, by device index.
+    slots: [u8; MAX_DEVICES],
+    dcis: [u8; MAX_DEVICES],
+    device_ports: [u8; MAX_DEVICES],
+    armed: [bool; MAX_DEVICES],
+    report_index: [u8; MAX_DEVICES],
+    armed_report: [u8; MAX_DEVICES],
+    /// Device index of the keyboard and of the mouse, `NO_DEVICE` when absent.
+    keyboard: u8,
+    mouse_device: u8,
     ready: bool,
     live: bool,
+    mouse_live: bool,
     command_code: u32,
     command_slot: u8,
 }
@@ -305,16 +392,22 @@ impl Controller {
             ports: 0,
             cmd: Ring::new(CMD_TRBS),
             ep0: Ring::new(EP0_TRBS),
-            epin: Ring::new(EPIN_TRBS),
+            epin: [Ring::new(EPIN_TRBS); MAX_DEVICES],
             events: Consumer::new(EVT_TRBS),
             decoder: Decoder::new(),
+            mouse: MouseQueue::new(),
             slot: 0,
-            dci: 3,
-            epin_armed: false,
-            report_index: 0,
-            armed_report: 0,
+            slots: [0; MAX_DEVICES],
+            dcis: [0; MAX_DEVICES],
+            device_ports: [0; MAX_DEVICES],
+            armed: [false; MAX_DEVICES],
+            report_index: [0; MAX_DEVICES],
+            armed_report: [0; MAX_DEVICES],
+            keyboard: NO_DEVICE,
+            mouse_device: NO_DEVICE,
             ready: false,
             live: false,
+            mouse_live: false,
             command_code: 0,
             command_slot: 0,
         }
@@ -401,32 +494,46 @@ impl Controller {
         Some(trb)
     }
 
-    /// Push one TRB on a producer ring and write the Link TRB when it wraps.
+    /// Push one TRB on the command ring (`which` 0) or the endpoint 0 ring
+    /// (`which` 1).
     fn queue(&mut self, which: u8, trb: Trb) {
-        let base = match which {
-            0 => page_address(ptr::addr_of_mut!(CMD_RING)),
-            1 => page_address(ptr::addr_of_mut!(EP0_RING)),
-            _ => page_address(ptr::addr_of_mut!(EPDATA)),
-        };
-        let ring = match which {
-            0 => &mut self.cmd,
-            1 => &mut self.ep0,
-            _ => &mut self.epin,
-        };
-        let (index, cycle) = ring.slot();
-        let mut trb = trb;
-        trb.control = (trb.control & !TRB_CYCLE) | if cycle { TRB_CYCLE } else { 0 };
-        write_trb(base, index, trb);
-        if let Some((link_index, link_cycle)) = ring.advance() {
-            let link = Trb {
-                param: base,
-                status: 0,
-                control: TRB_TC
-                    | (TRB_LINK << TRB_TYPE_SHIFT)
-                    | if link_cycle { TRB_CYCLE } else { 0 },
-            };
-            write_trb(base, link_index, link);
+        match which {
+            0 => push_trb(
+                page_address(ptr::addr_of_mut!(CMD_RING)),
+                &mut self.cmd,
+                trb,
+            ),
+            _ => push_trb(
+                page_address(ptr::addr_of_mut!(EP0_RING)),
+                &mut self.ep0,
+                trb,
+            ),
         }
+    }
+
+    /// Push one TRB on the interrupt IN ring of `device`. The ring and report
+    /// pages belong to that device, so two devices never share a dequeue state.
+    fn queue_report(&mut self, device: usize, trb: Trb) {
+        let index = device.min(MAX_DEVICES - 1);
+        push_trb(
+            device_page(ptr::addr_of_mut!(EPIN_RING), index),
+            &mut self.epin[index],
+            trb,
+        );
+    }
+
+    /// Which attached device owns endpoint `dci` in slot `slot`. A transfer
+    /// event names both, and two devices may use the same endpoint number, so
+    /// both have to match.
+    fn device_for_transfer(&self, slot: u8, dci: u8) -> Option<usize> {
+        let mut device = 0usize;
+        while device < MAX_DEVICES {
+            if self.slots[device] == slot && self.dcis[device] == dci {
+                return Some(device);
+            }
+            device += 1;
+        }
+        None
     }
 
     fn command(&mut self, trb: Trb) -> Result<(u32, u8), &'static str> {
@@ -464,8 +571,11 @@ impl Controller {
             while let Some(event) = self.poll_event() {
                 match trb_type(&event) {
                     EVT_TRANSFER => {
-                        let endpoint = (event.control >> 24) as u8;
-                        if endpoint != dci {
+                        // A Transfer Event names its slot id in bits 31:24 and
+                        // its endpoint id in bits 20:16 of the control dword.
+                        if trb_event_endpoint(&event) != dci
+                            || trb_event_slot(&event) != self.slot
+                        {
                             continue;
                         }
                         let code = event.status >> 24;
@@ -701,10 +811,20 @@ fn descriptor_bytes(length: usize) -> &'static [u8] {
     unsafe { core::slice::from_raw_parts(pointer, length.min(4096)) }
 }
 
-/// Walk a configuration descriptor for a HID boot interface. The keyboard
-/// protocol is preferred; a boot mouse is reported as "not a keyboard" by the
-/// caller instead of being treated as one.
-fn scan_configuration(bytes: &[u8]) -> (HidInterface, u8) {
+/// The HID boot protocols this driver decodes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Keyboard,
+    Mouse,
+}
+
+/// Walk a configuration descriptor for a HID boot interface.
+///
+/// Protocol 1 is the boot keyboard and protocol 2 is the boot mouse; a report
+/// protocol interface (0) is left alone, because this driver decodes boot
+/// reports only. A composite device keeps its keyboard interface and its mouse
+/// interface is not used: one root port, one device, one role.
+fn scan_configuration(bytes: &[u8]) -> Option<(HidInterface, Role)> {
     let mut config_value = 0u8;
     let mut current: Option<(u8, u8, u8)> = None; // number, subclass bits, protocol
     let mut keyboard = HidInterface::EMPTY;
@@ -748,7 +868,7 @@ fn scan_configuration(bytes: &[u8]) -> (HidInterface, u8) {
                         if subclass == 0x01 && protocol == 0x01 && !found_keyboard {
                             keyboard = entry;
                             found_keyboard = true;
-                        } else if subclass == 0x01 && !found_mouse {
+                        } else if subclass == 0x01 && protocol == 0x02 && !found_mouse {
                             mouse = entry;
                             found_mouse = true;
                         }
@@ -760,11 +880,11 @@ fn scan_configuration(bytes: &[u8]) -> (HidInterface, u8) {
         offset += length;
     }
     if found_keyboard {
-        (keyboard, 0)
+        Some((keyboard, Role::Keyboard))
     } else if found_mouse {
-        (mouse, 1)
+        Some((mouse, Role::Mouse))
     } else {
-        (HidInterface::EMPTY, 2)
+        None
     }
 }
 
@@ -828,7 +948,13 @@ fn program_structures(ctl: &mut Controller, scratchpad: u32) -> Result<(), &'sta
     // Device Context Base Address Array: one 64-bit pointer per slot, index 0
     // reserved for the scratchpad array pointer.
     zero_page(ptr::addr_of_mut!(DCBAA));
-    zero_page(ptr::addr_of_mut!(DEV_CTX));
+    let mut device = 0usize;
+    while device < MAX_DEVICES {
+        zero_page(device_slot(ptr::addr_of_mut!(DEV_CTX), device));
+        zero_page(device_slot(ptr::addr_of_mut!(EPIN_RING), device));
+        zero_page(device_slot(ptr::addr_of_mut!(REPORTS), device));
+        device += 1;
+    }
     write_trb(page_address(ptr::addr_of_mut!(CMD_RING)), 0, Trb::empty());
     for index in 0..CMD_TRBS {
         write_trb(
@@ -846,7 +972,7 @@ fn program_structures(ctl: &mut Controller, scratchpad: u32) -> Result<(), &'sta
     }
     ctl.cmd = Ring::new(CMD_TRBS);
     ctl.ep0 = Ring::new(EP0_TRBS);
-    ctl.epin = Ring::new(EPIN_TRBS);
+    ctl.epin = [Ring::new(EPIN_TRBS); MAX_DEVICES];
     // Command ring: the initial producer cycle state is one.
     write_trb(
         page_address(ptr::addr_of_mut!(CMD_RING)),
@@ -971,12 +1097,18 @@ fn enable_slot(ctl: &mut Controller) -> Result<u8, &'static str> {
     Ok(slot)
 }
 
-fn address_device(ctl: &mut Controller, slot: u8, speed: u8, port: u8) -> Result<u8, &'static str> {
+fn address_device(
+    ctl: &mut Controller,
+    device: usize,
+    slot: u8,
+    speed: u8,
+    port: u8,
+) -> Result<u8, &'static str> {
     let ep0_ring = page_address(ptr::addr_of_mut!(EP0_RING));
-    let device_ctx = page_address(ptr::addr_of_mut!(DEV_CTX));
+    let device_ctx = device_page(ptr::addr_of_mut!(DEV_CTX), device);
     // The output device context for this slot must be blank, and the array must
     // point at it; otherwise the controller has nowhere to put the slot state.
-    zero_page(ptr::addr_of_mut!(DEV_CTX));
+    zero_page(device_slot(ptr::addr_of_mut!(DEV_CTX), device));
     // SAFETY: `slot` is the id Enable Slot returned, so it is below MaxSlots and
     // inside the DCBAA page.
     unsafe {
@@ -1038,14 +1170,16 @@ fn reset_device(ctl: &mut Controller, slot: u8) -> Result<(), &'static str> {
 
 fn configure_endpoint(
     ctl: &mut Controller,
+    device: usize,
     slot: u8,
     speed: u8,
     port: u8,
     address: u8,
     endpoint: &HidInterface,
 ) -> Result<u8, &'static str> {
-    let ep_ring = page_address(ptr::addr_of_mut!(EPDATA));
-    ctl.epin = Ring::new(EPIN_TRBS);
+    let index = device.min(MAX_DEVICES - 1);
+    let ep_ring = device_page(ptr::addr_of_mut!(EPIN_RING), index);
+    ctl.epin[index] = Ring::new(EPIN_TRBS);
     write_trb(
         ep_ring,
         EPIN_TRBS - 1,
@@ -1078,24 +1212,26 @@ fn configure_endpoint(
     Ok(dci)
 }
 
-fn arm_endpoint(ctl: &mut Controller) {
-    if !ctl.ready || ctl.slot == 0 {
+fn arm_endpoint(ctl: &mut Controller, device: usize) {
+    let index = device.min(MAX_DEVICES - 1);
+    if !ctl.ready || ctl.slots[index] == 0 {
         return;
     }
-    let report = ctl.report_index % REPORT_BUFFERS as u8;
-    ctl.armed_report = report;
-    let buffer = page_address(ptr::addr_of_mut!(REPORTS)) + report as u64 * REPORT_BYTES as u64;
-    ctl.queue(
-        2,
+    let report = ctl.report_index[index] % REPORT_BUFFERS as u8;
+    ctl.armed_report[index] = report;
+    let buffer =
+        device_page(ptr::addr_of_mut!(REPORTS), index) + report as u64 * REPORT_BYTES as u64;
+    ctl.queue_report(
+        index,
         Trb {
             param: buffer,
             status: REPORT_BYTES as u32,
             control: TRB_IOC | TRB_ISP | (TRB_NORMAL << TRB_TYPE_SHIFT),
         },
     );
-    ctl.epin_armed = true;
-    let target = ctl.dci;
-    let slot = ctl.slot;
+    ctl.armed[index] = true;
+    let target = ctl.dcis[index];
+    let slot = ctl.slots[index];
     ctl.doorbell(slot, target);
 }
 
@@ -1253,6 +1389,9 @@ pub fn init() -> Info {
 
     let mut port = 1u8;
     let mut connected = 0u8;
+    let mut devices = 0usize;
+    let mut keyboard: Option<usize> = None;
+    let mut mouse: Option<usize> = None;
     while port <= ctl.ports {
         let status = ctl.read32(ctl.op, ctl.port_offset(port));
         if status & PORTSC_CCS != 0 {
@@ -1264,29 +1403,72 @@ pub fn init() -> Info {
                 (status & PORTSC_PLS_MASK) >> 5,
                 if status & PORTSC_PP != 0 { "on" } else { "off" }
             );
-            match attach_port(ctl, port) {
-                Ok(true) => {
-                    unsafe {
-                        INFO.keyboard = true;
-                        INFO.keyboard_port = port;
+            if devices >= MAX_DEVICES {
+                kprintln!(
+                    "[ xhci ] port {}      ignored: this driver keeps one keyboard and one mouse",
+                    port
+                );
+                port += 1;
+                continue;
+            }
+            match attach_port(ctl, port, devices) {
+                Ok(Some(attachment)) => {
+                    let index = devices;
+                    ctl.slots[index] = attachment.slot;
+                    ctl.dcis[index] = attachment.dci;
+                    ctl.device_ports[index] = port;
+                    match attachment.role {
+                        Role::Keyboard => {
+                            keyboard = Some(index);
+                            unsafe {
+                                INFO.keyboard = true;
+                                INFO.keyboard_port = port;
+                                INFO.address = attachment.address;
+                                INFO.endpoint = attachment.endpoint;
+                                INFO.endpoint_mps = attachment.max_packet;
+                                INFO.interval = attachment.interval;
+                            }
+                            kprintln!(
+                                "[ xhci ] keyboard    slot {} | address {} | {:04x}:{:04x} | endpoint 0x{:02x} | MPS {} B | interval {}",
+                                attachment.slot,
+                                attachment.address,
+                                attachment.vendor,
+                                attachment.product,
+                                attachment.endpoint,
+                                attachment.max_packet,
+                                attachment.interval
+                            );
+                        }
+                        Role::Mouse => {
+                            mouse = Some(index);
+                            unsafe {
+                                INFO.mouse = true;
+                                INFO.mouse_port = port;
+                                INFO.mouse_address = attachment.address;
+                                INFO.mouse_endpoint = attachment.endpoint;
+                                INFO.mouse_endpoint_mps = attachment.max_packet;
+                                INFO.mouse_interval = attachment.interval;
+                                INFO.mouse_vendor = attachment.vendor;
+                                INFO.mouse_product = attachment.product;
+                            }
+                            kprintln!(
+                                "[ xhci ] mouse       slot {} | address {} | {:04x}:{:04x} | endpoint 0x{:02x} | MPS {} B | interval {}",
+                                attachment.slot,
+                                attachment.address,
+                                attachment.vendor,
+                                attachment.product,
+                                attachment.endpoint,
+                                attachment.max_packet,
+                                attachment.interval
+                            );
+                        }
                     }
-                    arm_endpoint(ctl);
-                    set_state("keyboard armed");
-                    kprintln!(
-                        "[ xhci ] keyboard    slot {} | address {} | {:04x}:{:04x} | endpoint 0x{:02x} | MPS {} B | interval {}",
-                        ctl.slot,
-                        unsafe { INFO.address },
-                        unsafe { INFO.vendor },
-                        unsafe { INFO.product },
-                        unsafe { INFO.endpoint },
-                        unsafe { INFO.endpoint_mps },
-                        unsafe { INFO.interval }
-                    );
-                    return info();
+                    devices += 1;
+                    arm_endpoint(ctl, index);
                 }
-                Ok(false) => {
+                Ok(None) => {
                     kprintln!(
-                        "[ xhci ] port {}      no HID boot keyboard on this port",
+                        "[ xhci ] port {}      no HID boot keyboard or boot mouse on this port",
                         port
                     );
                 }
@@ -1298,22 +1480,53 @@ pub fn init() -> Info {
         port += 1;
     }
 
+    ctl.keyboard = match keyboard {
+        Some(index) => index as u8,
+        None => NO_DEVICE,
+    };
+    ctl.mouse_device = match mouse {
+        Some(index) => index as u8,
+        None => NO_DEVICE,
+    };
+
     if connected == 0 {
         set_state("running, no device");
         kprintln!("[ xhci ] ports       no device attached to any root port");
-    } else if unsafe { !INFO.keyboard } {
+    } else if keyboard.is_none() && mouse.is_none() {
+        set_state("running, no HID device");
+        kprintln!("[ xhci ] hid         no HID boot keyboard or boot mouse found on any root port");
+    } else if keyboard.is_none() {
         set_state("running, no keyboard");
+        kprintln!("[ xhci ] hid         no HID boot keyboard found; serial and PS/2 stay in charge");
+    } else if mouse.is_none() {
+        set_state("keyboard armed, no mouse");
+        kprintln!("[ xhci ] hid         no HID boot mouse found; the keyboard keeps working");
+    } else {
+        set_state("keyboard and mouse armed");
     }
     info()
 }
 
-fn attach_port(ctl: &mut Controller, port: u8) -> Result<bool, &'static str> {
-    let (_status, speed) = match port_reset(ctl, port) {
-        Ok(result) => result,
-        Err(error) => {
-            return Err(error);
-        }
-    };
+/// What one attached root port turned out to be. The caller stores it under the
+/// device index that the context page, ring and report page were taken from.
+struct Attachment {
+    role: Role,
+    slot: u8,
+    dci: u8,
+    address: u8,
+    vendor: u16,
+    product: u16,
+    endpoint: u8,
+    max_packet: u16,
+    interval: u8,
+}
+
+fn attach_port(
+    ctl: &mut Controller,
+    port: u8,
+    device: usize,
+) -> Result<Option<Attachment>, &'static str> {
+    let (_status, speed) = port_reset(ctl, port)?;
     unsafe {
         INFO.speed = speed;
     }
@@ -1325,10 +1538,7 @@ fn attach_port(ctl: &mut Controller, port: u8) -> Result<bool, &'static str> {
 
     let slot = enable_slot(ctl)?;
     ctl.slot = slot;
-    let address = address_device(ctl, slot, speed, port)?;
-    unsafe {
-        INFO.address = address;
-    }
+    let address = address_device(ctl, device, slot, speed, port)?;
     kprintln!(
         "[ xhci ] slot {}      enabled | device address {}",
         slot,
@@ -1372,51 +1582,54 @@ fn attach_port(ctl: &mut Controller, port: u8) -> Result<bool, &'static str> {
         return Err("configuration descriptor reports an impossible length");
     }
     let read = ctl.get_descriptor(2, total)?;
-    let (interface, kind) = scan_configuration(descriptor_bytes(read));
-    if kind == 2 {
-        return Ok(false);
-    }
+    // A device this driver does not speak to (mass storage, hub, a report
+    // protocol HID interface) is one log line in the caller and never armed.
+    let Some((interface, role)) = scan_configuration(descriptor_bytes(read)) else {
+        return Ok(None);
+    };
     if interface.config_value == 0 {
         return Err("configuration descriptor has no usable configuration value");
     }
 
     ctl.request(0x09, interface.config_value as u16, 0, 0)?;
     kprintln!(
-        "[ xhci ] config      set to {} | interface {} | protocol {}{}",
+        "[ xhci ] config      set to {} | interface {} | protocol {} ({})",
         interface.config_value,
         interface.interface,
         interface.protocol,
-        if kind == 1 {
-            " (boot mouse, not a keyboard)"
+        if role == Role::Keyboard {
+            "boot keyboard"
         } else {
-            ""
+            "boot mouse"
         }
     );
-    if kind == 1 {
-        return Ok(false);
-    }
 
-    // Boot protocol, then an indefinite idle period: the keyboard reports only
-    // when its state changes, which is what the polled path expects.
+    // Boot protocol, then an indefinite idle period: the device reports only
+    // when its state changes, which is what the polled path expects. The mouse
+    // sends one three-byte report per change, the keyboard eight.
     ctl.class_request(0x0B, 0, interface.interface as u16)?;
     ctl.class_request(0x0A, 0, interface.interface as u16)?;
 
-    let dci = configure_endpoint(ctl, slot, speed, port, address, &interface)?;
-    ctl.dci = dci;
-    unsafe {
-        INFO.endpoint = interface.endpoint;
-        INFO.endpoint_mps = interface.max_packet;
-        INFO.interval = interface.interval;
-    }
+    let dci = configure_endpoint(ctl, device, slot, speed, port, address, &interface)?;
     kprintln!(
         "[ xhci ] endpoint    0x{:02x} IN | DCI {} | max packet {} | interval {} | ring {:#x}",
         interface.endpoint,
         dci,
         interface.max_packet,
         interface.interval,
-        page_address(ptr::addr_of_mut!(EPDATA))
+        device_page(ptr::addr_of_mut!(EPIN_RING), device)
     );
-    Ok(true)
+    Ok(Some(Attachment {
+        role,
+        slot,
+        dci,
+        address,
+        vendor,
+        product,
+        endpoint: interface.endpoint,
+        max_packet: interface.max_packet,
+        interval: interface.interval,
+    }))
 }
 
 // ------------------------------- polling ----------------------------------
@@ -1425,35 +1638,58 @@ fn drain(ctl: &mut Controller) {
     while let Some(event) = ctl.poll_event() {
         match trb_type(&event) {
             EVT_TRANSFER => {
-                let endpoint = (event.control >> 24) as u8;
-                if endpoint != ctl.dci || !ctl.epin_armed {
+                let Some(device) =
+                    ctl.device_for_transfer(trb_event_slot(&event), trb_event_endpoint(&event))
+                else {
+                    continue;
+                };
+                if !ctl.armed[device] {
                     continue;
                 }
-                ctl.epin_armed = false;
+                ctl.armed[device] = false;
                 let code = event.status >> 24;
                 if code != CC_SUCCESS && code != CC_SHORT_PACKET {
-                    fail("interrupt IN transfer failed; keyboard kept armed");
-                    arm_endpoint(ctl);
+                    fail("interrupt IN transfer failed; the endpoint stays armed");
+                    arm_endpoint(ctl, device);
                     continue;
                 }
-                let buffer = page_address(ptr::addr_of_mut!(REPORTS))
-                    + ctl.armed_report as u64 * REPORT_BYTES as u64;
+                // The residual count says how many of the REPORT_BYTES bytes the
+                // device did not use: a boot mouse sends three, a keyboard eight.
+                let residual = (event.status & 0x00FF_FFFF) as usize;
+                let length = REPORT_BYTES.saturating_sub(residual).min(REPORT_BYTES);
+                let buffer = device_page(ptr::addr_of_mut!(REPORTS), device)
+                    + ctl.armed_report[device] as u64 * REPORT_BYTES as u64;
                 let mut report = [0u8; REPORT_BYTES];
                 let mut index = 0usize;
                 while index < REPORT_BYTES {
-                    // SAFETY: the buffer is inside the driver's own report page
+                    // SAFETY: the buffer is inside this device's own report page
                     // and the controller wrote the report there.
                     let byte = (buffer + index as u64) as *const u8;
                     report[index] = unsafe { ptr::read_volatile(byte) };
                     index += 1;
                 }
-                ctl.decoder.feed(&report);
-                ctl.report_index = (ctl.report_index + 1) % REPORT_BUFFERS as u8;
-                arm_endpoint(ctl);
+                if ctl.keyboard == device as u8 {
+                    ctl.decoder.feed(&report);
+                } else if let Some(mouse) = decode_mouse_report(&report[..length]) {
+                    ctl.mouse.push(mouse);
+                    ctl.mouse_live = true;
+                    unsafe {
+                        INFO.mouse_live = true;
+                    }
+                } else {
+                    // Shorter than three bytes, or a report this driver cannot
+                    // trust. Dropping it keeps the pointer where it is.
+                    unsafe {
+                        INFO.mouse_bad += 1;
+                    }
+                }
+                ctl.report_index[device] = (ctl.report_index[device] + 1) % REPORT_BUFFERS as u8;
+                arm_endpoint(ctl, device);
             }
             EVT_PORT_STATUS => {
-                // A disconnect after boot ends this keyboard; the shell falls
-                // back to PS/2 and serial on the next read.
+                // A disconnect after boot ends that device only; the other one
+                // keeps its endpoint, and a keyboard falls back to PS/2 and
+                // serial on the next read.
                 let port = (event.param >> 24) as u8;
                 let offset = ctl.port_offset(port.max(1));
                 let status = ctl.read32(ctl.op, offset);
@@ -1463,9 +1699,19 @@ fn drain(ctl: &mut Controller) {
                     (status & PORTSC_PRESERVE) | (status & PORTSC_CHANGES),
                 );
                 if status & PORTSC_CCS == 0 {
-                    ctl.ready = false;
-                    ctl.epin_armed = false;
-                    fail("keyboard disconnected");
+                    let mut lost = false;
+                    let mut device = 0usize;
+                    while device < MAX_DEVICES {
+                        if ctl.device_ports[device] == port && ctl.slots[device] != 0 {
+                            ctl.armed[device] = false;
+                            ctl.slots[device] = 0;
+                            lost = true;
+                        }
+                        device += 1;
+                    }
+                    if lost {
+                        fail("a HID device disconnected; its endpoint is no longer armed");
+                    }
                 }
             }
             _ => {}
@@ -1497,6 +1743,34 @@ pub fn try_read() -> Option<u8> {
     None
 }
 
+/// One decoded mouse report from the USB mouse, if it has delivered any.
+///
+/// Movement and button changes come out in the order the mouse sent them; a
+/// short ring inside the controller holds the reports that arrived between two
+/// calls. Reports shorter than three bytes are counted and dropped.
+pub fn try_mouse() -> Option<MouseEvent> {
+    let ctl = controller();
+    if !ctl.ready || ctl.mouse_device == NO_DEVICE {
+        return None;
+    }
+    if let Some(event) = ctl.mouse.pop() {
+        ctl.mouse_live = true;
+        unsafe {
+            INFO.mouse_live = true;
+        }
+        return Some(event);
+    }
+    drain(ctl);
+    if let Some(event) = ctl.mouse.pop() {
+        ctl.mouse_live = true;
+        unsafe {
+            INFO.mouse_live = true;
+        }
+        return Some(event);
+    }
+    None
+}
+
 /// True once this keyboard has produced at least one key byte. `input.rs` uses
 /// it to decide whether USB outranks PS/2.
 pub fn keyboard_live() -> bool {
@@ -1506,6 +1780,16 @@ pub fn keyboard_live() -> bool {
 /// True when a HID boot keyboard is addressed and its endpoint is armed.
 pub fn keyboard_armed() -> bool {
     unsafe { CONTROLLER.ready && INFO.keyboard }
+}
+
+/// True once the USB mouse has produced at least one report.
+pub fn mouse_live() -> bool {
+    unsafe { CONTROLLER.mouse_live }
+}
+
+/// True when a HID boot mouse is addressed and its endpoint is armed.
+pub fn mouse_armed() -> bool {
+    unsafe { CONTROLLER.ready && INFO.mouse && CONTROLLER.mouse_device != NO_DEVICE }
 }
 
 const CONFIG_BYTES: u64 = 4096;

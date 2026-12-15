@@ -168,6 +168,18 @@ pub fn emit(text: &str, uart: bool, screen: bool) {
     }
 }
 
+/// Write a string to the console without adding it to the boot-log ring.
+///
+/// A full-screen program repaints its whole screen on every key, and those
+/// frames are not log lines. They go to the UART and the terminal window only,
+/// so `/var/log/boot.log` keeps the boot and the shell commands. The caller
+/// sends its own `\r\n` and flushes the window when the frame is complete.
+pub fn emit_raw(text: &str) {
+    for byte in text.bytes() {
+        emit_byte(byte, true, true);
+    }
+}
+
 /// Non-blocking read of one byte from the UART receive buffer.
 pub fn try_read() -> Option<u8> {
     unsafe {

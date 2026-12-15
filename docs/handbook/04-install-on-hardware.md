@@ -25,11 +25,12 @@ usable for files while the image is on it.
 
 ## Route 1: the installer inside AngelOS
 
-**Status: code only, not wired.** `installer::run()` exists in
-`kernel/src/installer.rs`, and its plan is host-tested. The kernel shell does
-not call it in this branch, the kernel was not built for this change and no
-machine has run it. Read [the installer architecture](../architecture/installer.md)
-and decide for yourself whether you want to be the first.
+**Status: wired in the shell, never booted.** `installer::run()` lives in
+`kernel/src/installer.rs`, its plan is host-tested, and the shell command
+`install` starts it. No recorded boot has used that path. The standalone
+installer image from Route 2c is the one the proof below boots. Read
+[the installer architecture](../architecture/installer.md) before you write to
+a real disk.
 
 The installer copies `EFI/BOOT/BOOTX64.EFI` and `EFI/BOOT/KERNEL.ELF` from the
 ESP the machine booted from onto one other AHCI disk. It writes a protective
@@ -40,10 +41,8 @@ partition, then flushes and reads both files back with a CRC-32 check.
    from something.
 2. Boot the machine in UEFI mode with the second, empty disk attached. Keep the
    boot stick attached; it is the source.
-3. Reach `installer::run()`. Until the shell arm
-   `"install" => installer::run(),` is added in `kernel/src/shell.rs`, this
-   means your own build. The command belongs in the command dispatch there, and
-   nothing else in the shell changes.
+3. Type `install` at the shell. It starts `installer::run()` and prints the
+   disk list.
 4. Type `list`. Every AHCI port with a disk is shown with its model, its size
    and its capacity in sectors. A disk that carries the AngelOS boot files is
    marked `BOOT DISK`. So is every other disk with the same signature, because
@@ -63,6 +62,27 @@ wiped, so old data can remain there. There is no rollback.
 
 The confirmation is a typed word on purpose: the install destroys the target
 disk, and a stray keypress must not do that.
+
+### The proof that the installer works
+
+`scripts/installer-boot-proof.sh` drives the standalone installer image from
+Route 2c. That image boots straight into its own `installer>` prompt, so the
+script needs no shell. Four QEMU runs share one empty 128 MiB target disk, and
+each run keeps its own serial log in `build/installer-boot/`:
+
+| Run | What it proves |
+| --- | --- |
+| `01-refuse-boot-disk` | `install 0` is refused; disk 0 is a writable 160 MiB disk, so only its boot signature can explain the refusal, and the target is unchanged |
+| `02-refuse-no-erase` | `install 1` followed by a word that is not `ERASE` aborts, and the target is unchanged |
+| `03-install` | `install 1` then `ERASE` writes the disk, and the readback verify reports PASS |
+| `04-boot-installed` | only the target is attached; the log shows `[loader] file KERNEL.ELF`, `[loader] handoff ExitBootServices`, `[ boot ] ready`, `[ vfs ] store AngelData` and the `root@angelos:` prompt |
+
+Every run compares the SHA-256 of the target before and after, so a refused run
+that wrote anyway fails the script. The job `.github/workflows/installer-boot.yml`
+runs the same script on a runner and uploads those logs as the
+`installer-boot-logs` artifact, so you can read the proof without a machine of
+your own. To repeat it locally: `bash scripts/installer-boot-proof.sh`. It needs
+QEMU, OVMF, parted, dosfstools and mtools, like the other test scripts.
 
 ## Route 2: the manual way
 
@@ -163,8 +183,11 @@ If the machine has COM1, attach a terminal before you conclude anything.
 
 - No physical machine has booted this image. The installer test that installs on
   an empty image and boots the target twice runs in QEMU.
-- The kernel installer in Route 1 has not been built, booted or run. Its plan
-  has host tests; its AHCI read, write and flush path has none.
+- The kernel installer in Route 1 has not been booted. Its plan has host tests;
+  no run has typed `install` at the shell. The proof above boots the standalone
+  installer image, which writes the same GPT, ESP and AngelData layout.
+- No real AHCI controller and no USB stick has been written: the proof uses raw
+  image files in QEMU.
 - The kernel installer reads its commands from COM1. A machine without a serial
   port can boot, but cannot use Route 1.
 - The PS/2 driver polls and assumes the firmware left the 8042 in translated

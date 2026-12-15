@@ -42,11 +42,13 @@ mod bench;
 mod block;
 mod bluetooth;
 mod bootinfo;
+mod browser;
 #[path = "rtc.rs"]
 mod clock;
 mod cpu;
 mod crypto;
 mod dma;
+mod files_ui;
 mod fs_mount;
 mod gfx;
 mod elf;
@@ -83,11 +85,13 @@ mod uefi;
 mod user;
 mod users;
 mod vfs;
+mod wallpaper;
 mod xhci;
 mod xhci_core;
 
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicU64, Ordering};
+mod editor;
 
 /// Kernel heap: slab allocator in front of the buddy frame allocator.
 #[global_allocator]
@@ -558,6 +562,27 @@ fn kernel_main() -> usize {
         kprintln!("[ gpt ] unavailable  {}", gpt.error);
     }
 
+    // The desktop image. The disk and its GPT are readable now, so the opaque
+    // full-screen surface behind every window can be filled with the picture the
+    // blur behind the terminal reads. One log line either way: a missing or
+    // broken image leaves the flat background colour and never stops the boot.
+    let desktop = wallpaper::boot::load();
+    if desktop.loaded {
+        kprintln!(
+            "[ gfx ] wallpaper    {} {}x{} | {} KiB from the boot volume | fitted to the screen, one surface behind every window",
+            wallpaper::WALLPAPER_FILE,
+            desktop.width,
+            desktop.height,
+            desktop.bytes / 1024
+        );
+    } else {
+        kprintln!(
+            "[ gfx ] wallpaper    none ({}) | background stays {:#010X}",
+            desktop.note,
+            gfx::BACKGROUND
+        );
+    }
+
     let phase_start = unsafe { core::arch::x86_64::_rdtsc() };
     // Own GDT + TSS before the own IDT: the double-fault gate runs on IST1.
     arch::install();
@@ -798,6 +823,22 @@ fn kernel_main() -> usize {
         }
     }
 
+    // M7e: the browser, stage 1, with HTTPS. Its pure parts run as a self-test on
+    // every boot, like the other subsystems. The window itself is opt-in at build
+    // time (`--features browser-autostart`) because it takes the console from the
+    // shell, and there is no compositor yet to share it.
+    let (web_checks, web_failures) = browser::self_test();
+    kprintln!(
+        "[web ] self-test  {} checks, {} failures: {}",
+        web_checks,
+        web_failures,
+        if web_failures == 0 { "PASS" } else { "FAIL" }
+    );
+    #[cfg(feature = "browser-autostart")]
+    if net.ready {
+        browser::run_session();
+    }
+
     // M5: the first ring-3 process is the user-space service supervisor. It
     // sleeps while its child runs, and the scheduler blocks sleepers, so the
     // interactive shell on the same CPU always gets the console back.
@@ -837,6 +878,10 @@ fn kernel_main() -> usize {
             }
         }
     }
+    // The Files window is the first view of the volume. It takes the screen,
+    // hands it back on Escape or on any key it does not use, and returns at
+    // once when there is no framebuffer.
+    files_ui::start();
 
     // Hand the BSP to the scheduler. The shell continues as a real kernel
     // thread; the shell thread is created here so the console is never idle.

@@ -39,6 +39,10 @@ cp "$BIN" "$ESP/EFI/BOOT/BOOTX64.EFI"
 # The loader reads this file through EFI_SIMPLE_FILE_SYSTEM_PROTOCOL. Keeping it
 # as a separate ESP file is what makes the boot split observable at runtime.
 cp "$ROOT/build/kernel.elf" "$ESP/EFI/BOOT/KERNEL.ELF"
+# The desktop image, generated like the splash: a 24-bit BMP in the ESP root,
+# where the kernel opens it at boot. A missing file at runtime is only a log
+# line, but a broken generator is a build error, so it runs here.
+python3 "$ROOT/scripts/gen-wallpaper.py"
 
 # The installer embeds the real loader and kernel above, so it must be built
 # after both files have been copied into build/esp.
@@ -55,4 +59,5 @@ echo "[build] profile  $PROFILE"
 echo "[build] kernel   $ROOT/build/kernel.elf ($(stat -c%s "$ROOT/build/kernel.elf") bytes)"
 echo "[build] loader   $BIN ($(stat -c%s "$BIN") bytes)"
 echo "[build] installer $INSTALLER ($(stat -c%s "$INSTALLER") bytes)"
+echo "[build] wallpaper $ESP/WALL.BMP ($(stat -c%s "$ESP/WALL.BMP") bytes)"
 echo "[build] esp      $ESP"

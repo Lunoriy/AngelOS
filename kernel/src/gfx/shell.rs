@@ -70,10 +70,11 @@ pub fn stat(sink: &mut dyn fmt::Write) -> fmt::Result {
     )?;
     writeln!(
         sink,
-        "[gfx] budget       compose {} us | present {} us | last frame {} us | tsc {} MHz",
+        "[gfx] budget       compose {} us | present {} us | last frame {} us | blur {} us | tsc {} MHz",
         stats.compose_us_last,
         stats.present_us_last,
         stats.compose_us_last + stats.present_us_last,
+        stats.blur_us_last,
         tsc_hz() / 1_000_000
     )?;
     if stats.frames > 0 {

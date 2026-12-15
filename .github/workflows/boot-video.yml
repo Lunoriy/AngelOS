@@ -1,0 +1,190 @@
+name: boot video
+
+# Records the real boot and the shell in QEMU and keeps the MP4 and a text file
+# with the frame count, the fps, the duration and the boot lines. The clip comes
+# from `scripts/boot-video.sh`, which drives the QEMU monitor `screendump`
+# command every 100 ms and feeds the frames to ffmpeg.
+#
+# A failed boot fails this job and uploads nothing that looks like a video.
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '23 2 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: boot-video
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  record:
+    name: record the boot and the shell
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 5
+        with:
+          fetch-depth: 1
+
+      - name: rust toolchain and pinned targets
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          rustup show active-toolchain || rustup toolchain install
+          targeted="x86_64-unknown-none x86_64-unknown-uefi"
+          if [ -f rust-toolchain.toml ]; then
+            pinned="$(python3 -c 'import tomllib;print(" ".join(tomllib.load(open("rust-toolchain.toml","rb"))["toolchain"].get("targets",[])))' 2>/dev/null || true)"
+            targeted="$targeted $pinned"
+          fi
+          # shellcheck disable=SC2086
+          rustup target add $targeted
+          rustc --version
+
+      - name: cache cargo registry and target dir
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        timeout-minutes: 5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-video-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml', 'Cargo.toml', 'kernel/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: host build and emulator dependencies
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          # parted, dosfstools and mtools build the disk image the two scenes
+          # boot: the ESP plus the `AngelData` partition that keeps the root
+          # password between the boot clip and the login clip.
+          sudo apt-get install -y --no-install-recommends \
+            python3-pil gcc g++ qemu-system-x86 ovmf ffmpeg \
+            parted dosfstools mtools
+
+      - name: build
+        timeout-minutes: 30
+        run: bash scripts/build.sh
+
+      - name: record the boot and the shell
+        id: record
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          ANGEL_VIDEO_SKIP_BUILD=1 bash scripts/boot-video.sh
+
+      - name: check the clip before the upload
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          cd build/boot-video
+          test -s angelos-boot.mp4
+          test -s angelos-boot-cover.png
+          test -s angelos-boot.txt
+          test -s angelos-login.mp4
+          test -s angelos-login-cover.png
+          test -s angelos-login.txt
+          grep -q '^frames' angelos-boot.txt
+          grep -q '^fps' angelos-boot.txt
+          grep -q '^duration' angelos-boot.txt
+          grep -q '^boot lines' angelos-boot.txt
+          grep -q 'to shell prompt' angelos-boot.txt
+          grep -qE 'root@angelos:[^ ]*#' ../boot-video-serial.txt
+          # The second scene is the login card, and it says so: the card, the
+          # error line and the shell prompt that follows the fade.
+          grep -q '^video      angelos-login.mp4' angelos-login.txt
+          grep -q '^card' angelos-login.txt
+          grep -q 'error line' angelos-login.txt
+          grep -qE '^root@angelos:[^ ]*#' ../login-video-serial.txt
+          codec="$(ffprobe -v error -select_streams v:0 -show_entries stream=codec_name -of csv=p=0 angelos-boot.mp4)"
+          pixel="$(ffprobe -v error -select_streams v:0 -show_entries stream=pix_fmt -of csv=p=0 angelos-boot.mp4)"
+          rate="$(ffprobe -v error -select_streams v:0 -show_entries stream=r_frame_rate -of csv=p=0 angelos-boot.mp4)"
+          duration="$(ffprobe -v error -show_entries format=duration -of csv=p=0 angelos-boot.mp4)"
+          frames="$(ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of csv=p=0 angelos-boot.mp4)"
+          echo "codec=$codec pix_fmt=$pixel rate=$rate duration=$duration frames=$frames"
+          cat angelos-boot.txt
+          cat angelos-login.txt
+          test "$codec" = "h264"
+          test "$pixel" = "yuv420p"
+          test "$rate" = "10/1"
+          test "$frames" -gt 0
+          test "$(stat -c%s angelos-boot.mp4)" -gt 1024
+          awk -v d="$duration" 'BEGIN { exit !(d > 3) }'
+          login_codec="$(ffprobe -v error -select_streams v:0 -show_entries stream=codec_name -of csv=p=0 angelos-login.mp4)"
+          login_duration="$(ffprobe -v error -show_entries format=duration -of csv=p=0 angelos-login.mp4)"
+          login_frames="$(ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of csv=p=0 angelos-login.mp4)"
+          echo "login codec=$login_codec duration=$login_duration frames=$login_frames"
+          test "$login_codec" = "h264"
+          test "$login_frames" -gt 0
+          awk -v d="$login_duration" 'BEGIN { exit !(d > 3) }'
+
+      - name: upload the clip
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        timeout-minutes: 10
+        with:
+          name: boot-video
+          path: |
+            build/boot-video/angelos-boot.mp4
+            build/boot-video/angelos-boot-cover.png
+            build/boot-video/angelos-boot.txt
+            build/boot-video/angelos-login.mp4
+            build/boot-video/angelos-login-cover.png
+            build/boot-video/angelos-login.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: summary
+        if: success()
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          {
+            echo "### boot and login video"
+            echo
+            echo '```'
+            cat build/boot-video/angelos-boot.txt
+            echo '```'
+            echo
+            echo '```'
+            cat build/boot-video/angelos-login.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # No clip on a failure: only the log, under its own name.
+      - name: upload the serial log when the boot fails
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        timeout-minutes: 10
+        with:
+          name: boot-video-failure-log
+          path: |
+            build/boot-video-serial.log
+            build/login-video-serial.log
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: failure summary
+        if: failure()
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          {
+            echo "### boot video failed"
+            echo
+            echo "No clip was produced. The serial log is in boot-video-failure-log."
+            echo
+            echo '```'
+            tail -n 20 build/boot-video-serial.log 2>/dev/null || echo "no serial log"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

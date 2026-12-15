@@ -52,8 +52,13 @@ bash "$ROOT/scripts/build.sh"
 IMG="$ROOT/build/AngelOS-baremetal.img"
 EFI="$ROOT/build/esp/EFI/BOOT/BOOTX64.EFI"
 KERNEL="$ROOT/build/esp/EFI/BOOT/KERNEL.ELF"
+WALLPAPER="$ROOT/build/esp/WALL.BMP"
 if [ ! -f "$EFI" ] || [ ! -f "$KERNEL" ]; then
     echo "[image] missing loader or kernel file in build/esp/EFI/BOOT" >&2
+    exit 1
+fi
+if [ ! -f "$WALLPAPER" ]; then
+    echo "[image] missing desktop image in build/esp/WALL.BMP" >&2
     exit 1
 fi
 
@@ -81,7 +86,10 @@ mmd -i "$IMG@@$OFFSET_BYTES" ::/EFI
 mmd -i "$IMG@@$OFFSET_BYTES" ::/EFI/BOOT
 mcopy -i "$IMG@@$OFFSET_BYTES" "$EFI" ::/EFI/BOOT/BOOTX64.EFI
 mcopy -i "$IMG@@$OFFSET_BYTES" "$KERNEL" ::/EFI/BOOT/KERNEL.ELF
+# The desktop image sits in the ESP root, where the kernel looks for it.
+mcopy -i "$IMG@@$OFFSET_BYTES" "$WALLPAPER" ::/WALL.BMP
 mdir -i "$IMG@@$OFFSET_BYTES" ::/EFI/BOOT
+mdir -i "$IMG@@$OFFSET_BYTES" ::/WALL.BMP
 
 SHA="$(sha256sum "$IMG" | cut -d' ' -f1)"
 SIZE="$(stat -c%s "$IMG")"

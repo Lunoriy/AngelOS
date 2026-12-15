@@ -1,0 +1,251 @@
+fn command_splash(args: &[&str]) {
+    match args.first().copied().unwrap_or("") {
+        "" | "info" => {
+            let screen = splash::info();
+            if screen.valid {
+                crate::kprintln!(
+                    "[splash] framebuffer  {:#x} {}x{} stride {} format {} ({})",
+                    screen.base,
+                    screen.width,
+                    screen.height,
+                    screen.stride,
+                    screen.format,
+                    screen.format_name()
+                );
+            } else {
+                crate::kprintln!("[splash] framebuffer  unavailable");
+            }
+            match splash::asset_dimensions() {
+                Some((width, height)) => crate::kprintln!("[splash] banner       {}x{} RGBA8, white-on-black, live console below", width, height),
+                None => crate::kprintln!("[splash] banner       missing (place Banner.jpg or assets/boot/angelos.png)"),
+            }
+        }
+        "test" => {
+            let (checks, failures) = splash::self_test();
+            crate::kprintln!(
+                "[splash] self-test    {} checks, {} failures: {}",
+                checks,
+                failures,
+                if failures == 0 { "\x1b[38;5;82mPASS\x1b[0m" } else { "\x1b[38;5;203mFAIL\x1b[0m" }
+            );
+        }
+        other => crate::kprintln!("[splash] usage       splash [info|test]  (got '{}')", other),
+    }
+}
+
+fn command_user(args: &[&str]) {
+    match args.first().copied().unwrap_or("") {
+        "run" => {
+            let name = args.get(1).copied().unwrap_or("hello");
+            if user::run_as(name, users::shell_uid(), users::shell_gid()) {
+                crate::kprintln!("[user] {} PASS", name);
+            } else {
+                crate::kprintln!("[user] {} FAIL", name);
+            }
+        }
+        "test" => {
+            let mut failures = 0usize;
+            let checks = [
+                "hello",
+                "info",
+                "memtest",
+                "syscall_test",
+                "spawn_test",
+                "multi",
+                "isolation",
+                "sysbench",
+                "ring",
+                "sleepyield",
+                "exitstatus",
+                "id",
+                "hello_cpp",
+                "hello_rust",
+                "python",
+            ];
+            for name in checks {
+                if user::run_as(name, users::shell_uid(), users::shell_gid()) {
+                    crate::kprintln!("[user] {} PASS", name);
+                } else {
+                    crate::kprintln!("[user] {} FAIL", name);
+                    failures += 1;
+                }
+            }
+            crate::kprintln!(
+                "[user] summary {} checks, {} failures: {}",
+                checks.len(),
+                failures,
+                if failures == 0 { "PASS" } else { "FAIL" }
+            );
+        }
+        "security" => {
+            let _ = user::security();
+        }
+        "cleanup" => {
+            let before = memmap::stats().frame_free;
+            let reaped_before = sched::info().reaped;
+            let mut failures = 0usize;
+            for _ in 0..8 {
+                if !user::run("hello") {
+                    failures += 1;
+                }
+            }
+            // The last exited child is reaped by the idle thread, not by the
+            // shell. Wait for that deferred frame release before measuring; the
+            // tolerance below is only for allocator metadata, not for zombies.
+            for _ in 0..1024 {
+                let reaped = sched::info().reaped.saturating_sub(reaped_before);
+                if reaped >= 8 && memmap::stats().frame_free + 2 >= before {
+                    break;
+                }
+                interrupts::idle();
+            }
+            let after = memmap::stats().frame_free;
+            let reaped = sched::info().reaped.saturating_sub(reaped_before);
+            crate::kprintln!(
+                "[user] cleanup    8 processes, {} reaped, frames {} -> {} (delta {}), {} failures: {}",
+                reaped,
+                before,
+                after,
+                after as i64 - before as i64,
+                failures,
+                if failures == 0 && after + 2 >= before { "PASS" } else { "FAIL" }
+            );
+        }
+        "smp" => {
+            if smp::online_aps() == 0 {
+                crate::kprintln!("[user] smp        no online AP: FAIL");
+            } else if user::run_on("info", 1) {
+                crate::kprintln!("[user] smp        Ring-3 process on AP 1: PASS");
+            } else {
+                crate::kprintln!("[user] smp        Ring-3 process on AP 1: FAIL");
+            }
+        }
+        "parallel" => {
+            let mut cpus = [0usize; smp::MAX_CPUS];
+            let mut count = 0usize;
+            for index in 0..smp::MAX_CPUS {
+                let state = smp::state_of(index);
+                if state == smp::STATE_BSP || state == smp::STATE_ONLINE {
+                    cpus[count] = index;
+                    count += 1;
+                }
+            }
+            if count < 2 {
+                crate::kprintln!("[user] parallel  needs at least 2 CPUs: FAIL");
+            } else {
+                sched::reset_user_parallelism();
+                let start = unsafe { core::arch::x86_64::_rdtsc() };
+                let mut pids = [0u32; smp::MAX_CPUS];
+                let mut spawned = 0usize;
+                let mut failures = 0usize;
+                for slot in 0..count {
+                    match user::spawn_on("sleepyield", 0, cpus[slot]) {
+                        Some(pid) => {
+                            pids[spawned] = pid;
+                            spawned += 1;
+                        }
+                        None => failures += 1,
+                    }
+                }
+                for slot in 0..spawned {
+                    if process::wait(0, pids[slot]) != 0 {
+                        failures += 1;
+                    }
+                }
+                let elapsed = unsafe { core::arch::x86_64::_rdtsc() }.saturating_sub(start);
+                let ms = elapsed.saturating_mul(1000) / cpu::info().tsc_hz.max(1);
+                let peak = sched::user_parallelism() as usize;
+                let pass = failures == 0 && spawned == count && peak >= count;
+                crate::kprintln!(
+                    "[user] parallel  {} CPUs, {}/{} exited, peak {} users, {} ms: {}",
+                    count,
+                    spawned,
+                    count,
+                    peak,
+                    ms,
+                    if pass { "PASS" } else { "FAIL" }
+                );
+            }
+        }
+        "bench" => {
+            let _ = user::run("sysbench");
+        }
+        "badelf" => {
+            let _ = user::run_bad_elf();
+        }
+        other => crate::kprintln!("[user] usage     user [run <name>|test|security|smp|parallel|bench|badelf]  (got '{}')", other),
+    }
+}
+
+fn print_users() {
+    let (accounts, count) = users::snapshot();
+    crate::kprintln!("\x1b[1mANGEL USER MANAGER\x1b[0m  persistent account store; real VFS home directories");
+    for index in 0..count {
+        let account = &accounts[index];
+        crate::kprintln!(
+            "[users] account   {} uid={} gid={} home={} shell={} state={}",
+            account.name(),
+            account.uid,
+            account.gid,
+            account.home(),
+            account.shell(),
+            if account.is_root() {
+                "root"
+            } else if account.locked {
+                "locked"
+            } else {
+                "user"
+            }
+        );
+    }
+}
+
+fn command_users(args: &[&str]) {
+    match args.first().copied().unwrap_or("list") {
+        "list" | "info" => print_users(),
+        "test" => {
+            let (checks, failures) = users::self_test();
+            crate::kprintln!(
+                "[users] self-test {} checks, {} failures: {}",
+                checks,
+                failures,
+                if failures == 0 { "PASS" } else { "FAIL" }
+            );
+        }
+        other => crate::kprintln!("[users] usage      users [list|test]  (got '{}')", other),
+    }
+}
+
+fn command_ps() {
+    if !user::run_as("ps", users::shell_uid(), users::shell_gid()) {
+        crate::kprintln!("[ps] command FAIL");
+    }
+}
+
+fn command_whoami() {
+    crate::kprintln!("[users] whoami    {}", users::shell_account().name());
+}
+
+fn command_id() {
+    let account = users::shell_account();
+    crate::kprintln!(
+        "[users] id        uid={}({}) gid={}({})",
+        account.uid,
+        account.name(),
+        account.gid,
+        account.name()
+    );
+}
+
+fn command_home() {
+    let account = users::shell_account();
+    crate::kprintln!("[users] home      {}", account.home());
+    match vfs::stat(account.home()) {
+        Some(entry) => crate::kprintln!(
+            "[users] home-dir  directory owner={}:{} mode={:#o} entries={}",
+            entry.uid, entry.gid, entry.mode, entry.children
+        ),
+        None => crate::kprintln!("[users] home-dir  MISSING from the VFS"),
+    }
+}
+

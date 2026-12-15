@@ -30,8 +30,10 @@ pub mod palette {
     pub const ACCENT: u32 = 0x00FF_C14D;
     /// Card body, drawn at [`CARD_ALPHA`] over the blurred wallpaper.
     pub const CARD_BODY: u32 = 0x0010_1418;
-    /// Alpha of the card body, 24 of 255.
-    pub const CARD_ALPHA: u8 = 24;
+    /// Alpha of the card body, 232 of 255. A login has to be read, so the body
+    /// is nearly solid: the blurred wallpaper is the picture around the card,
+    /// not a texture under the text.
+    pub const CARD_ALPHA: u8 = 232;
     /// Normal text on the card.
     pub const TEXT: u32 = 0x00F2_F4F7;
     /// Labels, subtitle, footer and the console hint.
@@ -42,8 +44,10 @@ pub mod palette {
     pub const FLAT_BACKGROUND: u32 = 0xFF10_1418;
     /// Behind the card the wallpaper is darkened by this many percent.
     pub const DARKEN_PERCENT: u8 = 40;
-    /// Box blur radius of the wallpaper, in pixels.
-    pub const BLUR_RADIUS: usize = 12;
+    /// Alpha that darkens the wallpaper by [`DARKEN_PERCENT`]: black at this
+    /// alpha over the blur leaves `100 - DARKEN_PERCENT` percent of it. The
+    /// compositor blends the veil, so no pixel is darkened by hand.
+    pub const VEIL_ALPHA: u8 = (255 * (DARKEN_PERCENT as u32) / 100) as u8;
     /// Fade out after a successful login, in milliseconds.
     pub const FADE_MS: u64 = 200;
     /// One pulse of the active underline while the password is checked.
@@ -483,81 +487,10 @@ pub fn value_x(layout: &Layout, text: &str) -> i32 {
     centre_x(palette::CONTENT_MARGIN, layout.card.width - 2 * palette::CONTENT_MARGIN, text_width(text, 1))
 }
 
-/// A box blur with a sliding window, the operator the brief asks for.
-///
-/// The pass is separable: one horizontal run per row, then one vertical run per
-/// column, so the cost is linear in the pixel count and not in the radius. Edge
-/// pixels are repeated, which keeps a uniform picture uniform.
-pub fn box_blur(pixels: &mut [u32], width: usize, height: usize, radius: usize) {
-    if radius == 0 || width == 0 || height == 0 || pixels.len() < width * height {
-        return;
-    }
-    let long = width.max(height);
-    let mut source = alloc::vec![0u32; long];
-    let mut target = alloc::vec![0u32; long];
-    for y in 0..height {
-        let row = &mut pixels[y * width..(y + 1) * width];
-        source[..width].copy_from_slice(row);
-        box_blur_line(&source[..width], &mut target[..width], radius);
-        row.copy_from_slice(&target[..width]);
-    }
-    for x in 0..width {
-        for y in 0..height {
-            source[y] = pixels[y * width + x];
-        }
-        box_blur_line(&source[..height], &mut target[..height], radius);
-        for y in 0..height {
-            pixels[y * width + x] = target[y];
-        }
-    }
-}
-
-/// One line of the separable blur: a sliding window over clamped edge pixels.
-fn box_blur_line(line: &[u32], out: &mut [u32], radius: usize) {
-    let length = line.len();
-    if length == 0 || radius == 0 || out.len() < length {
-        return;
-    }
-    let edge = length as isize - 1;
-    let at = |index: isize| -> u32 { line[index.clamp(0, edge) as usize] };
-    let radius = radius as isize;
-    let window = (2 * radius + 1) as u32;
-    let mut sum = (0u32, 0u32, 0u32);
-    let mut index = -radius;
-    while index <= radius {
-        let pixel = at(index);
-        sum.0 += (pixel >> 16) & 0xFF;
-        sum.1 += (pixel >> 8) & 0xFF;
-        sum.2 += pixel & 0xFF;
-        index += 1;
-    }
-    for position in 0..length {
-        out[position] =
-            0xFF00_0000 | ((sum.0 / window) << 16) | ((sum.1 / window) << 8) | (sum.2 / window);
-        let leaving = at(position as isize - radius);
-        let entering = at(position as isize + radius + 1);
-        sum.0 = sum.0 - ((leaving >> 16) & 0xFF) + ((entering >> 16) & 0xFF);
-        sum.1 = sum.1 - ((leaving >> 8) & 0xFF) + ((entering >> 8) & 0xFF);
-        sum.2 = sum.2 - (leaving & 0xFF) + (entering & 0xFF);
-    }
-}
-
-/// Darken one pixel by `percent`, keeping it opaque.
-pub fn darken(pixel: u32, percent: u8) -> u32 {
-    let keep = 100u32.saturating_sub(percent.min(100) as u32);
-    let scale = |channel: u32| channel * keep / 100;
-    0xFF00_0000
-        | (scale((pixel >> 16) & 0xFF) << 16)
-        | (scale((pixel >> 8) & 0xFF) << 8)
-        | scale(pixel & 0xFF)
-}
-
-/// Darken a whole buffer.
-pub fn darken_all(pixels: &mut [u32], percent: u8) {
-    for pixel in pixels.iter_mut() {
-        *pixel = darken(*pixel, percent);
-    }
-}
+/// The veil the compositor blends over the blurred wallpaper: black at
+/// [`palette::VEIL_ALPHA`], which keeps `100 - DARKEN_PERCENT` percent of the
+/// wallpaper's brightness.
+pub const VEIL_COLOR: u32 = (palette::VEIL_ALPHA as u32) << 24;
 
 /// Opacity of the card while it fades out after a login.
 pub fn fade_opacity(elapsed_ms: u64) -> u8 {

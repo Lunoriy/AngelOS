@@ -1,0 +1,139 @@
+struct CommandHelp {
+    name: &'static str,
+    argument: Option<&'static str>,
+    description: &'static str,
+}
+
+const COMMANDS: &[CommandHelp] = &[
+    CommandHelp { name: "help", argument: None, description: "this command list" },
+    CommandHelp { name: "sysinfo", argument: None, description: "system summary" },
+    CommandHelp { name: "hw", argument: None, description: "CPU, topology, caches, ISA features" },
+    CommandHelp { name: "arch", argument: None, description: "GDT, TSS, kernel entry stack, double-fault IST" },
+    CommandHelp { name: "splash", argument: Some("[info|test]"), description: "GOP banner, framebuffer boot console, renderer self-test" },
+    CommandHelp { name: "vm", argument: Some("[info|test|fault]"), description: "paging state, map/unmap self-test" },
+    CommandHelp { name: "acpi", argument: None, description: "RSDP, MADT topology, MCFG ECAM, table list" },
+    CommandHelp { name: "bootinfo", argument: None, description: "versioned BootInfo handoff and validation" },
+    CommandHelp { name: "bluetooth", argument: Some("[info|init|test]"), description: "HCI over COM2 (H4), controller bring-up" },
+    CommandHelp { name: "manager", argument: Some("[info|network|bluetooth|disk|nvme|usb|display|hdmi|displayport]"), description: "port/device inventory and driver boundaries" },
+    CommandHelp { name: "block", argument: Some("[info|stats|queue|test]"), description: "synchronous AHCI/NVMe sector layer, DMA cache and diagnostics" },
+    CommandHelp { name: "nvme", argument: Some("[info|test|write]"), description: "NVMe controller, namespace, LBA-0 read and explicit write/readback" },
+    CommandHelp { name: "pci", argument: Some("[info|list]"), description: "PCIe ECAM devices, BARs, MSI/MSI-X capabilities" },
+    CommandHelp { name: "ahci", argument: Some("[info|read]"), description: "AHCI disk port, read sector and persistent write/flush path" },
+    CommandHelp { name: "gpt", argument: Some("[info|list]"), description: "read-only GPT header, CRC and partitions" },
+    CommandHelp { name: "apic", argument: Some("[info|test|route|oneshot]"), description: "LAPIC, IOAPIC, timer delivery, ISA IRQ0 route, one-shot" },
+    CommandHelp { name: "irq", argument: Some("[info|test [cpu]|alloc]"), description: "device IRQ routing, PCI INTx/PIRQ, vector allocation, IRQ affinity" },
+    CommandHelp { name: "smp", argument: Some("[test]"), description: "MADT CPUs, AP states, parallel execution" },
+    CommandHelp { name: "user", argument: Some("[run <name>|test|badelf]"), description: "Ring-3 ELF processes and syscalls" },
+    CommandHelp { name: "users", argument: Some("[list|test]"), description: "persistent accounts, UIDs and real home directories" },
+    CommandHelp { name: "ps", argument: None, description: "user-space process listing (M5 coreutil)" },
+    CommandHelp { name: "vfs", argument: Some("[info|test|mount|unmount|fsck]"), description: "real persistent directory tree, permissions and self-test" },
+    CommandHelp { name: "angelfs", argument: Some("[info|format|mount|unmount|fsck|test]"), description: "AngelFS volume: mount, unmount, offline checker, RAM self-test" },
+    CommandHelp { name: "ls", argument: Some("[path]"), description: "list a directory in the VFS" },
+    CommandHelp { name: "mkdir", argument: Some("<path>"), description: "create a directory with the current identity" },
+    CommandHelp { name: "rmdir", argument: Some("<path>"), description: "remove an empty directory" },
+    CommandHelp { name: "write", argument: Some("<path> [text...]"), description: "create or overwrite a persistent VFS file (max 4096 bytes)" },
+    CommandHelp { name: "cat", argument: Some("<path>"), description: "print a persistent VFS file" },
+    CommandHelp { name: "edit", argument: Some("<path>"), description: "full-screen text editor (^S save, ^Q quit)" },
+    CommandHelp { name: "rm", argument: Some("<path>"), description: "remove a persistent VFS file" },
+    CommandHelp { name: "cd", argument: Some("[path]"), description: "change the shell working directory" },
+    CommandHelp { name: "pwd", argument: None, description: "print the current working directory" },
+    CommandHelp { name: "whoami", argument: None, description: "current shell account" },
+    CommandHelp { name: "id", argument: None, description: "UID/GID of the current shell account" },
+    CommandHelp { name: "home", argument: None, description: "home path and real directory for the current account" },
+    CommandHelp { name: "useradd", argument: Some("<name>"), description: "create a locked account (root only)" },
+    CommandHelp { name: "userdel", argument: Some("<name>"), description: "remove an account (root only)" },
+    CommandHelp { name: "passwd", argument: Some("[user|-l user|-u user|-s [user]]"), description: "password manager: change, lock, unlock, status" },
+    CommandHelp { name: "su", argument: Some("[user]"), description: "switch the shell login identity" },
+    CommandHelp { name: "fly", argument: Some("<command>"), description: "authenticate and run one command as root (sudo)" },
+    CommandHelp { name: "sudo", argument: Some("<command>"), description: "alias for fly" },
+    CommandHelp { name: "fault", argument: None, description: "trigger #BP to verify exception entry (halts by design)" },
+    CommandHelp { name: "mem", argument: Some("[map|alloc|free|test]"), description: "physical memory and frame allocator" },
+    CommandHelp { name: "heap", argument: Some("[info|test|trim|audit]"), description: "slab heap, GlobalAlloc (Box, Vec), invariants" },
+    CommandHelp { name: "profile", argument: Some("[max|latency|network|storage|balanced]"), description: "switch performance profile" },
+    CommandHelp { name: "bench", argument: Some("[tsc|mem|alu|alloc|all]"), description: "live measurements" },
+    CommandHelp { name: "date", argument: None, description: "calendar date from the CMOS real-time clock (UTC)" },
+    CommandHelp { name: "time", argument: None, description: "clock time from the CMOS real-time clock (UTC)" },
+    CommandHelp { name: "dns", argument: Some("<name>"), description: "resolve a name over UDP port 53" },
+    CommandHelp { name: "dhcp", argument: None, description: "request an address over DHCP and adopt the lease" },
+    CommandHelp { name: "install", argument: None, description: "copy the running boot payload to another AHCI disk (root)" },
+    CommandHelp { name: "uptime", argument: None, description: "time since boot" },
+    CommandHelp { name: "history", argument: None, description: "command history" },
+    CommandHelp { name: "version", argument: None, description: "kernel identification" },
+    CommandHelp { name: "clear", argument: None, description: "clear the terminal" },
+    CommandHelp { name: "reboot", argument: Some("now"), description: "reset the machine through ACPI (the word 'now' is required)" },
+    CommandHelp { name: "shutdown", argument: Some("now"), description: "power off through ACPI S5 (the word 'now' is required)" },
+];
+
+fn print_help() {
+    crate::kprintln!("\x1b[1mANGEL SHELL\x1b[0m  (angel)");
+    for command in COMMANDS {
+        let mut line = [b' '; 48];
+        for (index, byte) in command.name.bytes().enumerate() {
+            if index < line.len() {
+                line[index] = byte;
+            }
+        }
+        let mut cursor = command.name.len().min(line.len());
+        if let Some(argument) = command.argument {
+            if cursor < line.len() {
+                line[cursor] = b' ';
+                cursor += 1;
+            }
+            for byte in argument.bytes() {
+                if cursor < line.len() {
+                    line[cursor] = byte;
+                    cursor += 1;
+                }
+            }
+        }
+        let padded = core::str::from_utf8(&line[..32]).unwrap_or(command.name);
+        crate::kprintln!("  \x1b[38;5;51m{}\x1b[0m {}", padded, command.description);
+    }
+}
+
+fn yes(value: bool) -> &'static str {
+    if value {
+        "yes"
+    } else {
+        "no"
+    }
+}
+
+fn print_version() {
+    crate::kprintln!("{} {}", CODENAME, VERSION);
+    crate::kprintln!("  target      {}", crate::TARGET);
+    crate::kprintln!("  build       {} / no_std / panic=abort", if cfg!(debug_assertions) { "debug" } else { "release" });
+    crate::kprintln!("  ownership   firmware released; no firmware services after handoff");
+}
+
+fn print_uptime() {
+    let ticks = interrupts::ticks();
+    let hz = interrupts::tick_hz().max(1) as u64;
+    let milliseconds = (ticks as u128 * 1000 / hz as u128) as u64;
+    crate::kprintln!("[time] uptime    {}.{:03} s", milliseconds / 1000, milliseconds % 1000);
+    crate::kprintln!("[time] tsc       {} MHz", cpu::info().tsc_hz / 1_000_000);
+    crate::kprintln!("[time] timer     {} Hz, {} ticks | source {}", hz, ticks, interrupts::clock_source_name());
+}
+
+fn print_sysinfo() {
+    let cpu = cpu::info();
+    let memory = memmap::stats();
+    let profile = profile::current();
+    let hz = interrupts::tick_hz().max(1) as u64;
+    let milliseconds = (interrupts::ticks() as u128 * 1000 / hz as u128) as u64;
+    let boot = crate::boot_time_ms();
+
+    crate::kprintln!("\x1b[1m{} {}\x1b[0m  ({} build, {})", CODENAME, VERSION, if cfg!(debug_assertions) { "debug" } else { "release" }, crate::TARGET);
+    crate::kprintln!("  kernel      AngelOS! {}", VERSION);
+    crate::kprintln!("  profile     {} ({} Hz tick)", profile.name(), hz);
+    crate::kprintln!("  uptime      {}.{:03} s  ({} ticks)", milliseconds / 1000, milliseconds % 1000, interrupts::ticks());
+    crate::kprintln!("  boot        {} ms from firmware entry to shell prompt", boot);
+    crate::kprintln!("  cpu         {}  {}C/{}T", cpu.brand_str(), cpu.cores, cpu.logical);
+    crate::kprintln!("  memory      {} MiB usable | {} / {} frames free | bitmap {} KiB",
+        memory.usable_bytes / (1024 * 1024), memory.frame_free, memory.frame_total, memory.bitmap_kib);
+    crate::kprintln!("  interrupts  own IDT, PIC remapped to 0x20, clock {}, idle path sti;hlt",
+        interrupts::clock_source_name());
+    crate::kprintln!("  cpus        {} online AP(s), {} failed, BSP + AP workers",
+        smp::online_aps(), smp::failed_aps());
+}
+

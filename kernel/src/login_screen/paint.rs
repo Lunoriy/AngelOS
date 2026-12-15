@@ -10,19 +10,21 @@ use crate::login::{self, Auth};
 use crate::login_screen::{
     self as card, palette, Decision, Env, ErrorLine, Event, Field, Form, Key, Layout,
 };
-use crate::splash;
 
 /// The font the boot banner and the card share.
 static FONT: &[u8] = include_bytes!("../../../assets/font/angel-13x15.fnt");
 const FONT_MAGIC: &[u8; 8] = b"ANGLFONT";
 const FONT_HEADER: usize = 12;
 
-/// Layer of the blurred wallpaper, below the card.
-const WALLPAPER_Z: i32 = 90;
+/// Layer of the blurred, darkened veil over the desktop, below the card.
+const VEIL_Z: i32 = 90;
 /// Layer of the card.
 const CARD_Z: i32 = 100;
 /// Milliseconds between two frames of the pulse and of the fade.
 const FRAME_MS: u64 = 16;
+/// Radius of the box blur behind the card: the radius the terminal window asks
+/// the compositor for, so the card and the window under it share one blur.
+const VEIL_BLUR: i32 = crate::terminal::platform::BLUR_RADIUS;
 /// Frames the checking pulse shows before the blocking password check starts.
 const PULSE_FRAMES: u64 = 4;
 
@@ -54,17 +56,17 @@ pub fn run<V: login::Verifier>(version: &str, verifier: &mut V, now: fn() -> u64
     }
 
     let layout = card::layout(env.width, env.height);
-    let Some(wallpaper) = compositor.add_surface(env.width, env.height) else {
-        crate::kprintln!("[login] screen     text prompt: wallpaper surface refused");
+    let Some(veil) = compositor.add_surface(env.width, env.height) else {
+        crate::kprintln!("[login] screen     text prompt: veil surface refused");
         return Outcome::Fallback;
     };
     let Some(overlay) = compositor.add_surface(layout.card.width, layout.card.height) else {
-        compositor.remove_surface(wallpaper);
+        compositor.remove_surface(veil);
         crate::kprintln!("[login] screen     text prompt: card surface refused");
         return Outcome::Fallback;
     };
     for (id, z, x, y) in [
-        (wallpaper, WALLPAPER_Z, 0, 0),
+        (veil, VEIL_Z, 0, 0),
         (overlay, CARD_Z, layout.card.x, layout.card.y),
     ] {
         if let Some(surface) = compositor.surface_mut(id) {
@@ -73,7 +75,7 @@ pub fn run<V: login::Verifier>(version: &str, verifier: &mut V, now: fn() -> u64
             surface.y = y;
         }
     }
-    paint_wallpaper(compositor, wallpaper, &layout);
+    paint_veil(compositor, veil, &layout);
     crate::kprintln!(
         "[login] screen     card {}x{} at {},{} | scale {} % | wallpaper blur {} px, -{} %",
         layout.card.width,
@@ -81,7 +83,7 @@ pub fn run<V: login::Verifier>(version: &str, verifier: &mut V, now: fn() -> u64
         layout.card.x,
         layout.card.y,
         layout.scale,
-        palette::BLUR_RADIUS,
+        VEIL_BLUR,
         palette::DARKEN_PERCENT
     );
 
@@ -107,7 +109,7 @@ pub fn run<V: login::Verifier>(version: &str, verifier: &mut V, now: fn() -> u64
                     verifier.authenticate(name, password, now())
                 };
                 if auth.accepted() {
-                    fade_out(compositor, [wallpaper, overlay]);
+                    fade_out(compositor, [veil, overlay]);
                     outcome = Outcome::Signed;
                     break;
                 }
@@ -135,7 +137,11 @@ pub fn run<V: login::Verifier>(version: &str, verifier: &mut V, now: fn() -> u64
     };
 
     compositor.remove_surface(overlay);
-    compositor.remove_surface(wallpaper);
+    compositor.remove_surface(veil);
+    // A surface that fades to nothing leaves its last frame on screen when only
+    // its own rectangle is presented again. Repaint the whole screen from the
+    // surfaces that remain, so the shell starts on a clean picture.
+    compositor.invalidate_all();
     compose_and_present(compositor);
     outcome
 }
@@ -155,59 +161,33 @@ fn compose_and_present(compositor: &mut Compositor) {
     compositor.present();
 }
 
-/// Fill the wallpaper surface from the live framebuffer, then blur and darken it.
+/// Fill the veil with the darkening colour and the console hint, and ask the
+/// compositor for the terminal's box blur.
 ///
-/// The screen of the moment is the boot banner and the boot log, which is the
-/// wallpaper this machine actually has. When the framebuffer cannot be read the
-/// surface keeps the flat background colour and nothing else changes.
-fn paint_wallpaper(compositor: &mut Compositor, id: u32, layout: &Layout) {
-    let width = compositor.width();
-    let height = compositor.height();
-    let screen = splash::info();
-    let sampled = screen.valid
-        && screen.base != 0
-        && screen.width as i32 == width
-        && screen.height as i32 == height;
+/// The blur runs in the compositor on the pixels behind the surface, so what is
+/// blurred is the desktop wallpaper and the boot log underneath the card: the
+/// picture the operator was looking at, which is the wallpaper this machine
+/// actually has. One surface does both halves of the brief, because its pixels
+/// darken and its blur radius blurs.
+fn paint_veil(compositor: &mut Compositor, id: u32, layout: &Layout) {
     let Some(surface) = compositor.surface_mut(id) else {
         return;
     };
-    for y in 0..height {
-        for x in 0..width {
-            let index = (y * width + x) as usize;
-            surface.pixels[index] = if sampled {
-                sample(screen.base, screen.stride as i32, screen.format, x, y)
-            } else {
-                palette::FLAT_BACKGROUND
-            };
-        }
-    }
-    card::box_blur(
-        &mut surface.pixels,
-        width as usize,
-        height as usize,
-        palette::BLUR_RADIUS,
+    surface.set_blur_radius(VEIL_BLUR);
+    surface.fill_rect(
+        Rect::new(0, 0, surface.width, surface.height),
+        card::VEIL_COLOR,
     );
-    card::darken_all(&mut surface.pixels, palette::DARKEN_PERCENT);
     let hint = card::CONSOLE_HINT;
-    let hint_width = card::text_width(hint, 1);
     draw_text(
         surface,
-        card::centre_x(0, width, hint_width),
+        card::centre_x(0, surface.width, card::text_width(hint, 1)),
         layout.hint_y,
         hint,
         1,
         palette::MUTED,
     );
     surface.invalidate_all();
-}
-
-/// One pixel of the GOP surface, decoded to `0x00RRGGBB`.
-fn sample(base: u64, stride: i32, format: u32, x: i32, y: i32) -> u32 {
-    let address = base + (y as u64 * stride as u64 + x as u64) * 4;
-    // SAFETY: the coordinates come from the validated GOP geometry that the
-    // compositor was built from.
-    let raw = unsafe { core::ptr::read_volatile(address as *const u32) };
-    gfx::decode_pixel(format, raw)
 }
 
 fn paint_card(
@@ -222,23 +202,20 @@ fn paint_card(
         *pixel = 0;
     }
     let border = layout.border;
+    // The accent is the whole rounded rectangle first, then the body replaces
+    // the inside of it. The border is therefore a ring and not a layer under a
+    // translucent body, so the accent cannot shine through the card.
     surface.fill_round_rect(
         Rect::new(0, 0, surface.width, surface.height),
         layout.radius,
         0xFF00_0000 | palette::ACCENT,
     );
-    surface.fill_round_rect(
-        Rect::new(
-            border,
-            border,
-            surface.width - 2 * border,
-            surface.height - 2 * border,
-        ),
-        (layout.radius - border).max(0),
-        card::CARD_COLOR,
-    );
-    draw_logo(surface, layout);
-
+    for y in border..(surface.height - border).max(border) {
+        let row = y as usize * surface.width as usize;
+        for x in border..(surface.width - border).max(border) {
+            surface.pixels[row + x as usize] = card::CARD_COLOR;
+        }
+    }
     let title = card::TITLE;
     draw_text(
         surface,
@@ -351,40 +328,6 @@ fn draw_dots(surface: &mut Surface, layout: &Layout, count: usize) {
         );
         x += spacing;
     }
-}
-
-/// Draw the emblem at the top of the card, when the build carries a square one.
-fn draw_logo(surface: &mut Surface, layout: &Layout) -> bool {
-    let Some((width, height, pixels)) = splash::emblem() else {
-        return false;
-    };
-    let target = layout.logo;
-    if target.is_empty() || width == 0 || height == 0 {
-        return false;
-    }
-    for y in 0..target.height {
-        for x in 0..target.width {
-            let source_x = (x as u32 * width / target.width as u32) as usize;
-            let source_y = (y as u32 * height / target.height as u32) as usize;
-            let index = (source_y * width as usize + source_x) * 4;
-            if index + 3 >= pixels.len() {
-                return true;
-            }
-            let alpha = pixels[index + 3];
-            if alpha == 0 {
-                continue;
-            }
-            let colour = ((pixels[index] as u32) << 16)
-                | ((pixels[index + 1] as u32) << 8)
-                | pixels[index + 2] as u32;
-            let source = ((alpha as u32) << 24) | colour;
-            let px = target.x + x;
-            let py = target.y + y;
-            let below = surface.pixel(px, py);
-            surface.put(px, py, gfx::blend_over(below, source));
-        }
-    }
-    true
 }
 
 /// Draw one string with the 13x15 font. `coverage` in the font is the alpha.

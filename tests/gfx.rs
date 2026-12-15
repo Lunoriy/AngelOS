@@ -8,8 +8,8 @@
 //!
 //! It needs no crate, no target and no display. It covers the parts that do not
 //! touch the framebuffer: blending, damage union and merge, clipping against the
-//! surface bounds, z-order sorting, rounded-corner coverage and the cursor
-//! damage counter.
+//! surface bounds, z-order sorting, rounded-corner coverage, the cursor damage
+//! counter, the desktop image and the BMP reader that fills it.
 
 #![allow(dead_code)]
 
@@ -19,6 +19,9 @@ use alloc::vec::Vec;
 
 #[path = "../kernel/src/gfx/mod.rs"]
 mod gfx;
+
+#[path = "../kernel/src/wallpaper/mod.rs"]
+mod wallpaper;
 
 use gfx::{
     blend, blend_opacity, blend_over, blend_with, decode_pixel, div255, encode_pixel, mul255,
@@ -350,4 +353,254 @@ fn oversized_back_buffer_is_refused() {
     assert!(Compositor::new(0, 100, BACKGROUND).is_none());
     assert!(Compositor::new(9000, 9000, BACKGROUND).is_none());
     assert!(Compositor::new(64, 64, BACKGROUND).is_some());
+}
+
+// ---------------------------------------------------------------------------
+// Wallpaper: the BMP reader, the scaler and the desktop surface
+// ---------------------------------------------------------------------------
+
+use wallpaper::{decode_bmp, fit_to_screen, fitted_size, BmpError, WALLPAPER_FILE};
+
+/// Z-order of the desktop layer, the same value the boot path installs.
+const DESKTOP_Z: i32 = i32::MIN;
+
+/// Fill one opaque full-screen surface with an image, the way the boot path
+/// does it: the pixels go straight in, then the whole surface is damaged once.
+fn install_desktop(compositor: &mut Compositor, image: &[u32]) -> u32 {
+    let (width, height) = (compositor.width(), compositor.height());
+    let id = compositor.add_surface(width, height).expect("desktop surface");
+    let surface = compositor.surface_mut(id).expect("desktop surface");
+    assert_eq!(surface.pixels.len(), image.len());
+    surface.pixels.copy_from_slice(image);
+    surface.z = DESKTOP_Z;
+    surface.opacity = gfx::OPAQUE;
+    surface.invalidate_all();
+    id
+}
+
+/// Build a 24-bit uncompressed BMP in memory, the way a writer app does: rows
+/// bottom-up unless `top_down`, padded to four bytes, `depth` as given so a test
+/// can hand in a bit depth the reader must refuse.
+fn bmp(
+    width: i32,
+    height: i32,
+    depth: u16,
+    top_down: bool,
+    pixel: impl Fn(i32, i32) -> (u8, u8, u8),
+) -> Vec<u8> {
+    let stride = (width as usize * 3 + 3) & !3usize;
+    let mut bytes = Vec::new();
+    bytes.resize(54 + stride * height as usize, 0u8);
+    bytes[0] = b'B';
+    bytes[1] = b'M';
+    let file_size = bytes.len() as u32;
+    bytes[2..6].copy_from_slice(&file_size.to_le_bytes());
+    bytes[10..14].copy_from_slice(&54u32.to_le_bytes());
+    bytes[14..18].copy_from_slice(&40u32.to_le_bytes());
+    let stored_height = if top_down { -height } else { height };
+    bytes[18..22].copy_from_slice(&width.to_le_bytes());
+    bytes[22..26].copy_from_slice(&stored_height.to_le_bytes());
+    bytes[26..28].copy_from_slice(&1u16.to_le_bytes());
+    bytes[28..30].copy_from_slice(&depth.to_le_bytes());
+    for y in 0..height {
+        let row = if top_down { y } else { height - 1 - y };
+        let base = 54 + row as usize * stride;
+        for x in 0..width {
+            let (red, green, blue) = pixel(x, y);
+            let at = base + x as usize * 3;
+            bytes[at] = blue;
+            bytes[at + 1] = green;
+            bytes[at + 2] = red;
+        }
+    }
+    bytes
+}
+
+/// The name in the tree has to be a short FAT name, or the boot-volume reader
+/// will never find the file it is looking for.
+#[test]
+fn the_wallpaper_name_fits_an_eight_dot_three_entry() {
+    let (base, extension) = WALLPAPER_FILE.split_once('.').expect("name and extension");
+    assert!(!base.is_empty() && base.len() <= 8, "base name {}", base);
+    assert_eq!(extension, "BMP");
+}
+
+/// A valid 24-bit BMP, bottom-up as the format usually is: top-left is red and
+/// bottom-right is blue in the decoded image, not in the file.
+#[test]
+fn bmp_reader_decodes_a_24_bit_image() {
+    let bytes = bmp(4, 2, 24, false, |x, y| {
+        if x == 0 && y == 0 {
+            (255, 0, 0)
+        } else if x == 3 && y == 1 {
+            (0, 0, 255)
+        } else {
+            (0, 0, 0)
+        }
+    });
+    let bitmap = decode_bmp(&bytes).expect("valid BMP");
+    assert_eq!((bitmap.width, bitmap.height), (4, 2));
+    assert_eq!(bitmap.pixels.len(), 8);
+    assert_eq!(bitmap.pixels[0], 0xFFFF_0000, "top-left pixel");
+    assert_eq!(bitmap.pixels[7], 0xFF00_00FF, "bottom-right pixel");
+}
+
+/// A negative height stores the top row first; the reader must not flip twice.
+#[test]
+fn bmp_reader_decodes_a_top_down_image() {
+    let bytes = bmp(2, 2, 24, true, |x, y| {
+        if x == 0 && y == 0 {
+            (255, 0, 0)
+        } else {
+            (0, 0, 0)
+        }
+    });
+    let bitmap = decode_bmp(&bytes).expect("valid top-down BMP");
+    assert_eq!(bitmap.pixels[0], 0xFFFF_0000);
+    assert_eq!(bitmap.pixels[1], 0xFF00_0000);
+}
+
+/// An odd width pads every row to four bytes. Reading the padding as a pixel
+/// shifts the whole picture, so every pixel of both rows is checked.
+#[test]
+fn bmp_reader_handles_an_odd_width_row_padding() {
+    let bytes = bmp(3, 2, 24, false, |x, y| {
+        (0, (x * 10 + 1) as u8, (y * 20 + 2) as u8)
+    });
+    // 3 pixels are 9 bytes, so the stride is 12 and 3 bytes per row are padding.
+    assert_eq!(bytes.len(), 54 + 24);
+    let bitmap = decode_bmp(&bytes).expect("valid BMP with an odd width");
+    assert_eq!((bitmap.width, bitmap.height), (3, 2));
+    for (index, pixel) in bitmap.pixels.iter().enumerate() {
+        let x = index as i32 % 3;
+        let y = index as i32 / 3;
+        let expected = 0xFF00_0000 | ((x * 10 + 1) as u32) << 8 | (y * 20 + 2) as u32;
+        assert_eq!(*pixel, expected, "pixel {}, row {}", x, y);
+    }
+}
+
+/// A file that ends inside its pixel rows is refused, not half decoded.
+#[test]
+fn bmp_reader_refuses_a_truncated_file() {
+    let bytes = bmp(4, 4, 24, false, |_, _| (1, 2, 3));
+    let truncated = &bytes[..bytes.len() - 8];
+    assert_eq!(decode_bmp(truncated).err(), Some(BmpError::Truncated));
+    // Short of even the two headers is a different, earlier refusal.
+    assert_eq!(decode_bmp(&bytes[..40]).err(), Some(BmpError::TooShort));
+}
+
+/// Anything that is not 24 bits per pixel is refused before the pixel loop runs.
+#[test]
+fn bmp_reader_refuses_a_wrong_bit_depth() {
+    for depth in [1u16, 8, 16, 32] {
+        let bytes = bmp(2, 2, depth, false, |_, _| (1, 2, 3));
+        assert_eq!(
+            decode_bmp(&bytes).err(),
+            Some(BmpError::WrongBitDepth),
+            "{} bits per pixel must be refused",
+            depth
+        );
+    }
+}
+
+/// A file with no `BM` signature is not a bitmap at all.
+#[test]
+fn bmp_reader_refuses_a_foreign_file() {
+    let mut bytes = bmp(2, 2, 24, false, |_, _| (0, 0, 0));
+    bytes[0] = b'X';
+    assert_eq!(decode_bmp(&bytes).err(), Some(BmpError::NotBmp));
+    // A compressed header is refused as well rather than read as plain rows.
+    let mut compressed = bmp(2, 2, 24, false, |_, _| (0, 0, 0));
+    compressed[30] = 1;
+    assert_eq!(
+        decode_bmp(&compressed).err(),
+        Some(BmpError::UnsupportedCompression)
+    );
+}
+
+/// The scaler fits the screen and keeps the aspect ratio: a 4x2 image on a
+/// 10x10 screen is 10x5 with the flat colour above and below it.
+#[test]
+fn fit_keeps_the_aspect_ratio_and_centres_the_image() {
+    assert_eq!(fitted_size(4, 2, 10, 10), Some((10, 5)));
+    assert_eq!(fitted_size(2, 4, 10, 10), Some((5, 10)));
+    assert_eq!(fitted_size(4, 2, 8, 8), Some((8, 4)));
+    assert_eq!(fitted_size(0, 2, 8, 8), None);
+
+    let bytes = bmp(4, 2, 24, false, |_, _| (0x20, 0x40, 0x60));
+    let bitmap = decode_bmp(&bytes).expect("valid BMP");
+    let screen = fit_to_screen(&bitmap, 10, 10, BACKGROUND).expect("fitted layer");
+    assert_eq!(screen.len(), 100);
+    assert_eq!(screen[0], BACKGROUND, "letterbox above the image");
+    assert_eq!(screen[5 * 10 + 5], 0xFF20_4060, "the image, scaled up");
+    assert_eq!(screen[9 * 10 + 9], BACKGROUND, "letterbox below the image");
+}
+
+/// The desktop layer is one opaque full-screen surface below every window: it
+/// is painted once, an unchanged frame paints nothing, and a window over it is
+/// what the user sees.
+#[test]
+fn the_desktop_surface_is_painted_once_and_sits_behind_every_window() {
+    let mut compositor = Compositor::new(16, 16, BACKGROUND).expect("back buffer");
+    let mut image = Vec::new();
+    image.resize(16 * 16, 0xFF20_4060);
+    install_desktop(&mut compositor, &image);
+    assert_eq!(compositor.compose(), 16 * 16, "the layer is painted once");
+    assert_eq!(compositor.back_pixel(0, 0), Some(0xFF20_4060));
+    assert_eq!(compositor.back_pixel(15, 15), Some(0xFF20_4060));
+    assert_eq!(compositor.compose(), 0, "an unchanged frame paints nothing");
+
+    let window = compositor.add_surface(8, 8).expect("window");
+    if let Some(surface) = compositor.surface_mut(window) {
+        surface.x = 4;
+        surface.y = 4;
+        surface.z = 20;
+        surface.fill_rect(Rect::new(0, 0, 8, 8), 0xFF00_00FF);
+    }
+    assert!(compositor.compose() > 0);
+    assert_eq!(compositor.back_pixel(4, 4), Some(0xFF00_00FF), "the window");
+    assert_eq!(compositor.back_pixel(0, 0), Some(0xFF20_4060), "the desktop");
+}
+
+/// The point of the wallpaper: the blurred rectangle behind a window shows the
+/// image, not the flat colour the desktop had before.
+#[test]
+fn a_blur_behind_a_window_shows_the_wallpaper() {
+    // A one-colour image: a blurred backdrop of it is that colour exactly, and
+    // it is not the flat background the compositor would otherwise paint.
+    let mut compositor = Compositor::new(32, 32, BACKGROUND).expect("back buffer");
+    let mut image = Vec::new();
+    image.resize(32 * 32, 0xFF20_4060);
+    install_desktop(&mut compositor, &image);
+    let window = compositor.add_surface(32, 32).expect("window");
+    if let Some(surface) = compositor.surface_mut(window) {
+        // The window stays fully transparent, so the frame keeps the backdrop
+        // and any other value would be the compositor blending something.
+        surface.set_blur_radius(4);
+    }
+    assert!(compositor.compose() > 0);
+    assert!(compositor.stats().blur_pixels > 0, "the blur ran");
+    assert_ne!(compositor.back_pixel(16, 16), Some(BACKGROUND));
+    assert_eq!(compositor.back_pixel(16, 16), Some(0xFF20_4060));
+
+    // Two colours with a seam: a blur that reads the image mixes them, so the
+    // pixel on the seam is neither side and the sides away from it are kept.
+    let mut split = Compositor::new(32, 32, BACKGROUND).expect("back buffer");
+    let mut image = Vec::new();
+    for _row in 0..32 {
+        for x in 0..32 {
+            image.push(if x < 16 { 0xFF00_0000 } else { 0xFFF0_F0F0 });
+        }
+    }
+    install_desktop(&mut split, &image);
+    let window = split.add_surface(32, 32).expect("window");
+    if let Some(surface) = split.surface_mut(window) {
+        surface.set_blur_radius(4);
+    }
+    assert!(split.compose() > 0);
+    let seam = split.back_pixel(15, 16).expect("inside the screen");
+    assert_ne!(seam, 0xFF00_0000, "the seam is not the dark side");
+    assert_ne!(seam, 0xFFF0_F0F0, "the seam is not the light side");
+    assert_eq!(split.back_pixel(1, 16), Some(0xFF00_0000));
+    assert_eq!(split.back_pixel(30, 16), Some(0xFFF0_F0F0));
 }

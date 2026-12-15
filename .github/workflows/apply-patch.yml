@@ -1,0 +1,102 @@
+name: apply-patch
+
+# Apply a patch to main, run the four gates on it, and move main only when all
+# four are zero. A fix that is smaller than the file it changes comes through
+# here, because the file itself cannot be written from outside the runner.
+
+on:
+  workflow_dispatch:
+    inputs:
+      patch:
+        required: true
+      message:
+        required: true
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: integrate
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  PATCH_B64: ${{ inputs.patch }}
+  MESSAGE: ${{ inputs.message }}
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  apply:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: checkout
+        timeout-minutes: 5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+
+      - name: rust toolchain
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add x86_64-unknown-none x86_64-unknown-uefi
+
+      - name: dependencies
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-pil gcc g++ qemu-system-x86 ovmf parted dosfstools mtools xorriso
+
+      - name: apply the patch
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          printf '%s' "$PATCH_B64" | base64 -d > /tmp/fix.patch
+          git apply --index /tmp/fix.patch
+          git config user.name "Lunoriy"
+          git config user.email "297418407+Lunoriy@users.noreply.github.com"
+          git commit -q -m "$MESSAGE"
+          git log --oneline -1
+
+      - name: gates
+        timeout-minutes: 45
+        run: |
+          set +e
+          mkdir -p build
+          touch build/gates.txt
+          echo "stage gates" >> build/gates.txt
+          bash scripts/build.sh > /tmp/g-build.log 2>&1; b=$?
+          cargo check --workspace > /tmp/g-check.log 2>&1; c=$?
+          python3 scripts/check-docs.py > /tmp/g-docs.log 2>&1; d=$?
+          bash scripts/smoke.sh > /tmp/g-smoke.log 2>&1; s=$?
+          echo "gate check=$c build=$b docs=$d smoke=$s" >> build/gates.txt
+          echo "GATE check=$c build=$b docs=$d smoke=$s" > /tmp/gate.txt
+          for pair in "check:$c" "build:$b" "docs:$d" "smoke:$s"; do
+            name=${pair%%:*}
+            code=${pair##*:}
+            [ "$code" = "0" ] && continue
+            echo "--- $name tail" >> build/gates.txt
+            tail -60 "/tmp/g-$name.log" >> build/gates.txt
+          done
+          cat /tmp/gate.txt
+
+      - name: record and push
+        if: always()
+        timeout-minutes: 10
+        run: |
+          set +e
+          if [ "$(cat /tmp/gate.txt 2>/dev/null)" != "GATE check=0 build=0 docs=0 smoke=0" ]; then
+            echo "not green, main not touched"
+            exit 1
+          fi
+          mkdir -p build
+          git add -f build/gates.txt
+          git commit -q -m "ci: record the gate result"
+          git push origin "HEAD:refs/heads/main"
+          echo "main is now $(git rev-parse HEAD)"
+          bash scripts/dispatch-verify.sh

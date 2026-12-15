@@ -10,8 +10,8 @@
 //! `paint.rs` is not part of the host build: it needs the framebuffer, the font
 //! and the input path. What is tested here is everything it draws from: the
 //! palette and the layout numbers at two screen sizes, the focus order, the dot
-//! masking, the error and lockout lines, the fallback decision, the box blur,
-//! the darkening and the fade.
+//! masking, the error and lockout lines, the fallback decision, the veil that
+//! darkens the wallpaper and the fade.
 
 #![allow(dead_code)]
 
@@ -29,8 +29,8 @@ mod login_screen;
 use gfx::Rect;
 use login::{Auth, PASSWORD_MAX};
 use login_screen::{
-    box_blur, centre_x, darken, darken_all, decide, fade_opacity, key_from_byte, layout,
-    palette, pulse_alpha, text_width, Decision, Env, ErrorLine, Event, Field, Form, Key, Reason,
+    centre_x, decide, fade_opacity, key_from_byte, layout, palette, pulse_alpha, text_width,
+    Decision, Env, ErrorLine, Event, Field, Form, Key, Reason, VEIL_COLOR,
 };
 
 fn type_text(form: &mut Form, text: &str) -> Event {
@@ -130,7 +130,9 @@ fn text_metrics_match_the_embedded_font() {
 fn palette_matches_the_terminal_widget() {
     assert_eq!(palette::ACCENT, 0x00FF_C14D, "the terminal accent");
     assert_eq!(palette::FLAT_BACKGROUND, gfx::BACKGROUND, "the flat background");
-    assert_eq!(palette::CARD_ALPHA, 24);
+    // Nearly solid: the wallpaper blur is the picture around the card.
+    assert_eq!(palette::CARD_ALPHA, 232);
+    assert!(palette::CARD_ALPHA > 200, "the body has to be readable");
 }
 
 // ---------------------------------------------------------------------------
@@ -327,53 +329,19 @@ fn the_card_is_drawn_only_when_the_machine_can_hold_it() {
 // The background
 // ---------------------------------------------------------------------------
 
-fn picture(width: usize, height: usize, colour: u32) -> alloc::vec::Vec<u32> {
-    alloc::vec![colour; width * height]
-}
+// The blur itself belongs to the compositor: `tests/gfx.rs` covers it, and the
+// card asks for the radius the terminal window uses. What is left here is the
+// veil the card blends over that blur, which is where the 40 % comes from.
 
 #[test]
-fn the_blur_keeps_a_flat_wallpaper_flat() {
-    let mut pixels = picture(24, 16, 0xFF20_3040);
-    box_blur(&mut pixels, 24, 16, 12);
-    assert!(pixels.iter().all(|pixel| *pixel == 0xFF20_3040));
-}
-
-#[test]
-fn the_blur_spreads_one_pixel_and_stays_symmetric() {
-    let (width, height) = (33, 33);
-    let mut pixels = picture(width, height, 0xFF00_0000);
-    pixels[16 * width + 16] = 0xFFFF_FFFF;
-    box_blur(&mut pixels, width, height, 2);
-    assert_eq!(pixels[16 * width + 16], 0xFF0A_0A0A, "255 over the 5x5 window: 255 / 25");
-    assert_eq!(pixels[14 * width + 14], 0xFF0A_0A0A, "the box is square");
-    assert_eq!(pixels[13 * width + 13], 0xFF00_0000, "outside the box stays dark");
-    assert_eq!(pixels[16 * width + 13], pixels[16 * width + 19], "mirror in x");
-    assert_eq!(pixels[13 * width + 16], pixels[19 * width + 16], "mirror in y");
-    assert_eq!(pixels[13 * width + 13], pixels[19 * width + 19], "mirror in both");
-    assert_eq!(pixels[0], 0xFF00_0000, "the corners stay dark");
-}
-
-#[test]
-fn radius_zero_and_a_short_buffer_change_nothing() {
-    let (width, height) = (5, 4);
-    let mut pixels = picture(width, height, 0xFF11_2233);
-    pixels[7] = 0xFFFF_FFFF;
-    let before = pixels.clone();
-    box_blur(&mut pixels, width, height, 0);
-    assert_eq!(pixels, before, "radius 0 is the identity");
-    box_blur(&mut pixels[..3], width, height, 2);
-    assert_eq!(pixels[..3], before[..3], "a buffer that is too short is left alone");
-}
-
-#[test]
-fn the_wallpaper_is_darkened_by_the_design_amount() {
-    assert_eq!(darken(0xFFFF_FFFF, 40), 0xFF99_9999, "255 * 0.6 = 153");
-    assert_eq!(darken(0xFF00_0000, 40), 0xFF00_0000, "black stays black");
-    assert_eq!(darken(0xFF00_00FF, 100), 0xFF00_0000, "100 % is black");
-    assert_eq!(darken(0xFF12_3456, 0), 0xFF12_3456, "0 % changes nothing");
-    let mut pixels = picture(2, 2, 0xFFFF_FFFF);
-    darken_all(&mut pixels, 40);
-    assert!(pixels.iter().all(|pixel| *pixel == 0xFF99_9999));
+fn the_veil_darkens_the_wallpaper_by_the_design_amount() {
+    assert_eq!(palette::DARKEN_PERCENT, 40);
+    assert_eq!(palette::VEIL_ALPHA, 102, "40 % of 255");
+    assert_eq!(VEIL_COLOR, 0x6600_0000, "black at that alpha, nothing else");
+    // The compositor blends the veil over an opaque wallpaper, so the result is
+    // the wallpaper times (255 - alpha) / 255, which is 0.6.
+    let kept = 255 - (VEIL_COLOR >> 24);
+    assert_eq!(kept, 153, "60 % of the wallpaper survives");
 }
 
 #[test]

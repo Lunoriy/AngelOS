@@ -264,6 +264,10 @@ impl Console for TerminalConsole {
         crate::serial::write_str(text);
     }
 
+    // Only ASCII 0x20..=0x7E is accepted here; every byte above 0x7E is
+    // dropped, so a user name or password with German characters cannot be
+    // typed. `feat/keymap` carries `text::Utf8Decoder`; once it is in `main`,
+    // this loop must decode UTF-8 through it instead of taking single bytes.
     fn read_line(&mut self, echo: bool) -> Option<usize> {
         self.len = 0;
         loop {

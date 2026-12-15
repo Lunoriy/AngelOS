@@ -187,6 +187,9 @@ pub const REPORT_BYTES: usize = 8;
 /// USB HID usage IDs, keyboard page 0x07, that this driver names.
 pub const USAGE_ROLLOVER: u8 = 0x01;
 pub const USAGE_CAPS_LOCK: u8 = 0x39;
+pub const USAGE_F2: u8 = 0x3B;
+pub const USAGE_F5: u8 = 0x3E;
+pub const USAGE_DELETE: u8 = 0x4C;
 pub const USAGE_RIGHT: u8 = 0x4F;
 pub const USAGE_LEFT: u8 = 0x50;
 pub const USAGE_DOWN: u8 = 0x51;
@@ -250,6 +253,9 @@ pub fn usage_to_make(usage: u8) -> Option<u8> {
         0x37 => 0x34, // .
         0x38 => 0x35, // /
         0x39 => 0x3A, // Caps Lock
+        0x3B => 0x3C, // F2
+        0x3E => 0x3F, // F5
+        0x4C => 0x53, // Delete
         _ => return None,
     })
 }
@@ -387,7 +393,11 @@ impl Decoder {
                 }
                 _ => {
                     if let Some(make) = usage_to_make(key) {
-                        if let Some(byte) =
+                        if let Some(sequence) = keymap::sequence_for_make(make) {
+                            for byte in sequence {
+                                self.push(*byte);
+                            }
+                        } else if let Some(byte) =
                             keymap::byte_for_make(make, self.shift, self.caps, self.control)
                         {
                             self.push(byte);
@@ -398,5 +408,211 @@ impl Decoder {
         }
         self.previous = keys;
         self.len as usize - before as usize
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HID boot mouse
+// ---------------------------------------------------------------------------
+
+/// A boot mouse report is three bytes: buttons, then two signed deltas.
+pub const MOUSE_REPORT_BYTES: usize = 3;
+/// Button bits of the first report byte. Bit 0 is the left button.
+pub const BUTTON_LEFT: u8 = 0x01;
+pub const BUTTON_RIGHT: u8 = 0x02;
+pub const BUTTON_MIDDLE: u8 = 0x04;
+/// Bits a boot mouse may set: three buttons, the rest is padding.
+pub const BUTTON_MASK: u8 = 0x07;
+
+/// One decoded boot mouse report.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct MouseEvent {
+    /// Buttons held down in this report, bits 0..2.
+    pub buttons: u8,
+    /// Movement to the right, in pixels or mouse counts.
+    pub dx: i32,
+    /// Movement downwards. The screen counts down as positive, so this value
+    /// reaches the compositor without a sign flip.
+    pub dy: i32,
+}
+
+impl MouseEvent {
+    pub const NONE: MouseEvent = MouseEvent {
+        buttons: 0,
+        dx: 0,
+        dy: 0,
+    };
+
+    /// True when the report carries neither a button nor movement. A mouse
+    /// sends such a report once when it goes idle; nothing has to be drawn.
+    pub fn idle(&self) -> bool {
+        self.buttons == 0 && self.dx == 0 && self.dy == 0
+    }
+}
+
+/// Decode one boot mouse report. A report shorter than three bytes is
+/// malformed: the button byte, `dx` and `dy` cannot be trusted on their own, so
+/// nothing is returned and the caller drops the report.
+///
+/// `report[1]` and `report[2]` are two's complement bytes, and the cast through
+/// `i8` is what makes a move to the left or up negative. Reading them as plain
+/// `u8` would turn a 1-pixel move left (`0xFF`) into a jump of 255 pixels to the
+/// right.
+pub fn decode_mouse_report(report: &[u8]) -> Option<MouseEvent> {
+    if report.len() < MOUSE_REPORT_BYTES {
+        return None;
+    }
+    Some(MouseEvent {
+        buttons: report[0] & BUTTON_MASK,
+        dx: report[1] as i8 as i32,
+        dy: report[2] as i8 as i32,
+    })
+}
+
+/// A short ring of decoded reports, so a burst of movement survives until the
+/// next frame. A full ring drops the newest report and counts it; overwriting an
+/// older one would reorder the movement.
+#[derive(Clone, Copy)]
+pub struct MouseQueue {
+    events: [MouseEvent; 8],
+    head: u8,
+    len: u8,
+    drops: u32,
+}
+
+impl MouseQueue {
+    pub const fn new() -> Self {
+        MouseQueue {
+            events: [MouseEvent::NONE; 8],
+            head: 0,
+            len: 0,
+            drops: 0,
+        }
+    }
+
+    /// Queue one report. `false` means the ring was full and the report is lost.
+    pub fn push(&mut self, event: MouseEvent) -> bool {
+        if self.len as usize == self.events.len() {
+            self.drops += 1;
+            return false;
+        }
+        let tail = (self.head as usize + self.len as usize) % self.events.len();
+        self.events[tail] = event;
+        self.len += 1;
+        true
+    }
+
+    /// Take the oldest report, or `None` when the ring is empty.
+    pub fn pop(&mut self) -> Option<MouseEvent> {
+        if self.len == 0 {
+            return None;
+        }
+        let event = self.events[self.head as usize];
+        self.head = (self.head + 1) % self.events.len() as u8;
+        self.len -= 1;
+        Some(event)
+    }
+
+    pub fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Reports dropped because the ring was full.
+    pub fn drops(&self) -> u32 {
+        self.drops
+    }
+}
+
+/// What the shell keeps between frames: the movement that is not drawn yet and
+/// the button state of the last report.
+///
+/// Deltas add up, so a frame that follows ten reports moves the pointer once by
+/// the sum. The addition saturates: a stuck or lying device must not wrap the
+/// sum around to the opposite direction. A button counts one press when it goes
+/// down and one release when it comes up, not once per report it is held.
+#[derive(Clone, Copy)]
+pub struct Pointer {
+    dx: i32,
+    dy: i32,
+    buttons: u8,
+    presses: u32,
+    releases: u32,
+    events: u32,
+}
+
+impl Pointer {
+    pub const fn new() -> Self {
+        Pointer {
+            dx: 0,
+            dy: 0,
+            buttons: 0,
+            presses: 0,
+            releases: 0,
+            events: 0,
+        }
+    }
+
+    /// Take one report into the pointer state.
+    pub fn feed(&mut self, event: MouseEvent) {
+        self.events += 1;
+        self.dx = self.dx.saturating_add(event.dx);
+        self.dy = self.dy.saturating_add(event.dy);
+        let down = event.buttons & !self.buttons;
+        if down != 0 {
+            self.presses += 1;
+        }
+        let up = self.buttons & !event.buttons;
+        if up != 0 {
+            self.releases += 1;
+        }
+        self.buttons = event.buttons;
+    }
+
+    /// Remove the movement collected so far and return it as one step.
+    pub fn take_motion(&mut self) -> (i32, i32) {
+        let motion = (self.dx, self.dy);
+        self.dx = 0;
+        self.dy = 0;
+        motion
+    }
+
+    /// True when a report has arrived that nobody has drawn yet.
+    pub fn moved(&self) -> bool {
+        self.dx != 0 || self.dy != 0
+    }
+
+    pub fn buttons(&self) -> u8 {
+        self.buttons
+    }
+
+    pub fn left(&self) -> bool {
+        self.buttons & BUTTON_LEFT != 0
+    }
+
+    pub fn right(&self) -> bool {
+        self.buttons & BUTTON_RIGHT != 0
+    }
+
+    pub fn middle(&self) -> bool {
+        self.buttons & BUTTON_MIDDLE != 0
+    }
+
+    /// Number of times a button went down.
+    pub fn presses(&self) -> u32 {
+        self.presses
+    }
+
+    /// Number of times a button came up.
+    pub fn releases(&self) -> u32 {
+        self.releases
+    }
+
+    /// Number of reports this pointer has seen.
+    pub fn events(&self) -> u32 {
+        self.events
     }
 }
