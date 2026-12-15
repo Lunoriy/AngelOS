@@ -1,9 +1,9 @@
-branch=feat/wallpaper
-base=40deeac4ecab856216649c809aab8a370051dfe0
+branch=feat/browser-https
+base=649f1aeb6d2fc0199be015000755063dde132f3d
 reapply=false
-Switched to a new branch 'integrate/feat/wallpaper'
+Switched to a new branch 'integrate/feat/browser-https'
 M	build/gates.txt
-branch 'integrate/feat/wallpaper' set up to track 'origin/main'.
+branch 'integrate/feat/browser-https' set up to track 'origin/main'.
 checkout code=0
 Auto-merging kernel/src/main.rs
 Automatic merge went well; stopped before committing as requested
@@ -11,8 +11,8 @@ merge code=0
 unmerged: 
 main.rs: no conflict
 commit code=0
-head is now a87f24d
-a87f24d feat: paint a wallpaper behind the terminal
+head is now ba62c42
+ba62c42 feat: browse https from the shell
 stage gates
 gate check=0 build=0 docs=0 smoke=0
 stage record
