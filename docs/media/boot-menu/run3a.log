@@ -1,0 +1,34 @@
+# run3a serial log (ANSI control sequences removed)
+# measurements: {"jump_after_menu_s": 1.122, "jump_from_power_on_s": 4.478, "menu_shown_from_power_on_s": 3.356, "run_seconds": 4.642}
+# events: [[3.351, "[loader] bootmenu   preset"], [3.356, "[loader] bootmenu   shown"], [0.362, "screendump menu"], [0.611, "sendkey down"], [0.912, "sendkey ret"], [4.388, "[loader] boot mode"], [4.388, "[loader] bootmenu   choice"], [4.388, "[loader] bootmenu   saved"], [4.478, "[loader] jump"]]
+BdsDxe: failed to load Boot0001 "UEFI QEMU DVD-ROM QM00005 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x2,0xFFFF,0x0): Not Found
+BdsDxe: loading Boot0002 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
+BdsDxe: starting Boot0002 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
+
+AngelOS! UEFI loader
+[loader] image      0x1ea0b218
+[loader] framebuffer 1280x800 stride 1280 base 0xc0000000
+[loader] bootmenu   preset  normal (no saved choice)
+[loader] bootmenu   entries 1="AngelOS" 2="AngelOS, no splash" 3="Serial console"
+[loader] bootmenu   keys    arrows+Enter or 1-3 | 5 s countdown
+[loader] bootmenu   shown   countdown 5 s
+[loader] bootmenu   stop    key pressed at 610 ms
+[loader] bootmenu   choice  no-splash "AngelOS, no splash" | confirmed | 910 ms
+[loader] bootmenu   saved   no-splash to ANGELBOOT.CFG
+[loader] boot mode  no-splash (910 ms in menu)
+[loader] splash off for this start
+[loader] rsdp       0x1fb7e000
+[loader] file       KERNEL.ELF (5682976 bytes)
+[loader] kernel     19676 KiB at 0x4000000, entry 0x4000000
+[loader] bootinfo   v2 160 bytes, 121 regions, 121 descriptors, 448 MiB usable
+[loader] handoff    ExitBootServices
+[loader] jump       bootinfo 0x1e04b000, magic 0x414e47454c424f4f, size 160
+
+AngelOS!
+Built for Performance. Engineered for Control.
+Version 0.1.0 :: UEFI-native bring-up
+
+[ core ] loader       UEFI loader released firmware; kernel entry reached
+[ core ] ownership    firmware released; AngelOS! owns CPU, memory and devices
+[ mem  ] bootinfo     memory map re-parsed from handoff | 121 regions / 121 descriptors
+[ core ] bootinfo     validated | framebuffer yes | rsdp 0x1fb7e000 | map 5808 bytes | kernel 19676 KiB
