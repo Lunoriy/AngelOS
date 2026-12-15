@@ -1,0 +1,134 @@
+name: installer boot
+
+# WP-60: the installer writes a disk, and that disk must boot on its own.
+#
+# One job, four QEMU runs with OVMF, one artifact with every serial log:
+#
+#   01-refuse-boot-disk  the installer refuses its own medium as a target
+#   02-refuse-no-erase   a missing ERASE word writes nothing
+#   03-install           the empty second disk is written and verified
+#   04-boot-installed    only that disk is attached and must reach the prompt
+#
+# The job fails when any of those steps does not happen, and the logs are
+# uploaded either way, so a red run shows what the guest printed. The sequence
+# itself lives in scripts/installer-boot-proof.sh; the handbook page
+# docs/handbook/04-install-on-hardware.md points here.
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - ci/installer-boot
+    paths:
+      - '.github/workflows/installer-boot.yml'
+      - 'scripts/installer-boot-proof.sh'
+      - 'scripts/make-installer.sh'
+      - 'scripts/build.sh'
+      - 'scripts/emulator-env.sh'
+      - 'kernel/src/installer.rs'
+      - 'kernel/src/installer_plan.rs'
+      - 'kernel/src/shell.rs'
+      - 'boot/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: installer-boot-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  installer-boot:
+    name: install, refuse twice, boot the installed disk
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 5
+        with:
+          fetch-depth: 1
+
+      - name: rust toolchain and pinned targets
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          rustup show active-toolchain || rustup toolchain install
+          targeted="x86_64-unknown-none x86_64-unknown-uefi"
+          if [ -f rust-toolchain.toml ]; then
+            pinned="$(python3 -c 'import tomllib;print(" ".join(tomllib.load(open("rust-toolchain.toml","rb"))["toolchain"].get("targets",[])))' 2>/dev/null || true)"
+            targeted="$targeted $pinned"
+          fi
+          # shellcheck disable=SC2086
+          rustup target add $targeted
+          rustc --version
+
+      - name: cache cargo registry, git checkout and target dir
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        timeout-minutes: 5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-installer-boot-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml', 'Cargo.toml', 'kernel/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: host build and emulator dependencies
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            python3-pil gcc g++ qemu-system-x86 ovmf \
+            parted dosfstools mtools
+
+      - name: install, refuse twice, boot the installed disk
+        id: proof
+        timeout-minutes: 35
+        run: bash scripts/installer-boot-proof.sh
+
+      - name: summary
+        if: always()
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          {
+            echo "### installer boot proof"
+            echo
+            echo "Proof step outcome: ${{ steps.proof.outcome }}"
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ -f build/installer-boot/proof.txt ]; then
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            cat build/installer-boot/proof.txt >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No proof.txt: the script stopped before it could write one." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: upload every serial log
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        timeout-minutes: 10
+        with:
+          name: installer-boot-logs
+          path: |
+            build/installer-boot/01-refuse-boot-disk.log
+            build/installer-boot/01-refuse-boot-disk.log.txt
+            build/installer-boot/02-refuse-no-erase.log
+            build/installer-boot/02-refuse-no-erase.log.txt
+            build/installer-boot/03-install.log
+            build/installer-boot/03-install.log.txt
+            build/installer-boot/04-boot-installed.log
+            build/installer-boot/04-boot-installed.log.txt
+            build/installer-boot/make-installer.log
+            build/installer-boot/proof.txt
+          if-no-files-found: warn
+          retention-days: 14
