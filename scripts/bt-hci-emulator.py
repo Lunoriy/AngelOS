@@ -42,7 +42,10 @@ def run(socket_path, log_path):
     print("ready", flush=True)
     try:
         connection, _ = server.accept()
-        connection.settimeout(20)
+        # No read timeout: the kernel talks to COM2 only when the shell runs
+        # `bluetooth init`, and the login gate can keep that away for longer
+        # than any fixed idle limit.
+        connection.settimeout(None)
         while True:
             packet_type = read_exact(connection, 1)[0]
             if packet_type != 0x01:
