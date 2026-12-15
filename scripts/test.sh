@@ -18,6 +18,13 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LOG="$ROOT/build/serial.log"
 mkdir -p "$ROOT/build"
 
+# The browser's parser, address bar and TLS 1.3 client are plain host crates with
+# no hardware behind them, so they run in a second, before the emulator starts.
+rustc --edition 2021 --test "$ROOT/tests/browser.rs" -o "$ROOT/build/browser-test" || exit 1
+"$ROOT/build/browser-test" || exit 1
+rustc --edition 2021 --test "$ROOT/tests/tls13.rs" -o "$ROOT/build/tls13-test" || exit 1
+"$ROOT/build/tls13-test" || exit 1
+
 "$ROOT/scripts/build.sh" >/dev/null || exit 1
 # Boot from the real GPT/FAT image so AHCI and the GPT parser run against the
 # same block device that a USB stick would expose.
@@ -412,6 +419,22 @@ for name in crypto login; do
         FAILED_HOST=1
     fi
 done
+
+# Host test for the editor buffer: insert, delete, line split and join at the
+# cursor, the cursor over long lines, the view that scrolls to keep it visible,
+# the status and help rows, and the save that refuses a read-only file. It
+# compiles the buffer and screen model only; nothing here boots the kernel.
+EDITOR_HOST_LOG="$ROOT/build/editor-host.log"
+echo "[test] editor host test"
+if "$RUSTC" --edition 2021 --test "$ROOT/tests/editor.rs" -o "$ROOT/build/editor_test" \
+    >"$EDITOR_HOST_LOG" 2>&1 && "$ROOT/build/editor_test" >>"$EDITOR_HOST_LOG" 2>&1; then
+    if ! host_result "editor host test" "$EDITOR_HOST_LOG" "$ROOT/tests/editor.rs"; then
+        FAILED_HOST=1
+    fi
+else
+    echo "  FAIL  editor host test did not build or run, see build/editor-host.log"
+    FAILED_HOST=1
+fi
 
 # Independent host-side proof that the guest's NVMe Write/Flush reached the
 # backing image, not just a RAM buffer. LBA 1 carries the documented pattern.
