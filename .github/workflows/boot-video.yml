@@ -102,11 +102,12 @@ jobs:
           grep -q 'to shell prompt' angelos-boot.txt
           grep -qE 'root@angelos:[^ ]*#' ../boot-video-serial.txt
           # The second scene is the login card, and it says so: the card, the
-          # error line and the shell prompt that follows the fade.
+          # error line and the shell prompt that follows the fade. The script
+          # writes the cleaned login log as login-video-serial.log.txt.
           grep -q '^video      angelos-login.mp4' angelos-login.txt
-          grep -q '^card' angelos-login.txt
+          grep -qE '^  card +card [0-9]+x[0-9]+ at [0-9]+,[0-9]+' angelos-login.txt
           grep -q 'error line' angelos-login.txt
-          grep -qE '^root@angelos:[^ ]*#' ../login-video-serial.txt
+          grep -qE '^root@angelos:[^ ]*#' ../login-video-serial.log.txt
           codec="$(ffprobe -v error -select_streams v:0 -show_entries stream=codec_name -of csv=p=0 angelos-boot.mp4)"
           pixel="$(ffprobe -v error -select_streams v:0 -show_entries stream=pix_fmt -of csv=p=0 angelos-boot.mp4)"
           rate="$(ffprobe -v error -select_streams v:0 -show_entries stream=r_frame_rate -of csv=p=0 angelos-boot.mp4)"
