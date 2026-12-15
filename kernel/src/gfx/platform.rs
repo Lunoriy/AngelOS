@@ -363,3 +363,182 @@ pub fn pixel(x: i32, y: i32) -> Option<u32> {
     let raw = unsafe { core::ptr::read_volatile(address as *const u32) };
     Some(decode_pixel(target.format, raw))
 }
+
+// ---------------------------------------------------------------------------
+// Live window layer
+// ---------------------------------------------------------------------------
+
+static mut WINDOW_MANAGER: Option<windows::WindowManager> = None;
+static mut WINDOWS_PRESENTED: bool = false;
+
+fn window_manager() -> &'static mut Option<windows::WindowManager> {
+    // SAFETY: single writer, the boot/shell thread, like the compositor state.
+    unsafe { &mut *core::ptr::addr_of_mut!(WINDOW_MANAGER) }
+}
+
+fn ensure_manager() -> &'static mut windows::WindowManager {
+    let slot = window_manager();
+    if slot.is_none() {
+        *slot = Some(windows::WindowManager::new());
+    }
+    // SAFETY: just ensured Some above.
+    slot.as_mut().expect("window manager")
+}
+
+fn windows_presented() -> bool {
+    // SAFETY: single writer, the boot/shell thread.
+    unsafe { WINDOWS_PRESENTED }
+}
+
+fn mark_windows_presented() {
+    // SAFETY: single writer, the boot/shell thread.
+    unsafe {
+        WINDOWS_PRESENTED = true;
+    }
+}
+
+/// Compose and present the window layer. The first present repaints the whole
+/// screen so nothing from the console or a previous mode stays visible.
+fn present_windows() -> i64 {
+    let Some(compositor) = compositor() else {
+        return 0;
+    };
+    if !windows_presented() {
+        compositor.invalidate_all();
+        mark_windows_presented();
+    }
+    compositor.frame()
+}
+
+/// Print one serial line with every window title colour read back from the
+/// presented framebuffer, proving which title bar is accent and which are grey.
+fn log_windows(action: &str) {
+    let Some(manager) = window_manager().as_ref() else {
+        return;
+    };
+    crate::kprint!("[gfx] windows    {}", action);
+    match manager.active().and_then(|id| manager.window(id)) {
+        Some(window) => crate::kprint!(" | active '{}'", window.title),
+        None => crate::kprint!(" | active none"),
+    }
+    for window in manager.windows() {
+        let (x, y) = window.title_probe();
+        let rgb = pixel(x, y).unwrap_or(0) & 0x00FF_FFFF;
+        crate::kprint!(
+            " | {} @{},{} title #{:06X}{}",
+            window.title,
+            x,
+            y,
+            rgb,
+            if window.active { " (active)" } else { "" }
+        );
+    }
+    crate::kprintln!();
+}
+
+/// Open a window in the live compositor. The first window or call also presents
+/// the layer; return `None` when there is no compositor or the surface is
+/// refused.
+pub fn window_open(title: &str, rect: Rect) -> Option<u32> {
+    let compositor = compositor()?;
+    let manager = ensure_manager();
+    let id = manager.open(compositor, title, rect)?;
+    present_windows();
+    log_windows("open");
+    Some(id)
+}
+
+/// Close one live window by id. Only the window is removed; its owner is not
+/// touched.
+pub fn window_close(id: u32) -> bool {
+    let Some(compositor) = compositor() else {
+        return false;
+    };
+    let manager = ensure_manager();
+    if !manager.close(compositor, id) {
+        return false;
+    }
+    present_windows();
+    log_windows("close");
+    true
+}
+
+/// Close the focused window, if any. Used by the keyboard shortcut Alt+F4.
+pub fn window_close_active() -> bool {
+    let Some(id) = window_manager().as_ref().and_then(|manager| manager.active()) else {
+        return false;
+    };
+    window_close(id)
+}
+
+/// Give one live window focus, e.g. from a program that already knows its id.
+pub fn window_focus(id: u32) -> bool {
+    let Some(compositor) = compositor() else {
+        return false;
+    };
+    let manager = ensure_manager();
+    if !manager.focus(compositor, id) {
+        return false;
+    }
+    present_windows();
+    log_windows("focus");
+    true
+}
+
+/// Alt+Tab or Shift+Alt+Tab in the live layer. With no window it does nothing.
+pub fn window_alt_tab(backwards: bool) -> Option<u32> {
+    let compositor = compositor()?;
+    let manager = ensure_manager();
+    let id = manager.focus_next(compositor, backwards)?;
+    present_windows();
+    log_windows(if backwards {"shift+alt+tab"} else {"alt+tab"});
+    Some(id)
+}
+
+/// A mouse click at screen coordinates. The window layer decides whether the
+/// click lands on a close box, on another window or on the desktop.
+pub fn window_pointer_click(x: i32, y: i32) {
+    let Some(compositor) = compositor() else {
+        return;
+    };
+    let manager = ensure_manager();
+    let result = manager.click(compositor, x, y);
+    if result == windows::ClickResult::Ignored {
+        return;
+    }
+    present_windows();
+    let action = match result {
+        windows::ClickResult::Focused(id) => alloc::format!("click {},{} -> focus #{}", x, y, id),
+        windows::ClickResult::Closed(id) => alloc::format!("click {},{} -> close #{}", x, y, id),
+        windows::ClickResult::Ignored => return,
+    };
+    log_windows(&action);
+}
+
+/// Test hook for the boot proof: open one of three cascaded windows on a slot
+/// from 1 to 3. The program opening a window uses `window_open` instead.
+pub fn open_demo_window(index: u32) -> Option<u32> {
+    let compositor = compositor()?;
+    let screen = compositor.bounds();
+    let min_width = windows::MIN_WIDTH;
+    let min_height = windows::MIN_HEIGHT;
+    let width = (screen.width * 3 / 8)
+        .clamp(min_width, 480)
+        .min(screen.width.max(min_width));
+    let height = (screen.height * 3 / 8)
+        .clamp(min_height, 300)
+        .min(screen.height.max(min_height));
+    let base_x = ((screen.width - width) / 4).max(0);
+    let base_y = ((screen.height - height) / 4).max(0);
+    let slot = index.clamp(1, 3) as i32 - 1;
+    let offset = 44;
+    let x = (base_x + slot * offset).min((screen.width - width).max(0));
+    let y = (base_y + slot * offset).min((screen.height - height).max(0));
+    let title = match index {
+        1 => "Window 1",
+        2 => "Window 2",
+        3 => "Window 3",
+        _ => "Window",
+    };
+    window_open(title, Rect::new(x, y, width, height))
+}
