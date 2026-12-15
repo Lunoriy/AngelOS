@@ -3,7 +3,8 @@
 //! The firmware clock is read once, at boot. After that the kernel advances the
 //! wall clock from the timer ticks that already drive the scheduler, so
 //! `now()` costs one atomic load and one division and never touches the RTC
-//! again.
+//! again. `date` prints that clock; `date rtc` is the one command that asks the
+//! chip directly.
 //!
 //! The RTC is read over the classic CMOS port pair `0x70`/`0x71`. Register B
 //! says whether the values are binary or BCD and whether the hour is in 12- or
@@ -11,8 +12,12 @@
 //! flag. A reading is taken twice around an update and a third time when the
 //! first two disagree, so a tick cannot tear the fields of one reading.
 //!
-//! Everything here is UTC. A local offset starts at zero and is applied by the
-//! formatter only; the kernel never guesses a zone from the firmware.
+//! `set_rtc` writes the same six registers back with the format bits the
+//! firmware already uses, and re-anchors the tick clock to the new value.
+//!
+//! Everything here is UTC. The local offset is applied by the formatter only;
+//! the kernel never guesses a zone from the firmware. `/etc/settings.conf`
+//! holds the offset and the `settings` module at the end of this file loads it.
 
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering};
 
@@ -32,6 +37,8 @@ const REG_STATUS_B: u8 = 0x0B;
 
 /// Status register A: update in progress.
 const STATUS_A_UIP: u8 = 0x80;
+/// Status register B: the divider is stopped, so the fields can be written.
+const STATUS_B_SET: u8 = 0x80;
 /// Status register B: hour is in 24-hour form, not 12-hour form.
 const STATUS_B_24H: u8 = 0x02;
 /// Status register B: values are binary, not BCD.
@@ -128,6 +135,11 @@ pub fn bcd_to_binary(value: u8) -> u8 {
     (value >> 4) * 10 + (value & 0x0F)
 }
 
+/// Encode one byte as BCD.
+pub fn binary_to_bcd(value: u8) -> u8 {
+    ((value / 10) << 4) | (value % 10)
+}
+
 fn decode_field(raw: u8, binary: bool) -> u8 {
     if binary {
         raw
@@ -137,11 +149,12 @@ fn decode_field(raw: u8, binary: bool) -> u8 {
 }
 
 /// Turn the hour register into a 0..=23 hour. In 12-hour form bit 7 is the
-/// afternoon flag and hour 12 means 0 before noon and 12 after noon.
+/// afternoon flag and hour 12 means 0 before noon and 12 after noon. A value
+/// outside 0..=23 is left as it is, so `is_valid` rejects it instead of a
+/// broken register turning into a plausible hour.
 fn decode_hour(raw: u8, binary: bool, hour_24: bool) -> u8 {
     if hour_24 {
-        let hour = decode_field(raw & 0x7F, binary);
-        hour.min(23)
+        decode_field(raw & 0x7F, binary)
     } else {
         let afternoon = raw & 0x80 != 0;
         let mut hour = decode_field(raw & 0x7F, binary) % 12;
@@ -161,6 +174,34 @@ pub fn decode(raw: RawFields, binary: bool, hour_24: bool) -> Fields {
         hour: decode_hour(raw.hour, binary, hour_24),
         minute: decode_field(raw.minute, binary),
         second: decode_field(raw.second, binary),
+    }
+}
+
+/// Encode calendar fields into the raw registers, in the format the firmware
+/// already uses. The year register holds two digits, so only 2000..=2099
+/// survives a write.
+pub fn encode(fields: Fields, binary: bool, hour_24: bool) -> RawFields {
+    let put = |value: u8| if binary { value } else { binary_to_bcd(value) };
+    let hour = if hour_24 {
+        put(fields.hour.min(23))
+    } else {
+        let hour12 = match fields.hour % 12 {
+            0 => 12,
+            other => other,
+        };
+        let mut raw = put(hour12);
+        if fields.hour >= 12 {
+            raw |= 0x80;
+        }
+        raw
+    };
+    RawFields {
+        second: put(fields.second.min(59)),
+        minute: put(fields.minute.min(59)),
+        hour,
+        day: put(fields.day.clamp(1, 31)),
+        month: put(fields.month.clamp(1, 12)),
+        year: put(fields.year.rem_euclid(100) as u8),
     }
 }
 
@@ -230,11 +271,127 @@ fn div_floor(value: i64, divisor: i64) -> i64 {
     }
 }
 
-/// Local offset in minutes, applied by `format` only. Starts at zero.
+/// A source of CMOS register values. The kernel reads the ports; the host tests
+/// replay a recorded dump through the same code.
+pub trait RegisterSource {
+    fn read(&mut self, register: u8) -> u8;
+}
+
+/// One reading: the decoded fields, plus whether the update flag stayed set for
+/// the whole wait budget.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Reading {
+    pub fields: Option<Fields>,
+    pub uip_stuck: bool,
+}
+
+fn read_raw<R: RegisterSource>(registers: &mut R) -> RawFields {
+    RawFields {
+        second: registers.read(REG_SECOND),
+        minute: registers.read(REG_MINUTE),
+        hour: registers.read(REG_HOUR),
+        day: registers.read(REG_DAY),
+        month: registers.read(REG_MONTH),
+        year: registers.read(REG_YEAR),
+    }
+}
+
+/// Read the six fields through any register source.
+///
+/// The update flag is waited out first, with a fixed budget. The fields are
+/// then read twice and a third time only when the first two differ, so no
+/// single reading mixes fields from two ticks. A decoded value that is not a
+/// real calendar time yields `fields: None`.
+pub fn read_with<R: RegisterSource>(registers: &mut R) -> Reading {
+    let mut polls = 0u32;
+    let mut uip_stuck = false;
+    while registers.read(REG_STATUS_A) & STATUS_A_UIP != 0 {
+        polls += 1;
+        if polls >= UIP_POLL_LIMIT {
+            uip_stuck = true;
+            break;
+        }
+    }
+    let status_b = registers.read(REG_STATUS_B);
+    let binary = status_b & STATUS_B_BINARY != 0;
+    let hour_24 = status_b & STATUS_B_24H != 0;
+    let first = read_raw(registers);
+    let second = read_raw(registers);
+    let raw = if first == second {
+        first
+    } else {
+        read_raw(registers)
+    };
+    let fields = decode(raw, binary, hour_24);
+    Reading {
+        fields: if fields.is_valid() {
+            Some(fields)
+        } else {
+            None
+        },
+        uip_stuck,
+    }
+}
+
+/// Parse the two arguments of `date set`: `YYYY-MM-DD` and `HH:MM:SS`.
+///
+/// Only 2000..=2099 is accepted, because the RTC year register holds two
+/// digits. Anything that is not a real calendar time returns `None`, so
+/// `date set 2026-02-30 00:00:00` is refused instead of clamped.
+pub fn parse_date_time(date: &str, time: &str) -> Option<Fields> {
+    let date = date.as_bytes();
+    let time = time.as_bytes();
+    if date.len() != 10 || time.len() != 8 {
+        return None;
+    }
+    if date[4] != b'-' || date[7] != b'-' || time[2] != b':' || time[5] != b':' {
+        return None;
+    }
+    let year = digits(&date[0..4])? as i32;
+    let month = digits(&date[5..7])? as u8;
+    let day = digits(&date[8..10])? as u8;
+    let hour = digits(&time[0..2])? as u8;
+    let minute = digits(&time[3..5])? as u8;
+    let second = digits(&time[6..8])? as u8;
+    if !(2000..=2099).contains(&year) {
+        return None;
+    }
+    let fields = Fields {
+        year,
+        month,
+        day,
+        hour,
+        minute,
+        second,
+    };
+    if fields.is_valid() {
+        Some(fields)
+    } else {
+        None
+    }
+}
+
+fn digits(bytes: &[u8]) -> Option<u32> {
+    let mut value = 0u32;
+    for byte in bytes {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        value = value * 10 + (byte - b'0') as u32;
+    }
+    Some(value)
+}
+
+/// Only the root account may move the system clock or its offset.
+pub fn may_set_clock(uid: u32) -> bool {
+    uid == 0
+}
+
+/// Local offset in minutes, applied by `format` only. Starts at zero; the
+/// settings file sets it after the VFS is up.
 static OFFSET_MINUTES: AtomicI32 = AtomicI32::new(0);
 
-/// Set the local offset. One setter is enough for a later settings panel; the
-/// value is clamped to one day either way.
+/// Set the local offset. The value is clamped to one day either way.
 pub fn set_offset_minutes(minutes: i32) {
     OFFSET_MINUTES.store(minutes.clamp(-24 * 60, 24 * 60), Ordering::Relaxed);
 }
@@ -316,6 +473,44 @@ static BASE_HZ: AtomicU32 = AtomicU32::new(1);
 static ANCHORED: AtomicBool = AtomicBool::new(false);
 static UIP_REPORTED: AtomicBool = AtomicBool::new(false);
 
+/// The CMOS ports as a register source.
+#[cfg(any(target_os = "none", target_os = "uefi"))]
+struct Cmos;
+
+#[cfg(any(target_os = "none", target_os = "uefi"))]
+impl RegisterSource for Cmos {
+    fn read(&mut self, register: u8) -> u8 {
+        // SAFETY: CPL0 port I/O on the fixed CMOS pair. Bit 7 of the index write
+        // keeps NMI masked while the register is selected, which the firmware
+        // expects from a reader that does not know the previous mask.
+        unsafe {
+            crate::serial::outb(CMOS_INDEX, 0x80 | register);
+            crate::serial::inb(CMOS_DATA)
+        }
+    }
+}
+
+#[cfg(any(target_os = "none", target_os = "uefi"))]
+fn cmos_write(register: u8, value: u8) {
+    // SAFETY: same port pair and the same NMI masking as `Cmos::read`.
+    unsafe {
+        crate::serial::outb(CMOS_INDEX, 0x80 | register);
+        crate::serial::outb(CMOS_DATA, value);
+    }
+}
+
+/// Anchor the tick clock to one timestamp. Called at boot and again after the
+/// RTC has been written.
+#[cfg(any(target_os = "none", target_os = "uefi"))]
+fn anchor(base: Timestamp) {
+    let ticks = crate::interrupts::ticks();
+    let hz = crate::interrupts::tick_hz().max(1);
+    BASE_UNIX.store(base.unix, Ordering::Relaxed);
+    BASE_TICKS.store(ticks, Ordering::Relaxed);
+    BASE_HZ.store(hz, Ordering::Relaxed);
+    ANCHORED.store(true, Ordering::Relaxed);
+}
+
 /// Take the one hardware reading and anchor the clock to the running tick
 /// counter. Called once from the boot path; a failed read leaves the clock at
 /// the epoch and still ticks forward.
@@ -325,36 +520,84 @@ pub fn init() {
         Some(fields) => fields_to_unix(fields),
         None => Timestamp::ZERO,
     };
-    let ticks = crate::interrupts::ticks();
-    let hz = crate::interrupts::tick_hz().max(1);
-    BASE_UNIX.store(base.unix, Ordering::Relaxed);
-    BASE_TICKS.store(ticks, Ordering::Relaxed);
-    BASE_HZ.store(hz, Ordering::Relaxed);
-    ANCHORED.store(true, Ordering::Relaxed);
+    anchor(base);
 
     let text = format_with_offset(base, 0);
     let text = core::str::from_utf8(&text).unwrap_or("?");
     if base.unix == 0 {
         crate::kprintln!(
             "[clock] rtc         unavailable; UTC starts at 1970-01-01 00:00:00 | {} Hz tick layer",
-            hz
+            crate::interrupts::tick_hz().max(1)
         );
     } else {
         crate::kprintln!(
-            "[clock] rtc         {} UTC | {} Hz tick layer | offset {:+} min",
+            "[clock] rtc         {} UTC | {} Hz tick layer | local time from {}",
             text,
-            hz,
-            offset_minutes()
+            crate::interrupts::tick_hz().max(1),
+            settings::PATH
         );
     }
 }
 
-/// One fresh reading from the CMOS clock, for the `date` and `time` commands.
-/// No anchor and no log line: the caller prints what it gets, and a failed read
-/// is reported as `None` instead of a made-up time.
+/// One fresh reading from the CMOS clock, for `date rtc`. No anchor and no log
+/// line: the caller prints what it gets, and a failed read is reported as
+/// `None` instead of a made-up time.
 #[cfg(any(target_os = "none", target_os = "uefi"))]
 pub fn read_rtc() -> Option<Timestamp> {
     read_fields().map(fields_to_unix)
+}
+
+/// Read the six fields from the CMOS ports.
+#[cfg(any(target_os = "none", target_os = "uefi"))]
+pub fn read_fields() -> Option<Fields> {
+    let reading = read_with(&mut Cmos);
+    if reading.uip_stuck && !UIP_REPORTED.swap(true, Ordering::Relaxed) {
+        crate::kprintln!(
+            "[clock] rtc         update flag did not clear in {} reads; reading anyway",
+            UIP_POLL_LIMIT
+        );
+    }
+    reading.fields
+}
+
+/// Write `fields` to the CMOS clock and re-anchor the tick clock to the value
+/// just written. Returns the fields read back, or `None` when the write did not
+/// take.
+///
+/// The divider is stopped with the SET bit while the six registers are written,
+/// so the chip cannot update a half-written time. The format bits are the ones
+/// the firmware already uses: a BCD clock stays BCD, a 12-hour clock stays
+/// 12-hour.
+#[cfg(any(target_os = "none", target_os = "uefi"))]
+pub fn set_rtc(fields: Fields) -> Option<Fields> {
+    let mut cmos = Cmos;
+    let mut polls = 0u32;
+    while cmos.read(REG_STATUS_A) & STATUS_A_UIP != 0 {
+        polls += 1;
+        if polls >= UIP_POLL_LIMIT {
+            break;
+        }
+    }
+    let status_b = cmos.read(REG_STATUS_B);
+    let binary = status_b & STATUS_B_BINARY != 0;
+    let hour_24 = status_b & STATUS_B_24H != 0;
+    let raw = encode(fields, binary, hour_24);
+    cmos_write(REG_STATUS_B, status_b | STATUS_B_SET);
+    cmos_write(REG_SECOND, raw.second);
+    cmos_write(REG_MINUTE, raw.minute);
+    cmos_write(REG_HOUR, raw.hour);
+    cmos_write(REG_DAY, raw.day);
+    cmos_write(REG_MONTH, raw.month);
+    cmos_write(REG_YEAR, raw.year);
+    cmos_write(REG_STATUS_B, status_b & !STATUS_B_SET);
+    anchor(fields_to_unix(fields));
+    read_fields()
+}
+
+/// True when the clock has a reading to count from.
+#[cfg(any(target_os = "none", target_os = "uefi"))]
+pub fn anchored() -> bool {
+    ANCHORED.load(Ordering::Relaxed)
 }
 
 /// Seconds since the epoch, advanced from the timer ticks. Never reads the RTC.
@@ -373,76 +616,130 @@ pub fn now() -> Timestamp {
     clock.now(crate::interrupts::ticks())
 }
 
+/// The clock settings file, `/etc/settings.conf`.
+///
+/// One key per line, `key=value`, `#` starts a comment. The clock reads two
+/// keys: `timezone` is the label printed next to the time and
+/// `timezone_offset_minutes` is the number the formatter adds. The file is read
+/// on the first command that needs the local time, because the VFS is not
+/// mounted yet when the clock takes its boot reading. A missing file is created
+/// with the defaults: Europe/Berlin at +60 minutes, Central European Time in
+/// winter. Summer time is not applied automatically.
 #[cfg(any(target_os = "none", target_os = "uefi"))]
-fn cmos_read(register: u8) -> u8 {
-    // SAFETY: CPL0 port I/O on the fixed CMOS pair. Bit 7 of the index write
-    // keeps NMI masked while the register is selected, which the firmware
-    // expects from a reader that does not know the previous mask.
-    unsafe {
-        crate::serial::outb(CMOS_INDEX, 0x80 | register);
-        crate::serial::inb(CMOS_DATA)
+pub mod settings {
+    use alloc::string::String;
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::vfs;
+
+    pub const PATH: &str = "/etc/settings.conf";
+    /// The zone the default offset belongs to.
+    pub const DEFAULT_ZONE: &str = "Europe/Berlin";
+    /// Central European Time in minutes east of UTC.
+    pub const DEFAULT_OFFSET_MINUTES: i32 = 60;
+
+    static LOADED: AtomicBool = AtomicBool::new(false);
+
+    struct Parsed {
+        offset: Option<i32>,
+        zone: Option<String>,
     }
-}
 
-#[cfg(any(target_os = "none", target_os = "uefi"))]
-fn status_b() -> (bool, bool) {
-    let value = cmos_read(REG_STATUS_B);
-    (value & STATUS_B_BINARY != 0, value & STATUS_B_24H != 0)
-}
-
-/// Wait for the update-in-progress flag with a fixed budget. If the flag never
-/// clears, the caller reads the fields anyway and one warning is printed.
-#[cfg(any(target_os = "none", target_os = "uefi"))]
-fn wait_for_update_window() {
-    let mut polls = 0;
-    while cmos_read(REG_STATUS_A) & STATUS_A_UIP != 0 {
-        polls += 1;
-        if polls >= UIP_POLL_LIMIT {
-            if !UIP_REPORTED.swap(true, Ordering::Relaxed) {
-                crate::kprintln!(
-                    "[clock] rtc         update flag did not clear in {} reads; reading anyway",
-                    UIP_POLL_LIMIT
-                );
+    fn parse(text: &str) -> Parsed {
+        let mut parsed = Parsed {
+            offset: None,
+            zone: None,
+        };
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
             }
-            return;
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let value = value.trim();
+            match key.trim() {
+                "timezone_offset_minutes" => parsed.offset = value.parse::<i32>().ok(),
+                "timezone" if !value.is_empty() => parsed.zone = Some(String::from(value)),
+                _ => {}
+            }
+        }
+        parsed
+    }
+
+    fn default_text() -> String {
+        alloc::format!(
+            "# AngelOS settings\ntimezone={}\ntimezone_offset_minutes={}\n",
+            DEFAULT_ZONE,
+            DEFAULT_OFFSET_MINUTES
+        )
+    }
+
+    fn write_text(text: &str) -> Result<(), &'static str> {
+        if vfs::stat(PATH).is_some() {
+            vfs::write_file(PATH, text.as_bytes(), 0, 0).map(|_| ())
+        } else {
+            vfs::create_file(PATH, text.as_bytes(), 0, 0).map(|_| ())
         }
     }
-}
 
-#[cfg(any(target_os = "none", target_os = "uefi"))]
-fn read_raw() -> RawFields {
-    RawFields {
-        second: cmos_read(REG_SECOND),
-        minute: cmos_read(REG_MINUTE),
-        hour: cmos_read(REG_HOUR),
-        day: cmos_read(REG_DAY),
-        month: cmos_read(REG_MONTH),
-        year: cmos_read(REG_YEAR),
+    fn read_text() -> Option<String> {
+        vfs::read_file(PATH, 0, 0)
+            .ok()
+            .map(|content| String::from_utf8_lossy(&content).into_owned())
     }
-}
 
-#[cfg(any(target_os = "none", target_os = "uefi"))]
-fn read_once() -> (RawFields, bool, bool) {
-    wait_for_update_window();
-    let (binary, hour_24) = status_b();
-    (read_raw(), binary, hour_24)
-}
+    /// Read the file once and apply the offset. Returns false when the VFS is
+    /// not ready yet or the file could not be read; the defaults stay in force
+    /// then.
+    pub fn load() -> bool {
+        if LOADED.load(Ordering::Relaxed) {
+            return true;
+        }
+        if vfs::stat("/etc").is_none() {
+            return false;
+        }
+        LOADED.store(true, Ordering::Relaxed);
+        let Some(text) = read_text() else {
+            let _ = write_text(&default_text());
+            super::set_offset_minutes(DEFAULT_OFFSET_MINUTES);
+            return false;
+        };
+        let parsed = parse(&text);
+        super::set_offset_minutes(parsed.offset.unwrap_or(DEFAULT_OFFSET_MINUTES));
+        true
+    }
 
-/// Read the six fields twice and a third time only when the first two differ.
-/// Returns `None` when the decoded fields are not a real calendar time.
-#[cfg(any(target_os = "none", target_os = "uefi"))]
-pub fn read_fields() -> Option<Fields> {
-    let (first, binary, hour_24) = read_once();
-    let (second, _, _) = read_once();
-    let raw = if first == second {
-        first
-    } else {
-        read_once().0
-    };
-    let fields = decode(raw, binary, hour_24);
-    if fields.is_valid() {
-        Some(fields)
-    } else {
-        None
+    /// The label printed next to the local time.
+    pub fn zone_name() -> String {
+        load();
+        match read_text() {
+            Some(text) => parse(&text)
+                .zone
+                .unwrap_or_else(|| String::from(DEFAULT_ZONE)),
+            None => String::from(DEFAULT_ZONE),
+        }
+    }
+
+    /// The offset the formatter applies, in minutes east of UTC.
+    pub fn offset_minutes() -> i32 {
+        load();
+        super::offset_minutes()
+    }
+
+    /// Change the offset, write it back to the file and apply it now.
+    pub fn set_offset_minutes(minutes: i32) -> Result<i32, &'static str> {
+        let minutes = minutes.clamp(-24 * 60, 24 * 60);
+        let zone = zone_name();
+        let text = alloc::format!(
+            "# AngelOS settings\ntimezone={}\ntimezone_offset_minutes={}\n",
+            zone,
+            minutes
+        );
+        write_text(&text)?;
+        super::set_offset_minutes(minutes);
+        LOADED.store(true, Ordering::Relaxed);
+        Ok(minutes)
     }
 }
