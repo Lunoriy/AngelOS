@@ -1,0 +1,40 @@
+# run2 serial log (ANSI control sequences removed)
+# measurements: {"jump_after_menu_s": 0.815, "jump_from_power_on_s": 4.25, "menu_shown_from_power_on_s": 3.435, "run_seconds": 8.031}
+# events: [[3.43, "[loader] bootmenu   preset"], [3.435, "[loader] bootmenu   shown"], [0.362, "screendump menu"], [0.611, "sendkey 3"], [4.166, "[loader] boot mode"], [4.166, "[loader] bootmenu   choice"], [4.166, "[loader] bootmenu   saved"], [4.25, "[loader] jump"], [5.148, "Kernel initialization successful."], [5.148, "AngelOS! first boot"], [5.148, "reply angelos"], [5.149, "reply angelos"], [5.33, "Password set for"], [5.331, "angelos login: "], [5.331, "reply root"], [5.331, "reply angelos"], [5.518, "Welcome, root."], [7.016, "shell prompt input version"]]
+BdsDxe: failed to load Boot0001 "UEFI QEMU DVD-ROM QM00005 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x2,0xFFFF,0x0): Not Found
+BdsDxe: loading Boot0002 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
+BdsDxe: starting Boot0002 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
+
+AngelOS! UEFI loader
+[loader] image      0x1ea0b218
+[loader] framebuffer 1280x800 stride 1280 base 0xc0000000
+[loader] bootmenu   preset  normal (no saved choice)
+[loader] bootmenu   entries 1="AngelOS" 2="AngelOS, no splash" 3="Serial console"
+[loader] bootmenu   keys    arrows+Enter or 1-3 | 5 s countdown
+[loader] bootmenu   shown   countdown 5 s
+[loader] bootmenu   stop    key pressed at 610 ms
+[loader] bootmenu   choice  serial-console "Serial console" | confirmed | 610 ms
+[loader] bootmenu   saved  serial-console to ANGELBOOT.CFG
+[loader] boot mode  serial-console (610 ms in menu)
+[loader] framebuffer unused for serial console mode
+[loader] rsdp       0x,fb7e000 | map 5616 bytes | kernel 19676 KiB
+[ mem  ] allocator    131072 frames (512 MiB) | 114752 free | bitmap 16 KiB at 0x5338000
+[ gop  ] runtime      framebuffer mapped for live console: no (banner only)
+[ mem ] paging       4-level, own CR3 0x1feda000, 512 MiB identity-mapped, NX/W^XHXİ]™B–ÈY[HH\™[š[™ÈÔ”ÓQT^Y\ÈÔ”ÓPT^Y\ÈPÈÛX\™Yİ]ÚYH\Ù\ˆÛÜY\Â–ÈY[HH×^–LLŒÚPˆ›Ù]HMˆÚPˆ
+È]HMÚPˆ–[XYÙHNMÚPˆ]ÔŒ•ÔÛ‚–ÈY[HHX\ÛXˆ‹ŒLˆÛ\ÜÙ\ÈÚPˆ[ˆHÛXˆYÙ\ÈÛØ˜[[ØÎˆ›Ş™XÂ–ÈÙH\œ›ÜˆÛÛ\ÜÚ]Üˆ[˜]˜Z[X›Nˆ›Èœ˜[YXY™™\ˆÙ[ÛY]HÛÛœÛÛHİ^\È\™Xİ–ÈXÜHHX›\È”ÑPQÜ\ÏLHPÑ‘ÈXØ[OLŒSĞTPÈ™XÌ–ÈHHİÙ\ˆÍHÓÕTHšXHLXHŒ
+LXˆ›Û™JH™\Ù]ÙHÜXÙHHÚYY[]HX\
+ˆZPˆXYŠB–ÈXÜHH˜YWİ[Y\LŒ[Mš]–ÈXÜHH]˜\ÙOL™YLRˆÈ[Y\œÈ™]ˆHSRSÈ›Ø™Y^Y\Â–ÈÚHHXØ[HÙYÛY[\Ù\ÈLMHˆ]šXÙ\ËLH[˜İ[ÛœÈNNHÛÛ™šYÈYÙ\Â–ÈZÚHHÛÛ›Û\ˆTOLÌL™\œÚ[ÛˆLOLÙˆÜ–ÈZÚHHÙXİÜˆ™XYLLˆ]\ÈÚYÛ˜]\™HXMMHš\œİXˆNL™–ÈZÚHHXHÙXİÜˆPHÜ›İH]\È™\šYšYYOLMYOLMY–È›YHHİÜ˜YÙH[˜]˜Z[X›Nˆ›È•“YHÛÛ›Û\ˆ[ˆÒHØØ[‚–ÈÜH[˜]˜Z[X›H›È›İXİ]™HP”ˆ[H
+\HQJB–ÈÙHØ[\\ˆ›Û™H
+›ÈÛÛ\ÜÚ]ÜŠH˜XÚÙÜ›İ[™İ^\È‘ŒLMN–È\˜ÚHÙİÜÈÜÏLÜÏLLLNÙYŒÌÍÈ\İHX–ÈÛÜ™HH[\œ\ÈİÛˆQPÈ™[X\YÈŒU›Ûİİ˜\L‹YH]İNÚ–È\œHH›İ]\ˆ]šXÙH™XİÜœÈŒL™HSĞTPÈS•
+ÈT”H\Ü]Ú\ˆØÚËYœ™YB–È™[˜ÚHØÈÎMÈRˆYX\İ\™YYØZ[œİHU–ÈÚHH\œ›Üˆ›ÈÒH[˜İ[Ûˆ
+Û\ÜÈËÌËÌÌ
+H[ˆHÒH]šXÙH\İ–ÈÛÜ™HHÛØÚÈTPÈ[Y\ˆLˆ
+YX\İ\™YHŠHTPÈ™YLSĞTPÈ™XÌ™Y\™Xİ[ÛœÈX\ÚÙY–ØÛØÚ×HÈŒ‹LL‹LMHNŒÍŒÍUÈLˆXÚÈ^Y\ˆÙ™œÙ]
+ÌZ[‚–ÈÛ\HÜ\ÈH\ØÛİ™\™Y”Ô\XÈTÈÛ›[™HÌ–İ›HHYÚœ˜[YH›Èœ™YHœ˜[YHX›İ™HHÚPˆ
+XXÚ[™H\ÈLLˆZPŠB–İ›HH\İİXÚÜÈÜHˆXˆÜHHˆˆ–İ›HHÙ[ˆ\İSHLLˆZPˆY[]K[X\YLLˆZP‚–İ›HH\Ù\ˆÜXÙH›ÛİX™˜ŒÌYÙHX\Y[ˆH\Ù\ˆÚ[™İÂ–İ›HHYÚY[[ÜH\İÚXÚÜÎˆTÔÂ–È›ÛİH\Ù\ÈÙ\È\œHH\ÈØËXØ[\È\XÈMH\Â–È›ÛİH™XYHÌÈ\ÈÈÚ[›Û\›Ùš[HS‘ÑSPVT‘“Ô“PSÑB–È™œÈH™YHLÈ\™XİÜšY\Ëš[\È›ÛİÛİÛ™\‹Û[ÙHÚXÚÜÎˆTÔÂ–È™œÈH[™Ù[œÈ›È[™Ù[]H\][ÛˆÚ]›ÛÛH›ÜˆH›Û[YB–È™œÈHİÜ™H[˜]˜Z[X›Nˆ›ÈÔ\][Ûˆ˜[YY[™Ù[]B–İ\Ù\œ×HXØÛİ[È›ÛİZYLÛYOKÜ›Ûİ[™Ù[ZYLLÛYOKÚÛYKØ[™Ù[
+\œÚ\İ[İÜ™HÚ[ˆ[™Ù[]H\È]˜Z[X›K™X[‘”È\™XİÜšY\ÊB–ÛÙÚ[—HØ]H\ÜİÛÜ™›Û\™Y›Ü™HHÚ[’ÑŒ‹RPPËTÒLM‹L]\˜][ÛœËÈÜ›Û™ÈšY\È[ˆÌÈš\œİ›Ûİ\ÚÜÈ›ÜˆH›Ûİ\ÜİÛÜ™–È™]HY\\ˆ[[ŒLÈ]Œ‹ŒTŒÌLŒÌˆ\ØÜš\ÜœÂ–È™]H[šÈXXÈLMŒŒLŒÍMˆ[šÈY\È[\œ\ÈX\ÚÙY™XÙZ]™HÛY–È™]HÛÛ™šYÈLŒŒ‹ŒMKÌİÈLŒŒ‹Œˆ
+Y˜][
+B–È™]HİXÚÈ]\›™]
+È\œ
+È\
+ÈXÛ\XÚÈ™XYB–Û™]HÙ[‹]\İLˆÚXÚÜË˜Z[\™\ÎˆTÔÂ–Û™]H]™HØ]]Ø^HLŒŒ‹Œˆ\œ™\ÛÛ™YY\ÈËÌÈ™\Y\ÈÈ\È[Y[İ]Èˆ\Â–İÙXˆHÙ[‹]\İLˆÚXÚÜË˜Z[\™\ÎˆTÔÂ–Ú[š]HÜ]ÛˆYH\Ù\‹\ÜXÙHÙ\šXÙHİ\\š\ÛÜ‚’Ù\›™[[š]X[^˜][ÛˆİXØÙ\ÜÙ[‚‚‚ˆ[™Ù[ÔÈHš\œİ›Ûİˆ›È\ÜİÛÜ™\ÈÙ]›Üˆ›Ûİ‚ˆÙ]Û™H›İÎÈHÚ[İ\ÈY\ˆH™^ÙÚ[‹‚“™]È\ÜİÛÜ™ˆ”™]\H™]È\ÜİÛÜ™ˆˆ\ÜİÛÜ™Ù]›Üˆ›Ûİ‚‚˜[™Ù[ÜÈÙÚ[ˆ›Ûİ”\ÜİÛÜ™ˆ•Ù[ÛÛYK›Ûİ‚‚ˆ›Ùš[HS‘ÑSPVT‘“Ô“PSÑHXÚÈL‚ˆ›ÛİÌÈ\ÈÈ›Û\ˆÚ[\H[›ÜˆHÛÛ[X[™\İ‚œ›Ûİ[™Ù[ÜÎ‹Ü›ÛİÈÚ[š]HYLB–Ú[š]H[™Ù[Z[š]Ù\šXÙHİ\\š\ÛÜ‚–Ú[š]Hİ\][\LB–Ú[š]HÚ[YL‚–Üİ˜×Hİ\][\LB–Üİ˜×HÚ[][]Y˜Z[\™B™\œÚ[Û‚[™Ù[ÔÈHŒKŒˆ\™Ù]—Í][šÛ›İÛ‹[›Û™BˆZ[™[X\ÙHÈ›×ÜİÈ[šXÏXX›ÜˆİÛ™\œÚ\š\›]Ø\™H™[X\ÙYÈ›Èš\›]Ø\™HÙ\šXÙ\ÈY\ˆ[™Ù™‚œ›Ûİ[™Ù[ÜÎ‹Ü›ÛİÈÚ[š]HÚ[^]LB–Ú[š]H™\İ\ÛXŞNˆİ\[™È™^][\–Ú[š]Hİ\][\L‚–Ú[š]HÚ[YL‚–Üİ˜×Hİ\][\L‚–Üİ˜×HX\™X]–Üİ˜×HX\™X]
