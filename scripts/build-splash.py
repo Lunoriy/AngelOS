@@ -10,9 +10,9 @@ Asset selection, in order:
   2. assets/boot/angelos.png
   3. assets/boot/angelos.jpg
   4. assets/boot/angelos.jpeg
-  5. Banner.jpg / banner.jpg in the repository root (inverted: white art on black)
+  5. docs/images/banner-light.jpg (inverted: white art on black)
 
-The root banner is a dark-on-light lockup.  It is inverted at build time so the
+The light banner is a dark-on-light lockup.  It is inverted at build time so the
 boot screen gets white artwork on a black background, exactly as requested; the
 original file is never modified.  A preview is written to
 build/splash/banner-inverted.png.
@@ -47,8 +47,7 @@ def chosen_source() -> tuple[Path, bool] | None:
             (ROOT / "assets" / "boot" / "angelos.png", False),
             (ROOT / "assets" / "boot" / "angelos.jpg", False),
             (ROOT / "assets" / "boot" / "angelos.jpeg", False),
-            (ROOT / "Banner.jpg", True),
-            (ROOT / "banner.jpg", True),
+            (ROOT / "docs" / "images" / "banner-light.jpg", True),
         ]
     )
     for candidate, invert in candidates:
@@ -68,7 +67,7 @@ def main() -> int:
     if selected is None:
         write_empty()
         print(
-            "[splash] no banner at assets/boot/angelos.png or Banner.jpg; "
+            "[splash] no banner at assets/boot/angelos.png or docs/images/banner-light.jpg; "
             "black fallback generated"
         )
         return 0

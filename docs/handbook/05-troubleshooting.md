@@ -12,7 +12,7 @@ file references is in `docs/guides/build.md`.
 | Message | Meaning | Check |
 | --- | --- | --- |
 | `[build] unknown ANGEL_PROFILE='x' (use dev or release)` | a bad profile name | use `dev` or `release` |
-| `[splash] ERROR: an asset exists, but Pillow is not installed.` | `Banner.jpg` is there, Pillow is not | install Pillow for the `python3` you run |
+| `[splash] ERROR: an asset exists, but Pillow is not installed.` | `docs/images/banner-light.jpg` is there, Pillow is not | install Pillow for the `python3` you run |
 | `[user] rustc is required for the no_std language image` | no host `rustc` on `PATH` | source the engine or add it to `PATH` |
 | `can't find crate for 'core'` | one of the two Rust targets is missing | let rustup install the targets from `rust-toolchain.toml` |
 | `[build] expected binary missing: .../angel-boot.efi` | the loader crate produced no file | read the cargo error above the line |

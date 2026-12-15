@@ -76,7 +76,7 @@ scripts/test.sh                       # assertion suite
 ```
 
 `scripts/build.sh` runs in this order: `scripts/build-splash.py` converts
-`Banner.jpg` into `build/splash/`, `scripts/build-user.sh` builds the user
+`docs/images/banner-light.jpg` into `build/splash/`, `scripts/build-user.sh` builds the user
 images into `build/user/`, Cargo builds the kernel for `x86_64-unknown-none`
 and copies it to `build/kernel.elf`, Cargo builds the loader for
 `x86_64-unknown-uefi`, both files are copied into `build/esp/EFI/BOOT/`, and the

@@ -17,7 +17,7 @@ fn command_splash(args: &[&str]) {
             }
             match splash::asset_dimensions() {
                 Some((width, height)) => crate::kprintln!("[splash] banner       {}x{} RGBA8, white-on-black, live console below", width, height),
-                None => crate::kprintln!("[splash] banner       missing (place Banner.jpg or assets/boot/angelos.png)"),
+                None => crate::kprintln!("[splash] banner       missing (place docs/images/banner-light.jpg or assets/boot/angelos.png)"),
             }
         }
         "test" => {

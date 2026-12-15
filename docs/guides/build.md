@@ -24,7 +24,7 @@ version works and no number is recorded in the tree.
 | Rust stable with both targets | every Rust artifact | `rust-toolchain.toml:9` |
 | `cargo` | every Rust artifact | `scripts/build.sh:25` |
 | `python3` | splash converter | `scripts/build.sh:23` |
-| Pillow | decoding `Banner.jpg` | `scripts/build-splash.py:81` |
+| Pillow | decoding `docs/images/banner-light.jpg` | `scripts/build-splash.py:81` |
 | `gcc` | C images | `scripts/build-user.sh:29` |
 | `g++` | `hello_cpp.elf` | `scripts/build-user.sh:42` |
 | `rustc` | `hello_rust.elf` | `scripts/build-user.sh:47` |
@@ -158,7 +158,7 @@ directory, because the generated `env.sh` exports only `usr/lib`.
 | `[build] expected binary missing: .../angel-boot.efi` | loader did not build | read the cargo error above the line |
 | `[build] expected installer missing: ...` | installer did not build; usually step 6 did not run | fix the step before it |
 | `[user] rustc is required for the no_std language image` | no `rustc` on `PATH` | source the toolchain or install it |
-| `[splash] ERROR: an asset exists, but Pillow is not installed.` | `Banner.jpg` present, no Pillow | `pip install Pillow` |
+| `[splash] ERROR: an asset exists, but Pillow is not installed.` | `docs/images/banner-light.jpg` present, no Pillow | `pip install Pillow` |
 | `[image] missing tool: parted` | image tools absent | install `parted dosfstools mtools` |
 | `[image] ANGEL_IMAGE_MB must be at least 69 to leave room for AngelData` | size too small | `ANGEL_IMAGE_MB=96` or more |
 | `[uefi] missing tool: xorriso` | ISO tools absent | install `xorriso` |

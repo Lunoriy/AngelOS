@@ -1,8 +1,9 @@
 <p align="center">
-  <img src="docs/images/logo.png" alt="AngelOS logo" width="120">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/banner.png">
+    <img src="docs/images/banner-light.jpg" alt="AngelOS" width="760">
+  </picture>
 </p>
-
-<h1 align="center">AngelOS</h1>
 
 <p align="center">An x86-64 operating system written from scratch in Rust.</p>
 

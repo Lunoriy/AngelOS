@@ -1,6 +1,6 @@
 # Boot banner assets
 
-The current visible banner is the root file **`Banner.jpg`** (1672x595, black
+The current visible banner is **`docs/images/banner-light.jpg`** (1672x595, black
 art on white). `scripts/build-splash.py` inverts it at build time, so the boot
 screen shows **white art on black**. The original file is not modified. A
 preview is written to `build/splash/banner-inverted.png`.
