@@ -16,8 +16,6 @@ name: screenshots
 # CI does not write the default branch.
 
 on:
-  push:
-    branches: [ci/screenshots]
   workflow_dispatch:
     inputs:
       settings:
