@@ -30,6 +30,13 @@ a new `## [<version>] - <date>` section.
   transfer line with bytes and speed; see `docs/PACKAGES.md` and
   `tests/packages.rs`.
 - A hybrid UEFI ISO: the `iso` workflow builds and boot-tests `AngelOS-<version>-x86_64.iso` for CD-ROM and USB (`docs/ISO.md`).
+- Runtime USB hot plug on root ports: a port status event runs reset, Enable
+  Slot, Address Device, descriptor read and configuration for that one port, so
+  a keyboard, mouse or storage stick plugged in after boot is seen without a
+  reboot. A disconnect releases only that device's slot and endpoints and drops
+  transfers for the removed slot; `usbdev` lists port, slot, class and state,
+  and `docs/architecture/usb.md` documents the plug and pull path, slot rules
+  and limits. Host tests are in `tests/usb_hotplug.rs`, 12 cases.
 - The Files window can copy, rename and delete. Delete asks `y/n` first, F2 and
   F5 open a name line, and one status line reports done or the error. Copy and
   rename are a host-tested tree walk over the calls AngelFS already has; the

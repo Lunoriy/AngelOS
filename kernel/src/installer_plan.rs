@@ -1097,6 +1097,95 @@ fn crc_update(mut crc: u32, bytes: &[u8]) -> u32 {
     crc
 }
 
+/// Most entries one directory listing returns. A mount point lists in part
+/// rather than copying an unbounded tree into the heap.
+pub const MAX_DIR_READ: usize = 32;
+
+/// List one FAT32 directory. Deleted entries, long-name fragments and volume
+/// labels are skipped; the cluster chain is walked with the same bound `lookup`
+/// uses. Returns how many entries were written.
+pub fn read_dir(
+    volume: &FatVolume,
+    reader: &mut impl SectorReader,
+    dir_cluster: u32,
+    out: &mut [DirEntry; MAX_DIR_READ],
+) -> usize {
+    let mut count = 0usize;
+    let mut cluster = dir_cluster;
+    let mut hops = 0u32;
+    while hops < volume.clusters && count < out.len() {
+        let Some(lba) = cluster_lba(volume, cluster) else {
+            break;
+        };
+        let mut sector = [0u8; SECTOR_BYTES];
+        if !reader.read(lba, &mut sector) {
+            break;
+        }
+        let mut slot = 0usize;
+        let mut finished = false;
+        while slot < 16 && count < out.len() {
+            let offset = slot * 32;
+            // A zero first byte marks the end of the directory, not a gap.
+            if sector[offset] == 0 {
+                finished = true;
+                break;
+            }
+            let attr = sector[offset + 11];
+            if sector[offset] != 0xE5 && attr != 0x0F && attr & 0x08 == 0 {
+                let mut name = [0u8; 11];
+                name.copy_from_slice(&sector[offset..offset + 11]);
+                out[count] = DirEntry {
+                    name,
+                    attr,
+                    cluster: ((get_u16(&sector, offset + 20) as u32) << 16)
+                        | get_u16(&sector, offset + 26) as u32,
+                    size: get_u32(&sector, offset + 28),
+                };
+                count += 1;
+            }
+            slot += 1;
+        }
+        if finished {
+            break;
+        }
+        match next_cluster(volume, reader, cluster) {
+            Some(next) => cluster = next,
+            None => break,
+        }
+        hops += 1;
+    }
+    count
+}
+
+/// Resolve a directory path on the volume and return its first cluster. `""`
+/// and `"/"` name the root. `open_path` refuses a directory as its last
+/// component, so a listing needs this separate walk with the same bounds.
+pub fn open_dir(volume: &FatVolume, reader: &mut impl SectorReader, path: &str) -> Option<u32> {
+    let bytes = path.as_bytes();
+    if bytes.is_empty() || (bytes.len() == 1 && bytes[0] == b'/') {
+        return Some(FAT_ROOT_CLUSTER);
+    }
+    let mut dir_cluster = FAT_ROOT_CLUSTER;
+    let mut start = 0usize;
+    let mut index = 0usize;
+    while index <= bytes.len() {
+        if index == bytes.len() || bytes[index] == b'/' {
+            if index == start {
+                return None;
+            }
+            let name = short_name(&bytes[start..index])?;
+            let entry = lookup(volume, reader, dir_cluster, &name)?;
+            if entry.attr & 0x10 == 0 {
+                return None;
+            }
+            dir_cluster = entry.cluster;
+            start = index + 1;
+        }
+        index += 1;
+    }
+    Some(dir_cluster)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Partition {
     pub first_lba: u64,
@@ -1113,14 +1202,31 @@ pub enum GptError {
     BadEntriesCrc,
     ShortTable,
     NoEsp,
+    NoPartition,
     BadRange,
 }
 
-/// Validate a primary GPT header and its entry table, then return the ESP.
-pub fn esp_partition(
-    header: &[u8; SECTOR_BYTES],
-    table: &[u8],
-) -> Result<Partition, GptError> {
+impl GptError {
+    /// One line the shell can print. The installer prints its own texts, so
+    /// this is only for the USB mount path.
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::BadSignature => "no GPT signature at LBA 1",
+            Self::BadHeaderSize => "invalid GPT header size",
+            Self::BadHeaderCrc => "GPT header CRC32 mismatch",
+            Self::BadEntriesCrc => "partition-entry CRC32 mismatch",
+            Self::ShortTable => "partition-entry table is shorter than its header claims",
+            Self::NoEsp => "the GPT holds no EFI system partition",
+            Self::NoPartition => "the GPT holds no partition entry",
+            Self::BadRange => "a partition entry lies outside the usable range",
+        }
+    }
+}
+
+/// Check a primary GPT header and its entry table and return the entry
+/// geometry both partition readers need: entry count, entry size and the last
+/// usable LBA.
+fn validate(header: &[u8; SECTOR_BYTES], table: &[u8]) -> Result<(usize, usize, u64), GptError> {
     if &header[0..8] != b"EFI PART" {
         return Err(GptError::BadSignature);
     }
@@ -1148,35 +1254,76 @@ pub fn esp_partition(
     if crc32(&table[..total]) != get_u32(header, 88) {
         return Err(GptError::BadEntriesCrc);
     }
-    let last_usable = get_u64(header, 48);
+    Ok((entry_count, entry_size, get_u64(header, 48)))
+}
+
+/// Copy one 128-byte entry into the reader's partition record.
+fn partition_at(entry: &[u8], type_guid: [u8; 16]) -> Partition {
+    let mut name = [0u8; 11];
+    let mut unit = 0usize;
+    while unit < 11 {
+        name[unit] = (get_u16(entry, 56 + unit * 2) & 0xFF) as u8;
+        unit += 1;
+    }
+    Partition {
+        first_lba: get_u64(entry, 32),
+        last_lba: get_u64(entry, 40),
+        type_guid,
+        name,
+    }
+}
+
+fn type_guid_at(entry: &[u8]) -> [u8; 16] {
+    let mut guid = [0u8; 16];
+    guid.copy_from_slice(&entry[0..16]);
+    guid
+}
+
+/// Validate a primary GPT header and its entry table, then return the ESP.
+pub fn esp_partition(
+    header: &[u8; SECTOR_BYTES],
+    table: &[u8],
+) -> Result<Partition, GptError> {
+    let (entry_count, entry_size, last_usable) = validate(header, table)?;
     let mut index = 0usize;
     while index < entry_count {
         let offset = index * entry_size;
         let entry = &table[offset..offset + GPT_ENTRY_BYTES];
-        let mut guid = [0u8; 16];
-        guid.copy_from_slice(&entry[0..16]);
-        if guid == ESP_TYPE_GUID {
-            let first = get_u64(entry, 32);
-            let last = get_u64(entry, 40);
-            if first > last || last > last_usable {
+        if type_guid_at(entry) == ESP_TYPE_GUID {
+            let partition = partition_at(entry, ESP_TYPE_GUID);
+            if partition.first_lba > partition.last_lba || partition.last_lba > last_usable {
                 return Err(GptError::BadRange);
             }
-            let mut name = [0u8; 11];
-            let mut unit = 0usize;
-            while unit < 11 {
-                name[unit] = (get_u16(entry, 56 + unit * 2) & 0xFF) as u8;
-                unit += 1;
-            }
-            return Ok(Partition {
-                first_lba: first,
-                last_lba: last,
-                type_guid: guid,
-                name,
-            });
+            return Ok(partition);
         }
         index += 1;
     }
     Err(GptError::NoEsp)
+}
+
+/// The first entry that carries a type GUID, whatever the partition is for. A
+/// USB stick is not required to hold an ESP, so `mount usb` uses this instead
+/// of `esp_partition`; the header and table checks are the same.
+pub fn first_partition(
+    header: &[u8; SECTOR_BYTES],
+    table: &[u8],
+) -> Result<Partition, GptError> {
+    let (entry_count, entry_size, last_usable) = validate(header, table)?;
+    let mut index = 0usize;
+    while index < entry_count {
+        let offset = index * entry_size;
+        let entry = &table[offset..offset + GPT_ENTRY_BYTES];
+        let guid = type_guid_at(entry);
+        if guid != [0u8; 16] {
+            let partition = partition_at(entry, guid);
+            if partition.first_lba > partition.last_lba || partition.last_lba > last_usable {
+                return Err(GptError::BadRange);
+            }
+            return Ok(partition);
+        }
+        index += 1;
+    }
+    Err(GptError::NoPartition)
 }
 
 /// A disk GUID that is stable for one medium and one payload but differs
