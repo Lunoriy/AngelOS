@@ -24,7 +24,7 @@ static RAW: &[u8] = include_bytes!("../../build/splash/angelos.rgba");
 /// Generated once by `scripts/gen-font.py`; the boot path only expands alpha
 /// cells, so there is no font engine in the kernel.
 static FONT: &[u8] = include_bytes!("../../assets/font/angel-13x15.fnt");
-const FONT_MAGIC: &[u8; 8] = b"ANGLFONT";
+const FONT_MAGIC: [u8; 8] = *b"ANGLFONT";
 const FONT_HEADER: usize = 12;
 const CONSOLE_MARGIN: u32 = 16;
 const BANNER_TOP: u32 = 8;
@@ -84,6 +84,20 @@ pub fn info() -> Screen {
     // SAFETY: written once during boot before the scheduler exists. After that
     // the field is read-only; `Screen` is a plain Copy aggregate.
     unsafe { SCREEN }
+}
+
+/// The compiled splash image, when it can stand in as the login emblem.
+///
+/// The boot banner is wide and is not a mark, so a normal build answers `None`
+/// and the login card leaves its logo slot empty. A square image installed as
+/// the splash asset appears at the top of the card without a second asset path.
+/// Returns `(width, height, RGBA8 pixels)`.
+pub fn emblem() -> Option<(u32, u32, &'static [u8])> {
+    let image = load_logo().ok()?;
+    if image.width != image.height || image.width < 32 {
+        return None;
+    }
+    Some((image.width, image.height, image.pixels))
 }
 
 #[derive(Clone, Copy)]
@@ -943,4 +957,3 @@ pub fn self_test() -> (usize, usize) {
 
     (checks, failures)
 }
-
