@@ -1,25 +1,17 @@
-branch=feat/dhcp-fix
-base=33f509fa0f3b142f656cdabcf3b7508d4918de30
+branch=chore/community-finish
+base=ff9e0a6aa5ce3f8b6577fecc2b253ebbeb6e503f
 reapply=false
-Switched to a new branch 'integrate/feat/dhcp-fix'
+Switched to a new branch 'integrate/chore/community-finish'
 M	build/gates.txt
-branch 'integrate/feat/dhcp-fix' set up to track 'origin/main'.
+branch 'integrate/chore/community-finish' set up to track 'origin/main'.
 checkout code=0
-Auto-merging kernel/src/net/dhcp.rs
-CONFLICT (add/add): Merge conflict in kernel/src/net/dhcp.rs
-Auto-merging kernel/src/net/mod.rs
-CONFLICT (content): Merge conflict in kernel/src/net/mod.rs
-Automatic merge failed; fix conflicts and then commit the result.
-merge code=1
-unmerged: kernel/src/net/dhcp.rs kernel/src/net/mod.rs
+Automatic merge went well; stopped before committing as requested
+merge code=0
+unmerged: 
 main.rs: no conflict
-Updated 1 path from the index
-theirs kernel/src/net/dhcp.rs code=0
-Updated 1 path from the index
-theirs kernel/src/net/mod.rs code=0
 commit code=0
-head is now 3a1fca5
-3a1fca5 fix: keep the dns dependency and one dns field for dhcp
+head is now fea580f
+fea580f docs: finish the code of conduct and the community guide
 stage gates
 gate check=0 build=0 docs=0 smoke=0
 stage record
