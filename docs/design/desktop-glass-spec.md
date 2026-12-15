@@ -1,4 +1,4 @@
-# AngelOS desktop: glass, tiling and session specification
+# AngelOS! desktop: glass, tiling and session specification
 
 Status: **proposed; not implemented or measured**. Supersedes the desktop,
 terminal and browser visual targets in [Visual direction](visual-direction.md).
@@ -559,34 +559,66 @@ may continue when policy allows. Present damaged rects only.
 
 ## 9. ORBITAL native boot
 
-[ORBITAL](../media/orbital.md) host design remains 1280x800, 30 fps, 270
-frames, 9 s loop. Native renderer is procedural monochrome line/logo/dust
-or preprocessed bounded masks generated at build time, not MP4 decode at boot.
-Start at first safe display availability (elapsed clock from boot start if
-available), never delay kernel for an asset or a full loop. 0..1800 ms:
-1 px horizontal line sweeps right within animation region; 1800..3800:
-original AngelOS wordmark reveal by mask/opacity; 3800..6800: hold with
-<=12 dust particles at alpha <=40, drift <=8 px/s; 6800..8700: fade to black;
-8700..9000: black; loop by elapsed % 9000. Logo from existing approved asset,
-no new symbol. No audio. Native visual may differ from host animation until
-matched by screenshot tests.
+[ORBITAL](../media/orbital.md) remains the host reference: 1280x800, 30 fps,
+270 frames, 9 s loop, silent. The approved brand is **AngelOS!**, including
+the exclamation mark. Preserve the existing approved logo and wordmark
+geometry; no mascot, new symbol, substituted typeface or coloured pixels.
+Native Rust rendering is the primary boot experience, not video playback.
+Use procedural geometry and bounded, build-time rasterized masks of the
+approved artwork. No MP4 decoder, filesystem dependency or external crate
+in the early boot renderer.
+
+### Motion direction
+
+Use layered, restrained technical motion rather than a static logo hold.
+At 1280x800 the log occupies x=0..425; the animation is clipped to
+x=426..1279. Its optical centre is (853,400); artwork fits within a
+480x120 box preserving its original aspect ratio. At 1024x768 scale
+the artwork by 0.8 and centre it in the right region. Coordinates below
+are reference pixels. All pixels have R=G=B.
+
+| Elapsed ms | Native animation |
+| --- | --- |
+| 0..300 | Black; log remains live |
+| 300..1800 | Crisp 1 px horizontal trace sweeps across a 560 px span centred on the artwork; two short parallel registration strokes fade in behind it |
+| 1800..3800 | Trace reveals the original AngelOS! artwork through a moving clip mask; edge softening limited to 2 px; registration strokes recede |
+| 3800..6800 | Artwork remains crisp; a narrow low-opacity highlight traverses its mask once; up to 12 tiny dust particles drift at <=8 px/s, alpha <=40 |
+| 6800..8700 | Artwork, strokes and particles fade together to black |
+| 8700..9000 | Black; next loop begins without a visible seam |
+
+Use monotonic elapsed time modulo 9000, fixed-point subpixel positions and
+continuous easing with zero velocity at fade endpoints. Sample at 30 fps
+best effort; do not advance motion by frame count. A missed frame skips
+directly to the correct elapsed state. No bounce, flicker, colour, lens
+flare or full-screen flash. Registration strokes and highlight are proposed
+motion details, not changes to the logo. Reduced-motion mode uses a still
+approved mark or black.
+
+### Boot log and ownership
 
 Left third 426 px at 1280 and 341 px at 1024 (floor W/3); reserve dark
-#000000 alpha >=230 with 12 px inset, 13x15 existing boot font. Right region
-starts at third boundary; fit 1280 reference animation into available right
-area preserving aspect, not stretch. Log lines never discarded from real
-serial/boot ring; visual wraps to available columns, scrolls oldest, retains
-errors; if log requires whole display or critical error appears, remove
-animation immediately and give console full screen. Panic stops animator
-without acquiring a compositor lock, restores exclusive emergency writer;
-must never be overwritten by later frame. No generated diagnostic text.
-Fallback 1024x768 scales right region, keeps log font native; unsupported
-framebuffer -> plain serial; basic mode -> still logo or black. 33.3 ms
-frame cadence best effort, animation updates only when boot work permits;
-drop frames, no synchronous I/O, no unbounded buffer. Exit immediately
-when login/text shell ready; no minimum duration, optional <=100 ms fade
-only if it doesn't delay input or obscure diagnostics. Keep real QEMU boot
-recording scripts/workflow unchanged.
+#000000 alpha >=230 with 12 px inset, 13x15 existing boot font. Keep the
+log backdrop stable; animation must never cross the boundary. A subtle
+neutral overlay may rise to #080808 near the end, but must not reduce log
+contrast or flash at the loop boundary. Log glyphs remain opaque white.
+Log lines never discarded from real serial/boot ring; visual wraps to
+available columns, scrolls oldest, retains errors. If log requires whole
+display or critical error appears, remove animation immediately and give
+console full screen. Panic stops animator without acquiring a compositor
+lock, restores exclusive emergency writer; must never be overwritten by
+later frame. No generated diagnostic text.
+
+Start at first safe display availability (elapsed clock from boot start if
+available). Render opportunistically alongside boot work; never delay kernel
+for an asset or a full loop. No synchronous I/O, allocation per frame or
+unbounded buffer. Exit immediately when login/text shell ready; no minimum
+duration, optional <=100 ms fade only if it does not delay input or obscure
+diagnostics. Unsupported framebuffer -> plain serial; basic mode -> still
+logo or black. Keep real QEMU boot recording scripts/workflow unchanged.
+Native visual may differ from host animation until matched by screenshot
+tests. Verify loop boundary, grayscale pixels, exact approved artwork,
+log-region clipping, skipped-frame timing, panic takeover and early exit
+at both target resolutions before marking implemented.
 
 ## 10. Implementation sequence and acceptance
 
