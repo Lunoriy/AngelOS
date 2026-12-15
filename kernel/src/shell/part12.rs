@@ -48,28 +48,165 @@ fn parse_hex(text: &str, fallback: u64) -> u64 {
     }
 }
 
-fn command_date() {
+fn command_date(args: &[&str]) {
+    match args.first().copied() {
+        None => print_clock_now(),
+        Some("rtc") => print_rtc_reading(),
+        Some("set") => command_date_set(&args[1..]),
+        Some("offset") => command_date_offset(&args[1..]),
+        Some(other) => crate::kprintln!(
+            "[clock] usage      date | date rtc | date set <yyyy-mm-dd> <hh:mm:ss> | date offset <minutes> (got '{}')",
+            other
+        ),
+    }
+}
+
+/// The steady clock: anchored to the boot reading and advanced by the timer
+/// ticks. The printed UTC and local times come from the same timestamp, so the
+/// offset never moves the stored clock.
+fn print_clock_now() {
+    if !clock::anchored() {
+        crate::kprintln!("[clock] date       no clock: the CMOS real-time clock did not answer at boot");
+        return;
+    }
+    let stamp = clock::now();
+    let local = clock::format(stamp);
+    let utc = clock::format_with_offset(stamp, 0);
+    crate::kprintln!(
+        "[clock] date       {} {} ({:+} min) | {} UTC",
+        core::str::from_utf8(&local).unwrap_or("?"),
+        clock::settings::zone_name(),
+        clock::settings::offset_minutes(),
+        core::str::from_utf8(&utc).unwrap_or("?")
+    );
+}
+
+/// A fresh hardware reading, printed next to the tick clock so the two can be
+/// compared without trusting either one.
+fn print_rtc_reading() {
     match clock::read_rtc() {
         Some(stamp) => {
-            let text = clock::format(stamp);
+            let text = clock::format_with_offset(stamp, 0);
+            let difference = stamp.unix().saturating_sub(clock::now().unix());
             crate::kprintln!(
-                "[clock] date       {} UTC",
+                "[clock] rtc        {} UTC | tick clock differs by {:+} s",
+                core::str::from_utf8(&text).unwrap_or("?"),
+                difference
+            );
+        }
+        None => crate::kprintln!("[clock] rtc        CMOS real-time clock did not answer"),
+    }
+}
+
+/// `date set <yyyy-mm-dd> <hh:mm:ss>`: root only. The value is UTC, written to
+/// the CMOS clock so the next boot keeps it, and the tick clock is re-anchored
+/// to the same value.
+fn command_date_set(args: &[&str]) {
+    if !clock::may_set_clock(users::shell_uid()) {
+        crate::kprintln!(
+            "\x1b[38;5;203mangel: permission denied\x1b[0m: 'date set' requires root (try fly date set <yyyy-mm-dd> <hh:mm:ss>)"
+        );
+        return;
+    }
+    let (Some(date), Some(time)) = (args.first().copied(), args.get(1).copied()) else {
+        crate::kprintln!("[clock] usage      date set <yyyy-mm-dd> <hh:mm:ss>   (UTC)");
+        return;
+    };
+    let Some(fields) = clock::parse_date_time(date, time) else {
+        crate::kprintln!(
+            "[clock] error      {} {} is not a real UTC time in 2000..2099",
+            date,
+            time
+        );
+        return;
+    };
+    let wanted = clock::fields_to_unix(fields);
+    match clock::set_rtc(fields) {
+        Some(read_back) if clock::fields_to_unix(read_back) == wanted => {
+            let text = clock::format_with_offset(wanted, 0);
+            crate::kprintln!(
+                "[clock] set        {} UTC written to the RTC and read back | tick clock re-anchored",
                 core::str::from_utf8(&text).unwrap_or("?")
             );
         }
-        None => crate::kprintln!("[clock] date       CMOS real-time clock did not answer"),
+        Some(read_back) => {
+            let text = clock::format_with_offset(clock::fields_to_unix(read_back), 0);
+            crate::kprintln!(
+                "[clock] error      the RTC read back {} UTC instead of the value written",
+                core::str::from_utf8(&text).unwrap_or("?")
+            );
+        }
+        None => crate::kprintln!("[clock] error      the RTC did not answer after the write"),
+    }
+}
+
+fn parse_signed(text: &str) -> Option<i32> {
+    let (negative, digits) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
+    };
+    if digits.is_empty() {
+        return None;
+    }
+    let mut value = 0i32;
+    for byte in digits.bytes() {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        value = value.checked_mul(10)?.checked_add((byte - b'0') as i32)?;
+    }
+    Some(if negative { -value } else { value })
+}
+
+/// `date offset <minutes>`: root only. The value goes into /etc/settings.conf
+/// and is applied to the printed time at once; the stored clock stays UTC.
+fn command_date_offset(args: &[&str]) {
+    if !clock::may_set_clock(users::shell_uid()) {
+        crate::kprintln!(
+            "\x1b[38;5;203mangel: permission denied\x1b[0m: 'date offset' requires root (try fly date offset <minutes>)"
+        );
+        return;
+    }
+    let Some(text) = args.first().copied() else {
+        crate::kprintln!(
+            "[clock] usage      date offset <minutes>   ({} is {:+} min in winter)",
+            clock::settings::DEFAULT_ZONE,
+            clock::settings::DEFAULT_OFFSET_MINUTES
+        );
+        return;
+    };
+    let Some(minutes) = parse_signed(text) else {
+        crate::kprintln!("[clock] error      '{}' is not a whole number of minutes", text);
+        return;
+    };
+    match clock::settings::set_offset_minutes(minutes) {
+        Ok(applied) => {
+            let local = clock::format(clock::now());
+            crate::kprintln!(
+                "[clock] offset     {:+} min written to {} | local time now {}",
+                applied,
+                clock::settings::PATH,
+                core::str::from_utf8(&local).unwrap_or("?")
+            );
+        }
+        Err(error) => crate::kprintln!("[clock] error      {}: {}", clock::settings::PATH, error),
     }
 }
 
 fn command_time() {
-    match clock::read_rtc() {
-        Some(stamp) => {
-            let text = clock::format(stamp);
-            let text = core::str::from_utf8(&text).unwrap_or("??????????????????");
-            crate::kprintln!("[clock] time       {} UTC", &text[11..19]);
-        }
-        None => crate::kprintln!("[clock] time        CMOS real-time clock did not answer"),
+    if !clock::anchored() {
+        crate::kprintln!("[clock] time       no clock: the CMOS real-time clock did not answer at boot");
+        return;
     }
+    let stamp = clock::now();
+    let local = clock::format(stamp);
+    let text = core::str::from_utf8(&local).unwrap_or("??????????????????");
+    crate::kprintln!(
+        "[clock] time       {} {} ({:+} min)",
+        &text[11..19],
+        clock::settings::zone_name(),
+        clock::settings::offset_minutes()
+    );
 }
 
 fn command_dns(args: &[&str]) {
@@ -247,7 +384,7 @@ fn execute(text: &str) {
         }
         "reboot" => command_reboot(args),
         "shutdown" | "halt" | "poweroff" => command_shutdown(args),
-        "date" => command_date(),
+        "date" => command_date(args),
         "time" => command_time(),
         "dns" => command_dns(args),
         "dhcp" => command_dhcp(),
