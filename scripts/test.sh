@@ -16,6 +16,13 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LOG="$ROOT/build/serial.log"
 mkdir -p "$ROOT/build"
 
+# The browser's parser, address bar and TLS 1.3 client are plain host crates with
+# no hardware behind them, so they run in a second, before the emulator starts.
+rustc --edition 2021 --test "$ROOT/tests/browser.rs" -o "$ROOT/build/browser-test" || exit 1
+"$ROOT/build/browser-test" || exit 1
+rustc --edition 2021 --test "$ROOT/tests/tls13.rs" -o "$ROOT/build/tls13-test" || exit 1
+"$ROOT/build/tls13-test" || exit 1
+
 "$ROOT/scripts/build.sh" >/dev/null || exit 1
 # Boot from the real GPT/FAT image so AHCI and the GPT parser run against the
 # same block device that a USB stick would expose.
