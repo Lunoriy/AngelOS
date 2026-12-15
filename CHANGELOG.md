@@ -21,6 +21,14 @@ a new `## [<version>] - <date>` section.
   depends on it, select the newest installed version on the program search
   path, and ship `hello`, `id` and a corrupted `broken` package under
   `build/packages`; see `docs/PACKAGES.md` and `tests/packages.rs`.
+- Package mirrors: `pkg update` fetches and verifies a minisign-signed index
+  from one `mirror=` line in `/etc/pkg.conf`, and `pkg install` falls back to
+  the mirror when the local volume lacks the index, archive or sidecar.
+  Downloads have a 5000 ms attempt timeout, two retries on stall, timeout or
+  truncation, size and sha256 checks before anything is written, an optional
+  package signature, a typed `yes` warning for an unsigned index, and a
+  transfer line with bytes and speed; see `docs/PACKAGES.md` and
+  `tests/packages.rs`.
 - The Files window can copy, rename and delete. Delete asks `y/n` first, F2 and
   F5 open a name line, and one status line reports done or the error. Copy and
   rename are a host-tested tree walk over the calls AngelFS already has; the
@@ -141,7 +149,7 @@ machine before the release.
 - Storage stack: PCIe ECAM enumeration, AHCI and NVMe drivers, GPT parsing and
   a synchronous block layer.
 - AngelFS: directories, files, permissions, inode numbers, account records and
-  a backup superblock, behind a real kernel VFS.
+  a backup superblock, behind a real kernel VDe.
 - Ring 3: ELF64 loader with W^X validation, per-process address spaces, a system
   call boundary and a freestanding C runtime.
 - `init` service supervisor with a restart policy, and a persistent account

@@ -5,13 +5,17 @@ kernel. The package manager lives in `kernel/src/pkg.rs` and the shell glue in
 `kernel/src/pkg_shell.rs`. The format is plain: a directory with a manifest
 and the program files, packed as a ustar tar, with a `.sha256` file next to it.
 
-This is a local package manager for the persistent VFS store on the `AngelData`
-partition. It has no network client and no signature check yet.
+Packages can come from the persistent VFS store on the `AngelData`partition or
+from one HTTP/HTTPS mirror. The local path stays first: a machine with no
+network still installs from files on disk. The mirror path adds a signed index,
+size and sha256 checks, an optional package signature, bounded downloads and a
+transfer line that shows whether the network works.
 
 ## Paths
 
 | Path | Purpose |
 | --- | --- |
+| `/etc/pkg.conf` | one `mirror=...` line; absent means local-only |
 | `/system/packages/index` | the index file: name, version, sha256, size per package |
 | `/system/packages/<name>-<version>.tar` | the package archive |
 | `/system/packages/<name>-<version>.tar.sha256` | checksum next to the archive |
@@ -80,7 +84,7 @@ The `.sha256` sidecar holds the archive digest as its first word, the same
 shape `sha256sum` writes:
 
 ```text
-c8591e5e6780c5e6fd46e71be9ed57da04c1eaae6d13dea90333e59cdbcbddda  hello-1.0.0.tar
+c8591e5e6780c5e6fd46e71be9ed57da04c1eaae6d13dea90333e59cdbcbdda  hello-1.0.0.tar
 ```
 
 Because the archive is stored in the VFS file table, the archive and every
@@ -91,7 +95,7 @@ section headers, so each archive is 3584 bytes.
 
 ## Commands
 
-Only root may install and remove. A normal account gets:
+Only root may update, install and remove. A normal account gets:
 
 ```text
 [pkg] error      permission denied: 'pkg install' requires root (try fly pkg install)
@@ -101,8 +105,9 @@ Only root may install and remove. A normal account gets:
 | --- | --- |
 | `pkg list` | installed packages: name and version for every installed version |
 | `pkg available` | packages offered by `/system/packages/index`, with size and sha256 |
-| `pkg install <name>` | install the newest index version of the package |
-| `pkg install <name> <version>` | install one explicit index version |
+| `pkg update` | fetch and verify the mirror index, then write `/system/packages/index` |
+| `pkg install <name>` | install the newest version from the local volume, or from the mirror when a local file is missing |
+| `pkg install <name> <version>` | install one explicit version from the local volume, or from the mirror |
 | `pkg remove <name>` | remove every installed version of the package |
 | `pkg info <name>` | index rows and installed versions, dependencies and files |
 
@@ -118,6 +123,120 @@ The next `hello` line at the shell prompt reads
 embedded images, and starts it in ring 3. No reboot is needed. If two installed
 versions provide the same command, the newest version wins. Built-in shell
 commands keep priority over package programs.
+
+## Mirror configuration
+
+`/etc/pkg.conf` holds one mirror line:
+
+```text
+mirror=http://10.0.2.2:8000/angelos
+```
+
+Blank lines and `#` comments are ignored, a trailing slash is removed, and a
+bare URL is accepted. A second mirror line is an error. Only `http://` and
+`https://` are accepted; IPv6 addresses, query strings and fragments are
+refused. The file is read by `pkg update` and by `pkg install` when the local
+volume cannot satisfy the request.
+
+`pkg update` fetches `<mirror>/index` and `<mirror>/index.minisig`, checks the
+signature, and writes the index to `/system/packages/index`. `pkg install`
+first uses the local index, archive and `.sha256` sidecar exactly as before.
+Only when one of those is missing does it fetch the mirror index, then
+``<mirror>/<name>-<version>.tar` and, if present,
+``<mirror>/<name>-<version>.tar.minisig`. A machine with no `/etc/pkg.conf`
+keeps the local-only behaviour.
+
+HTTPS uses the browser's TLS 1.3 client. That client trusts only leaf
+certificates pinned in `kernel/src/browser/tls.rs`; in this build the pin list
+contains `example.com` only. A mirror on any other HTTPS host is refused with
+a clear TLS error. Use plain HTTP on a trusted LAN, or add a pin for the mirror
+host before relying on HTTPS.
+
+## What a download checks
+
+The index and the archive are checked in this order, before anything is written
+to the package area:
+
+1. HTTP status. Only `200` is accepted; `404` is reported as not on the mirror.
+2. Size. The archive length must equal the index `size`.
+3. SHA-256. The archive digest must equal the index `sha256`.
+4. Signature. If `<archive>.minisig` exists on the mirror, it must verify with
+   the release key. If it is absent, the archive relies on the sha256 in the
+   signed index.
+
+For the index itself, the size must fit the volume, the text must parse, and
+`index.minisig` must verify when present. An unsigned index is a warning, not a
+success: the shell prints the key ID and the trust limit, then requires the
+exact word `yes`. Anything else refuses and writes nothing. A present but
+invalid signature is always refused; there is no override.
+
+A download that fails a check is discarded in memory. No archive, sidecar or
+index is written, so a failed install leaves the previous files untouched.
+
+## Failure messages
+
+| Situation | Message |
+| --- | --- |
+| network stack down | `no network: the network stack is not up; nothing was downloaded` |
+| package missing | `package 'hello' 1.0.0 is not on the mirror: ... answered HTTP 404; nothing was installed` |
+| stall or timeout | `download stalled at ... (3 attempts, 5000 ms each); nothing was written` |
+| short body | `download from ... was truncated: the response promised ... bytes, ... arrived (3 attempts); nothing was written` |
+| wrong size | `size mismatch for 'hello' 1.0.0: the index says ... bytes, the mirror sent ... bytes; the download was discarded and nothing was written` |
+| wrong sha256 | `sha256 mismatch for 'hello' 1.0.0: the index says ..., the download has ...; the download was discarded and nothing was written` |
+| bad index signature | `the index signature from ... is not valid: ...; the index was refused and nothing was written` |
+| unsigned index declined | `the index is not signed and was not confirmed with 'yes'; nothing was written` |
+
+Every attempt has a 5000 ms deadline. A stall, timeout or truncated body is
+retried at most twice, so one download makes at most three attempts. The
+deadline uses `net::now_ms()` from the TSC, not the CMOS clock: a machine whose
+RTC is years off still times out normally. DNS gets 2000 ms and ARP 1500 ms per
+lookup.
+
+## Signing and trust
+
+The index signature is minisign/Ed25519. The public key is
+@docs/keys/angelos-release.pub`, key ID `528903C2D3F6CC92`, compiled into the
+kernel with `include_str!`. The private key is not in this repository.
+
+What this proves: the index bytes match the release key in this image. What it
+does not prove: the image itself is authentic. The loader does not verify a
+signature over the kernel, and there is no Secure Boot chain here. If an
+attacker can replace the kernel image, they can replace the compiled-in key
+too. The shell says this before an unsigned index is accepted.
+
+## Run a mirror with a static file server
+
+A mirror is a directory served by any static HTTP server. It needs no API:
+
+```text
+/srv/angelos-mirror/
+  index
+  index.minisig
+  hello-1.0.0.tar
+  hello-1.0.0.tar.sha256   (optional on the mirror; the client writes its own)
+  hello-1.0.0.tar.minisig  (optional)
+```
+
+Build the index and archives with `bash scripts/build-packages.sh`, copy them to
+the directory, sign `index` with the release key, and serve it:
+
+```bash
+cd /srv/angelos-mirror
+minisign -Sm index -s /secure/angelos-release.key
+python3 -m http.server 8000 --bind 0.0.0.0
+```
+
+Then on AngelOS:
+
+```text
+/etc/pkg.conf: mirror=http://10.0.2.2:8000/
+pkg update
+pkg install hello
+```
+
+The server must answer `GET` with a normal `200` and a `Content-Length` or a
+chunked body. Redirects are not followed. Range requests and resume are not
+used. A directory listing is not needed; the client asks for exact file names.
 
 ## Install rules
 
@@ -205,15 +324,27 @@ The script builds `build/packages` and compiles `tests/packages.rs` with
 - the program search path and `pkg info`;
 - the full workflow over the real `build/packages` files when
   `ANGEL_PACKAGE_DIR` is set: install `hello`, find its ELF path and check
-  the ELF magic, remove it, install `id`, and refuse `broken`.
+  the ELF magic, remove it, install `id`, and refuse `broken`;
+- mirror configuration with a trailing slash, a comment, a bare URL and a
+  duplicate mirror line;
+- a recorded index response, a signed index, an unsigned index accepted with
+  `yes`, an unsigned index refused without it, and a bad index signature;
+- a truncated body, a stall retried twice and then succeeding, a stall that
+  gives up after three attempts, and a 404 for a package;
+- a wrong size, a wrong sha256, a bad package signature, a successful mirror
+  install, and a local install that never touches the mirror.
 
 ## Not there yet
 
-- **No network download.** Packages must already be on the volume in
-  `/system/packages`. There is no fetch, mirror or HTTP client in `pkg`.
-- **No signatures.** Integrity is a sha256 from the index, and the index is
-  local and unauthenticated. There is no signing key, trust store or signature
-  check yet.
+- **HTTPS is pinned, not a CA system.** The TLS client accepts only leaf
+  certificates pinned in `kernel/src/browser/tls.rs`; this build pins
+  `example.com` only. There is no certificate chain, host name check beyond the
+  pin, validity date or revocation check.
+- **No redirects, proxies, resume or IPv6.** A mirror must answer the exact URL
+  with `200`. Range requests are not used, and the network stack is IPv4 only.
+- **The signature covers the index, not the kernel image.** There is no signed
+  boot chain, so the compiled-in public key cannot be proven authentic from
+  inside the running image.
 - **No dependency solving.** Install checks only that direct `depends` names
   are installed. There are no version constraints, no automatic dependency
   install, no cycles check beyond the direct list, and no conflict resolution.

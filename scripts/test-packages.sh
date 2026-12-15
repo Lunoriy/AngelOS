@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Package host test: build the example packages, then run tests/packages.rs
-# against an in-memory fake volume and against the real build/packages files.
+# Package host tests: build the example packages, then run tests/packages.rs
+# against an in-memory fake volume and against the real build/packages files,
+# and tests/pkg_net.rs against recorded mirror responses.
 #
 #   bash scripts/test-packages.sh
 set -uo pipefail
@@ -24,4 +25,11 @@ rustc --edition 2021 --test "$ROOT/tests/packages.rs" -o "$BIN" || {
     echo "[packages-test] compile failed" >&2
     exit 1
 }
-ANGEL_PACKAGE_DIR="$ROOT/build/packages" "$BIN"
+ANGEL_PACKAGE_DIR="$ROOT/build/packages" "$BIN" || exit 1
+
+NET_BIN="$ROOT/build/pkg-net-test"
+rustc --edition 2021 --test "$ROOT/tests/pkg_net.rs" -o "$NET_BIN" || {
+    echo "[packages-test] mirror test compile failed" >&2
+    exit 1
+}
+"$NET_BIN"
