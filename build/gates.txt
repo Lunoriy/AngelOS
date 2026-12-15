@@ -1,17 +1,22 @@
-branch=p0-auth-gate
-base=c43f436bd9b63672968db16571fb0f1a02660281
+branch=feat/rtc
+base=2da8add79bf18df858caa374993519b5940536c5
 reapply=false
-Switched to a new branch 'integrate/p0-auth-gate'
+Switched to a new branch 'integrate/feat/rtc'
 M	build/gates.txt
-branch 'integrate/p0-auth-gate' set up to track 'origin/main'.
+branch 'integrate/feat/rtc' set up to track 'origin/main'.
 checkout code=0
-Automatic merge went well; stopped before committing as requested
-merge code=0
-unmerged: 
+Auto-merging CHANGELOG.md
+CONFLICT (content): Merge conflict in CHANGELOG.md
+Auto-merging kernel/src/shell/part02.rs
+Auto-merging kernel/src/shell/part12.rs
+Automatic merge failed; fix conflicts and then commit the result.
+merge code=1
+unmerged: CHANGELOG.md
 main.rs: no conflict
+md union CHANGELOG.md code=0
 commit code=0
-head is now 5c59319
-5c59319 kernel: gate user files and desktop surfaces behind login
+head is now 1932e0c
+1932e0c feat: add the RTC wall clock
 stage gates
 gate check=0 build=0 docs=0 smoke=0
 stage record
