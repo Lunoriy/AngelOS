@@ -79,7 +79,8 @@ otherwise the seconds advance at the old rate.
 ## The offset
 
 The stored clock and `clock::now()` are always UTC. The local offset is a signed
-number of minutes, zero at boot, and only the formatter applies it:
+number of minutes from `/etc/settings.conf` (Europe/Berlin, +60 by default),
+and only the formatter applies it:
 
     clock::set_offset_minutes(60);                  // UTC+1
     let text = clock::format(clock::now());         // YYYY-MM-DD HH:MM:SS
@@ -105,8 +106,9 @@ correct it:
 - The clock is monotonic even with a wrong or missing RTC: it starts from the
   reading (or the epoch) and moves forward with the tick counter.
 
-A future settings panel can correct the wall clock by writing the RTC and
-calling `clock::init` again, or by keeping an offset that includes the error.
+`date set` corrects the wall clock: it writes the RTC and anchors the tick clock
+to the written value. `date rtc` prints the chip next to the tick clock. The
+offset, the commands and the drift measurement are in `docs/CLOCK.md`.
 
 ## Testing
 

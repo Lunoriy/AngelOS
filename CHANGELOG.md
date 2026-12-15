@@ -12,6 +12,15 @@ a new `## [<version>] - <date>` section.
 
 ### Added
 
+- The clock can be set and shown in local time: `date` prints the tick-driven
+  clock with the offset from `/etc/settings.conf` (Europe/Berlin, +60 minutes
+  by default), `date set <yyyy-mm-dd> <hh:mm:ss>` writes UTC back to the RTC as
+  root and re-anchors the tick clock, `date rtc` compares the chip with the
+  tick clock, `date offset <minutes>` stores the offset, and `sysinfo` shows
+  the date. Host tests in `tests/rtc.rs` replay recorded CMOS register dumps
+  (BCD, binary, 12 and 24 hour, update-in-progress retry, torn read, invalid
+  values), the offset across month and year changes, the `date set` parser and
+  its root check, and a simulated day without drift. See `docs/CLOCK.md`.
 - The Files window can copy, rename and delete. Delete asks `y/n` first, F2 and
   F5 open a name line, and one status line reports done or the error. Copy and
   rename are a host-tested tree walk over the calls AngelFS already has; the
