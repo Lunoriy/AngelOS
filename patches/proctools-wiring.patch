@@ -510,8 +510,8 @@
 +    CommandHelp { name: "top", argument: Some("[-a]"), description: "live process list, redrawn every second; any key stops it" },
 +    CommandHelp { name: "kill", argument: Some("[-9] <pid>"), description: "ask a process to stop; -9 forces it, root may stop any process" },
 +    CommandHelp { name: "killall", argument: Some("[-9] <name>"), description: "stop every process of that name that you may stop" },
-     CommandHelp { name: "vfs", argument: Some("[info|test|mount|unmount|fsck]"), description: "real directory tree, permissions and self-test" },
-     CommandHelp { name: "angelfs", argument: Some("[info|format|mount|unmount|fsck|test]"), description: "real FS volume: mount, unmount, offline checker, RAM self-test" },
+     CommandHelp { name: "vfs", argument: Some("[info|test|mount|unmount|fsck]"), description: "real persistent directory tree, permissions and self-test" },
+     CommandHelp { name: "angelfs", argument: Some("[info|format|mount|unmount|fsck|test]"), description: "AngelFS volume: mount, unmount, offline checker, RAM self-test" },
      CommandHelp { name: "ls", argument: Some("[path]"), description: "list a directory in the VFS" },
 @@ -883,12 +886,6 @@
      }
