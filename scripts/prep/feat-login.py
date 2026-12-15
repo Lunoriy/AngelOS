@@ -27,7 +27,9 @@ def git(*args):
 
 def main():
     branch = git("show", BRANCH + ":" + PATH).splitlines(keepends=True)
-    lines = git("show", "origin/main:" + PATH).splitlines(keepends=True)
+    # The merged file, not origin/main's copy: the merge already added the
+    # `mod crypto;` and `mod login;` lines, and this script has to keep them.
+    lines = pathlib.Path(PATH).read_text(encoding="utf-8").splitlines(keepends=True)
 
     # The line that announces the gate, in front of the network section.
     mark = [i for i, line in enumerate(branch) if '"[login] gate' in line]
