@@ -169,9 +169,10 @@ fn execute(text: &str) {
     );
     if root_only && !users::shell_is_root() {
         crate::kprintln!(
-            "\x1b[38;5;203mangel: permission denied\x1b[0m: '{}' requires root (try fly {})",
+            "{denied}: '{}' requires root (try fly {})",
             command,
-            command
+            command,
+            denied = Ink(ERROR, "angel: permission denied")
         );
         return;
     }
@@ -179,6 +180,11 @@ fn execute(text: &str) {
     match command {
         "" => {}
         "help" | "?" => print_help(),
+        "banner" => match args {
+            [] | ["on"] => print_welcome(),
+            ["off"] => serial::write_str("\x1b[2J\x1b[1H"),
+            _ => crate::kprintln!("{}", Ink(ERROR, "usage: banner [on|off]")),
+        },
         "sysinfo" | "info" => print_sysinfo(),
         "hw" | "cpu" => print_hardware(),
         "arch" => print_arch(),

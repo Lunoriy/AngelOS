@@ -49,3 +49,27 @@ impl Display for Prompt<'_> {
         write!(f, "{} ", Ink(ACCENT, marker))
     }
 }
+
+pub struct Banner<'a>(pub &'a str);
+
+impl Display for Banner<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const FONT: &[u8] = include_bytes!("../../../assets/font/angel-13x15.fnt");
+        // Crop the empty margins and combine two alpha rows per text row.
+        for y in (3..15).step_by(2) {
+            let mut row = [b' '; 77];
+            for (i, &ch) in b"AngelOS".iter().enumerate() {
+                let start = 12 + usize::from(ch - b' ') * 13 * 15 + y * 13;
+                for x in 0..10 {
+                    let alpha = FONT[start + x] as usize + FONT[start + x + 13] as usize;
+                    row[11 * i + x] = b" .+#"[alpha / 135];
+                }
+            }
+            let line = core::str::from_utf8(&row).map_err(|_| fmt::Error)?;
+            writeln!(f, "{}", Ink(ACCENT, line.trim_end()))?;
+        }
+        let build = if cfg!(debug_assertions) { "debug" } else { "release" };
+        writeln!(f, "AngelOS {}  |  x86-64  |  {}  |  angel", self.0, build)?;
+        writeln!(f, "{}", Ink(DIM, "Type help for commands or banner off to clear the screen."))
+    }
+}

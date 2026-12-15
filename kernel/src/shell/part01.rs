@@ -290,13 +290,5 @@ fn ask_secret(label: &str) -> Option<usize> {
 }
 
 fn print_welcome() {
-    // Do not clear the framebuffer console here: the banner stays in the
-    // background and the boot log remains visible above the first prompt on a
-    // real display. Serial terminals still get a compact separator.
-    crate::kprintln!("");
-    crate::kprintln!("  profile  \x1b[38;5;213m{}\x1b[0m   tick {} Hz", profile::current().name(), interrupts::tick_hz());
-    crate::kprintln!("  boot     {} ms to prompt", crate::boot_time_ms());
-    crate::kprintln!("  shell    type \x1b[1mhelp\x1b[0m for the command list");
-    crate::kprintln!("");
+    crate::kprint!("{}", ui::Banner(VERSION));
 }
-

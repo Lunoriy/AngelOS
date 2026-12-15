@@ -6,6 +6,7 @@ struct CommandHelp {
 
 const COMMANDS: &[CommandHelp] = &[
     CommandHelp { name: "help", argument: None, description: "this command list" },
+    CommandHelp { name: "banner", argument: Some("[on|off]"), description: "show the welcome or clear the screen" },
     CommandHelp { name: "sysinfo", argument: None, description: "system summary" },
     CommandHelp { name: "hw", argument: None, description: "CPU, topology, caches, ISA features" },
     CommandHelp { name: "arch", argument: None, description: "GDT, TSS, kernel entry stack, double-fault IST" },
@@ -26,7 +27,7 @@ const COMMANDS: &[CommandHelp] = &[
     CommandHelp { name: "user", argument: Some("[run <name>|test|badelf]"), description: "Ring-3 ELF processes and syscalls" },
     CommandHelp { name: "users", argument: Some("[list|test]"), description: "persistent accounts, UIDs and real home directories" },
     CommandHelp { name: "ps", argument: None, description: "user-space process listing (M5 coreutil)" },
-    CommandHelp { name: "pkg", argument: Some("[list|available|update|install <name> [version]|remove <name>|info <name>]"), description: "packages: list, install from disk or mirror, run, remove" },
+    CommandHelp { name: "pkg", argument: Some("[list|available|update|install|remove|info] [name] [version]"), description: "packages: list, install from disk or mirror, run, remove" },
     CommandHelp { name: "vfs", argument: Some("[info|test|mount|unmount|fsck]"), description: "real persistent directory tree, permissions and self-test" },
     CommandHelp { name: "angelfs", argument: Some("[info|format|mount|unmount|fsck|test]"), description: "AngelFS volume: mount, unmount, offline checker, RAM self-test" },
     CommandHelp { name: "ls", argument: Some("[path]"), description: "list a directory in the VFS" },
@@ -66,29 +67,39 @@ const COMMANDS: &[CommandHelp] = &[
 ];
 
 fn print_help() {
-    crate::kprintln!("\x1b[1mANGEL SHELL\x1b[0m  (angel)");
+    crate::kprintln!("ANGEL SHELL  (angel)");
     for command in COMMANDS {
-        let mut line = [b' '; 48];
-        for (index, byte) in command.name.bytes().enumerate() {
-            if index < line.len() {
-                line[index] = byte;
-            }
+        let group = match command.name {
+            "help" => "Shell",
+            "sysinfo" => "System and hardware",
+            "user" => "Processes and packages",
+            "vfs" => "Files and storage",
+            "whoami" => "Accounts",
+            "fault" => "Diagnostics and performance",
+            "date" => "Clock and network",
+            "install" => "Administration and session",
+            _ => "",
+        };
+        if !group.is_empty() {
+            crate::kprintln!("{}", Ink(ACCENT, group));
         }
-        let mut cursor = command.name.len().min(line.len());
+        let mut usage = String::from(command.name);
         if let Some(argument) = command.argument {
-            if cursor < line.len() {
-                line[cursor] = b' ';
-                cursor += 1;
-            }
-            for byte in argument.bytes() {
-                if cursor < line.len() {
-                    line[cursor] = byte;
-                    cursor += 1;
-                }
-            }
+            usage.push(' ');
+            usage.push_str(argument);
         }
-        let padded = core::str::from_utf8(&line[..32]).unwrap_or(command.name);
-        crate::kprintln!("  \x1b[38;5;51m{}\x1b[0m {}", padded, command.description);
+        if usage.len() > 30 {
+            crate::kprintln!("  {}", usage);
+            usage.clear();
+        }
+        let mut rest = command.description;
+        while rest.len() > 46 {
+            let end = rest[..46].rfind(' ').unwrap_or(46);
+            crate::kprintln!("  {:30}  {}", usage, Ink(DIM, &rest[..end]));
+            usage.clear();
+            rest = rest[end..].trim_start();
+        }
+        crate::kprintln!("  {:30}  {}", usage, Ink(DIM, rest));
     }
 }
 
