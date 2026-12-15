@@ -66,8 +66,12 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
+          # parted, dosfstools and mtools build the disk image the two scenes
+          # boot: the ESP plus the `AngelData` partition that keeps the root
+          # password between the boot clip and the login clip.
           sudo apt-get install -y --no-install-recommends \
-            python3-pil gcc g++ qemu-system-x86 ovmf ffmpeg
+            python3-pil gcc g++ qemu-system-x86 ovmf ffmpeg \
+            parted dosfstools mtools
 
       - name: build
         timeout-minutes: 30
@@ -88,12 +92,22 @@ jobs:
           test -s angelos-boot.mp4
           test -s angelos-boot-cover.png
           test -s angelos-boot.txt
+          test -s angelos-login.mp4
+          test -s angelos-login-cover.png
+          test -s angelos-login.txt
           grep -q '^frames' angelos-boot.txt
           grep -q '^fps' angelos-boot.txt
           grep -q '^duration' angelos-boot.txt
           grep -q '^boot lines' angelos-boot.txt
           grep -q 'to shell prompt' angelos-boot.txt
           grep -qE 'root@angelos:[^ ]*#' ../boot-video-serial.txt
+          # The second scene is the login card, and it says so: the card, the
+          # error line and the shell prompt that follows the fade. The script
+          # writes the cleaned login log as login-video-serial.log.txt.
+          grep -q '^video      angelos-login.mp4' angelos-login.txt
+          grep -qE '^  card +card [0-9]+x[0-9]+ at [0-9]+,[0-9]+' angelos-login.txt
+          grep -q 'error line' angelos-login.txt
+          grep -qE '^root@angelos:[^ ]*#' ../login-video-serial.log.txt
           codec="$(ffprobe -v error -select_streams v:0 -show_entries stream=codec_name -of csv=p=0 angelos-boot.mp4)"
           pixel="$(ffprobe -v error -select_streams v:0 -show_entries stream=pix_fmt -of csv=p=0 angelos-boot.mp4)"
           rate="$(ffprobe -v error -select_streams v:0 -show_entries stream=r_frame_rate -of csv=p=0 angelos-boot.mp4)"
@@ -101,12 +115,20 @@ jobs:
           frames="$(ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of csv=p=0 angelos-boot.mp4)"
           echo "codec=$codec pix_fmt=$pixel rate=$rate duration=$duration frames=$frames"
           cat angelos-boot.txt
+          cat angelos-login.txt
           test "$codec" = "h264"
           test "$pixel" = "yuv420p"
           test "$rate" = "10/1"
           test "$frames" -gt 0
           test "$(stat -c%s angelos-boot.mp4)" -gt 1024
           awk -v d="$duration" 'BEGIN { exit !(d > 3) }'
+          login_codec="$(ffprobe -v error -select_streams v:0 -show_entries stream=codec_name -of csv=p=0 angelos-login.mp4)"
+          login_duration="$(ffprobe -v error -show_entries format=duration -of csv=p=0 angelos-login.mp4)"
+          login_frames="$(ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of csv=p=0 angelos-login.mp4)"
+          echo "login codec=$login_codec duration=$login_duration frames=$login_frames"
+          test "$login_codec" = "h264"
+          test "$login_frames" -gt 0
+          awk -v d="$login_duration" 'BEGIN { exit !(d > 3) }'
 
       - name: upload the clip
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -117,6 +139,9 @@ jobs:
             build/boot-video/angelos-boot.mp4
             build/boot-video/angelos-boot-cover.png
             build/boot-video/angelos-boot.txt
+            build/boot-video/angelos-login.mp4
+            build/boot-video/angelos-login-cover.png
+            build/boot-video/angelos-login.txt
           if-no-files-found: error
           retention-days: 30
 
@@ -126,10 +151,14 @@ jobs:
         run: |
           set -euo pipefail
           {
-            echo "### boot video"
+            echo "### boot and login video"
             echo
             echo '```'
             cat build/boot-video/angelos-boot.txt
+            echo '```'
+            echo
+            echo '```'
+            cat build/boot-video/angelos-login.txt
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -140,7 +169,9 @@ jobs:
         timeout-minutes: 10
         with:
           name: boot-video-failure-log
-          path: build/boot-video-serial.log
+          path: |
+            build/boot-video-serial.log
+            build/login-video-serial.log
           if-no-files-found: warn
           retention-days: 7
 

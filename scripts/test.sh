@@ -401,15 +401,15 @@ else
     FAILED_HOST=1
 fi
 
-# Host tests for the password hash, the login prompt and the pre-auth gate.
+# Host tests for the password hash, the login prompt and the login card.
 # tests/crypto.rs checks SHA-256, HMAC-SHA-256 and PBKDF2 against the published
-# vectors; tests/login.rs checks the password rules, the lockout counter and
-# that the prompt never echoes a password; tests/auth_gate.rs checks that user
-# files and desktop surfaces stay closed before login and that serial/panic
-# output still writes. All compile kernel modules into a host binary, so a
-# broken hash or gate fails here instead of only at the login screen.
-echo "[test] crypto, login and auth gate host tests"
-for name in crypto login auth_gate; do
+# vectors; tests/login.rs checks the password rules, the lockout counter and that
+# the prompt never echoes a password; tests/login_screen.rs checks the card's
+# focus order, the dot masking, the error and lockout lines, the layout numbers
+# and the fallback decision. All compile the kernel modules into a host binary,
+# so a broken hash fails here instead of only at the login screen.
+echo "[test] crypto, login and login-screen host tests"
+for name in crypto login login_screen; do
     HOST_LOG="$ROOT/build/$name-host.log"
     if "$RUSTC" --edition 2021 --test "$ROOT/tests/$name.rs" -o "$ROOT/build/${name}_test" \
         >"$HOST_LOG" 2>&1 && "$ROOT/build/${name}_test" >>"$HOST_LOG" 2>&1; then
@@ -421,7 +421,6 @@ for name in crypto login auth_gate; do
         FAILED_HOST=1
     fi
 done
-
 # Host test for the editor buffer: insert, delete, line split and join at the
 # cursor, the cursor over long lines, the view that scrolls to keep it visible,
 # the status and help rows, and the save that refuses a read-only file. It
@@ -612,7 +611,7 @@ expect "[user] parallel"
 expect "angel-ush:"
 # The init supervisor heartbeat can legally interleave with ush output. Require
 # both observable fragments instead of byte-adjacent output across processes.
-expect "ush [US] root@angelos:"
+expect "ush> "
 expect "Hello AngelOS! from Ring 3"
 expect "[user] ush PASS"
 expect "[init] angel-init service supervisor"

@@ -96,6 +96,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 mod editor;
 mod crypto;
 mod login;
+mod login_screen;
 
 /// Kernel heap: slab allocator in front of the buddy frame allocator.
 #[global_allocator]

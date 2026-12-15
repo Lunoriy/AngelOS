@@ -74,6 +74,25 @@ a new `## [<version>] - <date>` section.
   tests: `tests/crypto.rs` against the NIST, RFC 4231 and RFC 7914 vectors and
   `tests/login.rs` for the password rules, the lockout and the no-echo prompt;
   `docs/LOGIN.md` explains the path and what is still weak.
+- A login card in front of the login gate. When the compositor has a framebuffer
+  of at least 640x480, the boot draws a 420 px card instead of the prompt: a 2 px
+  accent border, rounded corners, an empty emblem slot, `AngelOS`,
+  `version 0.1.0`, the `user` and `password` fields with an underline that lights
+  up on the focused one, an error line and the footer `Enter to sign in`, over a
+  veil that asks the compositor for the terminal's box blur and darkens it by
+  40 %. The password shows one dot per character and nothing else; Tab moves
+  between the fields, Enter signs in from either one; a wrong password clears the
+  field and shows `wrong user or password`, a lockout counts down in the same
+  line, and a correct one fades the card out over 200 ms. The text prompt stays
+  the fallback: no compositor, no framebuffer, a small screen, the first-boot
+  setup, or Esc on the card all end in `login::run` as before, so the screen can
+  never hold the boot. Palette, layout and the fallback decision live in
+  `kernel/src/login_screen/mod.rs`, the drawing in `paint.rs`; host tests are in
+  `tests/login_screen.rs`.
+- The Files window can copy, rename and delete. Delete asks `y/n` first, F2 and
+  F5 open a name line, and one status line reports done or the error. Copy and
+  rename are a host-tested tree walk over the calls AngelFS already has; the
+  window itself still needs a real boot.
 - A terminal widget for the compositor, in `kernel/src/terminal/`: an embedded
   8x16 bitmap font for ASCII 32..126, a text grid of character and attribute
   cells with a deferred wrap at the right edge, line feed, carriage return,

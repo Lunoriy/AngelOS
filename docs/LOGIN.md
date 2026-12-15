@@ -3,8 +3,9 @@
 AngelOS asks who is there before it gives a shell. This page describes what the
 user sees, how a password becomes a stored hash, where that hash lives, and what
 is still weak. The code is in `kernel/src/login.rs` (prompt, policy, lockout),
-`kernel/src/crypto.rs` (SHA-256, HMAC-SHA-256, PBKDF2), `kernel/src/users.rs`
-(account table) and `kernel/src/store.rs` (on-disk format).
+`kernel/src/login_screen/` (the card and its rules), `kernel/src/crypto.rs`
+(SHA-256, HMAC-SHA-256, PBKDF2), `kernel/src/users.rs` (account table) and
+`kernel/src/store.rs` (on-disk format).
 
 ## What the user sees
 
@@ -41,6 +42,42 @@ system ships **no default password at all**. The alternative, a documented
 default such as `root`/`angelos`, was rejected because a default password is a
 password that works on every machine that forgot to change it, and the tests
 would keep working with it long after a real user would not.
+
+## The login screen
+
+When the machine has a working compositor and a framebuffer of at least
+640x480, the boot draws a card instead of the prompt: 420 px wide, rounded
+corners, a 2 px accent border, centred over a blurred and darkened copy of the
+boot screen. The logo slot, the name `AngelOS`, the subtitle `version 0.1.0`,
+the `user` and `password` fields with their underlines, the error line and the
+footer `Enter to sign in` are drawn from one palette and one set of numbers in
+`kernel/src/login_screen/mod.rs`.
+
+- Tab moves between the two fields; Enter signs in from either one.
+- The password is drawn as one round dot per character. The characters never
+  reach the framebuffer.
+- A wrong password clears the password field and shows `wrong user or password`
+  under it. The line never says which part was wrong.
+- Three wrong passwords close the account for 30 seconds; the error line counts
+  the seconds down (`locked, 27 s`) and the fields ignore keys until it ends.
+  Esc still leaves the card during a wait.
+- After a correct password the card and the blurred background fade out over
+  200 ms and the shell starts.
+
+The text prompt is still there, and it is still the fallback. Without a
+compositor, without a framebuffer, on a screen smaller than 640x480, or when the
+first boot has no root password yet, `login_screen::paint::run` returns
+`Outcome::Fallback` before it touches a pixel and `main` runs `login::run` as
+before. Esc or Ctrl-C on the card leaves it the same way, so a screen that
+cannot be drawn never holds the boot.
+
+The background is one full-screen surface over the desktop: a black veil at 40 %
+that asks the compositor for a backdrop blur. The radius is
+`terminal::platform::BLUR_RADIUS`, the same one the terminal window uses, so the
+login card and the window under it share one box blur and one look. What gets
+blurred is whatever the compositor has already composed there: the wallpaper
+image from the boot volume and the boot log on top of it, which is the picture
+the operator was just looking at.
 
 ## The hash
 
@@ -124,11 +161,11 @@ system falls back to the built-in accounts and asks for a new root password.
 
 ## `su`, `sudo` and `passwd` use the same check
 
-There is one `users::authenticate` path. The boot prompt, `su`, `sudo`/`fly` and
-the current-password question of `passwd` all call it, so they share the salt,
-the iteration count, the constant-time comparison and the lockout counter.
-`passwd` derives a new salt and a new hash and stores them; it never stores the
-previous password, and an empty new password is refused.
+There is one `users::authenticate` path. The boot prompt, the card, `su`,
+`sudo`/`fly` and the current-password question of `passwd` all call it, so they
+share the salt, the iteration count, the constant-time comparison and the
+lockout counter. `passwd` derives a new salt and a new hash and stores them; it
+never stores the previous password, and an empty new password is refused.
 
 ## Tests
 
@@ -136,6 +173,7 @@ previous password, and an empty new password is refused.
 | --- | --- |
 | `tests/crypto.rs` (host, 16 tests) | SHA-256 against the NIST examples (empty, one block, two blocks, one million `a`, every streaming split), HMAC-SHA-256 against RFC 4231 cases 1, 2, 3, 6 and 7, PBKDF2-HMAC-SHA256 against RFC 7914 section 11 and the `password`/`salt` vectors at 1, 2 and 4096 iterations |
 | `tests/login.rs` (host, 13 tests) | correct and wrong password, empty password refused, unknown user, the lockout counter and its expiry, the prompt never showing a password, the first-boot screen, and that the stored credential is a hash |
+| `tests/login_screen.rs` (host, 23 tests) | the card at 1024x768 and at 800x600 (width, centring, radius, border, the stack from title to footer), the focus order, Enter from either field, dot masking, the length cap, the error line for every refusal, the lockout line and its seconds, disabled fields, the fallback decision for each missing device, the veil that darkens the wallpaper by 40 %, the fade and the pulse |
 | `users test` (in the kernel) | 27 checks, including an unknown user and the gate closing on the third failure |
 
 Run the host tests directly:
@@ -143,13 +181,21 @@ Run the host tests directly:
 ```
 rustc --edition 2021 --test tests/crypto.rs -o build/crypto_test && ./build/crypto_test
 rustc --edition 2021 --test tests/login.rs  -o build/login_test  && ./build/login_test
+rustc --edition 2021 --test tests/login_screen.rs -o build/login_screen_test && ./build/login_screen_test
 ```
 
-`scripts/test.sh` runs both, then boots the kernel and logs in with the test
-password from `scripts/login-input.sh`.
+`scripts/test.sh` runs the crypto, login and login_screen host tests with the
+rest of the host suite and fails the run when one of them fails or does not run;
+the boot part uses the test password from `scripts/login-input.sh`.
 
 ## What is still weak
 
+- **Only ASCII in a user name or password.** `login::TerminalConsole::read_line`
+  takes bytes 0x20..=0x7E and drops everything above, so a password or user
+  name with German characters (an umlaut, `ß`) cannot be typed at the prompt or
+  on the card. `feat/keymap` brings `text::Utf8Decoder`; when it lands, this
+  read must decode UTF-8 through it. The branch carries a note at the read loop
+  until then.
 - **No entropy source.** The salt comes from a counter, not from a random
   number generator. It is unique per account, but an attacker who knows the
   counter range can build one dictionary of the likely values; a real random
@@ -176,9 +222,14 @@ password from `scripts/login-input.sh`.
 - **No session record and no idle timeout.** There is no `lastlog`, no `w`-style
   list of sessions, no automatic lock after inactivity and no way to log out and
   return to the prompt; the shell runs until the machine is reset.
-- **The prompt is text only.** It runs on the serial line and the framebuffer
-  terminal. There is no graphical greeter, and on a machine with neither
-  keyboard nor serial there is no way to log in.
+- **The card has no logo and its pulse cannot run during the check.** The brief
+  asks for a 96x96 mark, and the tree carries no square asset to draw, so the
+  slot stays empty and the card draws no emblem. The checking pulse is painted
+  before the PBKDF2 check, not during it, because the check blocks the CPU for
+  its whole run.
+- **The console hint is a label.** `Ctrl+Alt+F2` is drawn at the bottom of the
+  screen, but the byte input path has no modifier state, so the card lets Esc
+  and Ctrl-C leave for the text prompt instead of pretending to switch VT.
 - **Not tested on hardware.** Every test above was a host test or a QEMU run.
   The first real boot with a real keyboard is still to be done.
 - **`su` and `sudo` keep their old behaviour otherwise.** `su` still does not
