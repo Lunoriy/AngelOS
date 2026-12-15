@@ -1,18 +1,21 @@
-branch=feat/browser-https
-base=649f1aeb6d2fc0199be015000755063dde132f3d
+branch=feat/files-2
+base=39570461d83e1b381b2a0c8a9fb2746e33141252
 reapply=false
-Switched to a new branch 'integrate/feat/browser-https'
+From https://github.com/Lunoriy/AngelOS
+   935a393..9870b05  feat/useradmin -> origin/feat/useradmin
+Switched to a new branch 'integrate/feat/files-2'
 M	build/gates.txt
-branch 'integrate/feat/browser-https' set up to track 'origin/main'.
+branch 'integrate/feat/files-2' set up to track 'origin/main'.
 checkout code=0
+Auto-merging kernel/Cargo.toml
 Auto-merging kernel/src/main.rs
 Automatic merge went well; stopped before committing as requested
 merge code=0
 unmerged: 
 main.rs: no conflict
 commit code=0
-head is now ba62c42
-ba62c42 feat: browse https from the shell
+head is now 6db39b7
+6db39b7 feat: add the files view
 stage gates
 gate check=0 build=0 docs=0 smoke=0
 stage record
