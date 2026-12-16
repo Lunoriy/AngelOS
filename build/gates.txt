@@ -1,88 +1,37 @@
-branch=k-threads
-base=ed59917d252434b86e9b10ebcb3fb5cede99220c
+branch=k-keymap
+base=dee0055b2c0f34ca014225790f70e30fd569b066
 reapply=false
-Switched to a new branch 'integrate/k-threads'
+Switched to a new branch 'integrate/k-keymap'
 M	build/gates.txt
-branch 'integrate/k-threads' set up to track 'origin/main'.
+branch 'integrate/k-keymap' set up to track 'origin/main'.
 checkout code=0
-Auto-merging CHANGELOG.md
-CONFLICT (content): Merge conflict in CHANGELOG.md
-Auto-merging kernel/src/elf.rs
-CONFLICT (content): Merge conflict in kernel/src/elf.rs
-Auto-merging kernel/src/linux_syscall.rs
-CONFLICT (add/add): Merge conflict in kernel/src/linux_syscall.rs
-Auto-merging kernel/src/main.rs
-Auto-merging kernel/src/process.rs
-CONFLICT (content): Merge conflict in kernel/src/process.rs
-Auto-merging kernel/src/rtc.rs
-Auto-merging kernel/src/sched.rs
-CONFLICT (content): Merge conflict in kernel/src/sched.rs
+Auto-merging kernel/src/editor/platform.rs
+Auto-merging kernel/src/input.rs
+CONFLICT (content): Merge conflict in kernel/src/input.rs
+Auto-merging kernel/src/shell/part01.rs
+CONFLICT (content): Merge conflict in kernel/src/shell/part01.rs
 Auto-merging kernel/src/shell/part02.rs
+Auto-merging kernel/src/shell/part05.rs
 Auto-merging kernel/src/shell/part12.rs
 CONFLICT (content): Merge conflict in kernel/src/shell/part12.rs
-Auto-merging kernel/src/syscall.rs
-CONFLICT (content): Merge conflict in kernel/src/syscall.rs
-Auto-merging kernel/src/usb_mount.rs
-CONFLICT (content): Merge conflict in kernel/src/usb_mount.rs
-Auto-merging kernel/src/user.rs
-CONFLICT (content): Merge conflict in kernel/src/user.rs
-Auto-merging kernel/src/vfs.rs
-CONFLICT (content): Merge conflict in kernel/src/vfs.rs
-Auto-merging scripts/build-user.sh
-CONFLICT (content): Merge conflict in scripts/build-user.sh
+Auto-merging kernel/src/terminal/mod.rs
+CONFLICT (content): Merge conflict in kernel/src/terminal/mod.rs
 Auto-merging scripts/test.sh
 CONFLICT (content): Merge conflict in scripts/test.sh
-Auto-merging tests/linux_syscall.rs
-CONFLICT (add/add): Merge conflict in tests/linux_syscall.rs
-Auto-merging tests/linux_syscall_part3.rs
-CONFLICT (add/add): Merge conflict in tests/linux_syscall_part3.rs
-Auto-merging user/linux-probe/probe.c
-CONFLICT (add/add): Merge conflict in user/linux-probe/probe.c
-Auto-merging user/linux-probe/start.S
-CONFLICT (add/add): Merge conflict in user/linux-probe/start.S
-Auto-merging user/ps.c
-Auto-merging user/runtime.h
-CONFLICT (content): Merge conflict in user/runtime.h
 Automatic merge failed; fix conflicts and then commit the result.
 merge code=1
-unmerged: CHANGELOG.md kernel/src/elf.rs kernel/src/linux_syscall.rs kernel/src/process.rs kernel/src/sched.rs kernel/src/shell/part12.rs kernel/src/syscall.rs kernel/src/usb_mount.rs kernel/src/user.rs kernel/src/vfs.rs scripts/build-user.sh scripts/test.sh tests/linux_syscall.rs tests/linux_syscall_part3.rs user/linux-probe/probe.c user/linux-probe/start.S user/runtime.h
+unmerged: kernel/src/input.rs kernel/src/shell/part01.rs kernel/src/shell/part12.rs kernel/src/terminal/mod.rs scripts/test.sh
 main.rs: no conflict
-md union CHANGELOG.md code=0
 Updated 1 path from the index
-theirs kernel/src/elf.rs code=0
+theirs kernel/src/input.rs code=0
 Updated 1 path from the index
-theirs kernel/src/linux_syscall.rs code=0
-Updated 1 path from the index
-theirs kernel/src/process.rs code=0
-Updated 1 path from the index
-theirs kernel/src/sched.rs code=0
+theirs kernel/src/shell/part01.rs code=0
 Updated 1 path from the index
 theirs kernel/src/shell/part12.rs code=0
 Updated 1 path from the index
-theirs kernel/src/syscall.rs code=0
-Updated 1 path from the index
-theirs kernel/src/usb_mount.rs code=0
-Updated 1 path from the index
-theirs kernel/src/user.rs code=0
-Updated 1 path from the index
-theirs kernel/src/vfs.rs code=0
-Updated 1 path from the index
-theirs scripts/build-user.sh code=0
+theirs kernel/src/terminal/mod.rs code=0
 Updated 1 path from the index
 theirs scripts/test.sh code=0
-Updated 1 path from the index
-theirs tests/linux_syscall.rs code=0
-Updated 1 path from the index
-theirs tests/linux_syscall_part3.rs code=0
-Updated 1 path from the index
-theirs user/linux-probe/probe.c code=0
-Updated 1 path from the index
-theirs user/linux-probe/start.S code=0
-Updated 1 path from the index
-theirs user/runtime.h code=0
 commit code=0
-head is now dce91f4
-dce91f4 feat: implement kernel threads with shared memory
-stage gates
-gate check=0 build=0 docs=0 smoke=0
-stage record
+head is now 521b968
+521b968 keyboard: add US and German layouts, switching, persistence and UTF-8 input

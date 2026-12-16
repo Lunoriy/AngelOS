@@ -19,6 +19,7 @@ const DATA: u16 = 0x60;
 
 static mut SHIFT: bool = false;
 static mut CONTROL: bool = false;
+static mut ALT: bool = false;
 static mut CAPS: bool = false;
 /// Left Alt (make 0x38). Ctrl+Alt+L uses it; it is not AltGr.
 static mut LEFT_ALT: bool = false;
@@ -137,6 +138,7 @@ fn translate(code: u8) -> Option<u8> {
             EXTENDED = false;
             if make == 0x38 {
                 ALTGR = !released;
+                ALT = false;
                 return None;
             }
             if released {
@@ -159,6 +161,7 @@ fn translate(code: u8) -> Option<u8> {
         }
         if make == 0x38 {
             LEFT_ALT = !released;
+            ALT = LEFT_ALT;
             return None;
         }
         match make {
@@ -168,6 +171,10 @@ fn translate(code: u8) -> Option<u8> {
             }
             0x1D => {
                 CONTROL = !released;
+                return None;
+            }
+            0x38 => {
+                ALT = !released;
                 return None;
             }
             0x3A => {
@@ -194,6 +201,26 @@ fn translate(code: u8) -> Option<u8> {
         }
         if released {
             return None;
+        }
+        // Window-layer keys. The layer is told about the event here, from the
+        // keyboard driver that owns the scancodes; it never polls the keyboard
+        // itself. A consumed chord is not passed on to the console reader.
+        if ALT {
+            match make {
+                0x0F => {
+                    crate::gfx::platform::window_alt_tab(SHIFT);
+                    return None;
+                }
+                0x3E => {
+                    crate::gfx::platform::window_close_active();
+                    return None;
+                }
+                0x02 | 0x03 | 0x04 => {
+                    crate::gfx::platform::open_demo_window((make - 0x02) as u32 + 1);
+                    return None;
+                }
+                _ => {}
+            }
         }
         if let Some(sequence) = keymap::sequence_for_make(make) {
             return pending(sequence);
@@ -292,6 +319,18 @@ pub fn pump_pointer() {
         pointer().feed(event);
         received = true;
     }
+    // The PS/2 mouse is polled here too when it exists: the window layer needs
+    // clicks and movement even on a machine with no USB mouse.
+    if mouse_ready() {
+        while let Some(mouse) = poll_mouse() {
+            pointer().feed(MouseEvent {
+                buttons: mouse.buttons,
+                dx: mouse.dx,
+                dy: mouse.dy,
+            });
+            received = true;
+        }
+    }
     if !received {
         return;
     }
@@ -309,6 +348,9 @@ pub fn pump_pointer() {
         CLICKS = presses;
     }
     let (x, y) = crate::gfx::platform::cursor().unwrap_or((0, 0));
+    if presses > reported && pointer().buttons() & MOUSE_LEFT != 0 {
+        crate::gfx::platform::window_pointer_click(x, y);
+    }
     crate::kprintln!(
         "[mouse] click      buttons 0x{:02x} at {},{} | {} report(s)",
         pointer().buttons(),
