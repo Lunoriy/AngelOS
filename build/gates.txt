@@ -1,17 +1,262 @@
-branch=feat/proctools
-base=a4fdf87ffc9d4e3d4bea61ffdeb5da658507a503
+branch=feat/useradmin
+base=0999a943f1b58a5095a280d33886f9959db977bd
 reapply=false
-Switched to a new branch 'integrate/feat/proctools'
+Switched to a new branch 'integrate/feat/useradmin'
 M	build/gates.txt
-branch 'integrate/feat/proctools' set up to track 'origin/main'.
+branch 'integrate/feat/useradmin' set up to track 'origin/main'.
 checkout code=0
-Automatic merge went well; stopped before committing as requested
-merge code=0
-unmerged: 
+Auto-merging docs/LOGIN.md
+CONFLICT (content): Merge conflict in docs/LOGIN.md
+Auto-merging docs/README.md
+Auto-merging kernel/src/shell.rs
+CONFLICT (content): Merge conflict in kernel/src/shell.rs
+Auto-merging scripts/test.sh
+Automatic merge failed; fix conflicts and then commit the result.
+merge code=1
+unmerged: docs/LOGIN.md kernel/src/shell.rs
 main.rs: no conflict
+md union docs/LOGIN.md code=0
+Updated 1 path from the index
+theirs kernel/src/shell.rs code=0
 commit code=0
-head is now 09db85f
-09db85f feat: add the process tools
+head is now f66f81f
+f66f81f feat: add, remove and password accounts from the shell
 stage gates
-gate check=0 build=0 docs=0 smoke=0
+gate check=101 build=101 docs=0 smoke=1
+--- check tail
+[1m[91merror[0m[1m: couldn't read `boot/angel-installer/src/../../../build/esp/EFI/BOOT/KERNEL.ELF`: No such file or directory (os error 2)[0m
+  [1m[94m--> [0mboot/angel-installer/src/main.rs:22:23
+   [1m[94m|[0m
+[1m[94m22[0m [1m[94m|[0m const KERNEL: &[u8] = include_bytes!("../../../build/esp/EFI/BOOT/KERNEL.ELF");
+   [1m[94m|[0m                       [1m[91m^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^[0m
+
+[1m[92m    Checking[0m angelos-kernel v0.1.0 (/home/runner/work/AngelOS/AngelOS/kernel)
+[1m[91merror[0m: could not compile `angel-installer` (bin "angel-installer") due to 2 previous errors
+[1m[33mwarning[0m: build failed, waiting for other jobs to finish...
+[1m[91merror[E0425][0m[1m: cannot find value `SKEL` in module `vfs`[0m
+   [1m[94m--> [0mkernel/src/users.rs:148:23
+    [1m[94m|[0m
+[1m[94m148[0m [1m[94m|[0m     if vfs::stat(vfs::SKEL).is_some() {
+    [1m[94m|[0m                       [1m[91m^^^^[0m [1m[91mnot found in `vfs`[0m
+
+[1m[91merror[E0425][0m[1m: cannot find value `SKEL` in module `vfs`[0m
+   [1m[94m--> [0mkernel/src/users.rs:151:24
+    [1m[94m|[0m
+[1m[94m151[0m [1m[94m|[0m     if vfs::mkdir(vfs::SKEL, 0, 0).is_err() {
+    [1m[94m|[0m                        [1m[91m^^^^[0m [1m[91mnot found in `vfs`[0m
+
+[1m[91merror[E0425][0m[1m: cannot find function `populate_home` in module `vfs`[0m
+   [1m[94m--> [0mkernel/src/users.rs:592:10
+    [1m[94m|[0m
+[1m[94m592[0m [1m[94m|[0m     vfs::populate_home(name, account.uid, account.gid);
+    [1m[94m|[0m          [1m[91m^^^^^^^^^^^^^[0m [1m[91mnot found in `vfs`[0m
+
+[1m[33mwarning[0m[1m: unused imports: `EFFECTIVE_CAP`, `flush`, and `path`[0m
+   [1m[94m--> [0mkernel/src/log.rs:470:32
+    [1m[94m|[0m
+[1m[94m470[0m [1m[94m|[0m pub use kernel_side::{capture, flush, init, path, EFFECTIVE_CAP};
+    [1m[94m|[0m                                [1m[33m^^^^^[0m        [1m[33m^^^^[0m  [1m[33m^^^^^^^^^^^^^[0m
+    [1m[94m|[0m
+    [1m[94m= [0m[1mnote[0m: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+[1m[33mwarning[0m[1m: value assigned to `block` is never read[0m
+   [1m[94m--> [0mkernel/src/browser/crypto.rs:446:25
+    [1m[94m|[0m
+[1m[94m446[0m [1m[94m|[0m         let mut block = [0u8; 16];
+    [1m[94m|[0m                         [1m[33m^^^^^^^^^[0m [1m[33mthis value is reassigned later and never used[0m
+[1m[94m...[0m
+[1m[94m450[0m [1m[94m|[0m             block = counter;
+    [1m[94m|[0m             [1m[94m---------------[0m [1m[94m`block` is overwritten here before the previous value is read[0m
+    [1m[94m|[0m
+    [1m[94m= [0m[1mnote[0m: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+[1m[33mwarning[0m[1m: value assigned to `block` is never read[0m
+   [1m[94m--> [0mkernel/src/browser/crypto.rs:479:25
+    [1m[94m|[0m
+[1m[94m479[0m [1m[94m|[0m         let mut block = [0u8; 16];
+    [1m[94m|[0m                         [1m[33m^^^^^^^^^[0m [1m[33mthis value is reassigned later and never used[0m
+[1m[94m...[0m
+[1m[94m483[0m [1m[94m|[0m             block = counter;
+    [1m[94m|[0m             [1m[94m---------------[0m [1m[94m`block` is overwritten here before the previous value is read[0m
+
+[1m[91merror[E0004][0m[1m: non-exhaustive patterns: `block::Device::Usb` not covered[0m
+    [1m[94m--> [0mkernel/src/shell.rs:2193:11
+     [1m[94m|[0m
+[1m[94m2193[0m [1m[94m|[0m     match device {
+     [1m[94m|[0m           [1m[91m^^^^^^[0m [1m[91mpattern `block::Device::Usb` not covered[0m
+     [1m[94m|[0m
+[1m[92mnote[0m: `block::Device` defined here
+    [1m[94m--> [0mkernel/src/block.rs:28:10
+     [1m[94m|[0m
+[1m[94m  28[0m [1m[94m|[0m pub enum Device {
+     [1m[94m|[0m          [1m[92m^^^^^^[0m
+[1m[94m...[0m
+[1m[94m  32[0m [1m[94m|[0m     Usb,
+     [1m[94m|[0m     [1m[94m---[0m [1m[94mnot covered[0m
+     [1m[94m= [0m[1mnote[0m: the matched value is of type `block::Device`
+[1m[96mhelp[0m: ensure that all possible cases are being handled by adding a match arm with a wildcard pattern or an explicit pattern as shown
+     [1m[94m|[0m
+[1m[94m2195[0m [92m~ [0m        crate::block::Device::Nvme => "nvme"[92m,[0m
+[1m[94m2196[0m [92m~         block::Device::Usb => todo!()[0m,
+     [1m[94m|[0m
+
+[1mSome errors have detailed explanations: E0004, E0425.[0m
+[1mFor more information about an error, try `rustc --explain E0004`.[0m
+[1m[33mwarning[0m: `angelos-kernel` (bin "angelos") generated 3 warnings
+[1m[91merror[0m: could not compile `angelos-kernel` (bin "angelos") due to 4 previous errors; 3 warnings emitted
+--- build tail
+-rw-r--r-- 1 runner runner 3584 Dec 16 00:12 /home/runner/work/AngelOS/AngelOS/build/packages/id-1.0.0.tar
+-rw-r--r-- 1 runner runner  295 Dec 16 00:12 /home/runner/work/AngelOS/AngelOS/build/packages/index
+[1m[92m   Compiling[0m angel-bootinfo v0.1.0 (/home/runner/work/AngelOS/AngelOS/libs/angel-bootinfo)
+[1m[92m   Compiling[0m files-view v0.1.0 (/home/runner/work/AngelOS/AngelOS/libs/files-view)
+[1m[92m   Compiling[0m angeldhcp v0.1.0 (/home/runner/work/AngelOS/AngelOS/libs/angeldhcp)
+[1m[92m   Compiling[0m angelfs v0.1.0 (/home/runner/work/AngelOS/AngelOS/libs/angelfs)
+[1m[92m   Compiling[0m angel-splash v0.1.0 (/home/runner/work/AngelOS/AngelOS/libs/angel-splash)
+[1m[92m   Compiling[0m angeldns v0.1.0 (/home/runner/work/AngelOS/AngelOS/libs/angeldns)
+[1m[92m   Compiling[0m angelos-kernel v0.1.0 (/home/runner/work/AngelOS/AngelOS/kernel)
+[1m[91merror[E0425][0m[1m: cannot find value `SKEL` in module `vfs`[0m
+   [1m[94m--> [0mkernel/src/users.rs:148:23
+    [1m[94m|[0m
+[1m[94m148[0m [1m[94m|[0m     if vfs::stat(vfs::SKEL).is_some() {
+    [1m[94m|[0m                       [1m[91m^^^^[0m [1m[91mnot found in `vfs`[0m
+
+[1m[91merror[E0425][0m[1m: cannot find value `SKEL` in module `vfs`[0m
+   [1m[94m--> [0mkernel/src/users.rs:151:24
+    [1m[94m|[0m
+[1m[94m151[0m [1m[94m|[0m     if vfs::mkdir(vfs::SKEL, 0, 0).is_err() {
+    [1m[94m|[0m                        [1m[91m^^^^[0m [1m[91mnot found in `vfs`[0m
+
+[1m[91merror[E0425][0m[1m: cannot find function `populate_home` in module `vfs`[0m
+   [1m[94m--> [0mkernel/src/users.rs:592:10
+    [1m[94m|[0m
+[1m[94m592[0m [1m[94m|[0m     vfs::populate_home(name, account.uid, account.gid);
+    [1m[94m|[0m          [1m[91m^^^^^^^^^^^^^[0m [1m[91mnot found in `vfs`[0m
+
+[1m[33mwarning[0m[1m: unused imports: `EFFECTIVE_CAP`, `flush`, and `path`[0m
+   [1m[94m--> [0mkernel/src/log.rs:470:32
+    [1m[94m|[0m
+[1m[94m470[0m [1m[94m|[0m pub use kernel_side::{capture, flush, init, path, EFFECTIVE_CAP};
+    [1m[94m|[0m                                [1m[33m^^^^^[0m        [1m[33m^^^^[0m  [1m[33m^^^^^^^^^^^^^[0m
+    [1m[94m|[0m
+    [1m[94m= [0m[1mnote[0m: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+[1m[33mwarning[0m[1m: value assigned to `block` is never read[0m
+   [1m[94m--> [0mkernel/src/browser/crypto.rs:446:25
+    [1m[94m|[0m
+[1m[94m446[0m [1m[94m|[0m         let mut block = [0u8; 16];
+    [1m[94m|[0m                         [1m[33m^^^^^^^^^[0m [1m[33mthis value is reassigned later and never used[0m
+[1m[94m...[0m
+[1m[94m450[0m [1m[94m|[0m             block = counter;
+    [1m[94m|[0m             [1m[94m---------------[0m [1m[94m`block` is overwritten here before the previous value is read[0m
+    [1m[94m|[0m
+    [1m[94m= [0m[1mnote[0m: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+[1m[33mwarning[0m[1m: value assigned to `block` is never read[0m
+   [1m[94m--> [0mkernel/src/browser/crypto.rs:479:25
+    [1m[94m|[0m
+[1m[94m479[0m [1m[94m|[0m         let mut block = [0u8; 16];
+    [1m[94m|[0m                         [1m[33m^^^^^^^^^[0m [1m[33mthis value is reassigned later and never used[0m
+[1m[94m...[0m
+[1m[94m483[0m [1m[94m|[0m             block = counter;
+    [1m[94m|[0m             [1m[94m---------------[0m [1m[94m`block` is overwritten here before the previous value is read[0m
+
+[1m[91merror[E0004][0m[1m: non-exhaustive patterns: `block::Device::Usb` not covered[0m
+    [1m[94m--> [0mkernel/src/shell.rs:2193:11
+     [1m[94m|[0m
+[1m[94m2193[0m [1m[94m|[0m     match device {
+     [1m[94m|[0m           [1m[91m^^^^^^[0m [1m[91mpattern `block::Device::Usb` not covered[0m
+     [1m[94m|[0m
+[1m[92mnote[0m: `block::Device` defined here
+    [1m[94m--> [0mkernel/src/block.rs:28:10
+     [1m[94m|[0m
+[1m[94m  28[0m [1m[94m|[0m pub enum Device {
+     [1m[94m|[0m          [1m[92m^^^^^^[0m
+[1m[94m...[0m
+[1m[94m  32[0m [1m[94m|[0m     Usb,
+     [1m[94m|[0m     [1m[94m---[0m [1m[94mnot covered[0m
+     [1m[94m= [0m[1mnote[0m: the matched value is of type `block::Device`
+[1m[96mhelp[0m: ensure that all possible cases are being handled by adding a match arm with a wildcard pattern or an explicit pattern as shown
+     [1m[94m|[0m
+[1m[94m2195[0m [92m~ [0m        crate::block::Device::Nvme => "nvme"[92m,[0m
+[1m[94m2196[0m [92m~         block::Device::Usb => todo!()[0m,
+     [1m[94m|[0m
+
+[1mSome errors have detailed explanations: E0004, E0425.[0m
+[1mFor more information about an error, try `rustc --explain E0004`.[0m
+[1m[33mwarning[0m: `angelos-kernel` (bin "angelos") generated 3 warnings
+[1m[91merror[0m: could not compile `angelos-kernel` (bin "angelos") due to 4 previous errors; 3 warnings emitted
+--- smoke tail
+[1m[92m   Compiling[0m angelos-kernel v0.1.0 (/home/runner/work/AngelOS/AngelOS/kernel)
+[1m[91merror[E0425][0m[1m: cannot find value `SKEL` in module `vfs`[0m
+   [1m[94m--> [0mkernel/src/users.rs:148:23
+    [1m[94m|[0m
+[1m[94m148[0m [1m[94m|[0m     if vfs::stat(vfs::SKEL).is_some() {
+    [1m[94m|[0m                       [1m[91m^^^^[0m [1m[91mnot found in `vfs`[0m
+
+[1m[91merror[E0425][0m[1m: cannot find value `SKEL` in module `vfs`[0m
+   [1m[94m--> [0mkernel/src/users.rs:151:24
+    [1m[94m|[0m
+[1m[94m151[0m [1m[94m|[0m     if vfs::mkdir(vfs::SKEL, 0, 0).is_err() {
+    [1m[94m|[0m                        [1m[91m^^^^[0m [1m[91mnot found in `vfs`[0m
+
+[1m[91merror[E0425][0m[1m: cannot find function `populate_home` in module `vfs`[0m
+   [1m[94m--> [0mkernel/src/users.rs:592:10
+    [1m[94m|[0m
+[1m[94m592[0m [1m[94m|[0m     vfs::populate_home(name, account.uid, account.gid);
+    [1m[94m|[0m          [1m[91m^^^^^^^^^^^^^[0m [1m[91mnot found in `vfs`[0m
+
+[1m[33mwarning[0m[1m: unused imports: `EFFECTIVE_CAP`, `flush`, and `path`[0m
+   [1m[94m--> [0mkernel/src/log.rs:470:32
+    [1m[94m|[0m
+[1m[94m470[0m [1m[94m|[0m pub use kernel_side::{capture, flush, init, path, EFFECTIVE_CAP};
+    [1m[94m|[0m                                [1m[33m^^^^^[0m        [1m[33m^^^^[0m  [1m[33m^^^^^^^^^^^^^[0m
+    [1m[94m|[0m
+    [1m[94m= [0m[1mnote[0m: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+[1m[33mwarning[0m[1m: value assigned to `block` is never read[0m
+   [1m[94m--> [0mkernel/src/browser/crypto.rs:446:25
+    [1m[94m|[0m
+[1m[94m446[0m [1m[94m|[0m         let mut block = [0u8; 16];
+    [1m[94m|[0m                         [1m[33m^^^^^^^^^[0m [1m[33mthis value is reassigned later and never used[0m
+[1m[94m...[0m
+[1m[94m450[0m [1m[94m|[0m             block = counter;
+    [1m[94m|[0m             [1m[94m---------------[0m [1m[94m`block` is overwritten here before the previous value is read[0m
+    [1m[94m|[0m
+    [1m[94m= [0m[1mnote[0m: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+[1m[33mwarning[0m[1m: value assigned to `block` is never read[0m
+   [1m[94m--> [0mkernel/src/browser/crypto.rs:479:25
+    [1m[94m|[0m
+[1m[94m479[0m [1m[94m|[0m         let mut block = [0u8; 16];
+    [1m[94m|[0m                         [1m[33m^^^^^^^^^[0m [1m[33mthis value is reassigned later and never used[0m
+[1m[94m...[0m
+[1m[94m483[0m [1m[94m|[0m             block = counter;
+    [1m[94m|[0m             [1m[94m---------------[0m [1m[94m`block` is overwritten here before the previous value is read[0m
+
+[1m[91merror[E0004][0m[1m: non-exhaustive patterns: `block::Device::Usb` not covered[0m
+    [1m[94m--> [0mkernel/src/shell.rs:2193:11
+     [1m[94m|[0m
+[1m[94m2193[0m [1m[94m|[0m     match device {
+     [1m[94m|[0m           [1m[91m^^^^^^[0m [1m[91mpattern `block::Device::Usb` not covered[0m
+     [1m[94m|[0m
+[1m[92mnote[0m: `block::Device` defined here
+    [1m[94m--> [0mkernel/src/block.rs:28:10
+     [1m[94m|[0m
+[1m[94m  28[0m [1m[94m|[0m pub enum Device {
+     [1m[94m|[0m          [1m[92m^^^^^^[0m
+[1m[94m...[0m
+[1m[94m  32[0m [1m[94m|[0m     Usb,
+     [1m[94m|[0m     [1m[94m---[0m [1m[94mnot covered[0m
+     [1m[94m= [0m[1mnote[0m: the matched value is of type `block::Device`
+[1m[96mhelp[0m: ensure that all possible cases are being handled by adding a match arm with a wildcard pattern or an explicit pattern as shown
+     [1m[94m|[0m
+[1m[94m2195[0m [92m~ [0m        crate::block::Device::Nvme => "nvme"[92m,[0m
+[1m[94m2196[0m [92m~         block::Device::Usb => todo!()[0m,
+     [1m[94m|[0m
+
+[1mSome errors have detailed explanations: E0004, E0425.[0m
+[1mFor more information about an error, try `rustc --explain E0004`.[0m
+[1m[33mwarning[0m: `angelos-kernel` (bin "angelos") generated 3 warnings
+[1m[91merror[0m: could not compile `angelos-kernel` (bin "angelos") due to 4 previous errors; 3 warnings emitted
+[smoke] build failed
 stage record
