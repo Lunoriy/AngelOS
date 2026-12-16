@@ -15,6 +15,8 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::pkg::STREAM_BUFFER_BYTES;
+
 /// SHA-512 round constants, FIPS 180-4.
 const SHA512_K: [u64; 80] = [
     0x428a2f98d728ae22,
@@ -241,102 +243,129 @@ impl Sha512 {
     }
 }
 
-/// BLAKE2b-512 without a key, as used by minisign's prehashed mode (RFC 7693).
-pub fn blake2b512(data: &[u8]) -> [u8; 64] {
-    const IV: [u64; 8] = [
-        0x6a09e667f3bcc908,
-        0xbb67ae8584caa73b,
-        0x3c6ef372fe94f82b,
-        0xa54ff53a5f1d36f1,
-        0x510e527fade682d1,
-        0x9b05688c2b3e6c1f,
-        0x1f83d9abfb41bd6b,
-        0x5be0cd19137e2179,
-    ];
-    const SIGMA: [[usize; 16]; 10] = [
-        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
-        [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3],
-        [11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4],
-        [7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8],
-        [9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13],
-        [2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9],
-        [12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11],
-        [13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10],
-        [6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5],
-        [10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0],
-    ];
+/// Incremental BLAKE2b-512 without a key, as used by minisign's prehashed
+/// mode (RFC 7693).
+pub struct Blake2b512 {
+    h: [u64; 8],
+    buffer: [u8; 128],
+    used: usize,
+    total: u128,
+}
 
-    fn mix(v: &mut [u64; 16], a: usize, b: usize, c: usize, d: usize, x: u64, y: u64) {
-        v[a] = v[a].wrapping_add(v[b]).wrapping_add(x);
-        v[d] = (v[d] ^ v[a]).rotate_right(32);
-        v[c] = v[c].wrapping_add(v[d]);
-        v[b] = (v[b] ^ v[c]).rotate_right(24);
-        v[a] = v[a].wrapping_add(v[b]).wrapping_add(y);
-        v[d] = (v[d] ^ v[a]).rotate_right(16);
-        v[c] = v[c].wrapping_add(v[d]);
-        v[b] = (v[b] ^ v[c]).rotate_right(63);
-    }
+const IV: [u64; 8] = [
+    0x6a09e667f3bcc908,
+    0xbb67ae8584caa73b,
+    0x3c6ef372fe94f82b,
+    0xa54ff53a5f1d36f1,
+    0x510e527fade682d1,
+    0x9b05688c2b3e6c1f,
+    0x1f83d9abfb41bd6b,
+    0x5be0cd19137e2179,
+];
+const SIGMA: [[usize; 16]; 10] = [
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3],
+    [11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4],
+    [7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8],
+    [9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13],
+    [2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9],
+    [12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11],
+    [13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10],
+    [6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5],
+    [10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0],
+];
 
-    fn compress(h: &mut [u64; 8], block: &[u8; 128], counter: u128, last: bool) {
-        let mut m = [0u64; 16];
-        for index in 0..16 {
-            let offset = index * 8;
-            m[index] = u64::from_le_bytes([
-                block[offset],
-                block[offset + 1],
-                block[offset + 2],
-                block[offset + 3],
-                block[offset + 4],
-                block[offset + 5],
-                block[offset + 6],
-                block[offset + 7],
-            ]);
-        }
-        let mut v = [0u64; 16];
-        v[0..8].copy_from_slice(h);
-        v[8..16].copy_from_slice(&IV);
-        v[12] ^= counter as u64;
-        v[13] ^= (counter >> 64) as u64;
-        if last {
-            v[14] ^= u64::MAX;
-        }
-        for round in 0..12 {
-            let s = &SIGMA[round % 10];
-            mix(&mut v, 0, 4, 8, 12, m[s[0]], m[s[1]]);
-            mix(&mut v, 1, 5, 9, 13, m[s[2]], m[s[3]]);
-            mix(&mut v, 2, 6, 10, 14, m[s[4]], m[s[5]]);
-            mix(&mut v, 3, 7, 11, 15, m[s[6]], m[s[7]]);
-            mix(&mut v, 0, 5, 10, 15, m[s[8]], m[s[9]]);
-            mix(&mut v, 1, 6, 11, 12, m[s[10]], m[s[11]]);
-            mix(&mut v, 2, 7, 8, 13, m[s[12]], m[s[13]]);
-            mix(&mut v, 3, 4, 9, 14, m[s[14]], m[s[15]]);
-        }
-        for index in 0..8 {
-            h[index] ^= v[index] ^ v[index + 8];
-        }
-    }
+fn mix(v: &mut [u64; 16], a: usize, b: usize, c: usize, d: usize, x: u64, y: u64) {
+    v[a] = v[a].wrapping_add(v[b]).wrapping_add(x);
+    v[d] = (v[d] ^ v[a]).rotate_right(32);
+    v[c] = v[c].wrapping_add(v[d]);
+    v[b] = (v[b] ^ v[c]).rotate_right(24);
+    v[a] = v[a].wrapping_add(v[b]).wrapping_add(y);
+    v[d] = (v[d] ^ v[a]).rotate_right(16);
+    v[c] = v[c].wrapping_add(v[d]);
+    v[b] = (v[b] ^ v[c]).rotate_right(63);
+}
 
-    let mut h = IV;
-    h[0] ^= 0x0101_0000 ^ 64;
-    if data.is_empty() {
-        let block = [0u8; 128];
-        compress(&mut h, &block, 0, true);
-    } else {
-        let mut offset = 0usize;
-        while offset < data.len() {
-            let end = (offset + 128).min(data.len());
-            let last = end == data.len();
-            let mut block = [0u8; 128];
-            block[..end - offset].copy_from_slice(&data[offset..end]);
-            compress(&mut h, &block, end as u128, last);
-            offset = end;
-        }
+fn compress(h: &mut [u64; 8], block: &[u8; 128], counter: u128, last: bool) {
+    let mut m = [0u64; 16];
+    for index in 0..16 {
+        let offset = index * 8;
+        m[index] = u64::from_le_bytes([
+            block[offset],
+            block[offset + 1],
+            block[offset + 2],
+            block[offset + 3],
+            block[offset + 4],
+            block[offset + 5],
+            block[offset + 6],
+            block[offset + 7],
+        ]);
     }
-    let mut out = [0u8; 64];
+    let mut v = [0u64; 16];
+    v[0..8].copy_from_slice(h);
+    v[8..16].copy_from_slice(&IV);
+    v[12] ^= counter as u64;
+    v[13] ^= (counter >> 64) as u64;
+    if last {
+        v[14] ^= u64::MAX;
+    }
+    for round in 0..12 {
+        let s = &SIGMA[round % 10];
+        mix(&mut v, 0, 4, 8, 12, m[s[0]], m[s[1]]);
+        mix(&mut v, 1, 5, 9, 13, m[s[2]], m[s[3]]);
+        mix(&mut v, 2, 6, 10, 14, m[s[4]], m[s[5]]);
+        mix(&mut v, 3, 7, 11, 15, m[s[6]], m[s[7]]);
+        mix(&mut v, 0, 5, 10, 15, m[s[8]], m[s[9]]);
+        mix(&mut v, 1, 6, 11, 12, m[s[10]], m[s[11]]);
+        mix(&mut v, 2, 7, 8, 13, m[s[12]], m[s[13]]);
+        mix(&mut v, 3, 4, 9, 14, m[s[14]], m[s[15]]);
+    }
     for index in 0..8 {
-        out[index * 8..index * 8 + 8].copy_from_slice(&h[index].to_le_bytes());
+        h[index] ^= v[index] ^ v[index + 8];
     }
-    out
+}
+
+
+impl Blake2b512 {
+    pub fn new() -> Self {
+        let mut h = IV;
+        h[0] ^= 0x0101_0000 ^ 64;
+        Self { h, buffer: [0; 128], used: 0, total: 0 }
+    }
+
+    pub fn update(&mut self, mut data: &[u8]) {
+        while !data.is_empty() {
+            if self.used == 128 {
+                compress(&mut self.h, &self.buffer, self.total, false);
+                self.used = 0;
+            }
+            let take = (128 - self.used).min(data.len());
+            self.buffer[self.used..self.used + take].copy_from_slice(&data[..take]);
+            self.used += take;
+            self.total += take as u128;
+            data = &data[take..];
+        }
+    }
+
+    pub fn finish(mut self) -> [u8; 64] {
+        // The last block may be partial; bytes past `used` still hold an older
+        // block and must not be hashed.
+        for byte in self.buffer[self.used..].iter_mut() {
+            *byte = 0;
+        }
+        compress(&mut self.h, &self.buffer, self.total, true);
+        let mut out = [0u8; 64];
+        for index in 0..8 {
+            out[index * 8..index * 8 + 8].copy_from_slice(&self.h[index].to_le_bytes());
+        }
+        out
+    }
+}
+
+pub fn blake2b512(data: &[u8]) -> [u8; 64] {
+    let mut state = Blake2b512::new();
+    state.update(data);
+    state.finish()
 }
 
 // ---------------------------------------------------------------------------
@@ -729,6 +758,14 @@ fn scalar_reduce_mod_l(hash: &[u8; 64]) -> [u8; 32] {
 
 /// Verify an Ed25519 signature over `message` (RFC 8032).
 pub fn ed25519_verify(public_key: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> bool {
+    let mut hasher = Sha512::new();
+    hasher.update(&signature[..32]);
+    hasher.update(public_key);
+    hasher.update(message);
+    ed25519_verify_hash(public_key, signature, &hasher.finish())
+}
+
+fn ed25519_verify_hash(public_key: &[u8; 32], signature: &[u8; 64], hash: &[u8; 64]) -> bool {
     if !scalar_less_than_l(&signature[32..64]) {
         return false;
     }
@@ -740,12 +777,7 @@ pub fn ed25519_verify(public_key: &[u8; 32], message: &[u8], signature: &[u8; 64
     let Some(r) = Point::decompress(&r_bytes) else {
         return false;
     };
-    let mut hasher = Sha512::new();
-    hasher.update(&r_bytes);
-    hasher.update(public_key);
-    hasher.update(message);
-    let hash = hasher.finish();
-    let k = scalar_reduce_mod_l(&hash);
+    let k = scalar_reduce_mod_l(hash);
     let mut s = [0u8; 32];
     s.copy_from_slice(&signature[32..64]);
     let lhs = Point::base().scalar_mul(&s);
@@ -760,6 +792,7 @@ pub fn ed25519_verify(public_key: &[u8; 32], message: &[u8], signature: &[u8; 64
 /// Why a minisign check failed. Every variant is a refusal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SigError {
+    Io,
     Malformed,
     UnsupportedAlgorithm,
     WrongKeyId,
@@ -769,6 +802,7 @@ pub enum SigError {
 impl SigError {
     pub fn text(&self) -> &'static str {
         match self {
+            SigError::Io => "the signed file could not be read",
             SigError::Malformed => "the signature file is malformed",
             SigError::UnsupportedAlgorithm => {
                 "the signature uses an algorithm this build does not accept"
@@ -870,16 +904,15 @@ pub fn parse_public_key(text: &str) -> Result<PublicKey, SigError> {
     Ok(PublicKey { key_id, key })
 }
 
-/// Verify a minisign signature file over `message` with `public_key`.
-///
-/// Supports the legacy raw mode (`Ed`) and the prehashed BLAKE2b-512 mode
-/// (`ED`), and checks both the message signature and the global signature over
-/// the trusted comment.
-pub fn verify_minisign(
-    public_key: &PublicKey,
-    signature_text: &str,
-    message: &[u8],
-) -> Result<(), SigError> {
+/// Parsed fields of a minisign signature file.
+struct ParsedMinisig<'a> {
+    algorithm: [u8; 2],
+    signature: [u8; 64],
+    global_signature: [u8; 64],
+    trusted_comment: &'a str,
+}
+
+fn parse_minisign<'a>(public_key: &PublicKey, signature_text: &'a str) -> Result<ParsedMinisig<'a>, SigError> {
     let mut lines = signature_text
         .lines()
         .map(|line| line.strip_suffix('\r').unwrap_or(line));
@@ -934,6 +967,21 @@ pub fn verify_minisign(
     let mut global_signature = [0u8; 64];
     global_signature.copy_from_slice(&global_bytes);
 
+    Ok(ParsedMinisig { algorithm, signature, global_signature, trusted_comment })
+}
+
+/// Verify a minisign signature file over `message` with `public_key`.
+///
+/// Supports the legacy raw mode (`Ed`) and the prehashed BLAKE2b-512 mode
+/// (`ED`), and checks both the message signature and the global signature over
+/// the trusted comment.
+pub fn verify_minisign(
+    public_key: &PublicKey,
+    signature_text: &str,
+    message: &[u8],
+) -> Result<(), SigError> {
+    let ParsedMinisig { algorithm, signature, global_signature, trusted_comment } =
+        parse_minisign(public_key, signature_text)?;
     let signed_ok = match algorithm {
         [b'E', b'd'] => ed25519_verify(&public_key.key, message, &signature),
         [b'E', b'D'] => {
@@ -945,6 +993,55 @@ pub fn verify_minisign(
     if !signed_ok {
         return Err(SigError::BadSignature);
     }
+    let mut global_message = Vec::with_capacity(64 + trusted_comment.len());
+    global_message.extend_from_slice(&signature);
+    global_message.extend_from_slice(trusted_comment.as_bytes());
+    if !ed25519_verify(&public_key.key, &global_message, &global_signature) {
+        return Err(SigError::BadSignature);
+    }
+    Ok(())
+}
+
+/// Verify a minisign file while reading the signed file from disk in chunks
+/// of at most [`STREAM_BUFFER_BYTES`]. The reader receives an offset and a
+/// buffer, writes at most `out.len()` bytes and returns the number written;
+/// zero bytes or more than requested is an I/O error.
+pub fn verify_minisign_reader(
+    public_key: &PublicKey,
+    signature_text: &str,
+    size: usize,
+    mut read: impl FnMut(usize, &mut [u8]) -> Result<usize, ()>,
+) -> Result<(), SigError> {
+    let ParsedMinisig { algorithm, signature, global_signature, trusted_comment } =
+        parse_minisign(public_key, signature_text)?;
+    if algorithm != [b'E', b'd'] && algorithm != [b'E', b'D'] {
+        return Err(SigError::UnsupportedAlgorithm);
+    }
+    let mut raw_hash = Sha512::new();
+    raw_hash.update(&signature[..32]);
+    raw_hash.update(&public_key.key);
+    let mut prehash = Blake2b512::new();
+    let mut buffer = [0u8; STREAM_BUFFER_BYTES];
+    let mut offset = 0usize;
+    while offset < size {
+        let count = (size - offset).min(buffer.len());
+        let got = read(offset, &mut buffer[..count]).map_err(|_| SigError::Io)?;
+        if got == 0 || got > count {
+            return Err(SigError::Io);
+        }
+        if algorithm == [b'E', b'd'] {
+            raw_hash.update(&buffer[..got]);
+        } else {
+            prehash.update(&buffer[..got]);
+        }
+        offset += got;
+    }
+    let signed_ok = if algorithm == [b'E', b'd'] {
+        ed25519_verify_hash(&public_key.key, &signature, &raw_hash.finish())
+    } else {
+        ed25519_verify(&public_key.key, &prehash.finish(), &signature)
+    };
+    if !signed_ok { return Err(SigError::BadSignature); }
     let mut global_message = Vec::with_capacity(64 + trusted_comment.len());
     global_message.extend_from_slice(&signature);
     global_message.extend_from_slice(trusted_comment.as_bytes());
