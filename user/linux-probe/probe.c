@@ -13,6 +13,10 @@ typedef unsigned char u8;
 #define SYS_close 3
 #define SYS_fstat 5
 #define SYS_lseek 8
+#define SYS_mmap 9
+#define SYS_mprotect 10
+#define SYS_munmap 11
+#define SYS_msync 26
 #define SYS_getpid 39
 #define SYS_exit 60
 #define SYS_nanosleep 35
@@ -50,6 +54,11 @@ typedef unsigned char u8;
 #define ONLCR 0000004
 #define S_IFMT 0170000
 #define S_IFCHR 0020000
+
+#define PROT_READ 1
+#define PROT_WRITE 2
+#define MAP_SHARED 1
+#define MAP_PRIVATE 2
 
 struct linux_sockaddr_in {
     u16 sin_family;
@@ -852,8 +861,82 @@ static int run_net_mode(long argc, char **argv) {
     return 0;
 }
 
+static int probe_mmap_mode(void) {
+    static const char path[] = "/tmp/linux-probe-mmap.txt";
+    static const char payload[] = "linux-probe mmap payload\n";
+    long payload_len = (long)(sizeof(payload) - 1);
+
+    long fd = checked(
+        "mmap create",
+        syscall3(SYS_open, (long)path, O_WRONLY | O_CREAT | O_TRUNC, 0644));
+    long written = checked("mmap create write", syscall3(SYS_write, fd, (long)payload, payload_len));
+    checked_equal("mmap create write", written, payload_len);
+    checked("mmap create close", syscall1(SYS_close, fd));
+
+    // Private mapping: read from the file, write to the private copy, then
+    // unmap. Closing the descriptor first proves the mapping keeps its file.
+    fd = checked("mmap private open", syscall3(SYS_open, (long)path, O_RDONLY, 0));
+    char *map = (char *)checked(
+        "mmap private",
+        syscall6(SYS_mmap, 0, payload_len, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0));
+    checked("mmap private close", syscall1(SYS_close, fd));
+    for (long index = 0; index < payload_len; index++) {
+        if (map[index] != payload[index]) {
+            probe_fail("mmap private read", -EIO);
+        }
+    }
+    write_str("linux-probe: mmap private read ");
+    write_dec(payload_len);
+    write_str("\n");
+    map[0] = 'X';
+    checked_equal("mmap private write", map[0], 'X');
+    write_str("linux-probe: mmap private write 1\n");
+    checked("mmap private unmap", syscall3(SYS_munmap, (long)map, payload_len, 0));
+
+    fd = checked("mmap verify open", syscall3(SYS_open, (long)path, O_RDONLY, 0));
+    char check[64];
+    long got = checked("mmap verify read", syscall3(SYS_read, fd, (long)check, payload_len));
+    checked_equal("mmap verify read", got, payload_len);
+    for (long index = 0; index < payload_len; index++) {
+        if (check[index] != payload[index]) {
+            probe_fail("mmap file unchanged", -EIO);
+        }
+    }
+    checked("mmap verify close", syscall1(SYS_close, fd));
+    write_str("linux-probe: mmap file unchanged\n");
+
+    // Shared mapping: write through the mapping, unmap to flush, then read
+    // the file back and check the change landed there.
+    fd = checked("mmap shared open", syscall3(SYS_open, (long)path, O_WRONLY, 0));
+    char *shared = (char *)checked(
+        "mmap shared",
+        syscall6(SYS_mmap, 0, payload_len, PROT_WRITE, MAP_SHARED, fd, 0));
+    checked("mmap shared close", syscall1(SYS_close, fd));
+    shared[1] = 'Y';
+    checked_equal("mmap shared write", shared[1], 'Y');
+    write_str("linux-probe: mmap shared write 1\n");
+    checked("mmap shared unmap", syscall3(SYS_munmap, (long)shared, payload_len, 0));
+
+    fd = checked("mmap check open", syscall3(SYS_open, (long)path, O_RDONLY, 0));
+    got = checked("mmap check read", syscall3(SYS_read, fd, (long)check, payload_len));
+    checked_equal("mmap check read", got, payload_len);
+    for (long index = 0; index < payload_len; index++) {
+        char expected = index == 1 ? 'Y' : payload[index];
+        if (check[index] != expected) {
+            probe_fail("mmap file updated", -EIO);
+        }
+    }
+    checked("mmap check close", syscall1(SYS_close, fd));
+    write_str("linux-probe: mmap file updated\n");
+    write_str("linux-probe: mmap exit 0\n");
+    return 0;
+}
+
 int probe_main(long argc, char **argv, char **envp) {
     if (argc > 1 && argv[1] != 0) {
+        if (text_equal(argv[1], "mmap")) {
+            return probe_mmap_mode();
+        }
         if (text_equal(argv[1], "--exec")) {
             return run_exec_mode(argv, envp);
         }

@@ -9,6 +9,7 @@ use alloc::string::String;
 use core::sync::atomic::{fence, AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use crate::interrupts;
+use crate::syscall::linux_mmap::{self, FileBacking, Memory, MmapTable};
 use crate::linux_syscall::{self, FdKind, FdTable, MAX_FDS};
 use crate::permissions::{Credentials, MAX_GROUPS, UMASK_DEFAULT};
 use crate::sync::SpinLock;
@@ -149,11 +150,12 @@ static LINUX_OPEN: SpinLock<[Option<OpenFile>; MAX_PROCESSES * MAX_FDS]> =
 static LINUX_TERMIOS: SpinLock<[linux_syscall::Termios; MAX_PROCESSES]> =
     SpinLock::new([const { linux_syscall::Termios::console() }; MAX_PROCESSES]);
 
-/// Anonymous private mappings created through Linux mmap. munmap accepts only
-/// a range that matches one complete entry.
-const MAX_LINUX_MAPS: usize = 32;
-static LINUX_MAPS: SpinLock<[Option<(u64, u64)>; MAX_PROCESSES * MAX_LINUX_MAPS]> =
-    SpinLock::new([None; MAX_PROCESSES * MAX_LINUX_MAPS]);
+/// Linux mappings per process: anonymous entries plus file-backed mappings
+/// with lazy page-in, copy-on-write and shared writeback. The anonymous mmap
+/// allocation path still uses `process::mmap`; the table records its ranges
+/// for mprotect and munmap.
+static LINUX_MAPS: SpinLock<[MmapTable; MAX_PROCESSES]> =
+    SpinLock::new([const { MmapTable::new() }; MAX_PROCESSES]);
 
 fn linux_slot(index: usize, fd: u64) -> Option<usize> {
     if index < MAX_PROCESSES && fd < MAX_FDS as u64 {
@@ -172,10 +174,8 @@ fn clear_linux_open(index: usize) {
 }
 
 fn clear_linux_maps(index: usize) {
-    let base = index * MAX_LINUX_MAPS;
-    let mut maps = LINUX_MAPS.lock();
-    for slot in &mut maps[base..base + MAX_LINUX_MAPS] {
-        *slot = None;
+    if index < MAX_PROCESSES {
+        LINUX_MAPS.lock()[index].clear();
     }
 }
 
@@ -439,12 +439,7 @@ pub fn linux_replace_root(index: usize, new_root: u64, name: &str) -> Option<u64
     let old = PROCESSES[index].root.swap(new_root, Ordering::AcqRel);
     PROCESSES[index].next_mmap.store(MMAP_BASE, Ordering::Release);
     PROCESSES[index].brk.store(BRK_BASE, Ordering::Release);
-    let base = index * MAX_LINUX_MAPS;
-    let mut maps = LINUX_MAPS.lock();
-    for slot in &mut maps[base..base + MAX_LINUX_MAPS] {
-        *slot = None;
-    }
-    drop(maps);
+    LINUX_MAPS.lock()[index].clear();
     // SAFETY: only this process's own thread is running execve; the name bytes
     // are written before the syscall returns to ring 3.
     unsafe {
@@ -480,9 +475,111 @@ pub fn linux_open_get(index: usize, fd: u64) -> Option<(String, bool)> {
         .map(|file| (file.path.clone(), file.is_dir))
 }
 
-/// Linux mmap(2): anonymous private memory only. The address comes from the
-/// per-process bump cursor; the range is recorded so munmap can require a
-/// complete mapping.
+fn backing_errno(reason: &'static str) -> i64 {
+    match reason {
+        "file does not exist" | "file is gone" => linux_syscall::ENOENT,
+        "permission denied" => linux_syscall::EACCES,
+        "file content exceeds 262144 bytes" => linux_syscall::EFBIG,
+        _ => linux_syscall::EIO,
+    }
+}
+
+/// Page-table and VFS adapter for the generic mapping table. Frames are
+/// identity-mapped low RAM, so a frame number is also a writable kernel pointer.
+struct ProcessMemory {
+    root: u64,
+}
+
+impl Memory for ProcessMemory {
+    fn alloc_zeroed_frame(&mut self) -> Option<u64> {
+        memmap::alloc_zeroed_frame()
+    }
+
+    fn free_frame(&mut self, frame: u64) {
+        memmap::free_frames(frame, 1);
+    }
+
+    fn translate(&mut self, page: u64) -> Option<u64> {
+        paging::translate_in(self.root, page).map(|physical| physical & !(linux_mmap::PAGE_SIZE - 1))
+    }
+
+    fn map_page(&mut self, va: u64, frame: u64, writable: bool, executable: bool) -> bool {
+        paging::map_user_page(self.root, va, frame, writable, executable)
+    }
+
+    fn unmap_page(&mut self, va: u64) -> bool {
+        paging::unmap_user_page(self.root, va)
+    }
+
+    fn protect_page(&mut self, va: u64, writable: bool, executable: bool) -> bool {
+        if writable && executable {
+            return false;
+        }
+        let Some(physical) = paging::translate_in(self.root, va) else {
+            return false;
+        };
+        paging::map_user_page(
+            self.root,
+            va,
+            physical & !(linux_mmap::PAGE_SIZE - 1),
+            writable,
+            executable,
+        )
+    }
+
+    fn fill_frame(&mut self, file: &FileBacking, offset: u64, frame: u64) -> Result<(), i64> {
+        let pointer = frame as *mut u8;
+        let length = linux_mmap::PAGE_SIZE as usize;
+        // SAFETY: frame is a freshly allocated, identity-mapped RAM frame.
+        unsafe {
+            core::ptr::write_bytes(pointer, 0, length);
+        }
+        if offset >= file.size {
+            return Ok(());
+        }
+        let want = ((file.size - offset) as usize).min(length);
+        let offset = usize::try_from(offset).map_err(|_| linux_syscall::EFBIG)?;
+        // SAFETY: `want` is within the 4096-byte frame and vfs::read_at writes
+        // only the requested range. On a mounted volume it reads just this
+        // AngelFS inode block, not the whole file.
+        let out = unsafe { core::slice::from_raw_parts_mut(pointer, want) };
+        crate::vfs::read_at(&file.path, offset, out, file.uid, file.gid)
+            .map_err(backing_errno)?;
+        Ok(())
+    }
+
+    fn copy_frame(&mut self, from: u64, to: u64) {
+        // SAFETY: both are distinct private RAM frames from the buddy allocator.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                from as *const u8,
+                to as *mut u8,
+                linux_mmap::PAGE_SIZE as usize,
+            );
+        }
+    }
+
+    fn flush_frame(
+        &mut self,
+        file: &FileBacking,
+        offset: u64,
+        frame: u64,
+        length: usize,
+    ) -> Result<(), i64> {
+        if length == 0 {
+            return Ok(());
+        }
+        let offset = usize::try_from(offset).map_err(|_| linux_syscall::EFBIG)?;
+        // SAFETY: length was clamped to the 4096-byte frame and file size.
+        let data = unsafe { core::slice::from_raw_parts(frame as *const u8, length) };
+        crate::vfs::write_at(&file.path, offset, data, file.uid, file.gid)
+            .map(|_| ())
+            .map_err(backing_errno)
+    }
+}
+
+/// Linux mmap(2) for anonymous private memory. Kept on the existing
+/// `process::mmap` path; the table only records the range for mprotect/munmap.
 pub fn linux_mmap(index: usize, length: u64, prot: u64) -> Result<u64, i64> {
     if index >= MAX_PROCESSES {
         return Err(linux_syscall::ENOMEM);
@@ -495,24 +592,168 @@ pub fn linux_mmap(index: usize, length: u64, prot: u64) -> Result<u64, i64> {
     if writable && executable {
         return Err(linux_syscall::EINVAL);
     }
-    let slot = {
-        let maps = LINUX_MAPS.lock();
-        let base = index * MAX_LINUX_MAPS;
-        (base..base + MAX_LINUX_MAPS)
-            .find(|slot| maps[*slot].is_none())
-            .ok_or(linux_syscall::ENOMEM)?
-    };
+    if LINUX_MAPS.lock()[index].len() >= linux_mmap::MAX_MAPS {
+        return Err(linux_syscall::ENOMEM);
+    }
     let Some(address) = mmap(index, length, prot) else {
         return Err(linux_syscall::ENOMEM);
     };
-    let size = (length + memmap::PAGE_SIZE - 1) & !(memmap::PAGE_SIZE - 1);
+    let Some(size) = length
+        .checked_add(memmap::PAGE_SIZE - 1)
+        .map(|value| value & !(memmap::PAGE_SIZE - 1))
+    else {
+        return Err(linux_syscall::ENOMEM);
+    };
     let end = address.checked_add(size).ok_or(linux_syscall::ENOMEM)?;
-    LINUX_MAPS.lock()[slot] = Some((address, end));
+    if LINUX_MAPS.lock()[index].add_anon(address, end, prot).is_err() {
+        let root = root(index);
+        if root != 0 {
+            unmap_user_pages(root, address, end);
+        }
+        return Err(linux_syscall::ENOMEM);
+    }
     Ok(address)
 }
 
-/// Linux munmap(2): unmap one complete recorded mapping. A range that is only
-/// part of a mapping, or no mapping at all, returns -EINVAL and changes nothing.
+/// Linux mmap(2) for a real file descriptor. Registers a lazy mapping tied to
+/// the backing snapshot, so closing the descriptor later keeps it valid.
+pub fn linux_mmap_file(
+    index: usize,
+    length: u64,
+    prot: u64,
+    backing: FileBacking,
+) -> Result<u64, i64> {
+    if index >= MAX_PROCESSES || root(index) == 0 {
+        return Err(linux_syscall::ENOMEM);
+    }
+    if length == 0 || !linux_mmap::valid_prot(prot) {
+        return Err(linux_syscall::EINVAL);
+    }
+    if length > 64 * 1024 * 1024 {
+        return Err(linux_syscall::ENOMEM);
+    }
+    let Some(size) = length
+        .checked_add(memmap::PAGE_SIZE - 1)
+        .map(|value| value & !(memmap::PAGE_SIZE - 1))
+    else {
+        return Err(linux_syscall::ENOMEM);
+    };
+    if backing.offset.checked_add(size).is_none() {
+        return Err(linux_syscall::EINVAL);
+    }
+    let mut tables = LINUX_MAPS.lock();
+    let table = &mut tables[index];
+    if table.len() >= linux_mmap::MAX_MAPS {
+        return Err(linux_syscall::ENOMEM);
+    }
+    let (start, end) = match table.take_free_range(size) {
+        Some(range) => range,
+        None => {
+            let cursor = PROCESSES[index].next_mmap.load(Ordering::Acquire);
+            let start = (cursor + memmap::PAGE_SIZE - 1) & !(memmap::PAGE_SIZE - 1);
+            let Some(end) = start.checked_add(size) else {
+                return Err(linux_syscall::ENOMEM);
+            };
+            if start < paging::USER_BASE || end > paging::USER_LIMIT {
+                return Err(linux_syscall::ENOMEM);
+            }
+            PROCESSES[index].next_mmap.store(end, Ordering::Release);
+            (start, end)
+        }
+    };
+    if let Err(errno) = table.add_file(start, end, prot, backing) {
+        table.release_range(start, end);
+        return Err(errno);
+    }
+    Ok(start)
+}
+
+/// Linux mprotect(2): works on anonymous and file-backed mappings. A
+/// shared file mapping on a read-only descriptor refuses PROT_WRITE with
+/// -EACCES before changing any page.
+pub fn linux_mprotect(
+    index: usize,
+    address: u64,
+    length: u64,
+    prot: u64,
+) -> Result<(), i64> {
+    if index >= MAX_PROCESSES {
+        return Err(linux_syscall::EINVAL);
+    }
+    let root = root(index);
+    if root == 0 {
+        return Err(linux_syscall::ENOMEM);
+    }
+    let mut tables = LINUX_MAPS.lock();
+    let mut memory = ProcessMemory { root };
+    tables[index].mprotect(&mut memory, address, length, prot)
+}
+
+/// Resolve a ring-3 page fault against the Linux mappings. Returns true when
+/// the page was paged in or copied and the faulting instruction can retry.
+pub fn linux_page_fault(
+    index: usize,
+    address: u64,
+    write: bool,
+    executable: bool,
+) -> bool {
+    if index >= MAX_PROCESSES {
+        return false;
+    }
+    let root = root(index);
+    if root == 0 {
+        return false;
+    }
+    let mut tables = LINUX_MAPS.lock();
+    let mut memory = ProcessMemory { root };
+    tables[index].fault(&mut memory, address, write, executable)
+}
+
+/// Make a user range resident and permission-checked for a Linux syscall.
+/// Missing file pages are paged in lazily; a private COW page is copied when
+/// the syscall needs to write it.
+pub fn prepare_user_range(
+    index: usize,
+    address: u64,
+    length: u64,
+    writable: bool,
+    executable: bool,
+) -> bool {
+    if length == 0 {
+        return true;
+    }
+    if index >= MAX_PROCESSES {
+        return false;
+    }
+    let root = root(index);
+    if root == 0 {
+        return false;
+    }
+    if paging::user_range_ok(root, address, length, writable, executable) {
+        return true;
+    }
+    let Some(end) = address.checked_add(length) else {
+        return false;
+    };
+    let mut tables = LINUX_MAPS.lock();
+    let mut memory = ProcessMemory { root };
+    let mut page = address & !(memmap::PAGE_SIZE - 1);
+    while page < end {
+        let chunk_end = (page + memmap::PAGE_SIZE).min(end);
+        let chunk = chunk_end - page;
+        if !paging::user_range_ok(root, page, chunk, writable, executable)
+            && !tables[index].fault(&mut memory, page, writable, executable)
+        {
+            return false;
+        }
+        page += memmap::PAGE_SIZE;
+    }
+    paging::user_range_ok(root, address, length, writable, executable)
+}
+
+/// Linux munmap(2): anonymous mappings still require one complete recorded
+/// entry; file-backed mappings also accept partial ranges, drop pages, flush
+/// shared pages and return the address range to the allocator.
 pub fn linux_munmap(index: usize, address: u64, length: u64) -> Result<(), i64> {
     if index >= MAX_PROCESSES || address % memmap::PAGE_SIZE != 0 || length == 0 {
         return Err(linux_syscall::EINVAL);
@@ -530,21 +771,30 @@ pub fn linux_munmap(index: usize, address: u64, length: u64) -> Result<(), i64> 
     if root == 0 {
         return Err(linux_syscall::EINVAL);
     }
-    let mut maps = LINUX_MAPS.lock();
-    let base = index * MAX_LINUX_MAPS;
-    let slot = (base..base + MAX_LINUX_MAPS)
-        .find(|slot| maps[*slot] == Some((address, end)))
-        .ok_or(linux_syscall::EINVAL)?;
-    let mut page = address;
-    while page < end {
-        if paging::translate_in(root, page).is_none() {
+    let mut tables = LINUX_MAPS.lock();
+    let table = &mut tables[index];
+    let (is_anonymous, map_start, map_end) = match table.mapping_at(address) {
+        Some(mapping) => (mapping.file.is_none(), mapping.start, mapping.end),
+        None => return Err(linux_syscall::EINVAL),
+    };
+    if is_anonymous {
+        if map_start != address || map_end != end {
             return Err(linux_syscall::EINVAL);
         }
-        page += memmap::PAGE_SIZE;
+        let mut page = address;
+        while page < end {
+            if paging::translate_in(root, page).is_none() {
+                return Err(linux_syscall::EINVAL);
+            }
+            page += memmap::PAGE_SIZE;
+        }
+        unmap_user_pages(root, address, end);
+        table.remove_exact(address, end);
+        table.release_range(address, end);
+        return Ok(());
     }
-    unmap_user_pages(root, address, end);
-    maps[slot] = None;
-    Ok(())
+    let mut memory = ProcessMemory { root };
+    table.munmap(&mut memory, address, end)
 }
 
 pub fn release(index: usize) {

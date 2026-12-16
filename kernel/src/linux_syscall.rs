@@ -8,8 +8,8 @@
 //! Implemented calls:
 //!
 //! * console and process: read(0), write(1), getpid(39), exit(60), exit_group(231);
-//! * memory: brk(12), mmap(9), munmap(11); mprotect(10) and arch_prctl(158)
-//!   return -ENOSYS;
+//! * memory: brk(12), mmap(9), munmap(11), mprotect(10), msync(26, a no-op
+//!   that returns success); arch_prctl(158) returns -ENOSYS;
 //! * files: open(2), close(3), fstat(5), lseek(8), pread64(17), pwrite64(18),
 //!   mkdir(83), unlink(87), getdents64(217), newfstatat(262);
 //! * time: nanosleep(35), clock_gettime(228);
@@ -40,6 +40,7 @@ pub const SYS_IOCTL: u64 = 16;
 pub const SYS_PREAD64: u64 = 17;
 pub const SYS_PWRITE64: u64 = 18;
 pub const SYS_SCHED_YIELD: u64 = 24;
+pub const SYS_MSYNC: u64 = 26;
 pub const SYS_NANOSLEEP: u64 = 35;
 pub const SYS_GETPID: u64 = 39;
 pub const SYS_CLONE: u64 = 56;
@@ -736,6 +737,22 @@ pub trait Services {
     /// Anonymous private mapping. Must return a page-aligned address or
     /// -ENOMEM/-EINVAL.
     fn mmap(&mut self, length: u64, prot: u64) -> Result<u64, i64>;
+    /// File-backed mapping of `fd` at page-aligned `offset`. `shared` selects
+    /// MAP_SHARED writeback instead of MAP_PRIVATE copy-on-write.
+    fn mmap_file(
+        &mut self,
+        _fd: u64,
+        _length: u64,
+        _prot: u64,
+        _shared: bool,
+        _offset: u64,
+    ) -> Result<u64, i64> {
+        Err(ENOSYS)
+    }
+    /// Change permissions of every mapped page in the range.
+    fn mprotect(&mut self, _address: u64, _length: u64, _prot: u64) -> Result<(), i64> {
+        Err(ENOSYS)
+    }
     /// Unmap one complete mapping, or fail with -EINVAL without changing it.
     fn munmap(&mut self, address: u64, length: u64) -> Result<(), i64>;
     fn clock_gettime(&mut self, clock: u8) -> Result<TimeSpec, i64>;
@@ -1324,13 +1341,9 @@ pub fn dispatch(
             let prot = args[2];
             let flags = args[3];
             let offset = args[5];
-            if flags & MAP_PRIVATE == 0 || flags & MAP_ANONYMOUS == 0 {
-                return error(EINVAL);
-            }
-            if flags & !(MAP_PRIVATE | MAP_ANONYMOUS) != 0 {
-                return error(EINVAL);
-            }
-            if prot & !(PROT_READ | PROT_WRITE | PROT_EXEC) != 0 {
+            if prot & !(PROT_READ | PROT_WRITE | PROT_EXEC) != 0
+                || (prot & PROT_WRITE != 0 && prot & PROT_EXEC != 0)
+            {
                 return error(EINVAL);
             }
             if length == 0 {
@@ -1339,9 +1352,33 @@ pub fn dispatch(
             if offset % PAGE_SIZE != 0 {
                 return error(EINVAL);
             }
-            match services.mmap(length, prot) {
-                Ok(address) => Outcome::Return(address as i64),
-                Err(errno) => error(errno),
+            if flags & MAP_ANONYMOUS != 0 {
+                if flags & MAP_PRIVATE == 0 {
+                    return error(EINVAL);
+                }
+                if flags & !(MAP_PRIVATE | MAP_ANONYMOUS) != 0 {
+                    return error(EINVAL);
+                }
+                match services.mmap(length, prot) {
+                    Ok(address) => Outcome::Return(address as i64),
+                    Err(errno) => error(errno),
+                }
+            } else {
+                let private = flags & MAP_PRIVATE != 0;
+                let shared = flags & MAP_SHARED != 0;
+                if private == shared || flags & !(MAP_PRIVATE | MAP_SHARED) != 0 {
+                    return error(EINVAL);
+                }
+                let fd = args[4];
+                match services.fd_kind(fd) {
+                    FdKind::File => {}
+                    FdKind::Closed if fd < MAX_FDS as u64 => return error(EBADF),
+                    _ => return error(EINVAL),
+                }
+                match services.mmap_file(fd, length, prot, shared, offset) {
+                    Ok(address) => Outcome::Return(address as i64),
+                    Err(errno) => error(errno),
+                }
             }
         }
         SYS_MUNMAP => {
@@ -1364,9 +1401,24 @@ pub fn dispatch(
                 Err(errno) => error(errno),
             }
         }
-        SYS_MPROTECT | SYS_ARCH_PRCTL => {
-            // mprotect is optional; arch_prctl needs an FS base store that
-            // AngelOS does not have.
+        SYS_MPROTECT => {
+            let address = args[0];
+            let length = args[1];
+            let prot = args[2];
+            if address % PAGE_SIZE != 0
+                || prot & !(PROT_READ | PROT_WRITE | PROT_EXEC) != 0
+                || (prot & PROT_WRITE != 0 && prot & PROT_EXEC != 0)
+            {
+                return error(EINVAL);
+            }
+            match services.mprotect(address, length, prot) {
+                Ok(()) => Outcome::Return(0),
+                Err(errno) => error(errno),
+            }
+        }
+        SYS_MSYNC => Outcome::Return(0),
+        SYS_ARCH_PRCTL => {
+            // arch_prctl needs an FS base store that AngelOS does not have.
             error(ENOSYS)
         }
         SYS_NANOSLEEP => {

@@ -13,6 +13,9 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+#[path = "linux_mmap.rs"]
+pub mod linux_mmap;
+
 use crate::permissions::{self, EINVAL, STAT_SIZE};
 use crate::vfs::VfsError;
 use crate::{arch, linux_syscall, paging, pipes, process, sched, serial, signals};
@@ -440,7 +443,7 @@ impl LinuxServices {
 
 impl linux_syscall::Services for LinuxServices {
     fn mapped_user_range(&mut self, address: u64, length: u64, writable: bool) -> bool {
-        paging::user_range_ok(self.root, address, length, writable, false)
+        process::prepare_user_range(self.index, address, length, writable, false)
     }
 
     fn read_user_bytes(&mut self, address: u64, out: &mut [u8]) -> bool {
@@ -747,6 +750,46 @@ impl linux_syscall::Services for LinuxServices {
 
     fn mmap(&mut self, length: u64, prot: u64) -> Result<u64, i64> {
         process::linux_mmap(self.index, length, prot)
+    }
+
+    fn mmap_file(
+        &mut self,
+        fd: u64,
+        length: u64,
+        prot: u64,
+        shared: bool,
+        offset: u64,
+    ) -> Result<u64, i64> {
+        if process::linux_fd(self.index, fd) != linux_syscall::FdKind::File {
+            return Err(linux_syscall::EBADF);
+        }
+        let (path, is_dir) = self.open_path(fd)?;
+        if is_dir {
+            return Err(linux_syscall::EACCES);
+        }
+        let entry = crate::vfs::stat(&path).ok_or(linux_syscall::ENOENT)?;
+        if entry.is_dir() {
+            return Err(linux_syscall::EACCES);
+        }
+        let fd_flags = process::linux_fd_flags(self.index, fd);
+        let writable_fd = fd_flags & linux_syscall::O_WRONLY != 0;
+        let readable_fd = !writable_fd;
+        let (uid, gid) = self.credentials();
+        let backing = linux_mmap::FileBacking {
+            path,
+            size: entry.size as u64,
+            offset,
+            shared,
+            readable_fd,
+            writable_fd,
+            uid,
+            gid,
+        };
+        process::linux_mmap_file(self.index, length, prot, backing)
+    }
+
+    fn mprotect(&mut self, address: u64, length: u64, prot: u64) -> Result<(), i64> {
+        process::linux_mprotect(self.index, address, length, prot)
     }
 
     fn munmap(&mut self, address: u64, length: u64) -> Result<(), i64> {
