@@ -57,7 +57,9 @@ def monitor(command):
 # for the login. `angelos` is the test value, not a shipped default.
 for wait, command in ((20, "angelos"), (2, "angelos"), (2, "root"),
                       (2, "angelos"), (3, "version"), (2, "vfs test"),
-                      (2, "heap test"), (2, "ls /tmp"), (2, "user run ush"),
+                      (2, "heap test"), (2, "ls /tmp"), (2, "user run ipc_probe"),
+                      (2, "user run ipc_crash"), (2, "user run ipc_probe"),
+                      (2, "version"), (2, "user run ush"),
                       (3, "hello"), (2, "exit")):
     time.sleep(wait)
     sys.stdout.write(command + "\r")
@@ -112,6 +114,8 @@ expect "firmware released"
 expect "Kernel initialization successful."
 expect "to shell prompt"
 expect "AngelOS! 0.1.0"
+expect "[ipc] handle protocol, malformed input, mmap quota: PASS"
+expect "[ipc] crash probe has open PTY handle"
 expect "Password set for root."
 expect "Welcome, root."
 expect "angelos login: "

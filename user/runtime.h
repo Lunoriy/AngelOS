@@ -29,6 +29,7 @@ typedef unsigned int u32;
 #define INIT_CTL_DONE 2
 #define SYS_YIELD 18
 #define SYS_MMAP 19
+#define SYS_IPC 20
 #define SYS_CHMOD 90
 #define SYS_CHOWN 92
 #define SYS_UMASK 95
@@ -83,24 +84,22 @@ static inline i64 syscall3(i64 number, i64 a, i64 b, i64 c) {
 }
 
 static inline i64 syscall5(i64 number, i64 a, i64 b, i64 c, i64 d, i64 e) {
-    register i64 r10 __asm__("r10") = c;
-    register i64 r8 __asm__("r8") = d;
-    register i64 r9 __asm__("r9") = e;
+    register i64 r10 __asm__("r10") = d;
+    register i64 r8 __asm__("r8") = e;
     i64 result;
     __asm__ volatile("syscall"
                      : "=a"(result)
-                     : "a"(number), "D"(a), "S"(b), "r"(r10), "r"(r8), "r"(r9)
+                     : "a"(number), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8)
                      : "rcx", "r11", "memory");
     return result;
 }
 
 static inline i64 syscall4(i64 number, i64 a, i64 b, i64 c, i64 d) {
-    register i64 r10 __asm__("r10") = c;
-    register i64 r8 __asm__("r8") = d;
+    register i64 r10 __asm__("r10") = d;
     i64 result;
     __asm__ volatile("syscall"
                      : "=a"(result)
-                     : "a"(number), "D"(a), "S"(b), "r"(r10), "r"(r8)
+                     : "a"(number), "D"(a), "S"(b), "d"(c), "r"(r10)
                      : "rcx", "r11", "memory");
     return result;
 }
