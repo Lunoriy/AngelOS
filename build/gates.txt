@@ -52,3 +52,6 @@ theirs scripts/make-iso.sh code=0
 commit code=0
 head is now 77d00f5
 77d00f5 ci: add ISO build and boot proof workflow
+stage gates
+gate check=0 build=0 docs=0 smoke=0
+stage record
