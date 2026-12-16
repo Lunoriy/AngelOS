@@ -48,12 +48,7 @@ else
     echo "[test] git not installed or export missing: git fsck skipped"
 fi
 
-# The browser's parser, address bar and TLS 1.3 client are plain host crates with
-# no hardware behind them, so they run in a second, before the emulator starts.
-rustc --edition 2021 --test "$ROOT/tests/browser.rs" -o "$ROOT/build/browser-test" || exit 1
-"$ROOT/build/browser-test" || exit 1
-rustc --edition 2021 --test "$ROOT/tests/tls13.rs" -o "$ROOT/build/tls13-test" || exit 1
-"$ROOT/build/tls13-test" || exit 1
+bash "$ROOT/scripts/test-browser.sh" || exit 1
 
 "$ROOT/scripts/build.sh" >/dev/null || exit 1
 

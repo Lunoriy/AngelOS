@@ -380,3 +380,16 @@ fn bounded_wait_disables_a_silent_controller_at_the_deadline() {
         || 0
     ));
 }
+
+#[test]
+fn browser_chords_retain_their_modifiers_until_consumed() {
+    let mut decoder = Decoder::new();
+    decoder.feed(&report(0x03, [0x2b, 0, 0, 0, 0, 0]));
+    decoder.feed(&empty());
+    decoder.feed(&report(0x04, [xhci_core::USAGE_LEFT, 0, 0, 0, 0, 0]));
+    decoder.feed(&empty());
+    assert_eq!(decoder.pop_event(), Some((9, true, true, false)));
+    for b in b"\x1b[D" {
+        assert_eq!(decoder.pop_event(), Some((*b, false, false, true)));
+    }
+}

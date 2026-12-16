@@ -916,10 +916,6 @@ fn kernel_main() -> usize {
         kprintln!("[audio] output      unavailable: {}", audio.error);
     }
 
-    // M7e: the browser, stage 1, with HTTPS. Its pure parts run as a self-test on
-    // every boot, like the other subsystems. The window itself is opt-in at build
-    // time (`--features browser-autostart`) and starts after login, because it
-    // takes the screen and needs the pre-auth gate open.
     let (web_checks, web_failures) = browser::self_test();
     kprintln!(
         "[web ] self-test  {} checks, {} failures: {}",
@@ -964,9 +960,7 @@ fn kernel_main() -> usize {
     auth_gate::unlock_after_login();
 
     #[cfg(feature = "browser-autostart")]
-    if net.ready {
-        let _ = auth_gate::desktop_surface(|| browser::run_session());
-    }
+    browser::run_session();
 
     // The Files window is the first view of the volume. It takes the screen,
     // hands it back on Escape or on any key it does not use, and returns at

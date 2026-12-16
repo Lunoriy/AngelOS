@@ -16,6 +16,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LOG="$ROOT/build/smoke-serial.log"
 MON="$ROOT/build/smoke-monitor.sock"
 mkdir -p "$ROOT/build"
+bash "$ROOT/scripts/test-browser.sh" || exit 1
 
 "$ROOT/scripts/build.sh" >/dev/null || {
     echo "[smoke] build failed" >&2

@@ -364,7 +364,7 @@ pub struct Decoder {
     altgr: bool,
     caps: bool,
     previous: [u8; 6],
-    queue: [u8; 32],
+    queue: [(u8, bool, bool, bool); 32],
     head: u8,
     len: u8,
     rollovers: u32,
@@ -380,7 +380,7 @@ impl Decoder {
             altgr: false,
             caps: false,
             previous: [0; 6],
-            queue: [0; 32],
+            queue: [(0, false, false, false); 32],
             head: 0,
             len: 0,
             rollovers: 0,
@@ -417,13 +417,18 @@ impl Decoder {
         if self.len as usize == self.queue.len() {
             return;
         }
-        self.queue[tail] = byte;
+        self.queue[tail] = (byte, self.shift, self.control, self.alt);
         self.len += 1;
         self.events += 1;
     }
 
     /// Take one byte the decoder produced. `None` when nothing is pending.
     pub fn pop(&mut self) -> Option<u8> {
+        self.pop_event().map(|e| e.0)
+    }
+
+    /// Byte and modifiers at key-down, even after the release report arrives.
+    pub fn pop_event(&mut self) -> Option<(u8, bool, bool, bool)> {
         if self.len == 0 {
             return None;
         }
@@ -473,6 +478,7 @@ impl Decoder {
                 continue;
             }
             match key {
+                0x2B if self.control => self.push(b'\t'),
                 USAGE_UP => {
                     self.push(0x1B);
                     self.push(b'[');

@@ -682,6 +682,7 @@ fn execute(text: &str) {
         "rmdir" => command_rmdir(args),
         "write" => command_write(args),
         "cat" => command_cat(args),
+        "browser" => crate::browser::run_session(),
         "edit" => command_edit(args),
         "rm" => command_rm(args),
         "cd" => command_cd(args),

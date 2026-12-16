@@ -1,24 +1,9 @@
-//! ANGEL BROWSER ADDRESS — what the user typed and what it means.
-//!
-//! Stage 1 has one text field and two possible readings of it: a URL to fetch
-//! over plain HTTP, or a phrase to search for. Nothing else. The decision is
-//! made here, in one function, so the window, the fetch layer and the host tests
-//! all agree on it.
-//!
-//! The search template is fixed and documented in `docs/architecture/browser.md`:
-//!
-//! ```text
-//! http://html.duckduckgo.com/html/?q=<percent-encoded query>
-//! ```
-//!
-//! `https` is a target of its own: the fetch layer runs it over the TLS 1.3
-//! client in `tls.rs`. A scheme that is neither is reported as unsupported
-//! instead of being searched as a phrase.
+//! Address classification. Creating a URL never grants permission to fetch it.
 
 use alloc::string::{String, ToString};
 
 /// Where a phrase goes. The query is percent-encoded for a URL query string.
-pub const SEARCH_TEMPLATE: &str = "http://html.duckduckgo.com/html/?q=";
+pub const SEARCH_TEMPLATE: &str = "https://html.duckduckgo.com/html/?q=";
 
 /// Longest address the bar accepts. A longer line is truncated, not dropped.
 pub const MAX_ADDRESS: usize = 512;
@@ -199,7 +184,7 @@ fn authority(rest: &str, default_port: u16) -> Option<(String, u16, String)> {
 }
 
 /// A host has no space, no scheme and at least one dot, or it is `localhost`.
-fn looks_like_host(text: &str) -> bool {
+pub(crate) fn looks_like_host(text: &str) -> bool {
     let host = match text.find('/') {
         Some(index) => &text[..index],
         None => text,

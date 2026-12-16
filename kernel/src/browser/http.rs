@@ -109,18 +109,32 @@ pub fn parse(bytes: &[u8]) -> Result<Response, ParseError> {
     let status_line = lines.next().ok_or(ParseError::BadStatusLine)?;
     let (status, reason) = parse_status_line(status_line)?;
     let mut headers = Vec::new();
+    let mut framed = false;
     for line in lines {
         if line.is_empty() {
             continue;
         }
         let colon = line.find(':').ok_or(ParseError::BadHeader)?;
-        let name = line[..colon].trim();
+        let name = &line[..colon];
         if name.is_empty() || name.bytes().any(|b| b.is_ascii_whitespace()) {
             return Err(ParseError::BadHeader);
         }
+        let value = line[colon + 1..].trim_matches([' ', '\t']);
+        if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+            || value.bytes().any(|b| b.is_ascii_control() && b != b'\t') {
+            return Err(ParseError::BadHeader);
+        }
+        let length = name.eq_ignore_ascii_case("content-length");
+        if length || name.eq_ignore_ascii_case("transfer-encoding") {
+            if framed || (length && !value.bytes().all(|b| b.is_ascii_digit()))
+                || (!length && !value.eq_ignore_ascii_case("chunked")) {
+                return Err(ParseError::BadHeader);
+            }
+            framed = true;
+        }
         headers.push(Header {
             name: name.to_string(),
-            value: line[colon + 1..].trim().to_string(),
+            value: value.to_string(),
         });
     }
     let mut response = Response {
@@ -132,11 +146,7 @@ pub fn parse(bytes: &[u8]) -> Result<Response, ParseError> {
         chunked: false,
     };
     let rest = &bytes[body_start..];
-    let chunked = response
-        .header("transfer-encoding")
-        .map(|value| value.to_ascii_lowercase().contains("chunked"))
-        .unwrap_or(false);
-    if chunked {
+    if response.header("transfer-encoding").is_some() {
         response.chunked = true;
         let (body, complete) = decode_chunked(rest)?;
         response.body = body;
@@ -148,7 +158,7 @@ pub fn parse(bytes: &[u8]) -> Result<Response, ParseError> {
             let expected: usize = length.parse().map_err(|_| ParseError::BadHeader)?;
             let available = rest.len().min(expected);
             response.body.extend_from_slice(&rest[..available.min(MAX_BODY)]);
-            response.truncated = available < expected;
+            response.truncated = available < expected || expected > MAX_BODY;
         }
         None => {
             // HTTP/1.0 and any server that closes the connection to end the
@@ -164,39 +174,11 @@ pub fn parse(bytes: &[u8]) -> Result<Response, ParseError> {
 /// Used as the client's stop condition so a keep-alive server cannot make the
 /// fetch run until its deadline.
 pub fn is_complete(bytes: &[u8]) -> bool {
-    let Some((head_end, body_start)) = find_head_end(bytes) else {
-        return false;
-    };
-    let head = match core::str::from_utf8(&bytes[..head_end]) {
-        Ok(text) => text,
-        Err(_) => return false,
-    };
-    let mut length = None;
-    let mut chunked = false;
-    for line in head.split('\n').skip(1) {
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        let Some(colon) = line.find(':') else { continue };
-        let name = line[..colon].trim();
-        let value = line[colon + 1..].trim();
-        if name.eq_ignore_ascii_case("content-length") {
-            length = value.parse::<usize>().ok();
-        } else if name.eq_ignore_ascii_case("transfer-encoding")
-            && value.to_ascii_lowercase().contains("chunked")
-        {
-            chunked = true;
-        }
-    }
-    let rest = &bytes[body_start..];
-    if chunked {
-        return matches!(decode_chunked(rest), Ok((_, true)));
-    }
-    match length {
-        Some(expected) => rest.len() >= expected,
-        None => false,
-    }
+    parse(bytes).is_ok_and(|response| {
+        !response.truncated && (response.chunked || response.header("content-length").is_some())
+    })
 }
 
-/// Byte offset of the empty line after the headers: `(head_end, body_start)`.
 fn find_head_end(bytes: &[u8]) -> Option<(usize, usize)> {
     let mut index = 0usize;
     while index + 1 < bytes.len() {
@@ -219,7 +201,7 @@ fn find_head_end(bytes: &[u8]) -> Option<(usize, usize)> {
 fn parse_status_line(line: &str) -> Result<(u16, String), ParseError> {
     let mut parts = line.splitn(3, ' ');
     let version = parts.next().ok_or(ParseError::BadStatusLine)?;
-    if !version.starts_with("HTTP/") {
+    if !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
         return Err(ParseError::BadStatusLine);
     }
     let code = parts.next().ok_or(ParseError::BadStatusLine)?;
@@ -244,27 +226,23 @@ fn decode_chunked(bytes: &[u8]) -> Result<(Vec<u8>, bool), ParseError> {
         };
         let line = &bytes[index..index + line_end];
         let text = core::str::from_utf8(line).map_err(|_| ParseError::BadChunk)?;
-        let size_text = text.split(';').next().unwrap_or("").trim();
+        let size_text = text.split(';').next().unwrap_or("");
+        if !size_text.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(ParseError::BadChunk);
+        }
         let size = usize::from_str_radix(size_text, 16).map_err(|_| ParseError::BadChunk)?;
-        index += line_end + 2;
-        if size == 0 {
-            return Ok((body, true));
-        }
-        if index + size > bytes.len() {
-            return Ok((body, false));
-        }
-        if body.len() + size <= MAX_BODY {
-            body.extend_from_slice(&bytes[index..index + size]);
-        }
+        index += line_end;
+        if bytes.len() - index < 2 { return Ok((body, false)); }
+        if !bytes[index..].starts_with(b"\r\n") { return Err(ParseError::BadChunk); }
+        index += 2;
+        if size > MAX_BODY - body.len() { return Err(ParseError::BadChunk); }
+        if size > bytes.len() - index { return Ok((body, false)); }
+        body.extend_from_slice(&bytes[index..index + size]);
         index += size;
-        // Every chunk is followed by CRLF.
-        if index + 1 < bytes.len() && bytes[index] == b'\r' && bytes[index + 1] == b'\n' {
-            index += 2;
-        } else if index < bytes.len() && bytes[index] == b'\n' {
-            index += 1;
-        } else if index >= bytes.len() {
-            return Ok((body, false));
-        }
+        if bytes.len() - index < 2 { return Ok((body, false)); }
+        if !bytes[index..].starts_with(b"\r\n") { return Err(ParseError::BadChunk); }
+        if size == 0 { return Ok((body, true)); }
+        index += 2;
     }
 }
 
