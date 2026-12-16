@@ -673,9 +673,10 @@ pub extern "C" fn angel_exception(frame: *const u64) -> ! {
         EXC_RSP_SAVE[cpu].store(rsp, Ordering::Release);
     }
 
-    // A ring-3 fault belongs to one process, not to the kernel. Terminate only
-    // that process and let the scheduler continue with the shell/other work.
-    if cs & 3 == 3 {
+    // A handled ring-3 fault belongs to one process, not to the kernel.
+    // Terminate only that process and let the scheduler continue. Ring-0
+    // exceptions and every double fault keep the existing fatal path.
+    if crate::fault::classify(cs, vector) == crate::fault::FaultRoute::KillProcess {
         crate::user::handle_user_fault(vector, error, rip, cr2);
     }
 

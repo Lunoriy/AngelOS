@@ -15,6 +15,7 @@ a new `## [<version>] - <date>` section.
   refused, installer/recovery and serial/panic output stay available; host
   tests in `tests/auth_gate.rs`.
 - Files: AngelFS v3 stores created, modified and accessed times per inode, the VFS keeps and shows them, and the shell adds `stat <path>` and `ls -l` times.
+- Fault recovery: ring-3 #PF/#GP/#UD/#DE/#BR/#OF/#NM/#AC kill only the faulting process and release its memory, surfaces and handles; a second fault in the same slot becomes not responding, while ring-0 faults and double faults still panic.
 - Design: specify the native monochrome glass desktop, tiling, browser, login, shell, ORBITAL and low-resource fallback; documentation only (docs/design/desktop-glass-spec.md).
 
 ### Added
