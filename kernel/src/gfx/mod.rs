@@ -667,8 +667,19 @@ impl Compositor {
     /// area a moved surface left behind.
     fn collect_damage(&mut self) {
         if self.force_full {
+            self.damage.clear();
             self.damage.add(self.bounds());
+            self.removed_damage = Rect::EMPTY;
+            for surface in self.surfaces.iter_mut() {
+                surface.last_rect = if surface.visible {
+                    surface.visible_rect()
+                } else {
+                    Rect::EMPTY
+                };
+                surface.pending = Rect::EMPTY;
+            }
             self.force_full = false;
+            return;
         }
         let bounds = self.bounds();
         if !self.removed_damage.is_empty() {
@@ -707,6 +718,11 @@ impl Compositor {
     /// damage list is left in place for [`Compositor::present`].
     pub fn compose(&mut self) -> i64 {
         let start = now_cycles();
+        // A complete frame must rewrite the whole screen so pixels left by
+        // direct console drawing cannot survive. Without an attached
+        // framebuffer there is no screen to synchronise, so unchanged pixels
+        // stay untouched.
+        let force_full = self.force_full && self.target.is_some();
         self.damage.clear();
         self.repaint.clear();
         self.collect_damage();
@@ -804,14 +820,14 @@ impl Compositor {
                 let mut x = rect.x;
                 while x < rect.right() {
                     let index = row + x as usize;
-                    if self.back[index] == self.work[index] {
+                    if !force_full && self.back[index] == self.work[index] {
                         x += 1;
                         continue;
                     }
                     let start_x = x;
                     while x < rect.right() {
                         let index = row + x as usize;
-                        if self.back[index] == self.work[index] {
+                        if !force_full && self.back[index] == self.work[index] {
                             break;
                         }
                         self.back[index] = self.work[index];
@@ -889,8 +905,10 @@ impl Compositor {
         self.present()
     }
 
-    /// Request a complete frame next time. Used after a compose that was never
-    /// presented, so the first present is not limited to stale damage.
+    /// Request a complete frame next time: the whole screen is recomposed and
+    /// written to the framebuffer, even where the back buffer already matches.
+    /// Used after a compose that was never presented or after direct console
+    /// drawing handed the screen back, so stale pixels cannot survive.
     pub fn invalidate_all(&mut self) {
         self.force_full = true;
     }
