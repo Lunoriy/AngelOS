@@ -8,7 +8,9 @@
 use alloc::string::String;
 use core::sync::atomic::{fence, AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
+use crate::interrupts;
 use crate::linux_syscall::{self, FdKind, FdTable, MAX_FDS};
+use crate::permissions::{Credentials, MAX_GROUPS, UMASK_DEFAULT};
 use crate::sync::SpinLock;
 use crate::{memmap, paging};
 
@@ -45,6 +47,8 @@ impl ProcessCwd {
 pub const FREE: u8 = 0;
 pub const RUNNING: u8 = 1;
 pub const ZOMBIE: u8 = 2;
+pub const NOT_RESPONDING: u8 = crate::fault::NOT_RESPONDING_STATE;
+pub const STOPPED: u8 = 4;
 
 #[repr(C)]
 pub struct Process {
@@ -52,19 +56,33 @@ pub struct Process {
     pub parent: u32,
     pub state: AtomicU8,
     pub exit_code: AtomicI32,
+    /// Set by the parent through SYS_KILL; the child exits at its next
+    /// syscall boundary (or as soon as its sleep is interrupted).
+    pub kill: AtomicBool,
+    pub term_signal: AtomicU32,
+    pub pending: AtomicU64,
+    pub blocked: AtomicU64,
+    pub ignored: AtomicU64,
     pub root: AtomicU64,
     pub uid: AtomicU32,
     pub gid: AtomicU32,
+    pub euid: AtomicU32,
+    pub egid: AtomicU32,
+    pub groups: [AtomicU32; MAX_GROUPS],
+    pub group_count: AtomicU8,
+    pub umask: AtomicU32,
     pub thread_id: AtomicU64,
     /// Live threads in this process. The process dies when the last one exits.
     pub threads: AtomicU32,
-    /// Set by tgkill(SIGKILL), exit_group or a sibling thread fault.
-    pub kill_requested: AtomicBool,
     /// True when exit_group initiated the teardown; the group exit code wins.
     pub group_exit: AtomicBool,
     pub cwd: SpinLock<ProcessCwd>,
     pub next_mmap: AtomicU64,
     pub fds: AtomicU32,
+    /// Faults counted in this process slot. Kept across slot reuse until a
+    /// clean exit, so a repeated crash in the same slot becomes not responding.
+    pub faults: AtomicU32,
+    faulted: AtomicBool,
     /// 0 for the native AngelOS ABI, 1 for the Linux x86-64 ABI.
     pub linux: AtomicU8,
     /// Linux descriptors: 0/1/2 console, other slots VFS files.
@@ -81,16 +99,27 @@ impl Process {
             parent: 0,
             state: AtomicU8::new(FREE),
             exit_code: AtomicI32::new(0),
+            kill: AtomicBool::new(false),
+            term_signal: AtomicU32::new(0),
+            pending: AtomicU64::new(0),
+            blocked: AtomicU64::new(0),
+            ignored: AtomicU64::new(0),
             root: AtomicU64::new(0),
             uid: AtomicU32::new(0),
             gid: AtomicU32::new(0),
+            euid: AtomicU32::new(0),
+            egid: AtomicU32::new(0),
+            groups: [const { AtomicU32::new(0) }; MAX_GROUPS],
+            group_count: AtomicU8::new(0),
+            umask: AtomicU32::new(UMASK_DEFAULT as u32),
             thread_id: AtomicU64::new(0),
             threads: AtomicU32::new(0),
-            kill_requested: AtomicBool::new(false),
             group_exit: AtomicBool::new(false),
             cwd: SpinLock::new(ProcessCwd::root()),
             next_mmap: AtomicU64::new(MMAP_BASE),
             fds: AtomicU32::new(0b111),
+            faults: AtomicU32::new(0),
+            faulted: AtomicBool::new(false),
             linux: AtomicU8::new(0),
             linux_fds: FdTable::console(),
             brk: AtomicU64::new(BRK_BASE),
@@ -105,6 +134,7 @@ impl Process {
 }
 
 static PROCESSES: [Process; MAX_PROCESSES] = [const { Process::empty() }; MAX_PROCESSES];
+static WAIT_LOCK: SpinLock<()> = SpinLock::new(());
 
 /// One open VFS file or directory behind a Linux descriptor.
 struct OpenFile {
@@ -114,6 +144,10 @@ struct OpenFile {
 
 static LINUX_OPEN: SpinLock<[Option<OpenFile>; MAX_PROCESSES * MAX_FDS]> =
     SpinLock::new([const { None }; MAX_PROCESSES * MAX_FDS]);
+
+/// Per-process console termios flags changed through ioctl(TCSETS).
+static LINUX_TERMIOS: SpinLock<[linux_syscall::Termios; MAX_PROCESSES]> =
+    SpinLock::new([const { linux_syscall::Termios::console() }; MAX_PROCESSES]);
 
 /// Anonymous private mappings created through Linux mmap. munmap accepts only
 /// a range that matches one complete entry.
@@ -148,9 +182,22 @@ fn clear_linux_maps(index: usize) {
 fn clear_linux_state(index: usize) {
     clear_linux_open(index);
     clear_linux_maps(index);
+    if index < MAX_PROCESSES {
+        LINUX_TERMIOS.lock()[index] = linux_syscall::Termios::console();
+    }
+    crate::net::socket::release_owner(index);
 }
 
 pub fn allocate(parent: u32, root: u64, name: &str, uid: u32, gid: u32) -> Option<usize> {
+    allocate_credentials(parent, root, name, Credentials::from_uid_gid(uid, gid))
+}
+
+pub fn allocate_credentials(
+    parent: u32,
+    root: u64,
+    name: &str,
+    creds: Credentials,
+) -> Option<usize> {
     for (index, process) in PROCESSES.iter().enumerate() {
         if process
             .state
@@ -165,16 +212,40 @@ pub fn allocate(parent: u32, root: u64, name: &str, uid: u32, gid: u32) -> Optio
                 (*slot).pid = (index + 1) as u32;
                 (*slot).parent = parent;
                 (*slot).exit_code.store(0, Ordering::Release);
+                (*slot).kill.store(false, Ordering::Release);
+                (*slot).term_signal.store(0, Ordering::Release);
+                (*slot).pending.store(0, Ordering::Release);
+                (*slot).blocked.store(0, Ordering::Release);
+                (*slot).ignored.store(0, Ordering::Release);
                 (*slot).root.store(root, Ordering::Release);
-                (*slot).uid.store(uid, Ordering::Release);
-                (*slot).gid.store(gid, Ordering::Release);
+                (*slot).uid.store(creds.uid, Ordering::Release);
+                (*slot).gid.store(creds.gid, Ordering::Release);
+                (*slot).euid.store(creds.uid, Ordering::Release);
+                (*slot).egid.store(creds.gid, Ordering::Release);
+                let mut group = 0usize;
+                while group < MAX_GROUPS {
+                    (*slot).groups[group].store(0, Ordering::Release);
+                    group += 1;
+                }
+                let limit = if creds.group_count > MAX_GROUPS {
+                    MAX_GROUPS
+                } else {
+                    creds.group_count
+                };
+                group = 0usize;
+                while group < limit {
+                    (*slot).groups[group].store(creds.groups[group], Ordering::Release);
+                    group += 1;
+                }
+                (*slot).group_count.store(limit as u8, Ordering::Release);
+                (*slot).umask.store((creds.umask & 0o777) as u32, Ordering::Release);
                 (*slot).thread_id.store(0, Ordering::Release);
                 (*slot).threads.store(1, Ordering::Release);
-                (*slot).kill_requested.store(false, Ordering::Release);
                 (*slot).group_exit.store(false, Ordering::Release);
                 (*slot).cwd.lock().set("/");
                 (*slot).next_mmap.store(MMAP_BASE, Ordering::Release);
                 (*slot).fds.store(0b111, Ordering::Release);
+                (*slot).faulted.store(false, Ordering::Release);
                 (*slot).linux.store(0, Ordering::Release);
                 (*slot).linux_fds.reset_console();
                 (*slot).brk.store(BRK_BASE, Ordering::Release);
@@ -186,6 +257,7 @@ pub fn allocate(parent: u32, root: u64, name: &str, uid: u32, gid: u32) -> Optio
                 }
             }
             clear_linux_state(index);
+            crate::pipes::init_process_fds(index, parent);
             fence(Ordering::SeqCst);
             return Some(index);
         }
@@ -262,18 +334,130 @@ pub fn linux_fd_alloc(index: usize, flags: u32) -> Option<u64> {
     }
 }
 
-/// Close a Linux descriptor and drop its open file, if any.
+/// Allocate the lowest closed Linux descriptor to a socket.
+pub fn linux_fd_alloc_socket(index: usize, flags: u32, socket_id: usize) -> Option<u64> {
+    if index >= MAX_PROCESSES {
+        None
+    } else {
+        PROCESSES[index]
+            .linux_fds
+            .allocate_socket(flags, socket_id)
+    }
+}
+
+/// Kernel socket id behind a Linux socket descriptor.
+pub fn linux_fd_socket(index: usize, fd: u64) -> Option<usize> {
+    if index >= MAX_PROCESSES {
+        None
+    } else {
+        PROCESSES[index].linux_fds.socket_id(fd)
+    }
+}
+
+/// Close a Linux descriptor and drop its open file or socket, if any.
 pub fn linux_fd_close(index: usize, fd: u64) -> bool {
     if index >= MAX_PROCESSES {
         return false;
     }
+    let was_socket = PROCESSES[index].linux_fds.kind(fd) == FdKind::Socket;
+    let socket_id = PROCESSES[index].linux_fds.socket_id(fd);
     let closed = PROCESSES[index].linux_fds.close(fd);
     if closed {
         if let Some(slot) = linux_slot(index, fd) {
             LINUX_OPEN.lock()[slot] = None;
         }
+        if was_socket {
+            if let Some(id) = socket_id {
+                crate::net::socket::release(id);
+            }
+        }
     }
     closed
+}
+
+/// Close every descriptor marked close-on-exec after a successful execve and
+/// release the resources behind it. Returns the number of closed slots.
+pub fn linux_close_cloexec(index: usize) -> usize {
+    if index >= MAX_PROCESSES {
+        return 0;
+    }
+    let mut candidates = [0u64; MAX_FDS];
+    let mut count = 0usize;
+    for fd in 0..MAX_FDS {
+        let fd = fd as u64;
+        if PROCESSES[index].linux_fds.kind(fd) == FdKind::Closed {
+            continue;
+        }
+        if PROCESSES[index].linux_fds.flags(fd) & linux_syscall::O_CLOEXEC != 0 {
+            candidates[count] = fd;
+            count += 1;
+        }
+    }
+    let mut closed = 0usize;
+    for fd in &candidates[..count] {
+        if linux_fd_close(index, *fd) {
+            closed += 1;
+        }
+    }
+    closed
+}
+
+/// Console termios flags of one Linux process.
+pub fn linux_termios(index: usize) -> Option<linux_syscall::Termios> {
+    if index >= MAX_PROCESSES {
+        None
+    } else {
+        Some(LINUX_TERMIOS.lock()[index])
+    }
+}
+
+pub fn linux_set_termios(index: usize, termios: linux_syscall::Termios) -> bool {
+    if index >= MAX_PROCESSES {
+        false
+    } else {
+        LINUX_TERMIOS.lock()[index] = termios;
+        true
+    }
+}
+
+/// True when the process console translates `\n` to `\r\n` on output.
+pub fn linux_onlcr(index: usize) -> bool {
+    if index >= MAX_PROCESSES {
+        true
+    } else {
+        LINUX_TERMIOS.lock()[index].onlcr()
+    }
+}
+
+/// Swap in a new address space after execve and reset the Linux per-process
+/// image state (brk and mmap records). Credentials, descriptors, sockets and
+/// termios stay as they are. Returns the old root so the caller can free it.
+pub fn linux_replace_root(index: usize, new_root: u64, name: &str) -> Option<u64> {
+    if index >= MAX_PROCESSES || new_root == 0 {
+        return None;
+    }
+    let old = PROCESSES[index].root.swap(new_root, Ordering::AcqRel);
+    PROCESSES[index].next_mmap.store(MMAP_BASE, Ordering::Release);
+    PROCESSES[index].brk.store(BRK_BASE, Ordering::Release);
+    let base = index * MAX_LINUX_MAPS;
+    let mut maps = LINUX_MAPS.lock();
+    for slot in &mut maps[base..base + MAX_LINUX_MAPS] {
+        *slot = None;
+    }
+    drop(maps);
+    // SAFETY: only this process's own thread is running execve; the name bytes
+    // are written before the syscall returns to ring 3.
+    unsafe {
+        let slot = &PROCESSES[index] as *const Process as *mut Process;
+        (*slot).name = [0; 16];
+        let bytes = name.as_bytes();
+        let count = bytes.len().min(15);
+        for offset in 0..count {
+            (*slot).name[offset] = bytes[offset];
+        }
+    }
+    fence(Ordering::SeqCst);
+    Some(old)
 }
 
 /// Bind a path to an allocated descriptor slot.
@@ -370,33 +554,134 @@ pub fn release(index: usize) {
     if PROCESSES[index].state.load(Ordering::Acquire) == FREE {
         return;
     }
+    let flags = interrupts::irq_save();
+    let guard = WAIT_LOCK.lock();
     clear_linux_state(index);
     PROCESSES[index].threads.store(0, Ordering::Release);
-    PROCESSES[index].kill_requested.store(false, Ordering::Release);
+    PROCESSES[index].kill.store(false, Ordering::Release);
     PROCESSES[index].group_exit.store(false, Ordering::Release);
     let root = PROCESSES[index].root.swap(0, Ordering::AcqRel);
     PROCESSES[index].state.store(FREE, Ordering::Release);
+    drop(guard);
+    interrupts::irq_restore(flags);
     if root != 0 {
         paging::destroy_user_root(root);
     }
 }
 
+const MAX_PROCESS_SURFACES: usize = 32;
+static PROCESS_SURFACES: [AtomicU64; MAX_PROCESS_SURFACES] =
+    [const { AtomicU64::new(0) }; MAX_PROCESS_SURFACES];
+
+/// Record a compositor surface id for a process so exit or a fault can remove
+/// every surface that process left behind.
+pub fn register_surface(pid: u32, surface: u32) -> bool {
+    if pid == 0 || surface == 0 {
+        return false;
+    }
+    let packed = ((pid as u64) << 32) | surface as u64;
+    for slot in PROCESS_SURFACES.iter() {
+        if slot
+            .compare_exchange(0, packed, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Release all compositor surfaces owned by `pid`. Called by the existing exit
+/// cleanup path for both normal exits and ring-3 faults.
+pub fn release_surfaces(pid: u32) -> usize {
+    if pid == 0 {
+        return 0;
+    }
+    let mut removed = 0usize;
+    let mut compositor = crate::gfx::platform::compositor();
+    for slot in PROCESS_SURFACES.iter() {
+        let packed = slot.load(Ordering::Acquire);
+        if packed == 0 || (packed >> 32) as u32 != pid {
+            continue;
+        }
+        let surface = packed as u32;
+        slot.store(0, Ordering::Release);
+        if let Some(compositor) = compositor.as_mut() {
+            if compositor.remove_surface(surface) {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
 pub fn set_thread(index: usize, thread_id: u64) {
     if index < MAX_PROCESSES {
-        PROCESSES[index].thread_id.store(thread_id, Ordering::Release);
+        let pid = PROCESSES[index].pid as u64;
+        let stored = if thread_id == pid {
+            let mapped = crate::sched::thread_scheduler_id(index, pid);
+            if mapped != 0 { mapped } else { thread_id }
+        } else {
+            thread_id
+        };
+        PROCESSES[index].thread_id.store(stored, Ordering::Release);
+    }
+}
+
+/// Count a ring-3 fault for this process slot and return the new total.
+pub fn record_fault(index: usize) -> u32 {
+    if index >= MAX_PROCESSES {
+        return 1;
+    }
+    let process = &PROCESSES[index];
+    process.faulted.store(true, Ordering::Release);
+    process.faults.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+pub fn fault_count(index: usize) -> u32 {
+    if index >= MAX_PROCESSES {
+        0
+    } else {
+        PROCESSES[index].faults.load(Ordering::Acquire)
     }
 }
 
 pub fn mark_exit(index: usize, code: i32) {
+    mark_exit_with_signal(index, code, 0);
+}
+
+pub fn mark_exit_with_signal(index: usize, code: i32, signal: u32) {
     if index >= MAX_PROCESSES {
         return;
     }
+    let flags = interrupts::irq_save();
+    let guard = WAIT_LOCK.lock();
     let process = &PROCESSES[index];
-    if process.state.load(Ordering::Acquire) == RUNNING {
+    let state = process.state.load(Ordering::Acquire);
+    if state == RUNNING || state == STOPPED {
         process.exit_code.store(code, Ordering::Release);
-        process.state.store(ZOMBIE, Ordering::Release);
+        process.term_signal.store(signal, Ordering::Release);
+        // Release open handles and surfaces before the slot can be observed.
+        process.fds.store(0, Ordering::Release);
+        release_surfaces(process.pid);
+        let faulted = process.faulted.swap(false, Ordering::AcqRel);
+        if faulted {
+            let faults = process.faults.load(Ordering::Acquire);
+            if crate::fault::fault_outcome(faults) == crate::fault::FaultOutcome::NotResponding {
+                process.state.store(NOT_RESPONDING, Ordering::Release);
+            } else {
+                process.state.store(ZOMBIE, Ordering::Release);
+            }
+        } else {
+            // Any non-fault exit ends a crash run in this slot.
+            process.faults.store(0, Ordering::Release);
+            process.state.store(ZOMBIE, Ordering::Release);
+        }
     }
+    drop(guard);
+    interrupts::irq_restore(flags);
 }
+
 
 /// Reserve a thread slot in a live process. Fails once the process is leaving
 /// or the per-process thread limit is reached.
@@ -444,6 +729,10 @@ pub fn cancel_thread(index: usize) {
 /// Mark a thread's exit. The last thread turns the process into a zombie and
 /// transfers the address-space root to the caller for deferred destruction.
 pub fn thread_exit(index: usize, thread_code: i32) -> u64 {
+    thread_exit_with_signal(index, thread_code, 0)
+}
+
+pub fn thread_exit_with_signal(index: usize, thread_code: i32, signal: u32) -> u64 {
     if index >= MAX_PROCESSES {
         return 0;
     }
@@ -472,16 +761,40 @@ pub fn thread_exit(index: usize, thread_code: i32) -> u64 {
     if !last {
         return 0;
     }
+    // The group exit code wins when exit_group requested the teardown.
     let code = if process.group_exit.load(Ordering::Acquire) {
         process.exit_code.load(Ordering::Acquire)
     } else {
         process.exit_code.store(thread_code, Ordering::Release);
         thread_code
     };
-    let _ = code;
-    if process.state.load(Ordering::Acquire) == RUNNING {
-        process.state.store(ZOMBIE, Ordering::Release);
+    // Release pipe ends before the parent can observe the process as done.
+    crate::pipes::close_all(index);
+    let flags = interrupts::irq_save();
+    let guard = WAIT_LOCK.lock();
+    process.exit_code.store(code, Ordering::Release);
+    if signal != 0 || !process.group_exit.load(Ordering::Acquire) {
+        process.term_signal.store(signal, Ordering::Release);
     }
+    process.fds.store(0, Ordering::Release);
+    release_surfaces(process.pid);
+    let faulted = process.faulted.swap(false, Ordering::AcqRel);
+    let state = process.state.load(Ordering::Acquire);
+    if state == RUNNING || state == STOPPED {
+        if faulted {
+            let faults = process.faults.load(Ordering::Acquire);
+            if crate::fault::fault_outcome(faults) == crate::fault::FaultOutcome::NotResponding {
+                process.state.store(NOT_RESPONDING, Ordering::Release);
+            } else {
+                process.state.store(ZOMBIE, Ordering::Release);
+            }
+        } else {
+            process.faults.store(0, Ordering::Release);
+            process.state.store(ZOMBIE, Ordering::Release);
+        }
+    }
+    drop(guard);
+    interrupts::irq_restore(flags);
     process.root.swap(0, Ordering::AcqRel)
 }
 
@@ -493,17 +806,17 @@ pub fn thread_count(index: usize) -> u32 {
     }
 }
 
+/// Process-wide kill request used by tgkill(SIGKILL), exit_group and the
+/// sibling-fault path. The group exit code is preserved for the last thread.
 pub fn request_kill(index: usize, code: i32) {
     if index < MAX_PROCESSES {
         let process = &PROCESSES[index];
         process.exit_code.store(code, Ordering::Release);
         process.group_exit.store(true, Ordering::Release);
-        process.kill_requested.store(true, Ordering::Release);
+        process.kill.store(true, Ordering::Release);
+        let term = if code > 128 { (code - 128) as u32 } else { 0 };
+        process.term_signal.store(term, Ordering::Release);
     }
-}
-
-pub fn kill_requested(index: usize) -> bool {
-    index < MAX_PROCESSES && PROCESSES[index].kill_requested.load(Ordering::Acquire)
 }
 
 pub fn is_group_exit(index: usize) -> bool {
@@ -529,6 +842,35 @@ pub fn cwd(index: usize) -> String {
     String::from(PROCESSES[index].cwd.lock().as_str())
 }
 
+pub fn current_tid() -> u64 {
+    let tid = crate::sched::current_tid();
+    if tid != 0 {
+        tid
+    } else {
+        current_pid() as u64
+    }
+}
+
+/// Return the process table slot when `tid` is a live thread of `tgid`.
+/// Used by tgkill to validate the target pair.
+pub fn thread_process(tgid: u32, tid: u64) -> Option<usize> {
+    let index = index_for_pid(tgid)?;
+    crate::sched::thread_exists(index, tid).then_some(index)
+}
+
+/// One live thread row for the grouped `ps` output.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ThreadInfo {
+    pub pid: u32,
+    pub tid: u32,
+    pub state: u32,
+    pub cpu: u32,
+}
+
+pub fn thread_snapshot(out: &mut [ThreadInfo]) -> usize {
+    crate::sched::thread_snapshot(out)
+}
 
 pub fn pid(index: usize) -> u32 {
     if index >= MAX_PROCESSES {
@@ -559,16 +901,107 @@ pub fn credentials(index: usize) -> Option<(u32, u32)> {
         None
     } else {
         Some((
+            PROCESSES[index].euid.load(Ordering::Acquire),
+            PROCESSES[index].egid.load(Ordering::Acquire),
+        ))
+    }
+}
+
+pub fn real_credentials(index: usize) -> Option<(u32, u32)> {
+    if index >= MAX_PROCESSES {
+        None
+    } else {
+        Some((
             PROCESSES[index].uid.load(Ordering::Acquire),
             PROCESSES[index].gid.load(Ordering::Acquire),
         ))
     }
 }
 
+fn read_credentials(index: usize, effective: bool) -> Option<Credentials> {
+    let process = PROCESSES.get(index)?;
+    let (uid, gid) = if effective {
+        (
+            process.euid.load(Ordering::Acquire),
+            process.egid.load(Ordering::Acquire),
+        )
+    } else {
+        (
+            process.uid.load(Ordering::Acquire),
+            process.gid.load(Ordering::Acquire),
+        )
+    };
+    let mut groups = [0u32; MAX_GROUPS];
+    let limit = (process.group_count.load(Ordering::Acquire) as usize).min(MAX_GROUPS);
+    let mut index = 0usize;
+    while index < limit {
+        groups[index] = process.groups[index].load(Ordering::Acquire);
+        index += 1;
+    }
+    Some(Credentials {
+        uid,
+        gid,
+        groups,
+        group_count: limit,
+        umask: (process.umask.load(Ordering::Acquire) & 0o777) as u16,
+    })
+}
+
+pub fn effective_credentials(index: usize) -> Option<Credentials> {
+    read_credentials(index, true)
+}
+
+pub fn real_credentials_full(index: usize) -> Option<Credentials> {
+    read_credentials(index, false)
+}
+
+pub fn current_credentials_full() -> Credentials {
+    current_index()
+        .and_then(effective_credentials)
+        .unwrap_or_else(Credentials::root)
+}
+
 pub fn current_credentials() -> (u32, u32) {
     current_index()
         .and_then(credentials)
         .unwrap_or((0, 0))
+}
+
+pub fn set_groups(index: usize, groups: &[u32]) -> bool {
+    if index >= MAX_PROCESSES {
+        return false;
+    }
+    let process = &PROCESSES[index];
+    let limit = groups.len().min(MAX_GROUPS);
+    let mut position = 0usize;
+    while position < limit {
+        process.groups[position].store(groups[position], Ordering::Release);
+        position += 1;
+    }
+    while position < MAX_GROUPS {
+        process.groups[position].store(0, Ordering::Release);
+        position += 1;
+    }
+    process
+        .group_count
+        .store(limit as u8, Ordering::Release);
+    true
+}
+
+pub fn set_umask(index: usize, umask: u16) -> u16 {
+    if index >= MAX_PROCESSES {
+        return UMASK_DEFAULT;
+    }
+    let masked = (umask & 0o777) as u32;
+    let previous = PROCESSES[index].umask.swap(masked, Ordering::AcqRel);
+    (previous & 0o777) as u16
+}
+
+pub fn umask(index: usize) -> u16 {
+    if index >= MAX_PROCESSES {
+        return UMASK_DEFAULT;
+    }
+    (PROCESSES[index].umask.load(Ordering::Acquire) & 0o777) as u16
 }
 
 pub fn state(index: usize) -> u8 {
@@ -587,6 +1020,22 @@ pub fn exit_code(index: usize) -> i32 {
     }
 }
 
+/// True once a kill (SIGKILL, exit_group, sibling fault) was requested for
+/// this process. Main's parent-kill path and the thread group exit share it.
+pub fn kill_requested(index: usize) -> bool {
+    index < MAX_PROCESSES && PROCESSES[index].kill.load(Ordering::Acquire)
+}
+
+pub fn kill_requested_current() -> bool {
+    match current_index() {
+        Some(index) => {
+            PROCESSES[index].kill.load(Ordering::Acquire)
+                && !PROCESSES[index].group_exit.load(Ordering::Acquire)
+        }
+        None => false,
+    }
+}
+
 pub fn index_for_pid(pid: u32) -> Option<usize> {
     if pid == 0 {
         return None;
@@ -596,33 +1045,194 @@ pub fn index_for_pid(pid: u32) -> Option<usize> {
         .then_some(index)
 }
 
-/// Wait for a direct child to become a zombie. Returns the child exit code, or
-/// -1 for an invalid/foreign pid or a timeout. The slot is released only by
-/// the parent, so a child never waits forever on a reused pid by accident.
-pub fn wait(parent_pid: u32, child_pid: u32) -> i32 {
-    let Some(index) = index_for_pid(child_pid) else {
-        return -1;
-    };
-    if parent(index) != parent_pid {
-        return -1;
+pub fn set_state(index: usize, state: u8) {
+    if index < MAX_PROCESSES {
+        PROCESSES[index].state.store(state, Ordering::Release);
     }
-    let deadline = unsafe { core::arch::x86_64::_rdtsc() }
-        + crate::cpu::info().tsc_hz.max(1) * 5; // 5 s
-    while state(index) != ZOMBIE {
-        if unsafe { core::arch::x86_64::_rdtsc() } > deadline {
+}
+
+pub fn thread_id(index: usize) -> u64 {
+    if index >= MAX_PROCESSES {
+        0
+    } else {
+        PROCESSES[index].thread_id.load(Ordering::Acquire)
+    }
+}
+
+pub fn set_pending(index: usize, bits: u64) {
+    if index < MAX_PROCESSES {
+        PROCESSES[index].pending.fetch_or(bits, Ordering::AcqRel);
+    }
+}
+
+pub fn clear_pending(index: usize, bits: u64) {
+    if index < MAX_PROCESSES {
+        PROCESSES[index].pending.fetch_and(!bits, Ordering::AcqRel);
+    }
+}
+
+pub fn pending_mask(index: usize) -> u64 {
+    if index >= MAX_PROCESSES {
+        0
+    } else {
+        PROCESSES[index].pending.load(Ordering::Acquire)
+    }
+}
+
+pub fn blocked_mask(index: usize) -> u64 {
+    if index >= MAX_PROCESSES {
+        0
+    } else {
+        PROCESSES[index].blocked.load(Ordering::Acquire)
+    }
+}
+
+pub fn set_blocked_mask(index: usize, mask: u64) {
+    if index < MAX_PROCESSES {
+        PROCESSES[index].blocked.store(mask, Ordering::Release);
+    }
+}
+
+pub fn ignored_mask(index: usize) -> u64 {
+    if index >= MAX_PROCESSES {
+        0
+    } else {
+        PROCESSES[index].ignored.load(Ordering::Acquire)
+    }
+}
+
+pub fn set_ignored_mask(index: usize, mask: u64) {
+    if index < MAX_PROCESSES {
+        PROCESSES[index].ignored.store(mask, Ordering::Release);
+    }
+}
+
+pub fn term_signal(index: usize) -> u32 {
+    if index >= MAX_PROCESSES {
+        0
+    } else {
+        PROCESSES[index].term_signal.load(Ordering::Acquire)
+    }
+}
+
+fn find_child(parent_pid: u32, child_pid: i64) -> Option<usize> {
+    for index in 0..MAX_PROCESSES {
+        let process = &PROCESSES[index];
+        if process.state.load(Ordering::Acquire) == FREE || process.parent != parent_pid {
+            continue;
+        }
+        if child_pid > 0 && process.pid != child_pid as u32 {
+            continue;
+        }
+        if child_pid < -1 {
+            continue;
+        }
+        return Some(index);
+    }
+    None
+}
+
+/// Wait for a direct child to become a zombie. Returns the child exit code, or
+/// -1 for an invalid/foreign pid or a timeout. The kernel-shell caller uses
+/// pid 0 and keeps the bounded idle poll; a ring-3 parent blocks in the
+/// scheduler and is woken by the child exit path.
+pub fn wait(parent_pid: u32, child_pid: u32) -> i32 {
+    if parent_pid == 0 {
+        let Some(index) = index_for_pid(child_pid) else {
+            return -1;
+        };
+        if parent(index) != parent_pid {
             return -1;
         }
-        // The syscall entered with IF=0. `idle` enables interrupts and halts
-        // until the next timer, which lets the scheduler run the child.
-        crate::interrupts::idle();
+        let deadline = unsafe { core::arch::x86_64::_rdtsc() }
+            + crate::cpu::info().tsc_hz.max(1) * 5; // 5 s
+        while state(index) != ZOMBIE && state(index) != NOT_RESPONDING {
+            if unsafe { core::arch::x86_64::_rdtsc() } > deadline {
+                return -1;
+            }
+            // The syscall entered with IF=0. `idle` enables interrupts and halts
+            // until the next timer, which lets the scheduler run the child.
+            crate::interrupts::idle();
+        }
+        let code = exit_code(index);
+        release(index);
+        return code;
     }
-    let code = exit_code(index);
-    // The scheduler's idle reaper owns the last thread's stack and address
-    // space. The process slot can be released now; the parent cannot observe
-    // the pid after this. On a spawn failure the root is still here, so
-    // release also covers that cleanup path.
-    release(index);
-    code
+    let child = child_pid as i64;
+    loop {
+        let flags = interrupts::irq_save();
+        let guard = WAIT_LOCK.lock();
+        let Some(index) = find_child(parent_pid, child) else {
+            drop(guard);
+            interrupts::irq_restore(flags);
+            return -1;
+        };
+        let current = state(index);
+        if current == ZOMBIE || current == NOT_RESPONDING {
+            let code = exit_code(index);
+            drop(guard);
+            interrupts::irq_restore(flags);
+            release(index);
+            return code;
+        }
+        if crate::signals::interrupt_pending() {
+            drop(guard);
+            interrupts::irq_restore(flags);
+            return -1;
+        }
+        crate::sched::block_current();
+        drop(guard);
+        interrupts::irq_restore(flags);
+        crate::sched::wait_blocked();
+    }
+}
+
+/// `wait4(2)` for a ring-3 parent. Returns `(pid, wstatus)` on success, `(0, 0)`
+/// for WNOHANG with a running child, or a negative errno in the first tuple
+/// field. The status uses the Linux encoding: exit code in bits 8..15, or the
+/// terminating signal in bits 0..6.
+pub fn wait4_call(parent_pid: u32, child_pid: i64, options: u64) -> (i64, u32) {
+    if options & !1 != 0 || child_pid < -1 {
+        return (-22, 0);
+    }
+    loop {
+        let flags = interrupts::irq_save();
+        let guard = WAIT_LOCK.lock();
+        let Some(index) = find_child(parent_pid, child_pid) else {
+            drop(guard);
+            interrupts::irq_restore(flags);
+            return (-10, 0);
+        };
+        let current = state(index);
+        if current == ZOMBIE || current == NOT_RESPONDING {
+            let pid = PROCESSES[index].pid;
+            let code = exit_code(index);
+            let signal = term_signal(index);
+            drop(guard);
+            interrupts::irq_restore(flags);
+            release(index);
+            let status = if signal != 0 {
+                signal & 0x7f
+            } else {
+                ((code as u32) & 0xff) << 8
+            };
+            return (pid as i64, status);
+        }
+        if options & 1 != 0 {
+            drop(guard);
+            interrupts::irq_restore(flags);
+            return (0, 0);
+        }
+        if crate::signals::interrupt_pending() {
+            drop(guard);
+            interrupts::irq_restore(flags);
+            return (-4, 0);
+        }
+        crate::sched::block_current();
+        drop(guard);
+        interrupts::irq_restore(flags);
+        crate::sched::wait_blocked();
+    }
 }
 
 /// First address the per-process mmap cursor hands out. It must sit inside the
@@ -799,22 +1409,6 @@ pub fn current_index() -> Option<usize> {
     (index < MAX_PROCESSES).then_some(index)
 }
 
-pub fn current_tid() -> u64 {
-    let tid = crate::sched::current_tid();
-    if tid != 0 {
-        tid
-    } else {
-        current_pid() as u64
-    }
-}
-
-/// Return the pid of a live thread's process, or None when `tid` is not a
-/// live thread. Used by tgkill to validate the target pair.
-pub fn thread_process(tgid: u32, tid: u64) -> Option<usize> {
-    let index = index_for_pid(tgid)?;
-    crate::sched::thread_exists(index, tid).then_some(index)
-}
-
 /// Stable, C-compatible process snapshot used by the user-space `ps` command.
 /// The kernel copies this array into a validated user buffer; it never hands
 /// out pointers into the process table.
@@ -828,20 +1422,6 @@ pub struct Info {
     pub gid: u32,
     pub name: [u8; 16],
     pub threads: u32,
-}
-
-/// One live thread row for the grouped `ps` output.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct ThreadInfo {
-    pub pid: u32,
-    pub tid: u32,
-    pub state: u32,
-    pub cpu: u32,
-}
-
-pub fn thread_snapshot(out: &mut [ThreadInfo]) -> usize {
-    crate::sched::thread_snapshot(out)
 }
 
 pub fn snapshot(out: &mut [Info]) -> usize {
@@ -859,8 +1439,8 @@ pub fn snapshot(out: &mut [Info]) -> usize {
             pid: process.pid,
             parent: process.parent,
             state: state as u32,
-            uid: process.uid.load(Ordering::Acquire),
-            gid: process.gid.load(Ordering::Acquire),
+            uid: process.euid.load(Ordering::Acquire),
+            gid: process.egid.load(Ordering::Acquire),
             name: process.name,
             threads: process.threads.load(Ordering::Acquire),
         };

@@ -493,6 +493,7 @@ impl Services for Fake {
                 let (path, _) = self.open_entry(fd)?;
                 self.stat_key(&path)
             }
+            FdKind::Socket => Err(EBADF),
         }
     }
 
@@ -1027,9 +1028,7 @@ fn unsupported_syscalls_and_arch_prctl_return_enosys() {
     let mut fake = Fake::new();
     let address = fake.buffer_address();
     let unsupported = [
-        16,   // ioctl
         21,   // access
-        59,   // execve
         63,   // uname
         102,  // getuid
         202,  // futex
