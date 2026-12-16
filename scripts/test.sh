@@ -55,6 +55,9 @@ rustc --edition 2021 --test "$ROOT/tests/browser.rs" -o "$ROOT/build/browser-tes
 rustc --edition 2021 --test "$ROOT/tests/tls13.rs" -o "$ROOT/build/tls13-test" || exit 1
 "$ROOT/build/tls13-test" || exit 1
 
+rustc --edition 2021 --test "$ROOT/tests/orbital.rs" -o "$ROOT/build/orbital-test" || exit 1
+"$ROOT/build/orbital-test" || exit 1
+
 "$ROOT/scripts/build.sh" >/dev/null || exit 1
 # Boot from the real GPT/FAT image so AHCI and the GPT parser run against the
 # same block device that a USB stick would expose.

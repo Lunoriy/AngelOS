@@ -160,11 +160,13 @@ pub fn emit(text: &str, uart: bool, screen: bool) {
     // Every console line also reaches the boot log ring. Buffering does no I/O,
     // so a fault handler may log here; the disk write waits for a flush.
     crate::log::capture(text);
+    if text.contains("[fatal]") { crate::splash::panic_takeover(); }
     for byte in text.bytes() {
         if byte == b'\n' {
             emit_byte(b'\r', uart, screen);
         }
         emit_byte(byte, uart, screen);
+        if byte == b'\n' { crate::splash::orbital_tick(); }
     }
 }
 

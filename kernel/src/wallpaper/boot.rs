@@ -40,7 +40,7 @@ pub fn load() -> Report {
     surface.z = DESKTOP_Z;
     surface.opacity = OPAQUE;
     surface.invalidate_all();
-    compositor.frame();
+    // Keep the native boot owner visible until the login handoff.
     report.loaded = true;
     report.width = width;
     report.height = height;

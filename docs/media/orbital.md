@@ -26,18 +26,15 @@ The generated files are written to `build/boot-orbital/`:
 - `AngelOS_Orbital_Preview.png`
 - `AngelOS_Orbital_Storyboard.png`
 
-## Native boot integration (not implemented)
+## Native boot integration
 
 AngelOS uses its own no_std Rust kernel and UEFI loader, not Linux or Plymouth.
 The host renderer does not run inside the OS. MP4 and WebM are design exports,
-not required boot dependencies. A native implementation should render the
-animation in a bounded framebuffer region or use preprocessed monochrome
-assets, reserve the left third for actual kernel diagnostics, and preserve
-serial logging. Use elapsed time rather than blocking boot for nine seconds;
-exit the animation as soon as the shell or graphical session is ready.
-Never cover panic or failure diagnostics. Test framebuffer stride, pixel
-format, resolution fallback, headless boot and handoff in QEMU before enabling
-the animation by default.
+not required boot dependencies. The kernel renders a bounded monochrome mask
+of the approved artwork after the GOP framebuffer handoff. The left third keeps live boot diagnostics, while
+serial logging continues independently. Motion uses elapsed TSC time without
+waiting for a full loop. Login and panic take the display immediately.
+The host video remains a separate reference export.
 
 The existing `scripts/boot-video.sh` and its workflow remain unchanged:
 they record a real boot and must not be replaced by this design preview.

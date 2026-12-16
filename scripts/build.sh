@@ -21,6 +21,7 @@ esac
 
 cd "$ROOT"
 python3 "$ROOT/scripts/build-splash.py"
+python3 "$ROOT/scripts/build-orbital-mask.py"
 bash "$ROOT/scripts/build-user.sh"
 bash "$ROOT/scripts/build-packages.sh"
 cargo build --target x86_64-unknown-none --profile "$PROFILE" -p angelos-kernel
