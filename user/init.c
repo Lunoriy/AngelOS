@@ -364,7 +364,7 @@ static void shutdown_services(void) {
         }
         i64 pid = state->pid;
         log_stop_service(service->name, pid);
-        if (user_kill(pid) < 0) {
+        if (user_kill(pid, SIGTERM) < 0) {
             log_kill_failed(service->name, pid);
         }
         u64 waited = 0;

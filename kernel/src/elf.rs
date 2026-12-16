@@ -1,17 +1,27 @@
 //! ANGEL ELF — strict ELF64 executable loader for ring-3 processes.
 //!
-//! Only `ET_EXEC`/`EM_X86_64` images are accepted. Program headers are fully
-//! validated before any page is mapped; no trusted pointer from the image is
-//! ever followed by the kernel. User pages are allocated independently and
-//! mapped with U/S=1; kernel mappings never come from the executable.
+//! Only static `ET_EXEC`/`EM_X86_64` images are accepted. Program headers are
+//! fully validated before any page is mapped; no trusted pointer from the image
+//! is ever followed by the kernel. Dynamic executables, `PT_INTERP` and
+//! `PT_DYNAMIC` requests are rejected cleanly instead of being mapped. OSABI 3
+//! (Linux) and OSABI 0 (native, or Linux with the documented marker) are the
+//! only accepted ABI identities.
 
 use crate::{memmap, paging};
 
 const ELF_MAGIC: [u8; 4] = [0x7F, b'E', b'L', b'F'];
 const ELFCLASS64: u8 = 2;
 const ELFDATA2LSB: u8 = 1;
+pub const ELFOSABI_NONE: u8 = 0;
+pub const ELF_OSABI_LINUX: u8 = 3;
+/// Explicit `linux-run` marker for an ELF with `EI_OSABI == ELFOSABI_NONE`:
+/// `linux-run <path> --osabi-none-linux`. OSABI 3 needs no marker.
+pub const OSABI_NONE_LINUX_MARKER: &str = "--osabi-none-linux";
 const ET_EXEC: u16 = 2;
+const ET_DYN: u16 = 3;
 const EM_X86_64: u16 = 62;
+const PT_DYNAMIC: u32 = 2;
+const PT_INTERP: u32 = 3;
 const PT_LOAD: u32 = 1;
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
@@ -45,19 +55,26 @@ pub const EXITCODE: &[u8] = include_bytes!("../../build/user/exitcode.elf");
 pub const EXITSTATUS: &[u8] = include_bytes!("../../build/user/exitstatus.elf");
 pub const ARGS: &[u8] = include_bytes!("../../build/user/args.elf");
 pub const ARGSPAWN: &[u8] = include_bytes!("../../build/user/argspawn.elf");
+pub const PERMTEST: &[u8] = include_bytes!("../../build/user/permtest.elf");
 pub const IPC_TEST: &[u8] = include_bytes!("../../build/user/ipc_test.elf");
 pub const BAD: &[u8] = include_bytes!("../../build/user/bad.elf");
 pub const BAD_MAGIC: &[u8] = include_bytes!("../../build/user/badmagic.elf");
 pub const BAD_WX: &[u8] = include_bytes!("../../build/user/badwx.elf");
+pub const LINUX_PROBE: &[u8] = include_bytes!("../../build/user/linux-probe.elf");
+pub const LINUX_PROBE_CHILD: &[u8] = include_bytes!("../../build/user/linux-probe-child.elf");
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     TooShort,
     BadMagic,
     Not64Bit,
     NotLittleEndian,
+    UnsupportedOsabi,
     WrongType,
+    NotStatic,
     WrongMachine,
+    Interpreter,
+    Dynamic,
     BadHeaderSize,
     BadProgramHeaders,
     BadSegment,
@@ -68,6 +85,47 @@ pub enum Error {
     NoEntry,
     EntryNotExecutable,
     OutOfMemory,
+}
+
+/// Choose the process ABI from the ELF header. OSABI 3 is always Linux;
+/// ELFOSABI_NONE becomes Linux only with the documented explicit marker.
+pub fn abi_from_elf(bytes: &[u8], osabi_none_linux: bool) -> crate::linux_syscall::Abi {
+    use crate::linux_syscall::Abi;
+    if bytes.len() >= 8
+        && bytes[0..4] == ELF_MAGIC
+        && (bytes[7] == ELF_OSABI_LINUX || (bytes[7] == ELFOSABI_NONE && osabi_none_linux))
+    {
+        Abi::Linux
+    } else {
+        Abi::Native
+    }
+}
+
+impl Error {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Error::TooShort => "ELF image is truncated",
+            Error::BadMagic => "not an ELF image",
+            Error::Not64Bit => "ELF is not 64-bit",
+            Error::NotLittleEndian => "ELF is not little-endian",
+            Error::UnsupportedOsabi => "unsupported ELF OSABI (expected 3, or 0 with marker)",
+            Error::WrongType => "ELF is not an executable",
+            Error::NotStatic => "ELF is not a static executable",
+            Error::WrongMachine => "ELF is not x86-64",
+            Error::Interpreter => "ELF requests a dynamic interpreter",
+            Error::Dynamic => "ELF requests a dynamic linker",
+            Error::BadHeaderSize => "ELF header size is not 64 bytes",
+            Error::BadProgramHeaders => "ELF program headers are missing or truncated",
+            Error::BadSegment => "ELF has an invalid load segment",
+            Error::BadAlignment => "ELF segment alignment is invalid",
+            Error::BadAddress => "ELF segment is outside the user window",
+            Error::WriteExecute => "ELF segment is writable and executable",
+            Error::Overlap => "ELF load segments overlap",
+            Error::NoEntry => "ELF has no entry point",
+            Error::EntryNotExecutable => "ELF entry point is not executable",
+            Error::OutOfMemory => "out of memory while loading ELF",
+        }
+    }
 }
 
 pub struct LoadInfo {
@@ -114,7 +172,15 @@ pub fn validate(bytes: &[u8]) -> Result<u64, Error> {
     if bytes[5] != ELFDATA2LSB {
         return Err(Error::NotLittleEndian);
     }
-    if read_u16(bytes, 16).ok_or(Error::TooShort)? != ET_EXEC {
+    let osabi = bytes[7];
+    if osabi != ELFOSABI_NONE && osabi != ELF_OSABI_LINUX {
+        return Err(Error::UnsupportedOsabi);
+    }
+    let kind = read_u16(bytes, 16).ok_or(Error::TooShort)?;
+    if kind == ET_DYN {
+        return Err(Error::NotStatic);
+    }
+    if kind != ET_EXEC {
         return Err(Error::WrongType);
     }
     if read_u16(bytes, 18).ok_or(Error::TooShort)? != EM_X86_64 {
@@ -150,6 +216,12 @@ pub fn validate(bytes: &[u8]) -> Result<u64, Error> {
         let p_filesz = read_u64(bytes, offset + 32).ok_or(Error::BadProgramHeaders)?;
         let p_memsz = read_u64(bytes, offset + 40).ok_or(Error::BadProgramHeaders)?;
         let p_align = read_u64(bytes, offset + 48).ok_or(Error::BadProgramHeaders)?;
+        if p_type == PT_INTERP {
+            return Err(Error::Interpreter);
+        }
+        if p_type == PT_DYNAMIC {
+            return Err(Error::Dynamic);
+        }
         if p_type != PT_LOAD {
             continue;
         }

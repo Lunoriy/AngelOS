@@ -45,6 +45,8 @@ int main(void) {
         if (info->state == 2) {
             puts(" state=zombie");
         } else if (info->state == 3) {
+            puts(" state=not-responding");
+        } else if (info->state == 4) {
             puts(" state=stopped");
         } else {
             puts(" state=run");

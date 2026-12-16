@@ -71,6 +71,7 @@ mod nvme;
 mod paging;
 mod pci;
 mod permissions;
+mod pipes;
 mod pkg;
 mod pkg_net;
 mod pkg_shell;
@@ -81,6 +82,7 @@ mod profile;
 mod sched;
 mod serial;
 mod shell;
+mod signals;
 mod smp;
 mod splash;
 mod store;
@@ -101,8 +103,6 @@ mod editor;
 mod crypto;
 mod login;
 mod login_screen;
-mod pipes;
-mod signals;
 
 /// Kernel heap: slab allocator in front of the buddy frame allocator.
 #[global_allocator]
