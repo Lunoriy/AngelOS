@@ -27,3 +27,6 @@ theirs tests/xhci_hid.rs code=0
 commit code=0
 head is now 340b1f2
 340b1f2 fix(xhci): complete commands and enumerate HID devices
+stage gates
+gate check=0 build=0 docs=0 smoke=0
+stage record
