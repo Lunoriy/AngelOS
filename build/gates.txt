@@ -1,17 +1,18 @@
-branch=feat/proctools
-base=a4fdf87ffc9d4e3d4bea61ffdeb5da658507a503
+branch=ci/screenshots
+base=0999a943f1b58a5095a280d33886f9959db977bd
 reapply=false
-Switched to a new branch 'integrate/feat/proctools'
+Switched to a new branch 'integrate/ci/screenshots'
 M	build/gates.txt
-branch 'integrate/feat/proctools' set up to track 'origin/main'.
+branch 'integrate/ci/screenshots' set up to track 'origin/main'.
 checkout code=0
+Auto-merging README.md
 Automatic merge went well; stopped before committing as requested
 merge code=0
 unmerged: 
 main.rs: no conflict
 commit code=0
-head is now 09db85f
-09db85f feat: add the process tools
+head is now 968735a
+968735a ci: drop the temporary push trigger from the screenshots workflow
 stage gates
 gate check=0 build=0 docs=0 smoke=0
 stage record
