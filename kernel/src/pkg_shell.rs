@@ -40,6 +40,20 @@ impl pkg::Volume for VfsVolume {
         result.map(|_| ()).map_err(String::from)
     }
 
+    fn size(&mut self, path: &str) -> Result<usize, String> {
+        vfs::stat(path).map(|entry| entry.size).ok_or_else(|| format!("file {} does not exist", path))
+    }
+
+    fn read_at(&mut self, path: &str, offset: usize, out: &mut [u8]) -> Result<usize, String> {
+        vfs::read_at(path, offset, out, self.uid, self.gid).map_err(String::from)
+    }
+
+    fn write_at(&mut self, path: &str, offset: usize, data: &[u8]) -> Result<(), String> {
+        vfs::write_at(path, offset, data, self.uid, self.gid)
+            .map(|_| ())
+            .map_err(String::from)
+    }
+
     fn remove(&mut self, path: &str) -> Result<(), String> {
         vfs::unlink(path, self.uid, self.gid).map_err(String::from)
     }
@@ -203,6 +217,128 @@ impl pkg_net::Fetcher for KernelFetcher {
                 )),
             })
         }
+    }
+
+    fn fetch_stream(
+        &mut self,
+        url: &pkg_net::Url,
+        max_bytes: usize,
+        timeout_ms: u64,
+        sink: &mut dyn FnMut(&[u8]) -> Result<(), pkg_net::FetchError>,
+    ) -> Result<usize, pkg_net::FetchError> {
+        if !crate::net::ready() { return Err(pkg_net::FetchError::NoNetwork); }
+        let peer = browser::netwire::resolve(&url.host).map_err(|error| {
+            pkg_net::FetchError::Network(format!(
+                "cannot resolve '{}': {}; nothing was downloaded",
+                url.host,
+                error.as_str()
+            ))
+        })?;
+        let Some(mac) = crate::net::resolve(peer, ARP_BUDGET_MS) else {
+            return Err(pkg_net::FetchError::Network(format!(
+                "{} did not answer ARP within {} ms; nothing was downloaded",
+                crate::net::ip_text(peer),
+                ARP_BUDGET_MS
+            )));
+        };
+        let wire = browser::netwire::KernelWire::new(peer, mac);
+        let local_port = LOCAL_PORT_BASE.wrapping_add((crate::net::now_ms() & 0x3FFF) as u16);
+        let mut connection = browser::tcp::Connection::open(wire, peer, url.port, local_port, timeout_ms)
+            .map_err(|error| pkg_net::FetchError::Network(format!("cannot open {}: {}", url.text(), tcp_error_text(error))))?;
+        let mut decoder = pkg_net::HttpStream::new(max_bytes);
+        let mut shown = 0usize;
+        let mut feed = |raw: &[u8]| -> Result<bool, pkg_net::FetchError> {
+            decoder.feed(raw, sink)?;
+            let received = decoder.received_bytes();
+            if received.saturating_sub(shown) >= 64 * 1024 {
+                crate::kprintln!("[pkg] progress   {} / {} bytes", received, max_bytes.saturating_sub(1));
+                shown = received;
+            }
+            Ok(decoder.done())
+        };
+        let mut timed_out = false;
+        if url.secure {
+            let mut random = [0u8; 32];
+            let mut private = [0u8; 32];
+            if !browser::entropy(&mut random) || !browser::entropy(&mut private) {
+                return Err(pkg_net::FetchError::Network(String::from("TLS entropy unavailable")));
+            }
+            let mut client = browser::tls::Client::new(&url.host, random, private);
+            client.connect(&mut connection, browser::tls::PINS)
+                .map_err(|error| match error {
+                    browser::tls::TlsError::Io => pkg_net::FetchError::Timeout,
+                    other => pkg_net::FetchError::Network(format!("TLS to {} failed: {}", url.text(), other.text())),
+                })?;
+            connection.set_budget(timeout_ms);
+            let mut stream_error = None;
+            let result = client.get_stream(&mut connection, &url.path, timeout_ms, &mut |raw| {
+                match feed(raw) {
+                    Ok(false) => true,
+                    Ok(true) => false,
+                    Err(error) => {
+                        stream_error = Some(error);
+                        false
+                    }
+                }
+            });
+            if let Some(error) = stream_error {
+                connection.close();
+                return Err(error);
+            }
+            match result {
+                Ok(()) => {}
+                Err(browser::tls::TlsError::Io) => {
+                    connection.close();
+                    return Err(pkg_net::FetchError::Timeout);
+                }
+                Err(error) => {
+                    connection.close();
+                    return Err(pkg_net::FetchError::Network(format!(
+                        "TLS to {} failed: {}",
+                        url.text(),
+                        error.text()
+                    )));
+                }
+            }
+        } else {
+            let request = format!(
+                "GET {} HTTP/1.0\r\nHost: {}\r\nUser-Agent: AngelOS-Pkg/0.1\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+                url.path, url.host_header()
+            );
+            if !connection.send(request.as_bytes()) {
+                connection.close();
+                return Err(pkg_net::FetchError::Network(String::from("cannot send HTTP request")));
+            }
+            loop {
+                match connection.receive() {
+                    Some(raw) => {
+                        let done = match feed(&raw) {
+                            Ok(done) => done,
+                            Err(error) => {
+                                connection.close();
+                                return Err(error);
+                            }
+                        };
+                        if done {
+                            break;
+                        }
+                        connection.set_budget(timeout_ms);
+                    }
+                    None => {
+                        if !connection.is_closed() {
+                            timed_out = true;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        connection.close();
+        drop(feed);
+        if timed_out {
+            return Err(pkg_net::FetchError::Timeout);
+        }
+        decoder.finish()
     }
 
     fn now_ms(&mut self) -> u64 {

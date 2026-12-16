@@ -20,12 +20,20 @@ use pkg::{sha256_hex, Volume, VolumeEntry, INDEX_PATH, MANIFEST_NAME, PACKAGE_RO
 
 const ZERO_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
+const FAKE_VOLUME_BYTES: usize = 16 * 1024 * 1024;
+
 struct FakeVolume {
     dirs: BTreeSet<String>,
     files: BTreeMap<String, Vec<u8>>,
     max_file_bytes: usize,
     write_count: usize,
     fail_write_at: Option<usize>,
+    read_at_calls: usize,
+    write_at_calls: usize,
+    max_read_chunk: usize,
+    max_write_chunk: usize,
+    max_write_end: usize,
+    removed: Vec<String>,
 }
 
 impl FakeVolume {
@@ -44,9 +52,15 @@ impl FakeVolume {
         Self {
             dirs,
             files: BTreeMap::new(),
-            max_file_bytes: 4096,
+            max_file_bytes: FAKE_VOLUME_BYTES,
             write_count: 0,
             fail_write_at: None,
+            read_at_calls: 0,
+            write_at_calls: 0,
+            max_read_chunk: 0,
+            max_write_chunk: 0,
+            max_write_end: 0,
+            removed: Vec::new(),
         }
     }
 
@@ -115,10 +129,12 @@ impl Volume for FakeVolume {
         if self.dirs.contains(path) {
             return Err(format!("is a directory: {path}"));
         }
-        self.files
-            .remove(path)
-            .map(|_| ())
-            .ok_or_else(|| format!("file does not exist: {path}"))
+        if self.files.remove(path).is_some() {
+            self.removed.push(path.to_string());
+            Ok(())
+        } else {
+            Err(format!("file does not exist: {path}"))
+        }
     }
 
     fn mkdir(&mut self, path: &str) -> Result<(), String> {
@@ -226,6 +242,55 @@ impl Volume for FakeVolume {
             self.files.insert(to.to_string(), data);
             Ok(())
         }
+    }
+
+    fn size(&mut self, path: &str) -> Result<usize, String> {
+        self.files
+            .get(path)
+            .map(Vec::len)
+            .ok_or_else(|| format!("file does not exist: {path}"))
+    }
+
+    fn read_at(&mut self, path: &str, offset: usize, out: &mut [u8]) -> Result<usize, String> {
+        let count = {
+            let Some(data) = self.files.get(path) else {
+                return Err(format!("file does not exist: {path}"));
+            };
+            if offset > data.len() {
+                return Err(format!("offset {offset} is past the end of {path}"));
+            }
+            let count = (data.len() - offset).min(out.len());
+            out[..count].copy_from_slice(&data[offset..offset + count]);
+            count
+        };
+        self.read_at_calls += 1;
+        self.max_read_chunk = self.max_read_chunk.max(count);
+        Ok(count)
+    }
+
+    fn write_at(&mut self, path: &str, offset: usize, data: &[u8]) -> Result<(), String> {
+        let end = offset
+            .checked_add(data.len())
+            .ok_or_else(|| String::from("file size overflow"))?;
+        if end > self.max_file_bytes {
+            return Err(format!(
+                "file content exceeds {} bytes",
+                self.max_file_bytes
+            ));
+        }
+        {
+            let Some(file) = self.files.get_mut(path) else {
+                return Err(format!("file does not exist: {path}"));
+            };
+            if end > file.len() {
+                file.resize(end, 0);
+            }
+            file[offset..end].copy_from_slice(data);
+        }
+        self.write_at_calls += 1;
+        self.max_write_chunk = self.max_write_chunk.max(data.len());
+        self.max_write_end = self.max_write_end.max(end);
+        Ok(())
     }
 
     fn max_file_bytes(&self) -> usize {
@@ -355,10 +420,21 @@ fn http_404() -> Vec<u8> {
     b"HTTP/1.0 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec()
 }
 
+fn http_partial(declared_len: usize, body: &[u8]) -> Vec<u8> {
+    let mut response = format!(
+        "HTTP/1.0 200 OK\r\nContent-Length: {}\r\n\r\n",
+        declared_len
+    )
+    .into_bytes();
+    response.extend_from_slice(body);
+    response
+}
+
 struct FakeFetcher {
     responses: std::collections::VecDeque<Result<Vec<u8>, pkg_net::FetchError>>,
     calls: Vec<String>,
     now: u64,
+    stream_chunk_sizes: Vec<usize>,
 }
 
 impl FakeFetcher {
@@ -367,6 +443,7 @@ impl FakeFetcher {
             responses: responses.into(),
             calls: Vec::new(),
             now: 0,
+            stream_chunk_sizes: Vec::new(),
         }
     }
 }
@@ -384,6 +461,34 @@ impl pkg_net::Fetcher for FakeFetcher {
         self.responses
             .pop_front()
             .unwrap_or_else(|| panic!("unexpected fetch for {}", url.text()))
+    }
+
+    fn fetch_stream(
+        &mut self,
+        url: &pkg_net::Url,
+        max_bytes: usize,
+        timeout_ms: u64,
+        sink: &mut dyn FnMut(&[u8]) -> Result<(), pkg_net::FetchError>,
+    ) -> Result<usize, pkg_net::FetchError> {
+        assert_eq!(timeout_ms, pkg_net::ATTEMPT_TIMEOUT_MS);
+        self.calls.push(url.text());
+        self.now += 7;
+        let response = self
+            .responses
+            .pop_front()
+            .unwrap_or_else(|| panic!("unexpected fetch for {}", url.text()))?;
+        let mut decoder = pkg_net::HttpStream::new(max_bytes);
+        let chunk_sizes = &mut self.stream_chunk_sizes;
+        for piece in response.chunks(7000) {
+            decoder.feed(piece, &mut |chunk| {
+                chunk_sizes.push(chunk.len());
+                sink(chunk)
+            })?;
+            if decoder.done() {
+                break;
+            }
+        }
+        decoder.finish()
     }
 
     fn now_ms(&mut self) -> u64 {
@@ -780,4 +885,225 @@ fn local_volume_is_used_before_the_mirror() {
     assert_eq!(fetcher.calls.len(), 0);
     assert_eq!(prompter.prompts, 0);
     assert!(volume.exists("/usr/pkgs/hello/1.0.0/hello"));
+}
+
+// ---------------------------------------------------------------------------
+// Large files, chunked downloads and the minisign reader.
+// ---------------------------------------------------------------------------
+
+const WP84_PUBLIC_KEY: &str = "untrusted comment: minisign public key 5453455434385057\nRWRXUDg0VEVTVP1Zx5HmQ12uORAg1t/lnXMtDq2EGjw1ILQSXayZIFkD\n";
+const WP84_LARGE_PREHASHED_SIGNATURE: &str = "untrusted comment: wp84 test signature\nRURXUDg0VEVTVH5DXa/bGU+0m0Dk5ZPL7twVL7/WyD+VpVBRRj+zx4VD+Up+605jITanTWKmoCmekM2JqAiMMaRVHhZgJyRFLgE=\ntrusted comment: wp84 large prehashed\nWPSrh7mmCtaPww8tuNQ9EHG4OUQubw9FZ2kXVuc9+kOdvC/tpmBIdZAUcz2zpB1zuhALiP7MaVSKH3hPkWHhDA==\n";
+const WP84_LARGE_LEGACY_SIGNATURE: &str = "untrusted comment: wp84 test signature\nRWRXUDg0VEVTVBTcYPVQMOiOTf7dUZowMXP4CE02jkiMeXN/Q4rSrg1tkdjbLvjVVetx3nxUOL6j1R6V4hUgJ13V23R+862RTgU=\ntrusted comment: wp84 large legacy\n91r3Hoo1licWYjpe12iXUrs7vNQ3eZMKOaHw6HNTm9/wevEEXPlXkzvD1gJFKnSHJXsdbErBoWfO7Fi+fyLiAw==\n";
+const WP84_ARCHIVE_SIGNATURE: &str = "untrusted comment: wp84 test signature\nRURXUDg0VEVTVBn9/Kwxa0ICXfpVTMks40xwHsA3xOnDJeZ7AL63he3qna1qKjABCVsG2yGAQhdH09QoR3HjAIGwbf/nU7xiBg4=\ntrusted comment: wp84 large package archive\n5YloMhtGgHblZPFSgjIXDPlp+Q70JAetdiQAd5TrOeDgFZhGZUsQx7tffhPhXwVNZfNfnRRS7ik91vwCCoqpAA==\n";
+const WP84_LARGE_PAYLOAD_SHA256: &str = "af823fd36a33b1c18211350d158b7890e021003f5560256b8111a68acdc11d5c";
+const WP84_LARGE_ARCHIVE_SHA256: &str = "efe5b947dd40cb28d04278990ac60d6b2aa2e86f8ff27df2e98358ca07667a80";
+
+fn wp84_key() -> pkg_sig::PublicKey {
+    pkg_sig::parse_public_key(WP84_PUBLIC_KEY).expect("wp84 public key")
+}
+
+fn large_payload() -> Vec<u8> {
+    (0..64 * 1024 + 17)
+        .map(|index| ((index * 37 + 11) % 251) as u8)
+        .collect()
+}
+
+#[test]
+fn large_signed_package_streams_to_disk_and_installs() {
+    let payload = large_payload();
+    assert_eq!(sha256_hex(&payload), WP84_LARGE_PAYLOAD_SHA256);
+    let (archive, digest) = package_archive("big", "1.0.0", &[("big", &payload)]);
+    assert_eq!(archive.len(), 68608);
+    assert_eq!(digest, WP84_LARGE_ARCHIVE_SHA256);
+    let index = format!("big 1.0.0 {} {}\n", digest, archive.len());
+    let mut volume = FakeVolume::new();
+    let mut fetcher = FakeFetcher::new(vec![
+        Ok(http_ok(index.as_bytes())),
+        Ok(http_404()),
+        Ok(http_ok(&archive)),
+        Ok(http_ok(WP84_ARCHIVE_SIGNATURE.as_bytes())),
+    ]);
+    let mut prompter = FakePrompter::new(true);
+    let outcome = pkg_net::install(
+        &mut volume,
+        &mut fetcher,
+        &test_mirror(),
+        &wp84_key(),
+        &mut prompter,
+        "big",
+        None,
+        true,
+    )
+    .expect("large signed package install");
+    assert!(outcome.from_mirror);
+    assert!(outcome.package_signed);
+    assert!(!outcome.index_signed);
+    let archive_path = find_archive_path("big", "1.0.0");
+    assert_eq!(volume.read(&archive_path).unwrap(), archive);
+    assert_eq!(volume.read("/usr/pkgs/big/1.0.0/big").unwrap(), payload);
+    assert_eq!(fetcher.calls.len(), 4);
+    assert!(
+        fetcher.stream_chunk_sizes.len() > 1,
+        "expected several download chunks"
+    );
+    assert!(
+        fetcher
+            .stream_chunk_sizes
+            .iter()
+            .all(|size| *size <= pkg::STREAM_BUFFER_BYTES),
+        "download chunk over the limit: {:?}",
+        fetcher.stream_chunk_sizes
+    );
+    assert_eq!(
+        fetcher.stream_chunk_sizes.iter().sum::<usize>(),
+        archive.len()
+    );
+    assert!(volume.write_at_calls > 1);
+    assert!(volume.max_write_chunk <= pkg::STREAM_BUFFER_BYTES);
+    assert!(volume.max_write_end >= archive.len());
+    assert!(volume.read_at_calls > 1);
+    assert!(volume.max_read_chunk <= pkg::STREAM_BUFFER_BYTES);
+}
+
+#[test]
+fn minisign_reader_hashes_large_file_in_chunks() {
+    let payload = large_payload();
+    let key = wp84_key();
+    let expected_calls =
+        (payload.len() + pkg::STREAM_BUFFER_BYTES - 1) / pkg::STREAM_BUFFER_BYTES;
+    assert!(expected_calls > 1);
+    for (name, signature) in [
+        ("prehashed", WP84_LARGE_PREHASHED_SIGNATURE),
+        ("legacy", WP84_LARGE_LEGACY_SIGNATURE),
+    ] {
+        let mut read_calls = 0usize;
+        let mut max_chunk = 0usize;
+        let mut next_offset = 0usize;
+        pkg_sig::verify_minisign_reader(&key, signature, payload.len(), |offset, out| {
+            assert_eq!(offset, next_offset);
+            let count = (payload.len() - offset).min(out.len());
+            out[..count].copy_from_slice(&payload[offset..offset + count]);
+            read_calls += 1;
+            max_chunk = max_chunk.max(count);
+            next_offset += count;
+            Ok(count)
+        })
+        .unwrap_or_else(|error| panic!("{name} large minisign signature: {error:?}"));
+        assert_eq!(next_offset, payload.len());
+        assert_eq!(read_calls, expected_calls);
+        assert!(max_chunk <= pkg::STREAM_BUFFER_BYTES);
+    }
+    let mut read_calls = 0usize;
+    let error = pkg_sig::verify_minisign_reader(
+        &key,
+        WP84_LARGE_PREHASHED_SIGNATURE,
+        payload.len(),
+        |offset, out| {
+            let count = (payload.len() - offset).min(out.len());
+            out[..count].copy_from_slice(&payload[offset..offset + count]);
+            if offset == 0 {
+                out[0] ^= 1;
+            }
+            read_calls += 1;
+            Ok(count)
+        },
+    )
+    .expect_err("changed large file must fail");
+    assert!(matches!(error, pkg_sig::SigError::BadSignature));
+    assert_eq!(read_calls, expected_calls);
+}
+
+#[test]
+fn interrupted_download_leaves_no_partial_file() {
+    let payload = large_payload();
+    let (archive, digest) = package_archive("big", "1.0.0", &[("big", &payload)]);
+    let index = format!("big 1.0.0 {} {}\n", digest, archive.len());
+    let half = &archive[..archive.len() / 2];
+    let partial = http_partial(archive.len(), half);
+    let mut volume = FakeVolume::new();
+    let mut fetcher = FakeFetcher::new(vec![
+        Ok(http_ok(index.as_bytes())),
+        Ok(http_404()),
+        Ok(partial.clone()),
+        Ok(partial.clone()),
+        Ok(partial),
+    ]);
+    let mut prompter = FakePrompter::new(true);
+    let error = pkg_net::install(
+        &mut volume,
+        &mut fetcher,
+        &test_mirror(),
+        &wp84_key(),
+        &mut prompter,
+        "big",
+        None,
+        true,
+    )
+    .expect_err("half download must fail");
+    let archive_path = find_archive_path("big", "1.0.0");
+    assert!(error.text().contains("truncated"), "error was {}", error.text());
+    assert_eq!(fetcher.calls.len(), 5);
+    assert_eq!(fetcher.stream_chunk_sizes.iter().sum::<usize>(), half.len() * 3);
+    assert!(fetcher
+        .stream_chunk_sizes
+        .iter()
+        .all(|size| *size <= pkg::STREAM_BUFFER_BYTES));
+    assert!(volume.write_at_calls > 1);
+    assert!(volume.max_write_chunk <= pkg::STREAM_BUFFER_BYTES);
+    assert_eq!(volume.max_write_end, half.len());
+    assert_eq!(
+        volume
+            .removed
+            .iter()
+            .filter(|path| *path == &archive_path)
+            .count(),
+        3
+    );
+    assert!(!volume.exists(&archive_path));
+    assert!(!volume.exists(&format!("{}.sha256", archive_path)));
+    assert!(!volume.exists(INDEX_PATH));
+    assert!(!volume.exists("/usr/pkgs/big/1.0.0/big"));
+    assert!(volume.staged_entries().is_empty());
+}
+
+#[test]
+fn http_stream_decodes_chunked_body_in_bounded_chunks() {
+    let body: Vec<u8> = (0..9000).map(|index| (index % 251) as u8).collect();
+    let mut response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+    for piece in body.chunks(1500) {
+        response.extend_from_slice(format!("{:x}\r\n", piece.len()).as_bytes());
+        response.extend_from_slice(piece);
+        response.extend_from_slice(b"\r\n");
+    }
+    response.extend_from_slice(b"0\r\n\r\n");
+    let mut stream = pkg_net::HttpStream::new(body.len() + 1);
+    let mut decoded = Vec::new();
+    let mut chunk_sizes = Vec::new();
+    for byte in &response {
+        stream
+            .feed(&[*byte], &mut |chunk| {
+                chunk_sizes.push(chunk.len());
+                decoded.extend_from_slice(chunk);
+                Ok(())
+            })
+            .expect("chunked feed");
+        if stream.done() {
+            break;
+        }
+    }
+    assert_eq!(decoded, body);
+    assert!(stream.done());
+    assert_eq!(stream.finish().expect("complete chunked body"), body.len());
+    assert!(chunk_sizes.len() > 1);
+    assert!(chunk_sizes
+        .iter()
+        .all(|size| *size <= pkg::STREAM_BUFFER_BYTES));
+
+    let mut truncated = pkg_net::HttpStream::new(body.len() + 1);
+    let cut = response.len() - 40;
+    truncated
+        .feed(&response[..cut], &mut |_| Ok(()))
+        .expect("partial body waits for more bytes");
+    let error = truncated.finish().expect_err("truncated chunked body must fail");
+    assert!(matches!(error, pkg_net::FetchError::Truncated { .. }));
 }

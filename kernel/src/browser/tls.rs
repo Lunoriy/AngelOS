@@ -141,6 +141,14 @@ pub trait Transport {
     /// Return the next bytes from the peer, or `None` when nothing arrived
     /// before the transport's own deadline. A transport must not block forever.
     fn receive(&mut self) -> Option<Vec<u8>>;
+    /// Give the transport a fresh idle deadline. Transports without a deadline
+    /// ignore this.
+    fn reset_deadline(&mut self, _timeout_ms: u64) {}
+    /// True after the peer closed or reset the connection. A transport that
+    /// cannot tell ignores this.
+    fn is_closed(&self) -> bool {
+        false
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -808,6 +816,42 @@ impl Client {
             return Err(TlsError::Io);
         }
         Ok(response)
+    }
+
+    /// Send an HTTP GET and deliver decrypted bytes as TLS records arrive.
+    /// Returning false from `sink` stops the transfer. `idle_timeout_ms` is the
+    /// deadline for each read from the transport.
+    pub fn get_stream<T: Transport>(
+        &mut self,
+        transport: &mut T,
+        path: &str,
+        idle_timeout_ms: u64,
+        sink: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<(), TlsError> {
+        let request = alloc::format!(
+            "GET {} HTTP/1.0\r\nHost: {}\r\nUser-Agent: AngelOS-Pkg/0.1\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+            path, self.host
+        );
+        self.send_encrypted(transport, CONTENT_APPLICATION_DATA, request.as_bytes())?;
+        while !self.closed {
+            if !self.plaintext.is_empty() {
+                let data = core::mem::take(&mut self.plaintext);
+                if !sink(&data) { return Ok(()); }
+                continue;
+            }
+            transport.reset_deadline(idle_timeout_ms);
+            match self.receive_once(transport) {
+                Ok(()) => {},
+                Err(TlsError::Io) => {
+                    if transport.is_closed() {
+                        break;
+                    }
+                    return Err(TlsError::Io);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
     }
 
     fn send_plain<T: Transport>(&mut self, transport: &mut T, kind: u8, data: &[u8]) -> Result<(), TlsError> {

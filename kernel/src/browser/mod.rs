@@ -412,6 +412,14 @@ impl tls::Transport for tcp::Connection<netwire::KernelWire> {
     fn receive(&mut self) -> Option<Vec<u8>> {
         tcp::Connection::receive(self)
     }
+
+    fn reset_deadline(&mut self, timeout_ms: u64) {
+        tcp::Connection::set_budget(self, timeout_ms);
+    }
+
+    fn is_closed(&self) -> bool {
+        tcp::Connection::is_closed(self)
+    }
 }
 
 /// Fill `out` from RDRAND. False means the CPU could not: there is no fallback,

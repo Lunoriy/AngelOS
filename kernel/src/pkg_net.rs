@@ -9,8 +9,10 @@
 //!   trailing slashes ignored;
 //! - every download has a 5000 ms attempt timeout, and a stall, timeout or
 //!   truncated response is retried at most twice;
-//! - a download is complete before anything is written: HTTP status, size,
-//!   sha256 from the index, then the minisign signature if one is present;
+//! - package archives stream to the volume in chunks of at most
+//!   `pkg::STREAM_BUFFER_BYTES`; the SHA-256 and the optional minisign
+//!   signature are checked from the stored file, and a partial file is removed
+//!   on any transport error, size mismatch or hash mismatch;
 //! - the index signature is checked with the release key compiled into the
 //!   kernel image; an unsigned index needs a typed `yes` and stays a warning.
 
@@ -31,8 +33,6 @@ pub const MAX_RETRIES: usize = 2;
 pub const MAX_INDEX_BYTES: usize = 64 * 1024;
 /// Upper bound for a minisign signature file.
 pub const MAX_SIGNATURE_BYTES: usize = 4 * 1024;
-/// Upper bound for a package archive.
-pub const MAX_ARCHIVE_BYTES: usize = 8 * 1024 * 1024;
 /// The release public key that ships in this kernel image.
 pub const RELEASE_KEY_TEXT: &str = include_str!("../../docs/keys/angelos-release.pub");
 
@@ -366,10 +366,12 @@ pub enum FetchError {
     Status(u16),
     /// The bytes are not a usable HTTP response.
     BadResponse(String),
+    /// Writing a received chunk to storage failed.
+    Storage(String),
 }
 
 /// Why a `pkg update` or mirror install did not finish. Every message says what
-/// failed and that nothing was written.
+/// failed and that no partial file was kept.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NetError {
     NoNetwork,
@@ -461,7 +463,7 @@ impl NetError {
             ),
             NetError::Network(detail) => detail.clone(),
             NetError::NotFound { url } => format!(
-                "not on the mirror: {} answered HTTP 404; nothing was written",
+                "not on the mirror: {} answered HTTP 404; no partial file was kept",
                 url
             ),
             NetError::PackageNotFound {
@@ -473,14 +475,14 @@ impl NetError {
                 name, version, url
             ),
             NetError::HttpStatus { url, status } => {
-                format!("{} answered HTTP {}; nothing was written", url, status)
+                format!("{} answered HTTP {}; no partial file was kept", url, status)
             }
             NetError::Stalled {
                 url,
                 timeout_ms,
                 attempts,
             } => format!(
-                "download stalled at {} ({} attempts, {} ms each); nothing was written",
+                "download stalled at {} ({} attempts, {} ms each); no partial file was kept",
                 url, attempts, timeout_ms
             ),
             NetError::TimedOut {
@@ -488,7 +490,7 @@ impl NetError {
                 timeout_ms,
                 attempts,
             } => format!(
-                "download timed out at {} ({} attempts, {} ms each); nothing was written",
+                "download timed out at {} ({} attempts, {} ms each); no partial file was kept",
                 url, attempts, timeout_ms
             ),
             NetError::Truncated {
@@ -499,18 +501,18 @@ impl NetError {
             } => {
                 if *expected > 0 {
                     format!(
-                        "download from {} was truncated: the response promised {} bytes, {} arrived ({} attempts); nothing was written",
+                        "download from {} was truncated: the response promised {} bytes, {} arrived ({} attempts); no partial file was kept",
                         url, expected, got, attempts
                     )
                 } else {
                     format!(
-                        "download from {} was truncated after {} bytes ({} attempts); nothing was written",
+                        "download from {} was truncated after {} bytes ({} attempts); no partial file was kept",
                         url, got, attempts
                     )
                 }
             }
             NetError::TooLarge { url, limit } => format!(
-                "download from {} is larger than the {} byte limit; nothing was written",
+                "download from {} is larger than the {} byte limit; no partial file was kept",
                 url, limit
             ),
             NetError::IndexTooLarge { size, limit } => format!(
@@ -518,7 +520,7 @@ impl NetError {
                 size, limit
             ),
             NetError::BadResponse { url, detail } => format!(
-                "{} did not answer with a usable HTTP response: {}; nothing was written",
+                "{} did not answer with a usable HTTP response: {}; no partial file was kept",
                 url, detail
             ),
             NetError::BadIndex(detail) => format!(
@@ -549,7 +551,7 @@ impl NetError {
                 expected,
                 got,
             } => format!(
-                "size mismatch for '{}' {}: the index says {} bytes, the mirror sent {} bytes; the download was discarded and nothing was written",
+                "size mismatch for '{}' {}: the index says {} bytes, the mirror sent {} bytes; the partial download was removed and nothing was installed",
                 name, version, expected, got
             ),
             NetError::Sha256Mismatch {
@@ -558,11 +560,11 @@ impl NetError {
                 expected,
                 got,
             } => format!(
-                "sha256 mismatch for '{}' {}: the index says {}, the download has {}; the download was discarded and nothing was written",
+                "sha256 mismatch for '{}' {}: the index says {}, the download has {}; the partial download was removed and nothing was installed",
                 name, version, expected, got
             ),
             NetError::BadPackageSignature { url, detail } => format!(
-                "the package signature from {} is not valid: {}; the download was discarded and nothing was written",
+                "the package signature from {} is not valid: {}; the partial download was removed and nothing was installed",
                 url, detail
             ),
             NetError::UnsignedRefused => String::from(
@@ -588,6 +590,7 @@ fn find_header_end(bytes: &[u8]) -> Option<(usize, usize)> {
     None
 }
 
+#[derive(Clone, Copy)]
 struct ResponseHead {
     status: u16,
     content_length: Option<usize>,
@@ -828,8 +831,313 @@ pub trait Fetcher {
         max_bytes: usize,
         timeout_ms: u64,
     ) -> Result<Vec<u8>, FetchError>;
+    /// Deliver a response body in chunks of at most
+    /// `pkg::STREAM_BUFFER_BYTES`. Implementations must not collect the whole
+    /// body before calling `sink`: the package archive is written and hashed
+    /// chunk by chunk.
+    fn fetch_stream(
+        &mut self,
+        url: &Url,
+        max_bytes: usize,
+        timeout_ms: u64,
+        sink: &mut dyn FnMut(&[u8]) -> Result<(), FetchError>,
+    ) -> Result<usize, FetchError>;
     /// Monotonic milliseconds, for the transfer speed line only.
     fn now_ms(&mut self) -> u64;
+}
+
+#[derive(Clone, Copy)]
+enum StreamState {
+    Plain,
+    ChunkSize,
+    ChunkData(usize),
+    ChunkCrLf,
+    Trailer,
+    Done,
+}
+
+/// Largest HTTP response header the streaming decoder keeps.
+const MAX_HTTP_HEADER_BYTES: usize = 8 * 1024;
+/// Largest HTTP chunk-size or trailer line the streaming decoder keeps.
+const MAX_HTTP_LINE_BYTES: usize = 1024;
+
+/// Incrementally decode one HTTP response. Body bytes reach the sink in
+/// chunks of at most [`pkg::STREAM_BUFFER_BYTES`]; the complete body is never
+/// kept in memory.
+pub struct HttpStream {
+    header: Vec<u8>,
+    head: Option<ResponseHead>,
+    pending: Vec<u8>,
+    state: StreamState,
+    received: usize,
+    limit: usize,
+}
+
+fn emit_chunks(
+    received: &mut usize,
+    limit: usize,
+    bytes: &[u8],
+    sink: &mut dyn FnMut(&[u8]) -> Result<(), FetchError>,
+) -> Result<(), FetchError> {
+    for chunk in bytes.chunks(pkg::STREAM_BUFFER_BYTES) {
+        if chunk.len() > limit.saturating_sub(*received) {
+            return Err(FetchError::TooLarge { limit });
+        }
+        sink(chunk)?;
+        *received += chunk.len();
+    }
+    Ok(())
+}
+
+impl HttpStream {
+    pub fn new(limit: usize) -> Self {
+        Self {
+            header: Vec::new(),
+            head: None,
+            pending: Vec::new(),
+            state: StreamState::Plain,
+            received: 0,
+            limit,
+        }
+    }
+
+    pub fn done(&self) -> bool {
+        matches!(self.state, StreamState::Done)
+    }
+
+    pub fn received_bytes(&self) -> usize {
+        self.received
+    }
+
+    pub fn feed(
+        &mut self,
+        raw: &[u8],
+        sink: &mut dyn FnMut(&[u8]) -> Result<(), FetchError>,
+    ) -> Result<(), FetchError> {
+        if self.done() {
+            return Ok(());
+        }
+        let body = if self.head.is_none() {
+            let mut consumed = 0usize;
+            let mut header_done = false;
+            while consumed < raw.len() {
+                let byte = raw[consumed];
+                consumed += 1;
+                self.header.push(byte);
+                if self.header.len() > MAX_HTTP_HEADER_BYTES {
+                    return Err(FetchError::BadResponse(String::from(
+                        "HTTP header exceeds the 8192 byte limit",
+                    )));
+                }
+                if byte == b'\n' && find_header_end(&self.header).is_some() {
+                    header_done = true;
+                    break;
+                }
+            }
+            if !header_done {
+                return Ok(());
+            }
+            let (head, body_start) = parse_head(&self.header)?;
+            if body_start != self.header.len() {
+                return Err(FetchError::BadResponse(String::from(
+                    "invalid HTTP header terminator",
+                )));
+            }
+            if head.status == 404 {
+                return Err(FetchError::NotFound);
+            }
+            if head.status != 200 {
+                return Err(FetchError::Status(head.status));
+            }
+            if let Some(length) = head.content_length {
+                if length > self.limit {
+                    return Err(FetchError::TooLarge { limit: self.limit });
+                }
+            }
+            self.state = if head.chunked {
+                StreamState::ChunkSize
+            } else if head.content_length == Some(0) {
+                StreamState::Done
+            } else {
+                StreamState::Plain
+            };
+            self.header.clear();
+            self.head = Some(head);
+            &raw[consumed..]
+        } else {
+            raw
+        };
+        self.feed_body(body, sink)
+    }
+
+    fn feed_body(
+        &mut self,
+        mut input: &[u8],
+        sink: &mut dyn FnMut(&[u8]) -> Result<(), FetchError>,
+    ) -> Result<(), FetchError> {
+        const PENDING_CAP: usize = pkg::STREAM_BUFFER_BYTES + MAX_HTTP_LINE_BYTES;
+        loop {
+            self.advance(sink)?;
+            if self.done() || input.is_empty() {
+                return Ok(());
+            }
+            if self.pending.len() >= PENDING_CAP {
+                return Err(FetchError::BadResponse(String::from(
+                    "HTTP framing buffer exceeds the stream buffer limit",
+                )));
+            }
+            let take = input.len().min(PENDING_CAP - self.pending.len());
+            self.pending.extend_from_slice(&input[..take]);
+            input = &input[take..];
+        }
+    }
+
+    fn advance(
+        &mut self,
+        sink: &mut dyn FnMut(&[u8]) -> Result<(), FetchError>,
+    ) -> Result<(), FetchError> {
+        loop {
+            match self.state {
+                StreamState::Done => break,
+                StreamState::Plain => {
+                    if self.pending.is_empty() {
+                        break;
+                    }
+                    let wanted = self
+                        .head
+                        .as_ref()
+                        .and_then(|head| head.content_length)
+                        .map(|length| length.saturating_sub(self.received))
+                        .unwrap_or(self.pending.len());
+                    let take = self.pending.len().min(wanted);
+                    if take == 0 {
+                        break;
+                    }
+                    emit_chunks(
+                        &mut self.received,
+                        self.limit,
+                        &self.pending[..take],
+                        sink,
+                    )?;
+                    self.pending.drain(..take);
+                    if let Some(length) = self
+                        .head
+                        .as_ref()
+                        .and_then(|head| head.content_length)
+                    {
+                        if self.received == length {
+                            self.state = StreamState::Done;
+                            break;
+                        }
+                    }
+                }
+                StreamState::ChunkSize => {
+                    let Some(end) = find_crlf(&self.pending) else {
+                        if self.pending.len() > MAX_HTTP_LINE_BYTES {
+                            return Err(FetchError::BadResponse(String::from(
+                                "HTTP chunk size line is too long",
+                            )));
+                        }
+                        break;
+                    };
+                    let line = &self.pending[..end];
+                    let size_text = core::str::from_utf8(
+                        line.split(|byte| *byte == b';').next().unwrap_or(&[]),
+                    )
+                    .map_err(|_| {
+                        FetchError::BadResponse(String::from("invalid HTTP chunk size"))
+                    })?
+                    .trim();
+                    if size_text.is_empty() {
+                        return Err(FetchError::BadResponse(String::from(
+                            "an HTTP chunk has no size",
+                        )));
+                    }
+                    let size = usize::from_str_radix(size_text, 16).map_err(|_| {
+                        FetchError::BadResponse(format!("invalid HTTP chunk size '{}'", size_text))
+                    })?;
+                    if size > self.limit {
+                        return Err(FetchError::TooLarge { limit: self.limit });
+                    }
+                    self.pending.drain(..end + 2);
+                    self.state = if size == 0 {
+                        StreamState::Trailer
+                    } else {
+                        StreamState::ChunkData(size)
+                    };
+                }
+                StreamState::ChunkData(remaining) => {
+                    if self.pending.is_empty() {
+                        break;
+                    }
+                    let take = remaining.min(self.pending.len());
+                    emit_chunks(
+                        &mut self.received,
+                        self.limit,
+                        &self.pending[..take],
+                        sink,
+                    )?;
+                    self.pending.drain(..take);
+                    self.state = if take == remaining {
+                        StreamState::ChunkCrLf
+                    } else {
+                        StreamState::ChunkData(remaining - take)
+                    };
+                }
+                StreamState::ChunkCrLf => {
+                    if self.pending.len() < 2 {
+                        break;
+                    }
+                    if !self.pending.starts_with(b"\r\n") {
+                        return Err(FetchError::BadResponse(String::from(
+                            "an HTTP chunk is not followed by CRLF",
+                        )));
+                    }
+                    self.pending.drain(..2);
+                    self.state = StreamState::ChunkSize;
+                }
+                StreamState::Trailer => {
+                    let Some(end) = find_crlf(&self.pending) else {
+                        if self.pending.len() > MAX_HTTP_HEADER_BYTES {
+                            return Err(FetchError::BadResponse(String::from(
+                                "HTTP trailer is too long",
+                            )));
+                        }
+                        break;
+                    };
+                    self.pending.drain(..end + 2);
+                    if end == 0 {
+                        self.state = StreamState::Done;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn finish(&self) -> Result<usize, FetchError> {
+        let Some(head) = self.head else {
+            return Err(FetchError::Truncated {
+                expected: 0,
+                got: self.received,
+            });
+        };
+        if head.chunked && !self.done() {
+            return Err(FetchError::Truncated {
+                expected: 0,
+                got: self.received,
+            });
+        }
+        if let Some(expected) = head.content_length {
+            if self.received != expected {
+                return Err(FetchError::Truncated {
+                    expected,
+                    got: self.received,
+                });
+            }
+        }
+        Ok(self.received)
+    }
 }
 
 /// Asked before an unsigned index is accepted. Only `true` (a typed `yes` in
@@ -873,6 +1181,7 @@ fn attempt_error(url: &str, error: FetchError, attempts: usize) -> NetError {
             got,
             attempts,
         },
+        FetchError::Storage(detail) => NetError::Write(detail),
     }
 }
 
@@ -1127,41 +1436,81 @@ pub fn install<F: Fetcher + ?Sized, P: Prompter + ?Sized>(
     let entry = entry.clone();
 
     let archive_url = mirror.package_url(&entry.name, &entry.version);
-    let limit = if entry.size > MAX_ARCHIVE_BYTES as u64 {
-        MAX_ARCHIVE_BYTES
-    } else {
-        (entry.size as usize)
-            .saturating_add(1)
-            .min(MAX_ARCHIVE_BYTES)
-    };
-    let archive = match fetch_retry(fetcher, &archive_url, limit) {
-        Ok(body) => body,
-        Err(NetError::NotFound { .. }) => {
-            return Err(NetError::PackageNotFound {
-                name: entry.name.clone(),
-                version: entry.version.clone(),
-                url: archive_url.text(),
+    let volume_limit = volume.max_file_bytes();
+    let archive_size = usize::try_from(entry.size).map_err(|_| NetError::Write(
+        String::from("package size cannot be represented on this machine")))?;
+    if archive_size > volume_limit {
+        return Err(NetError::Write(format!(
+            "the package archive is {} bytes and does not fit the volume limit of {} bytes",
+            archive_size, volume_limit
+        )));
+    }
+    let archive_path = format!("{}/{}-{}.tar", pkg::PACKAGE_ROOT, entry.name, entry.version);
+    let mut attempts = 0usize;
+    let (downloaded, digest) = loop {
+        attempts += 1;
+        volume.write(&archive_path, &[])
+            .map_err(|error| NetError::Write(format!("cannot create {}: {}", archive_path, error)))?;
+        let mut hash = pkg::Sha256::new();
+        let mut written = 0usize;
+        let fetched = fetcher.fetch_stream(&archive_url, archive_size.saturating_add(1),
+            ATTEMPT_TIMEOUT_MS, &mut |chunk| {
+                if chunk.len() > pkg::STREAM_BUFFER_BYTES {
+                    return Err(FetchError::BadResponse(format!(
+                        "the transport delivered a {} byte chunk, over the {} byte stream buffer limit",
+                        chunk.len(),
+                        pkg::STREAM_BUFFER_BYTES
+                    )));
+                }
+                let next = written.checked_add(chunk.len())
+                    .filter(|next| *next <= archive_size)
+                    .ok_or(FetchError::TooLarge { limit: archive_size })?;
+                volume.write_at(&archive_path, written, chunk).map_err(|error| {
+                    FetchError::Storage(format!("cannot write {}: {}", archive_path, error))
+                })?;
+                hash.update(chunk);
+                written = next;
+                Ok(())
             });
+        match fetched {
+            Ok(size) => {
+                if size != written {
+                    let _ = volume.remove(&archive_path);
+                    return Err(NetError::SizeMismatch {
+                        name: entry.name.clone(), version: entry.version.clone(),
+                        expected: written as u64, got: size as u64,
+                    });
+                }
+                break (size, hash.finish());
+            }
+            Err(error) => {
+                let _ = volume.remove(&archive_path);
+                if matches!(error, FetchError::Stall | FetchError::Timeout | FetchError::Truncated { .. })
+                    && attempts <= MAX_RETRIES { continue; }
+                if matches!(error, FetchError::NotFound) {
+                    return Err(NetError::PackageNotFound {
+                        name: entry.name.clone(), version: entry.version.clone(), url: archive_url.text(),
+                    });
+                }
+                return Err(attempt_error(&archive_url.text(), error, attempts));
+            }
         }
-        Err(other) => return Err(other),
     };
-    bytes += archive.len() as u64;
-
-    if archive.len() as u64 != entry.size {
+    bytes += downloaded as u64;
+    if downloaded as u64 != entry.size {
+        let _ = volume.remove(&archive_path);
         return Err(NetError::SizeMismatch {
-            name: entry.name.clone(),
-            version: entry.version.clone(),
-            expected: entry.size,
-            got: archive.len() as u64,
+            name: entry.name.clone(), version: entry.version.clone(),
+            expected: entry.size, got: downloaded as u64,
         });
     }
-    let digest = pkg::sha256_hex(&archive);
-    if digest != entry.sha256 {
+    let mut digest_text = String::with_capacity(64);
+    for byte in digest { digest_text.push_str(&format!("{:02x}", byte)); }
+    if digest_text != entry.sha256 {
+        let _ = volume.remove(&archive_path);
         return Err(NetError::Sha256Mismatch {
-            name: entry.name.clone(),
-            version: entry.version.clone(),
-            expected: entry.sha256.clone(),
-            got: digest,
+            name: entry.name.clone(), version: entry.version.clone(),
+            expected: entry.sha256.clone(), got: digest_text,
         });
     }
 
@@ -1169,37 +1518,29 @@ pub fn install<F: Fetcher + ?Sized, P: Prompter + ?Sized>(
     let package_signed = match fetch_retry(fetcher, &signature_url, MAX_SIGNATURE_BYTES) {
         Ok(signature) => {
             bytes += signature.len() as u64;
-            let signature_text =
-                String::from_utf8(signature).map_err(|_| NetError::BadPackageSignature {
-                    url: signature_url.text(),
-                    detail: String::from("the signature file is not valid UTF-8"),
-                })?;
-            pkg_sig::verify_minisign(public_key, &signature_text, &archive).map_err(|error| {
-                NetError::BadPackageSignature {
-                    url: signature_url.text(),
-                    detail: String::from(error.text()),
+            let signature_text = match String::from_utf8(signature) {
+                Ok(text) => text,
+                Err(_) => {
+                    let _ = volume.remove(&archive_path);
+                    return Err(NetError::BadPackageSignature {
+                        url: signature_url.text(), detail: String::from("the signature file is not valid UTF-8"),
+                    });
                 }
-            })?;
+            };
+            if let Err(error) = pkg_sig::verify_minisign_reader(public_key, &signature_text,
+                archive_size, |offset, out| volume.read_at(&archive_path, offset, out).map_err(|_| ())) {
+                let _ = volume.remove(&archive_path);
+                return Err(NetError::BadPackageSignature {
+                    url: signature_url.text(), detail: String::from(error.text()),
+                });
+            }
             true
         }
         Err(NetError::NotFound { .. }) => false,
-        Err(other) => return Err(other),
+        Err(other) => { let _ = volume.remove(&archive_path); return Err(other); }
     };
 
-    let volume_limit = volume.max_file_bytes();
-    if archive.len() > volume_limit {
-        return Err(NetError::Write(format!(
-            "the package archive is {} bytes and does not fit the volume limit of {} bytes; nothing was written",
-            archive.len(),
-            volume_limit
-        )));
-    }
-
-    let archive_path = format!("{}/{}-{}.tar", pkg::PACKAGE_ROOT, entry.name, entry.version);
     let sidecar_path = format!("{}.sha256", archive_path);
-    volume
-        .write(&archive_path, &archive)
-        .map_err(|error| NetError::Write(format!("cannot write {}: {}", archive_path, error)))?;
     let sidecar = format!("{}  {}-{}.tar\n", entry.sha256, entry.name, entry.version);
     if let Err(error) = volume.write(&sidecar_path, sidecar.as_bytes()) {
         let _ = volume.remove(&archive_path);
