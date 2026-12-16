@@ -1046,3 +1046,8 @@ pub mod windows;
 pub mod platform;
 #[cfg(any(target_os = "none", target_os = "uefi"))]
 pub mod shell;
+
+#[cfg(feature = "desktop-pet")]
+pub mod desktop_pet;
+#[cfg(feature = "desktop-pet")]
+mod pet_model;
