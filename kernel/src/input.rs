@@ -17,11 +17,15 @@ use crate::xhci_core::{MouseEvent, Pointer};
 const STATUS: u16 = 0x64;
 const DATA: u16 = 0x60;
 
-static mut SHIFT: bool = false;
-static mut CONTROL: bool = false;
-static mut ALT: bool = false;
 static mut CAPS: bool = false;
 static mut EXTENDED: bool = false;
+/// PS/2 held state in USB HID modifier-bit positions.
+static mut PS2_MODIFIERS: u8 = 0;
+
+pub fn ps2_modifiers() -> u8 {
+    // SAFETY: only the shell thread polls either keyboard.
+    unsafe { PS2_MODIFIERS }
+}
 static mut PENDING: [u8; 6] = [0; 6];
 static mut PENDING_INDEX: usize = 0;
 static mut PENDING_LEN: usize = 0;
@@ -131,7 +135,16 @@ fn translate(code: u8) -> Option<u8> {
         if EXTENDED {
             EXTENDED = false;
             if make == 0x38 {
-                ALT = !released;
+                if released { PS2_MODIFIERS &= !0x40; } else { PS2_MODIFIERS |= 0x40; }
+                return None;
+            }
+            if make == 0x1D {
+                if released { PS2_MODIFIERS &= !0x10; } else { PS2_MODIFIERS |= 0x10; }
+                return None;
+            }
+            if make == 0x5B || make == 0x5C {
+                let bit = if make == 0x5B { 0x08 } else { 0x80 };
+                if released { PS2_MODIFIERS &= !bit; } else { PS2_MODIFIERS |= bit; }
                 return None;
             }
             if released {
@@ -154,15 +167,16 @@ fn translate(code: u8) -> Option<u8> {
         }
         match make {
             0x2A | 0x36 => {
-                SHIFT = !released;
+                let bit = if make == 0x2A { 0x02 } else { 0x20 };
+                if released { PS2_MODIFIERS &= !bit; } else { PS2_MODIFIERS |= bit; }
                 return None;
             }
             0x1D => {
-                CONTROL = !released;
+                if released { PS2_MODIFIERS &= !0x01; } else { PS2_MODIFIERS |= 0x01; }
                 return None;
             }
             0x38 => {
-                ALT = !released;
+                if released { PS2_MODIFIERS &= !0x04; } else { PS2_MODIFIERS |= 0x04; }
                 return None;
             }
             0x3A => {
@@ -179,10 +193,13 @@ fn translate(code: u8) -> Option<u8> {
         // Window-layer keys. The layer is told about the event here, from the
         // keyboard driver that owns the scancodes; it never polls the keyboard
         // itself. A consumed chord is not passed on to the console reader.
-        if ALT {
+        let held = PS2_MODIFIERS | crate::xhci::modifiers();
+        let shift = held & 0x22 != 0;
+        let control = held & 0x11 != 0;
+        if held & 0x44 != 0 {
             match make {
                 0x0F => {
-                    crate::gfx::platform::window_alt_tab(SHIFT);
+                    crate::gfx::platform::window_alt_tab(shift);
                     return None;
                 }
                 0x3E => {
@@ -199,7 +216,7 @@ fn translate(code: u8) -> Option<u8> {
         if let Some(sequence) = keymap::sequence_for_make(make) {
             return pending(sequence);
         }
-        keymap::byte_for_make(make, SHIFT, CAPS, CONTROL)
+        keymap::byte_for_make(make, shift, CAPS, control)
     }
 }
 
@@ -217,10 +234,8 @@ fn poll_keyboard() -> Option<u8> {
 
 /// Non-blocking read: UART first, then a keyboard.
 ///
-/// A USB keyboard only wins over PS/2 after it has actually delivered a key
-/// byte (`xhci::keyboard_live`). Until then PS/2 is asked first, which keeps a
-/// machine whose USB controller has no keyboard attached exactly as it was, and
-/// the USB path is still polled last so the first USB key can start it.
+/// Drain USB reports before reading PS/2 scancodes. A USB modifier-only report
+/// can then affect a PS/2 key pressed in the same polling pass.
 pub fn try_read() -> Option<u8> {
     if let Some(byte) = pop_unread() {
         return Some(byte);
@@ -231,16 +246,10 @@ pub fn try_read() -> Option<u8> {
     if let Some(byte) = serial::try_read() {
         return Some(byte);
     }
-    if crate::xhci::keyboard_live() {
-        if let Some(byte) = crate::xhci::try_read() {
-            return Some(byte);
-        }
-        return poll_keyboard();
-    }
-    if let Some(byte) = poll_keyboard() {
+    if let Some(byte) = crate::xhci::try_read() {
         return Some(byte);
     }
-    crate::xhci::try_read()
+    poll_keyboard()
 }
 
 /// Blocking read used by the shell. `hlt` keeps the machine idle between polls;

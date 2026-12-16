@@ -30,7 +30,8 @@ use self::usb_hotplug::{
 };
 use self::usb_msc::{Exchange, Link};
 use crate::xhci_core::{
-    decode_mouse_report, Consumer, Deadline, Decoder, MouseEvent, MouseQueue, Ring, REPORT_BYTES,
+    decode_mouse_report, Consumer, Deadline, Decoder, MouseEvent, MouseQueue, Ring, Shortcut,
+    REPORT_BYTES,
 };
 
 

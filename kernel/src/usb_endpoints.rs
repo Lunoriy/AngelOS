@@ -10,8 +10,8 @@
 //! This file needs no controller, so `tests/usb_storage.rs` compiles it into a
 //! host binary unchanged.
 
-/// Devices the driver can track at once: one keyboard, one mouse and up to two
-/// sticks, or any mix that fits.
+/// Devices the driver can track at once: up to two keyboards, a mouse and a
+/// stick, or any mix that fits.
 pub const MAX_DEVICES: usize = 4;
 /// "No device" in a field that holds a device index.
 pub const NO_DEVICE: u8 = 0xFF;

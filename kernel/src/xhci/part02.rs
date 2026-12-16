@@ -29,7 +29,9 @@ struct Controller {
     msc_tag: [u32; MAX_DEVICES],
     msc_lun: [u8; MAX_DEVICES],
     events: Consumer,
-    decoder: Decoder,
+    /// One report decoder per device index, so two USB keyboards keep
+    /// independent held modifier state.
+    decoders: [Decoder; MAX_DEVICES],
     mouse: MouseQueue,
     /// Slot id, endpoint indices, port and kind of every device, by device
     /// index. The index picks the device's context page, rings and pages.
@@ -71,7 +73,7 @@ impl Controller {
             msc_tag: [0; MAX_DEVICES],
             msc_lun: [0; MAX_DEVICES],
             events: Consumer::new(EVT_TRBS),
-            decoder: Decoder::new(),
+            decoders: [Decoder::new(); MAX_DEVICES],
             mouse: MouseQueue::new(),
             devices: Table::new(),
             armed: [false; MAX_DEVICES],
@@ -376,6 +378,7 @@ impl Controller {
         self.msc_lun[index] = 0;
         self.report_index[index] = 0;
         self.armed_report[index] = 0;
+        self.decoders[index] = Decoder::new();
         // SAFETY: single-threaded polling path. A stale removed-stick record
         // from the previous owner of this index must not survive the new device.
         unsafe {
@@ -422,6 +425,13 @@ impl Controller {
             Some(index) => index as u8,
             None => NO_DEVICE,
         };
+        if self.keyboard == NO_DEVICE && self.live {
+            self.live = false;
+            // SAFETY: single-threaded polling path.
+            unsafe {
+                INFO.live = false;
+            }
+        }
         // SAFETY: single-threaded polling path.
         unsafe {
             INFO.keyboard = self.keyboard != NO_DEVICE;
@@ -467,12 +477,10 @@ impl Controller {
                 .get(device)
                 .map(|entry| entry.kind)
                 .unwrap_or(Kind::Pending);
-            if self.keyboard == device as u8 {
-                self.keyboard = NO_DEVICE;
-                self.live = false;
-                self.decoder = Decoder::new();
-                unsafe {
-                    INFO.live = false;
+            if kind == Kind::Keyboard {
+                self.decoders[device] = Decoder::new();
+                if self.keyboard == device as u8 {
+                    self.keyboard = NO_DEVICE;
                 }
             }
             if self.mouse_device == device as u8 {

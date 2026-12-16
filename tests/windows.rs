@@ -15,6 +15,10 @@ use alloc::vec::Vec;
 
 #[path = "../kernel/src/gfx/mod.rs"]
 mod gfx;
+#[path = "../kernel/src/keymap.rs"]
+mod keymap;
+#[path = "../kernel/src/xhci_core.rs"]
+mod xhci_core;
 
 use gfx::windows::{
     close_box_rect, title_probe, ClickResult, WindowManager, ACCENT, CLOSE_LINE_COLOR,
@@ -24,6 +28,24 @@ use gfx::windows::{
 use gfx::{Compositor, Rect};
 
 const BACKGROUND: u32 = 0xFF10_1418;
+
+#[test]
+fn usb_report_switches_the_visible_active_title_bar() {
+    use xhci_core::{Decoder, Shortcut};
+    let (mut compositor, mut manager) = screen(640, 300);
+    let (first, _, third) = three(&mut compositor, &mut manager);
+    let mut usb = Decoder::new();
+    compositor.compose();
+    assert_eq!(probe(&compositor, &manager, third), TITLE_BAR_ACTIVE);
+    usb.feed(&[0x04, 0, 0x2B, 0, 0, 0, 0, 0]);
+    assert_eq!(usb.pop_shortcut(), Some(Shortcut::AltTab(false)));
+    manager.focus_next(&mut compositor, false);
+    compositor.compose();
+    assert_eq!(probe(&compositor, &manager, first), TITLE_BAR_ACTIVE);
+    assert_eq!(probe(&compositor, &manager, third), TITLE_BAR_INACTIVE);
+    usb.feed(&[0x04, 0, 0x2B, 0, 0, 0, 0, 0]);
+    assert_eq!(usb.pop_shortcut(), None);
+}
 
 fn screen(width: i32, height: i32) -> (Compositor, WindowManager) {
     (

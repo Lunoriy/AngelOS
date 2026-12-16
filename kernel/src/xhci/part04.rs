@@ -261,6 +261,7 @@ fn attach_port(ctl: &mut Controller, port: u8) -> Result<Option<Attachment>, &'s
     ctl.msc_lun[index] = 0;
     ctl.report_index[index] = 0;
     ctl.armed_report[index] = 0;
+    ctl.decoders[index] = Decoder::new();
     // A detached entry can be reused; drop the removed-stick record so it does
     // not describe the new device.
     // SAFETY: single-threaded boot or polling path.
@@ -543,7 +544,47 @@ fn drain(ctl: &mut Controller) {
                     index += 1;
                 }
                 if kind == Kind::Keyboard {
-                    ctl.decoder.feed(&report);
+                    if length == REPORT_BYTES {
+                        let mut other = crate::input::ps2_modifiers();
+                        let mut peer = 0usize;
+                        while peer < MAX_DEVICES {
+                            if peer != device {
+                                if let Some(entry) = ctl.devices.get(peer) {
+                                    if entry.attached
+                                        && entry.kind == Kind::Keyboard
+                                        && entry.slot != 0
+                                    {
+                                        other |= ctl.decoders[peer].modifiers();
+                                    }
+                                }
+                            }
+                            peer += 1;
+                        }
+                        ctl.decoders[device].feed_with_modifiers(&report, other);
+                        while let Some(shortcut) = ctl.decoders[device].pop_shortcut() {
+                            let port = ctl
+                                .devices
+                                .get(device)
+                                .map(|entry| entry.port)
+                                .unwrap_or(0);
+                            match shortcut {
+                                Shortcut::AltTab(backwards) => {
+                                    kprintln!(
+                                        "[ xhci ] shortcut    USB port {} alt+tab{}",
+                                        port,
+                                        if backwards { " reverse" } else { "" }
+                                    );
+                                    crate::gfx::platform::window_alt_tab(backwards);
+                                }
+                                Shortcut::AltF4 => {
+                                    crate::gfx::platform::window_close_active();
+                                }
+                                Shortcut::OpenWindow(number) => {
+                                    crate::gfx::platform::open_demo_window(number);
+                                }
+                            }
+                        }
+                    }
                 } else if kind == Kind::Mouse {
                     if let Some(mouse) = decode_mouse_report(&report[..length]) {
                         ctl.mouse.push(mouse);
@@ -582,20 +623,23 @@ pub fn try_read() -> Option<u8> {
     if !ctl.ready {
         return None;
     }
-    if let Some(byte) = ctl.decoder.pop() {
-        ctl.live = true;
-        unsafe {
-            INFO.live = true;
-        }
-        return Some(byte);
-    }
     drain(ctl);
-    if let Some(byte) = ctl.decoder.pop() {
-        ctl.live = true;
-        unsafe {
-            INFO.live = true;
+    let mut index = 0usize;
+    while index < MAX_DEVICES {
+        let keyboard = match ctl.devices.get(index) {
+            Some(entry) => entry.attached && entry.kind == Kind::Keyboard && entry.slot != 0,
+            None => false,
+        };
+        if keyboard {
+            if let Some(byte) = ctl.decoders[index].pop() {
+                ctl.live = true;
+                unsafe {
+                    INFO.live = true;
+                }
+                return Some(byte);
+            }
         }
-        return Some(byte);
+        index += 1;
     }
     None
 }
@@ -628,8 +672,7 @@ pub fn try_mouse() -> Option<MouseEvent> {
     None
 }
 
-/// True once this keyboard has produced at least one key byte. `input.rs` uses
-/// it to decide whether USB outranks PS/2.
+/// True once a USB keyboard has produced at least one key byte.
 pub fn keyboard_live() -> bool {
     unsafe { CONTROLLER.live }
 }
@@ -639,6 +682,23 @@ pub fn keyboard_armed() -> bool {
     // SAFETY: single-threaded polling path, as `controller()`.
     let ctl = unsafe { &*ptr::addr_of!(CONTROLLER) };
     ctl.ready && ctl.devices.first_of(Kind::Keyboard).is_some()
+}
+
+/// Held modifiers on every attached USB keyboard, for PS/2 key translation.
+pub fn modifiers() -> u8 {
+    // SAFETY: single-threaded polling path, as `controller()`.
+    let ctl = unsafe { &*ptr::addr_of!(CONTROLLER) };
+    let mut state = 0u8;
+    let mut index = 0usize;
+    while index < MAX_DEVICES {
+        if let Some(entry) = ctl.devices.get(index) {
+            if entry.attached && entry.kind == Kind::Keyboard && entry.slot != 0 {
+                state |= ctl.decoders[index].modifiers();
+            }
+        }
+        index += 1;
+    }
+    state
 }
 
 /// True once the USB mouse has produced at least one report.
