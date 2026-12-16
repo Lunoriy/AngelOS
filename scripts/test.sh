@@ -380,6 +380,8 @@ echo "[test] booting AngelOS! (headless, scripted shell input, $CPUS vCPUs)"
     sleep 1
     printf 'nonsense\r'
     sleep 1
+    printf 'linux-run /system/bin/linux-probe mmap\r'
+    sleep 6
     printf 'echo VECTOR_ALLOC_DONE\r'
     sleep 1
     printf 'fault\r'
@@ -634,6 +636,20 @@ else
     FAILED_HOST=1
 fi
 
+# Host tests for file-backed Linux mappings: lazy page-in, private
+# copy-on-write, shared writeback, mprotect and munmap range reuse.
+LINUX_MMAP_HOST_LOG="$ROOT/build/linux-mmap-host.log"
+echo "[test] linux mmap host test"
+if "$RUSTC" --edition 2021 --test "$ROOT/tests/linux_mmap.rs" -o "$ROOT/build/linux_mmap_test" \
+    >"$LINUX_MMAP_HOST_LOG" 2>&1 && "$ROOT/build/linux_mmap_test" >>"$LINUX_MMAP_HOST_LOG" 2>&1; then
+    if ! host_result "linux mmap host test" "$LINUX_MMAP_HOST_LOG" "$ROOT/tests/linux_mmap.rs"; then
+        FAILED_HOST=1
+    fi
+else
+    echo "  FAIL  linux mmap host test did not build or run, see build/linux-mmap-host.log"
+    FAILED_HOST=1
+fi
+
 # Host tests for init: /etc/init.conf parser, start order, cycle detection and
 # restart backoff. Pure C, no emulator; the same module runs in user/init.c.
 echo "[test] init host test"
@@ -857,6 +873,13 @@ expect "memcpy"
 expect "alu"
 expect "frame alloc"
 expect "command not found: nonsense"
+expect "linux-probe: mmap private read "
+expect "linux-probe: mmap private write "
+expect "linux-probe: mmap file unchanged"
+expect "linux-probe: mmap shared write "
+expect "linux-probe: mmap file updated"
+expect "linux-probe: mmap exit 0"
+expect "[linux] /system/bin/linux-probe PASS"
 expect "[user] summary 15 checks, 0 failures: PASS"
 expect "Hello from C++ on AngelOS!"
 expect "[user] hello_cpp PASS"

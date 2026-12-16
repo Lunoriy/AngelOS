@@ -183,14 +183,34 @@ angel_exc_common:
     push r13
     push r14
     push r15
+    mov rbx, rsp
     mov rdi, rsp
     add rdi, 120
-    sub rsp, 40
     and rsp, -16
     call angel_exception
+    mov rsp, rbx
+    test eax, eax
+    jz .Langel_exception_halt
 
-    # Stage 2 has no fault recovery: the handler reports and the CPU stops
-    # here. Registers stay saved on this CPU's IST stack for inspection.
+    # Resolved user page fault: restore the interrupted context and retry.
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rbp
+    pop rbx
+    pop rdx
+    pop rcx
+    pop rax
+    add rsp, 16
+    iretq
+
 .Langel_exception_halt:
     cli
     hlt
@@ -649,16 +669,16 @@ fn read_cr2() -> u64 {
     value
 }
 
-/// Common exception entry point. Stage 2 reports the frame and halts: a
-/// corrupt context is never resumed. Fault recovery (page-in, user signals)
-/// lands with the virtual memory subsystem, which can validate the frame.
+/// Common exception entry point. A ring-3 page fault that belongs to a
+/// file-backed mapping is paged in or copied and returns 1 so the stub retries
+/// the instruction. Every other fault reports the frame and stops.
 ///
 /// The report always names the CPU (its index in the MADT order), the vector,
 /// the error code, RIP and the interrupted RSP. A page fault also reports CR2,
 /// the faulting linear address. A fault on one CPU therefore names the CPU it
 /// happened on and never mixes its frame with another CPU's stack.
 #[no_mangle]
-pub extern "C" fn angel_exception(frame: *const u64) -> ! {
+pub extern "C" fn angel_exception(frame: *const u64) -> i32 {
     let vector = unsafe { core::ptr::read_volatile(frame) } & 0xFF;
     let error = unsafe { core::ptr::read_volatile(frame.add(1)) };
     let rip = unsafe { core::ptr::read_volatile(frame.add(2)) };
@@ -674,9 +694,19 @@ pub extern "C" fn angel_exception(frame: *const u64) -> ! {
     }
 
     // A handled ring-3 fault belongs to one process, not to the kernel.
-    // Terminate only that process and let the scheduler continue. Ring-0
-    // exceptions and every double fault keep the existing fatal path.
+    // Page faults in a lazy file mapping or a private COW page are resolved
+    // and retried; everything else terminates only the faulting process.
+    // Ring-0 exceptions and every double fault keep the fatal path.
     if crate::fault::classify(cs, vector) == crate::fault::FaultRoute::KillProcess {
+        if vector == 14 && error & 8 == 0 {
+            if let Some(index) = crate::process::current_index() {
+                let write = error & 2 != 0;
+                let executable = error & 16 != 0;
+                if crate::process::linux_page_fault(index, cr2, write, executable) {
+                    return 1;
+                }
+            }
+        }
         crate::user::handle_user_fault(vector, error, rip, cr2);
     }
 

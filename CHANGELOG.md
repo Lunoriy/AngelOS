@@ -12,7 +12,7 @@ a new `## [<version>] - <date>` section.
 
 - Linux syscall layer (part 4): execve(59) for static AngelFS ELFs with copied argv/envp, Linux stack layout and close-on-exec, ioctl(16) TCGETS/TCSETS console termios, AF_INET SOCK_STREAM socket/bind/listen/connect/accept/sendto/recvfrom with blocking scheduler waits and non-blocking `-EAGAIN`, probe `--exec`/`--net` modes and host tests in `tests/linux_syscall_part4.rs`.
 - Threads: shared-memory clone with per-thread stacks, gettid/tgkill/futex/sched_yield, process-wide fault/exit_group kill, grouped `ps` thread rows and `linux-probe --threads` tests.
-
+- File-backed Linux `mmap`: lazy page-in from the VFS/AngelFS inode, `MAP_PRIVATE` copy-on-write, `MAP_SHARED` writeback on `munmap`, mappings survive descriptor close, `mprotect` on anonymous and file mappings refuses writes on read-only shared mappings with `-EACCES`, `munmap` drops pages and reuses ranges, `msync` is a no-op returning success, probe `mmap` mode, host tests in `tests/linux_mmap.rs`; see `docs/MMAP.md`.
 - Login gate: the Files window and browser autostart now start only after a
   successful login, pre-auth user file access and desktop surface creation are
   refused, installer/recovery and serial/panic output stay available; host

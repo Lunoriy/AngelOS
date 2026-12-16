@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Boot AngelOS! under OVMF/QEMU, run `linux-run /system/bin/linux-probe` over
-# the serial console, and save the proof transcript.
+# Boot AngelOS! under OVMF/QEMU, run `linux-run /system/bin/linux-probe` and
+# `linux-run /system/bin/linux-probe mmap` over the serial console, and save
+# the proof transcript.
 #
 #   timeout 180 bash scripts/linux-probe-proof.sh
 #
@@ -140,11 +141,12 @@ def serial():
 monitor = Monitor(mon_path)
 started = time.monotonic()
 marker_at = None
-escape_sent = False
+files_closed = False
 login_step = 0
 serial_offset = 0
 command_sent = False
 command_at = None
+command_index = 0
 reason = ""
 
 # Fresh FAT boot: one-time root password setup, then login and shell prompt.
@@ -157,7 +159,7 @@ login_steps = (
     ("Password: ", test_password),
     ("Welcome, root.", None),
 )
-required = (
+base_required = (
     "linux-probe: hello",
     "linux-probe: pid=",
     "linux-probe: clock_gettime CLOCK_MONOTONIC",
@@ -169,6 +171,19 @@ required = (
     "linux-probe: exit 0",
     "[linux] /system/bin/linux-probe PASS",
 )
+mmap_required = (
+    "linux-probe: mmap private read ",
+    "linux-probe: mmap private write 1",
+    "linux-probe: mmap file unchanged",
+    "linux-probe: mmap shared write 1",
+    "linux-probe: mmap file updated",
+    "linux-probe: mmap exit 0",
+)
+commands = (
+    ("linux-run /system/bin/linux-probe", base_required),
+    ("linux-run /system/bin/linux-probe mmap", mmap_required),
+)
+all_required = base_required + mmap_required
 
 try:
     while True:
@@ -180,21 +195,6 @@ try:
         after = text[serial_offset:]
         if marker_at is None and "to shell prompt" in text:
             marker_at = now
-        if (
-            marker_at is not None
-            and not escape_sent
-            and now - marker_at >= 0.6
-            and login_step == 0
-            and "New password: " not in text
-            and "angelos login: " not in text
-        ):
-            # The Files window waits for a key before the login gate.
-            try:
-                vm.stdin.write(b"\x1b")
-                vm.stdin.flush()
-            except (BrokenPipeError, ValueError):
-                pass
-            escape_sent = True
         if marker_at is not None and login_step < len(login_steps):
             if login_step == 0 and "New password: " not in text and "angelos login: " in text:
                 login_step = 2
@@ -206,20 +206,35 @@ try:
                     vm.stdin.write(keys)
                     vm.stdin.flush()
                 login_step += 1
+        if login_step == len(login_steps) and not files_closed:
+            # The Files window opens after login and waits for Escape; close
+            # it so the shell can print its prompt.
+            try:
+                vm.stdin.write(b"\x1b")
+                vm.stdin.flush()
+            except (BrokenPipeError, ValueError) as error:
+                reason = "could not close the Files window: %s" % error
+                break
+            files_closed = True
         if login_step == len(login_steps) and not command_sent:
             match = prompt_re.search(text, serial_offset)
             if match:
                 serial_offset = match.end()
+                command = commands[command_index][0]
                 try:
-                    vm.stdin.write(b"linux-run /system/bin/linux-probe\r")
+                    vm.stdin.write((command + "\r").encode())
                     vm.stdin.flush()
                 except (BrokenPipeError, ValueError) as error:
                     reason = "could not type the proof command: %s" % error
                     break
                 command_sent = True
                 command_at = now
-        if command_sent and all(item in text[serial_offset:] for item in required):
-            break
+        if command_sent and all(item in text[serial_offset:] for item in commands[command_index][1]):
+            if command_index + 1 < len(commands):
+                command_index += 1
+                command_sent = False
+            else:
+                break
         if now - started > boot_wait:
             if marker_at is None:
                 reason = "the serial log did not print `to shell prompt` within %.0fs" % boot_wait
@@ -229,7 +244,7 @@ try:
             elif not command_sent:
                 reason = "the shell prompt did not appear within %.0fs" % boot_wait
             else:
-                missing = [item for item in required if item not in text[serial_offset:]]
+                missing = [item for item in commands[command_index][1] if item not in text[serial_offset:]]
                 reason = "linux-run proof markers missing after %.0fs: %s" % (boot_wait, missing)
             break
         time.sleep(0.1)
@@ -254,10 +269,10 @@ if reason:
     raise SystemExit(reason + "\nserial log tail:\n" + tail)
 
 text = serial()
-missing = [item for item in required if item not in text]
+missing = [item for item in all_required if item not in text]
 if missing:
     raise SystemExit("serial proof is missing:\n  " + "\n  ".join(missing))
-print("[linux-probe-proof] command output and %d proof markers present" % len(required))
+print("[linux-probe-proof] command output and %d proof markers present" % len(all_required))
 PY
 STATUS=$?
 set -e
@@ -282,6 +297,12 @@ for marker in \
     "linux-probe: fstat size=20" \
     "linux-probe: getdents64 / bytes=" \
     "linux-probe: exit 0" \
+    "linux-probe: mmap private read " \
+    "linux-probe: mmap private write 1" \
+    "linux-probe: mmap file unchanged" \
+    "linux-probe: mmap shared write 1" \
+    "linux-probe: mmap file updated" \
+    "linux-probe: mmap exit 0" \
     "[linux] /system/bin/linux-probe PASS"; do
     if ! grep -qF -- "$marker" "$CLEAN"; then
         echo "[linux-probe-proof] FAIL: missing serial marker: $marker" >&2
