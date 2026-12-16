@@ -24,3 +24,10 @@ round22=p1-glass
 base=6fbc92760695435e126066357bdeaf10b70edb8c
 result=merged
 gate build=0 check=0 docs=0 smoke=0
+
+round23=p7-browser
+base=dd8b58c4c1d70c9dc862e47ce37d68eb5264490a
+gate build=0 cargo-check=0 docs=0 smoke=0 browser-host=0 xhci-hid=0
+qemu=1280x800 authenticated local article; grayscale screenshot captured
+public-web=blocked (B1-B3 incomplete; chain, hostname, expiry and reliable time missing)
+full-test=failed (ipc_test watchdog despite 9/9 IPC checks; smoke passed)

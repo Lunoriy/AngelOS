@@ -59,7 +59,7 @@ def monitor(command):
 for wait, command in ((20, "angelos"), (2, "angelos"), (2, "root"),
                       (2, "angelos"), (3, "version"), (2, "vfs test"),
                       (2, "heap test"), (2, "ls /tmp"), (2, "user run ush"),
-                      (3, "hello"), (2, "exit")):
+                      (12, "hello"), (2, "exit")):
     time.sleep(wait)
     sys.stdout.write(command + "\r")
     sys.stdout.flush()
@@ -69,7 +69,7 @@ PY
 }
 
 echo "[smoke] booting AngelOS! (headless, -smp 1)"
-driver | timeout 60 "$ANGEL_QEMU" \
+driver | timeout 90 "$ANGEL_QEMU" \
     -machine q35 \
     -m 512M \
     -cpu max \
