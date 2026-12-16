@@ -17,6 +17,36 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 LOG="$ROOT/build/serial.log"
 mkdir -p "$ROOT/build"
+export PATH="$HOME/.cargo/bin:$PATH"
+
+# Native Git crate on the AngelFS test harness: init, two commits, index bytes,
+# checkout and error paths. The test also exports build/git-test-repo for the
+# real host git check below.
+echo "[test] git host test"
+if ! cargo test -p angelgit --target x86_64-unknown-linux-gnu >"$ROOT/build/git-host.log" 2>&1; then
+    echo "  FAIL  git host test, see build/git-host.log"
+    exit 1
+fi
+echo "[test] git host test: PASS"
+
+# Real Git proof on the exported repository, copied to a temporary directory so
+# host git never sees the project checkout.
+if command -v git >/dev/null 2>&1 && [ -d "$ROOT/build/git-test-repo/.git" ]; then
+    GIT_TMP="$(mktemp -d)"
+    cp -R "$ROOT/build/git-test-repo/." "$GIT_TMP/"
+    if git -C "$GIT_TMP" fsck --strict --no-progress >"$ROOT/build/git-fsck.log" 2>&1 \
+        && git -C "$GIT_TMP" cat-file -p HEAD >/dev/null 2>>"$ROOT/build/git-fsck.log" \
+        && git -C "$GIT_TMP" log --oneline >/dev/null 2>>"$ROOT/build/git-fsck.log"; then
+        echo "[test] git fsck --strict: PASS"
+    else
+        echo "  FAIL  git rejected build/git-test-repo, see build/git-fsck.log"
+        rm -rf "$GIT_TMP"
+        exit 1
+    fi
+    rm -rf "$GIT_TMP"
+else
+    echo "[test] git not installed or export missing: git fsck skipped"
+fi
 
 # The browser's parser, address bar and TLS 1.3 client are plain host crates with
 # no hardware behind them, so they run in a second, before the emulator starts.
@@ -353,9 +383,12 @@ sed 's/\x1b\[[0-9;]*m//g' "$LOG" >"$CLEAN"
 # every declared #[test] must have run and none of them may fail. A build and
 # an exit status alone would not show a test that the binary never ran.
 host_result() {
-    local name="$1" log="$2" source="$3"
-    local declared passed
-    declared="$(grep -c '^#\[test\]' "$source")"
+    local name="$1" log="$2"
+    shift 2
+    local declared=0 passed source
+    for source in "$@"; do
+        declared=$((declared + $(grep -c '^#\[test\]' "$source")))
+    done
     passed="$(sed -n 's/^test result: ok\. \([0-9]\+\) passed; 0 failed;.*/\1/p' "$log" | tail -n 1)"
     if [ -z "$passed" ]; then
         echo "  FAIL  $name: no 'test result: ok. ... 0 failed' line in $log"
@@ -401,6 +434,28 @@ else
     FAILED_HOST=1
 fi
 
+# Host test for the DNS client: query and answer parsing, compressed names,
+# CNAME chains, pointer loops, malformed packets, the 1 s/3 s retry state
+# machine and the 32-entry TTL cache. It builds the no_std codec as a host rlib
+# and feeds it fake packets, so no NIC or emulator is involved.
+DNS_HOST_LOG="$ROOT/build/dns-host.log"
+DNS_RLIB="$ROOT/build/libangeldns.rlib"
+echo "[test] dns host test"
+if "$RUSTC" --edition 2021 --crate-name angeldns --crate-type rlib \
+    "$ROOT/libs/angeldns/src/lib.rs" -o "$DNS_RLIB" \
+    >"$DNS_HOST_LOG" 2>&1 \
+    && "$RUSTC" --edition 2021 --test "$ROOT/tests/dns.rs" \
+        --extern angeldns="$DNS_RLIB" -o "$ROOT/build/dns_test" \
+        >>"$DNS_HOST_LOG" 2>&1 \
+    && "$ROOT/build/dns_test" >>"$DNS_HOST_LOG" 2>&1; then
+    if ! host_result "dns host test" "$DNS_HOST_LOG" "$ROOT/tests/dns.rs"; then
+        FAILED_HOST=1
+    fi
+else
+    echo "  FAIL  dns host test did not build or run, see build/dns-host.log"
+    FAILED_HOST=1
+fi
+
 # Host tests for the password hash and the login prompt. tests/crypto.rs checks
 # SHA-256, HMAC-SHA-256 and PBKDF2 against the published vectors; tests/login.rs
 # checks the password rules, the lockout counter and that the prompt never
@@ -433,6 +488,52 @@ if "$RUSTC" --edition 2021 --test "$ROOT/tests/editor.rs" -o "$ROOT/build/editor
     fi
 else
     echo "  FAIL  editor host test did not build or run, see build/editor-host.log"
+    FAILED_HOST=1
+fi
+
+# Host test for ring-3 fault recovery: handled vectors kill only the faulting
+# process, ring-0 and double faults still panic, cleanup releases the slot and
+# its memory, surfaces and handles, and a second fault in the same slot becomes
+# not responding. It compiles the pure fault policy only; nothing boots here.
+FAULT_HOST_LOG="$ROOT/build/fault-host.log"
+echo "[test] fault recovery host test"
+if "$RUSTC" --edition 2021 --test "$ROOT/tests/fault_recovery.rs" -o "$ROOT/build/fault_test" \
+    >"$FAULT_HOST_LOG" 2>&1 && "$ROOT/build/fault_test" >>"$FAULT_HOST_LOG" 2>&1; then
+    if ! host_result "fault recovery host test" "$FAULT_HOST_LOG" "$ROOT/tests/fault_recovery.rs"; then
+        FAILED_HOST=1
+    fi
+else
+    echo "  FAIL  fault recovery host test did not build or run, see build/fault-host.log"
+    FAILED_HOST=1
+fi
+# Host test for the Linux syscall layer: dispatch, argument and negative errno
+# conversion, user pointer validation, -ENOSYS for unsupported calls and the
+# per-process fd table. Nothing here boots the kernel.
+LINUX_HOST_LOG="$ROOT/build/linux-syscall-host.log"
+echo "[test] linux syscall host test"
+if "$RUSTC" --edition 2021 --test "$ROOT/tests/linux_syscall.rs" -o "$ROOT/build/linux_syscall_test" \
+    >"$LINUX_HOST_LOG" 2>&1 && "$ROOT/build/linux_syscall_test" >>"$LINUX_HOST_LOG" 2>&1; then
+    if ! host_result "linux syscall host test" "$LINUX_HOST_LOG" \
+        "$ROOT/tests/linux_syscall.rs" \
+        "$ROOT/tests/linux_syscall_extra.rs"; then
+        FAILED_HOST=1
+    fi
+else
+    echo "  FAIL  linux syscall host test did not build or run, see build/linux-syscall-host.log"
+    FAILED_HOST=1
+fi
+
+# Host test for the part 3 Linux ELF path: OSABI detection and marker,
+# static-only loader rejections, and checked argument/errno mapping.
+LINUX_ELF_HOST_LOG="$ROOT/build/linux-elf-host.log"
+echo "[test] linux ELF loader host test"
+if "$RUSTC" --edition 2021 --test "$ROOT/tests/linux_syscall_part3.rs" -o "$ROOT/build/linux_elf_test" \
+    >"$LINUX_ELF_HOST_LOG" 2>&1 && "$ROOT/build/linux_elf_test" >>"$LINUX_ELF_HOST_LOG" 2>&1; then
+    if ! host_result "linux ELF loader host test" "$LINUX_ELF_HOST_LOG" "$ROOT/tests/linux_syscall_part3.rs"; then
+        FAILED_HOST=1
+    fi
+else
+    echo "  FAIL  linux ELF loader host test did not build or run, see build/linux-elf-host.log"
     FAILED_HOST=1
 fi
 

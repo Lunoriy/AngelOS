@@ -1,19 +1,33 @@
-branch=k-initprep
-base=9a8fea7f8869c8f59544a0acc33def3c0bd12b91
+branch=init-real
+base=42872296a97c6bf1a1a1b2968deecdb189b7c6a4
 reapply=false
-From https://github.com/Lunoriy/AngelOS
- * [new branch]      linux-syscalls-4 -> origin/linux-syscalls-4
-Switched to a new branch 'integrate/k-initprep'
+Switched to a new branch 'integrate/init-real'
 M	build/gates.txt
-branch 'integrate/k-initprep' set up to track 'origin/main'.
+branch 'integrate/init-real' set up to track 'origin/main'.
 checkout code=0
-Automatic merge went well; stopped before committing as requested
-merge code=0
-unmerged: 
+Auto-merging CHANGELOG.md
+Auto-merging kernel/src/process.rs
+CONFLICT (content): Merge conflict in kernel/src/process.rs
+Auto-merging kernel/src/shell/part02.rs
+Auto-merging kernel/src/shell/part12.rs
+Auto-merging kernel/src/syscall.rs
+CONFLICT (content): Merge conflict in kernel/src/syscall.rs
+Auto-merging scripts/build-user.sh
+CONFLICT (content): Merge conflict in scripts/build-user.sh
+Auto-merging scripts/test.sh
+CONFLICT (content): Merge conflict in scripts/test.sh
+Automatic merge failed; fix conflicts and then commit the result.
+merge code=1
+unmerged: kernel/src/process.rs kernel/src/syscall.rs scripts/build-user.sh scripts/test.sh
 main.rs: no conflict
+Updated 1 path from the index
+theirs kernel/src/process.rs code=0
+Updated 1 path from the index
+theirs kernel/src/syscall.rs code=0
+Updated 1 path from the index
+theirs scripts/build-user.sh code=0
+Updated 1 path from the index
+theirs scripts/test.sh code=0
 commit code=0
-head is now 1e69f24
-1e69f24 ci: prep scripts for the init-real merge
-stage gates
-gate check=0 build=0 docs=0 smoke=0
-stage record
+head is now c74a251
+c74a251 init: supervise configured services from /etc/init.conf and stop them on shutdown
