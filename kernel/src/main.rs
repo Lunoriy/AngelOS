@@ -70,6 +70,7 @@ mod net;
 mod nvme;
 mod paging;
 mod pci;
+mod permissions;
 mod pkg;
 mod pkg_net;
 mod pkg_shell;

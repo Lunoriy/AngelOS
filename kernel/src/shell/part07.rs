@@ -31,9 +31,9 @@ fn command_su(args: &[&str]) {
             account.gid,
             account.home()
         );
-        match vfs::chdir(account.home(), account.uid, account.gid) {
+        match vfs::chdir_as(account.home(), users::shell_credentials()) {
             Ok(_) => print_cwd(),
-            Err(error) => crate::kprintln!("[vfs] error     home: {}", error),
+            Err(error) => crate::kprintln!("[vfs] error     home: {}", error.message),
         }
     }
 }

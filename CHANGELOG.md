@@ -26,6 +26,7 @@ a new `## [<version>] - <date>` section.
 ### Added
 
 - DNS: a network-tick-driven resolver state machine with 1 s/3 s retries, a 32-entry oldest-replaced TTL cache, `dns cache` listing and browser/package lookups through the kernel resolver.
+- File permissions: mode, owner and group in AngelFS inodes (version 3, old images mount as root with 0755/0644 defaults), enforced VFS checks with groups and umask, chmod/chown/umask/stat/lstat syscalls, `ls -l`, `chmod`, `chown`, `umask`, and permission tests.
 - Boot splash: the loader and first kernel steps draw the AngelOS mark, wordmark, four-step progress line and `Starting ...` from code with the existing 13x15 font, and clear the surface before the normal console; see `docs/media/splash/`.
 - Real init: `/etc/init.conf` services with args, restart policy and `after` order, cycle errors, 100-1600 ms restart backoff, `init status`, ordered stop on `shutdown now` and host tests in `tests/init.c`.
 - Refreshed the angel and ush prompts, welcome banner and grouped help.

@@ -55,6 +55,7 @@ pub const EXITCODE: &[u8] = include_bytes!("../../build/user/exitcode.elf");
 pub const EXITSTATUS: &[u8] = include_bytes!("../../build/user/exitstatus.elf");
 pub const ARGS: &[u8] = include_bytes!("../../build/user/args.elf");
 pub const ARGSPAWN: &[u8] = include_bytes!("../../build/user/argspawn.elf");
+pub const PERMTEST: &[u8] = include_bytes!("../../build/user/permtest.elf");
 pub const BAD: &[u8] = include_bytes!("../../build/user/bad.elf");
 pub const BAD_MAGIC: &[u8] = include_bytes!("../../build/user/badmagic.elf");
 pub const BAD_WX: &[u8] = include_bytes!("../../build/user/badwx.elf");
