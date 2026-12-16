@@ -1,17 +1,14 @@
-branch=k-angelfs-version
-base=35bc218bbf8404de3a4c1aec226e7e6084e34213
+branch=k-parallel-yield
+base=759197152a89a2c5d9bf16a62ecd3a7995e848da
 reapply=false
-Switched to a new branch 'integrate/k-angelfs-version'
+Switched to a new branch 'integrate/k-parallel-yield'
 M	build/gates.txt
-branch 'integrate/k-angelfs-version' set up to track 'origin/main'.
+branch 'integrate/k-parallel-yield' set up to track 'origin/main'.
 checkout code=0
 Automatic merge went well; stopped before committing as requested
 merge code=0
 unmerged: 
 main.rs: no conflict
 commit code=0
-head is now 10273fb
-10273fb test(angelfs): accept the upgraded v2 image version
-stage gates
-gate check=0 build=0 docs=0 smoke=0
-stage record
+head is now df68898
+df68898 test: keep sleepyield active long enough for the parallel peak

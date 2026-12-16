@@ -1,14 +1,15 @@
 #include "runtime.h"
 
 int main(void) {
-    for (int index = 0; index < 10; index++) {
+    // Yield actively for about a second (250 Hz ticks): the BSP and AP children
+    // must both be running ring-3 code at the same time for the parallel test,
+    // even when the host schedules the two vCPUs with a delay.
+    for (int index = 0; index < 250; index++) {
         user_yield();
     }
-    // Keep the test processes alive long enough that the BSP+AP spawn
-    // sequencing cannot hide the overlap assertion; this is a real sleep.
-    // The shell's synchronous wait has a 5 s timeout, so 2 s keeps the
-    // `user test` path and the parallel-overlap path consistent.
-    if (user_sleep(2000) != 0) {
+    // Keep the test processes alive for a real sleep as well; 1 s plus the
+    // yields stays well inside the shell's 5 s synchronous wait timeout.
+    if (user_sleep(1000) != 0) {
         puts("sleepyield: sleep FAILED\n");
         return 1;
     }
