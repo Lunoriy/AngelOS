@@ -416,24 +416,28 @@ fn log_windows(action: &str) {
     let Some(manager) = window_manager().as_ref() else {
         return;
     };
-    crate::kprint!("[gfx] windows    {}", action);
+    let mut line = alloc::format!("[gfx] windows    {}", action);
     match manager.active().and_then(|id| manager.window(id)) {
-        Some(window) => crate::kprint!(" | active '{}'", window.title),
-        None => crate::kprint!(" | active none"),
+        Some(window) => line.push_str(&alloc::format!(" | active '{}'", window.title)),
+        None => line.push_str(" | active none"),
     }
     for window in manager.windows() {
         let (x, y) = window.title_probe();
         let rgb = pixel(x, y).unwrap_or(0) & 0x00FF_FFFF;
-        crate::kprint!(
+        line.push_str(&alloc::format!(
             " | {} @{},{} title #{:06X}{}",
             window.title,
             x,
             y,
             rgb,
             if window.active { " (active)" } else { "" }
-        );
+        ));
     }
-    crate::kprintln!();
+    line.push('\n');
+    // The colours were read from the framebuffer before the line is written.
+    // Send the log to the UART only, so console text cannot paint over the
+    // title bars whose pixels the proof reads back.
+    crate::serial::emit(&line, true, false);
 }
 
 /// Open a window in the live compositor. The first window or call also presents
