@@ -10,6 +10,7 @@ a new `## [<version>] - <date>` section.
 
 ## [Unreleased]
 
+- Dynamic loader: ET_DYN executables and shared objects load at an aligned base with DT_NEEDED relocation support (`RELATIVE`, `GLOB_DAT`, `JUMP_SLOT`, `64`, `COPY`), PT_INTERP/auxv startup, per-process cwd/env/uid syscalls and a `user/dyn-test` proof; host tests in `tests/dyn_loader.rs`.
 - Login gate: the Files window and browser autostart now start only after a
   successful login, pre-auth user file access and desktop surface creation are
   refused, installer/recovery and serial/panic output stay available; host

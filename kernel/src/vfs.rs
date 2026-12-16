@@ -613,6 +613,8 @@ pub fn init() -> bool {
         && ensure_dir(&mut state, "/dev", 0, 0, MODE_DIR)
         && ensure_dir(&mut state, "/mnt", 0, 0, MODE_DIR)
         && ensure_dir(&mut state, "/usr", 0, 0, MODE_DIR)
+        && ensure_dir(&mut state, "/usr/lib", 0, 0, MODE_DIR)
+        && ensure_dir(&mut state, "/lib", 0, 0, MODE_DIR)
         && ensure_dir(&mut state, "/usr/pkgs", 0, 0, MODE_DIR)
         && ensure_dir(&mut state, "/system", 0, 0, MODE_DIR)
         && ensure_dir(&mut state, "/system/packages", 0, 0, MODE_DIR);
@@ -1076,6 +1078,24 @@ pub fn chdir(path: &str, uid: u32, gid: u32) -> Result<Entry, &'static str> {
     }
     state.cwd = index;
     entry(&state, index).ok_or("directory disappeared")
+}
+
+/// Check that an absolute path names an existing directory the caller may
+/// enter. Used by the per-process chdir syscall without changing the shell's
+/// own working directory.
+pub fn check_dir(path: &str, uid: u32, gid: u32) -> Result<(), &'static str> {
+    if !path.starts_with('/') {
+        return Err("path must be absolute");
+    }
+    let state = TREE.lock();
+    let index = resolve_in(&state, path).ok_or("directory does not exist")?;
+    if !live(&state, index) || !state.nodes[index].is_dir {
+        return Err("not a directory");
+    }
+    if !permitted(&state.nodes[index], uid, gid, ACCESS_EXEC) {
+        return Err("permission denied");
+    }
+    Ok(())
 }
 
 /// True when the current working directory is `path`.

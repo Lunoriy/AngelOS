@@ -13,7 +13,7 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::{arch, paging, process, sched, serial};
+use crate::{arch, paging, process, procenv, sched, serial, vfs};
 
 pub const SYS_WRITE: u64 = 0;
 pub const SYS_READ: u64 = 1;
@@ -27,9 +27,16 @@ pub const SYS_SPAWN: u64 = 8;
 pub const SYS_WAIT: u64 = 9;
 pub const SYS_CLOSE: u64 = 10;
 pub const SYS_SPAWN_ARGS: u64 = 11;
-pub const SYS_GETUID: u64 = 12;
-pub const SYS_GETGID: u64 = 13;
+pub const SYS_GETUID_LEGACY: u64 = 12;
+pub const SYS_GETGID_LEGACY: u64 = 13;
 pub const SYS_PROC_LIST: u64 = 14;
+pub const SYS_GETCWD: u64 = procenv::SYS_GETCWD;
+pub const SYS_CHDIR: u64 = procenv::SYS_CHDIR;
+pub const SYS_FCHDIR: u64 = procenv::SYS_FCHDIR;
+pub const SYS_GETUID: u64 = procenv::SYS_GETUID;
+pub const SYS_GETGID: u64 = procenv::SYS_GETGID;
+pub const SYS_GETEUID: u64 = procenv::SYS_GETEUID;
+pub const SYS_GETEGID: u64 = procenv::SYS_GETEGID;
 
 const PROT_WRITE: u64 = 2;
 const PROT_EXEC: u64 = 4;
@@ -357,8 +364,74 @@ pub extern "C" fn angel_syscall_dispatch(frame: *mut SyscallFrame) -> u64 {
             sched::exit_code(rdi as i32);
         }
         SYS_GETPID => process::current_pid() as u64,
-        SYS_GETUID => process::current_credentials().0 as u64,
-        SYS_GETGID => process::current_credentials().1 as u64,
+        SYS_GETUID | SYS_GETUID_LEGACY => process::current_credentials_all().uid as u64,
+        SYS_GETGID | SYS_GETGID_LEGACY => process::current_credentials_all().gid as u64,
+        SYS_GETEUID => process::current_credentials_all().euid as u64,
+        SYS_GETEGID => process::current_credentials_all().egid as u64,
+        SYS_GETCWD => {
+            let Some(root) = current_root() else {
+                return ERROR;
+            };
+            let cwd = process::current_cwd();
+            let bytes = cwd.as_bytes();
+            let needed = bytes.len() + 1;
+            if rsi < needed as u64 {
+                return ERROR;
+            }
+            let Some(destination) = copy_user_bytes_mut(root, rdi, needed as u64) else {
+                return ERROR;
+            };
+            paging::user_access_begin();
+            destination[..bytes.len()].copy_from_slice(bytes);
+            destination[bytes.len()] = 0;
+            paging::user_access_end();
+            needed as u64
+        }
+        SYS_CHDIR => {
+            let Some(root) = current_root() else {
+                return ERROR;
+            };
+            let mut buffer = [0u8; procenv::PATH_MAX + 1];
+            paging::user_access_begin();
+            let length = copy_user_string(root, rdi, &mut buffer);
+            paging::user_access_end();
+            let Some(length) = length else {
+                return ERROR;
+            };
+            let Ok(path) = core::str::from_utf8(&buffer[..length]) else {
+                return ERROR;
+            };
+            if path.is_empty() {
+                return ERROR;
+            }
+            let cwd = process::current_cwd();
+            let mut resolved = [0u8; procenv::PATH_MAX];
+            let Ok(resolved_len) = cwd.resolve(path, &mut resolved) else {
+                return ERROR;
+            };
+            let Ok(resolved_text) = core::str::from_utf8(&resolved[..resolved_len]) else {
+                return ERROR;
+            };
+            let (uid, gid) = process::current_credentials();
+            if vfs::check_dir(resolved_text, uid, gid).is_err() {
+                return ERROR;
+            }
+            let mut next = procenv::CwdPath::root();
+            if next.set_canonical(&resolved[..resolved_len]).is_err() {
+                return ERROR;
+            }
+            if process::set_current_cwd(&next) {
+                0
+            } else {
+                ERROR
+            }
+        }
+        SYS_FCHDIR => {
+            // This kernel has no directory file descriptors yet; descriptors
+            // 0..2 are the console streams, so every fchdir fails cleanly.
+            let _ = rdi;
+            ERROR
+        }
         SYS_PROC_LIST => {
             let Some(root) = current_root() else {
                 return ERROR;

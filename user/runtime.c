@@ -61,15 +61,16 @@ void put_i64(i64 value) {
     }
 }
 
-/* The kernel enters here with RSP pointing at argc, argv, envp. Keep this
- * entry in assembly: a C prologue would adjust RSP before reading the words. */
+/* The kernel enters here with the standard x86-64 stack layout: argc,
+ * argv[0..], NULL, envp[0..], NULL, auxv. Keep this entry in assembly:
+ * a C prologue would adjust RSP before reading the words. */
 __asm__(
     ".section .text._start,\"ax\"\n"
     ".globl _start\n"
     "_start:\n"
     "    movl (%rsp), %edi\n"
-    "    movq 8(%rsp), %rsi\n"
-    "    movq 16(%rsp), %rdx\n"
+    "    leaq 8(%rsp), %rsi\n"
+    "    leaq 16(%rsp,%rdi,8), %rdx\n"
     "    xorl %ebp, %ebp\n"
     "    andq $-16, %rsp\n"
     "    call main\n"
@@ -78,5 +79,6 @@ __asm__(
     "    syscall\n"
     "1:  hlt\n"
     "    jmp 1b\n"
+    ".section .note.GNU-stack,\"\",@progbits\n"
     ".previous\n"
 );

@@ -17,8 +17,13 @@ typedef unsigned int u32;
 #define SYS_WAIT 9
 #define SYS_CLOSE 10
 #define SYS_SPAWN_ARGS 11
-#define SYS_GETUID 12
-#define SYS_GETGID 13
+#define SYS_GETCWD 79
+#define SYS_CHDIR 80
+#define SYS_FCHDIR 81
+#define SYS_GETUID 102
+#define SYS_GETGID 104
+#define SYS_GETEUID 107
+#define SYS_GETEGID 108
 #define SYS_PROC_LIST 14
 
 #define PROT_READ 1
@@ -92,6 +97,13 @@ static inline i64 user_read(int fd, void *buffer, u64 length) {
 static inline i64 user_getpid(void) { return syscall0(SYS_GETPID); }
 static inline i64 user_getuid(void) { return syscall0(SYS_GETUID); }
 static inline i64 user_getgid(void) { return syscall0(SYS_GETGID); }
+static inline i64 user_geteuid(void) { return syscall0(SYS_GETEUID); }
+static inline i64 user_getegid(void) { return syscall0(SYS_GETEGID); }
+static inline i64 user_getcwd(char *buffer, u64 size) {
+    return syscall2(SYS_GETCWD, (i64)buffer, (i64)size);
+}
+static inline i64 user_chdir(const char *path) { return syscall1(SYS_CHDIR, (i64)path); }
+static inline i64 user_fchdir(i64 fd) { return syscall1(SYS_FCHDIR, fd); }
 static inline i64 user_yield(void) { return syscall0(SYS_YIELD); }
 static inline i64 user_sleep(u64 milliseconds) { return syscall1(SYS_SLEEP, (i64)milliseconds); }
 static inline void *user_mmap(u64 length, i64 prot) {

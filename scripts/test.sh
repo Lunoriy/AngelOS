@@ -198,6 +198,8 @@ echo "[test] booting AngelOS! (headless, scripted shell input, $CPUS vCPUs)"
     sleep 3
     printf 'user run argspawn\r'
     sleep 3
+    printf 'user run dyn_test\r'
+    sleep 4
     printf 'user smp\r'
     sleep 6
     printf 'user parallel\r'
@@ -504,6 +506,20 @@ else
     FAILED_HOST=1
 fi
 
+# Host test for the dynamic loader helpers: ET_DYN layout, PT_INTERP,
+# DT_NEEDED, relocation math, symbol lookup order, auxv, cwd/env/credentials.
+DYN_HOST_LOG="$ROOT/build/dyn-loader-host.log"
+echo "[test] dynamic loader host test"
+if "$RUSTC" --edition 2021 --test "$ROOT/tests/dyn_loader.rs" -o "$ROOT/build/dyn_loader_test" \
+    >"$DYN_HOST_LOG" 2>&1 && "$ROOT/build/dyn_loader_test" >>"$DYN_HOST_LOG" 2>&1; then
+    if ! host_result "dynamic loader host test" "$DYN_HOST_LOG" "$ROOT/tests/dyn_loader.rs"; then
+        FAILED_HOST=1
+    fi
+else
+    echo "  FAIL  dynamic loader host test did not build or run, see build/dyn-loader-host.log"
+    FAILED_HOST=1
+fi
+
 # Independent host-side proof that the guest's NVMe Write/Flush reached the
 # backing image, not just a RAM buffer. LBA 1 carries the documented pattern.
 echo "[test] NVMe host readback"
@@ -673,6 +689,8 @@ expect "user        malformed ELF (w+x) rejected: WriteExecute: PASS"
 expect "[user] cleanup"
 expect "args: argc=3 argv[0]=args argv[1]=alpha argv[2]=beta env[0]=ANGEL=1: PASS"
 expect "argspawn PASS"
+expect "dyn-test: angel_dyn_add(angel_dyn_value)=82: PASS"
+expect "[user] dyn_test PASS"
 expect "[user] smp        Ring-3 process on AP 1: PASS"
 expect "[user] parallel"
 expect "angel-ush:"
@@ -689,6 +707,7 @@ expect "[svc] simulated failure"
 expect "[init] child exit=1"
 expect "[init] restart policy: starting next attempt"
 expect "[init] start attempt=2"
+expect "[init] child pid=2"
 expect "[svc] start attempt=2"
 expect "[svc] heartbeat"
 expect "[svc] clean stop"

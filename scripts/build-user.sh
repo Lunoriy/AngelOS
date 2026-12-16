@@ -53,6 +53,28 @@ rustc --edition 2021 --target x86_64-unknown-linux-gnu -O -C panic=abort \
     -o "$OUT/hello_rust.o" "$ROOT/user/hello_rust.rs"
 gcc "${LDFLAGS[@]}" "$OUT/hello_rust.o" -o "$OUT/hello_rust.elf"
 
+# Dynamic-loader proof: a PIC shared object and a position-independent
+# executable with its own _start and no libc. The kernel loader maps the PIE,
+# finds DT_NEEDED on the AngelFS library path and relocates the call and the
+# global symbol before the program starts.
+DYN_CFLAGS=(
+    -std=c11 -O2 -g0 -ffreestanding -fno-builtin -fno-stack-protector
+    -fno-asynchronous-unwind-tables -mno-red-zone -Wall -Wextra -Werror
+)
+mkdir -p "$OUT/dyn-test"
+gcc "${DYN_CFLAGS[@]}" -fPIC -Wa,--noexecstack \
+    -c "$ROOT/user/dyn-test/lib.c" -o "$OUT/dyn-test/lib.o"
+gcc -nostdlib -shared -Wl,-soname,libangel_dyn.so -Wl,--hash-style=both \
+    -Wl,--build-id=none -Wl,-z,noexecstack \
+    -o "$OUT/libangel_dyn.so" "$OUT/dyn-test/lib.o"
+gcc "${DYN_CFLAGS[@]}" -fPIE -Wa,--noexecstack \
+    -c "$ROOT/user/dyn-test/main.c" -o "$OUT/dyn-test/main.o"
+gcc -nostdlib -pie -Wl,--no-dynamic-linker -Wl,-e,_start \
+    -Wl,--build-id=none -Wl,-z,noexecstack -Wl,--no-as-needed \
+    -Wl,-rpath,/usr/lib \
+    -o "$OUT/dyn_test.elf" "$OUT/dyn-test/main.o" \
+    -L"$OUT" -langel_dyn
+
 # A deliberately malformed ELF for loader validation tests: valid header magic,
 # truncated program-header table / impossible segment.
 printf '\177ELF\002\001\001\000' >"$OUT/bad.elf"

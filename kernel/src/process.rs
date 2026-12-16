@@ -7,6 +7,8 @@
 
 use core::sync::atomic::{fence, AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
+use crate::procenv::{Credentials, CwdPath, EnvBlock, ENV_ENTRY_MAX, ENV_MAX};
+use crate::sync::SpinLock;
 use crate::{memmap, paging};
 
 pub const MAX_PROCESSES: usize = 16;
@@ -25,6 +27,10 @@ pub struct Process {
     pub root: AtomicU64,
     pub uid: AtomicU32,
     pub gid: AtomicU32,
+    pub euid: AtomicU32,
+    pub egid: AtomicU32,
+    pub cwd: SpinLock<CwdPath>,
+    pub env: SpinLock<EnvBlock>,
     pub thread_id: AtomicU64,
     pub next_mmap: AtomicU64,
     pub fds: AtomicU32,
@@ -45,6 +51,10 @@ impl Process {
             root: AtomicU64::new(0),
             uid: AtomicU32::new(0),
             gid: AtomicU32::new(0),
+            euid: AtomicU32::new(0),
+            egid: AtomicU32::new(0),
+            cwd: SpinLock::new(CwdPath::root()),
+            env: SpinLock::new(EnvBlock::new()),
             thread_id: AtomicU64::new(0),
             next_mmap: AtomicU64::new(MMAP_BASE),
             fds: AtomicU32::new(0b111),
@@ -80,6 +90,10 @@ pub fn allocate(parent: u32, root: u64, name: &str, uid: u32, gid: u32) -> Optio
                 (*slot).root.store(root, Ordering::Release);
                 (*slot).uid.store(uid, Ordering::Release);
                 (*slot).gid.store(gid, Ordering::Release);
+                (*slot).euid.store(uid, Ordering::Release);
+                (*slot).egid.store(gid, Ordering::Release);
+                (*slot).cwd.lock().reset_root();
+                (*slot).env.lock().clear();
                 (*slot).thread_id.store(0, Ordering::Release);
                 (*slot).next_mmap.store(MMAP_BASE, Ordering::Release);
                 (*slot).fds.store(0b111, Ordering::Release);
@@ -255,6 +269,71 @@ pub fn current_credentials() -> (u32, u32) {
     current_index()
         .and_then(credentials)
         .unwrap_or((0, 0))
+}
+
+pub fn current_credentials_all() -> Credentials {
+    let Some(index) = current_index() else {
+        return Credentials::root();
+    };
+    let process = &PROCESSES[index];
+    Credentials {
+        uid: process.uid.load(Ordering::Acquire),
+        euid: process.euid.load(Ordering::Acquire),
+        gid: process.gid.load(Ordering::Acquire),
+        egid: process.egid.load(Ordering::Acquire),
+    }
+}
+
+pub fn set_environment(index: usize, entries: &[&[u8]]) -> bool {
+    if index >= MAX_PROCESSES {
+        return false;
+    }
+    let mut env = PROCESSES[index].env.lock();
+    env.clear();
+    for entry in entries {
+        if !env.set_bytes(entry) {
+            env.clear();
+            return false;
+        }
+    }
+    true
+}
+
+pub fn environment_for_pid(
+    pid: u32,
+    out: &mut [[u8; ENV_ENTRY_MAX]; ENV_MAX],
+) -> usize {
+    match index_for_pid(pid) {
+        Some(index) => PROCESSES[index].env.lock().snapshot(out),
+        None => 0,
+    }
+}
+
+pub fn inherit_cwd(parent_pid: u32, child_index: usize) {
+    if child_index >= MAX_PROCESSES {
+        return;
+    }
+    if let Some(parent_index) = index_for_pid(parent_pid) {
+        let cwd = *PROCESSES[parent_index].cwd.lock();
+        *PROCESSES[child_index].cwd.lock() = cwd;
+    }
+}
+
+pub fn current_cwd() -> CwdPath {
+    match current_index() {
+        Some(index) => *PROCESSES[index].cwd.lock(),
+        None => CwdPath::root(),
+    }
+}
+
+pub fn set_current_cwd(cwd: &CwdPath) -> bool {
+    match current_index() {
+        Some(index) => {
+            *PROCESSES[index].cwd.lock() = *cwd;
+            true
+        }
+        None => false,
+    }
 }
 
 pub fn state(index: usize) -> u8 {

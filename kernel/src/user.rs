@@ -6,11 +6,12 @@
 //! executes user code in ring 0: the initial and subsequent entries use an
 //! IRETQ frame with CS=0x33 / SS=0x2B.
 
-use crate::{elf, fault, memmap, paging, process, sched, smp};
+use crate::{dynamic, elf, fault, memmap, paging, process, procenv, sched, smp};
 
-/// User stack top. The 16 pages below it are guard + 15 mapped stack pages.
+/// User stack top. The first page below it is a guard page; the mapped stack
+/// grows down from here.
 pub const STACK_TOP: u64 = paging::USER_STACK_TOP;
-const STACK_PAGES: u64 = 15;
+const DEFAULT_STACK_PAGES: u64 = 15;
 
 fn image(name: &str) -> Option<&'static [u8]> {
     match name {
@@ -24,6 +25,7 @@ fn image(name: &str) -> Option<&'static [u8]> {
         "syscall_test" | "syscall" => Some(elf::SYSCALL_TEST),
         "spawn_test" | "spawn" => Some(elf::SPAWN_TEST),
         "multi" => Some(elf::MULTI),
+        "dyn_test" | "dyn-test" => Some(elf::DYN_TEST),
         "ush" | "shell" => Some(elf::USH),
         "init" => Some(elf::INIT),
         "service" | "svc" => Some(elf::SERVICE),
@@ -70,11 +72,36 @@ fn write_user(root: u64, address: u64, bytes: &[u8]) -> bool {
     true
 }
 
-fn build_stack(root: u64, argv: &[&[u8]], envp: &[&[u8]]) -> Option<u64> {
+fn random_bytes_for_stack(seed: u64) -> [u8; 16] {
+    let mut state = seed ^ 0x9E37_79B9_7F4A_7C15;
+    let mut out = [0u8; 16];
+    for byte in out.iter_mut() {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        *byte = state as u8;
+    }
+    out
+}
+
+fn stack_random_address(stack_pages: u64) -> u64 {
+    let guard = STACK_TOP.saturating_sub((stack_pages + 1) * memmap::PAGE_SIZE);
+    guard + memmap::PAGE_SIZE
+}
+
+fn build_stack(
+    root: u64,
+    argv: &[&[u8]],
+    envp: &[&[u8]],
+    stack_pages: u64,
+    auxv: dynamic::Auxv,
+    random_seed: u64,
+) -> Option<u64> {
+    let stack_pages = stack_pages.clamp(DEFAULT_STACK_PAGES, 64);
     if argv.len() > MAX_ARGS || envp.len() > MAX_ARGS {
         return None;
     }
-    let guard = STACK_TOP - (STACK_PAGES + 1) * memmap::PAGE_SIZE;
+    let guard = STACK_TOP - (stack_pages + 1) * memmap::PAGE_SIZE;
     let mut page = guard + memmap::PAGE_SIZE;
     while page < STACK_TOP {
         let frame = memmap::alloc_zeroed_frame()?;
@@ -84,11 +111,16 @@ fn build_stack(root: u64, argv: &[&[u8]], envp: &[&[u8]]) -> Option<u64> {
         }
         page += memmap::PAGE_SIZE;
     }
-    // Build strings and pointer tables at the bottom of the mapped stack, far
-    // below the normal main frame. Placing them directly under the bootstrap
-    // words lets the child's own stack frame overwrite them.
-    let top = STACK_TOP - 32;
+    // Strings, AT_RANDOM bytes and the initial stack block live low on the
+    // mapped stack, far below the normal main frame so the child can reuse
+    // the upper pages without overwriting them too early.
     let mut cursor = guard + memmap::PAGE_SIZE;
+    let random_address = cursor;
+    let random = random_bytes_for_stack(random_seed);
+    if !write_user(root, random_address, &random) {
+        return None;
+    }
+    cursor += 16;
     let mut arg_pointers = [0u64; MAX_ARGS];
     let mut env_pointers = [0u64; MAX_ARGS];
 
@@ -114,46 +146,57 @@ fn build_stack(root: u64, argv: &[&[u8]], envp: &[&[u8]]) -> Option<u64> {
         }
         cursor = cursor.checked_add((string.len() + 1) as u64)?;
     }
-    if cursor >= top - 1024 {
+
+    // Standard x86-64 process entry stack:
+    //   argc, argv[0..], 0, envp[0..], 0, auxv[0..], AT_NULL, 0
+    let word_count = 1 + (argv.len() + 1) + (envp.len() + 1) + auxv.word_count();
+    let block_bytes = (word_count * 8) as u64;
+    let block_ceiling = STACK_TOP - 64;
+    if cursor.checked_add(512)? >= block_ceiling.checked_sub(block_bytes)? {
         return None;
     }
-
-    let env_array = cursor;
-    for index in 0..envp.len() {
-        if !write_user(root, env_array + (index * 8) as u64, &env_pointers[index].to_le_bytes()) {
-            return None;
+    let rsp = (block_ceiling - block_bytes) & !0xF;
+    if rsp <= cursor + 64 {
+        return None;
+    }
+    let mut at = rsp;
+    let push_word = |value: u64, at: &mut u64| -> bool {
+        if !write_user(root, *at, &value.to_le_bytes()) {
+            return false;
         }
-    }
-    if !write_user(root, env_array + (envp.len() * 8) as u64, &0u64.to_le_bytes()) {
+        *at = match at.checked_add(8) {
+            Some(next) => next,
+            None => return false,
+        };
+        true
+    };
+    if !push_word(argv.len() as u64, &mut at) {
         return None;
     }
-    cursor += ((envp.len() + 1) * 8) as u64;
-
-    let arg_array = cursor;
     for index in 0..argv.len() {
-        if !write_user(root, arg_array + (index * 8) as u64, &arg_pointers[index].to_le_bytes()) {
+        if !push_word(arg_pointers[index], &mut at) {
             return None;
         }
     }
-    if !write_user(root, arg_array + (argv.len() * 8) as u64, &0u64.to_le_bytes()) {
+    if !push_word(0, &mut at) {
         return None;
     }
-    cursor += ((argv.len() + 1) * 8) as u64;
-    if cursor >= top - 1024 {
-        return None;
-    }
-
-    let bootstrap = [
-        argv.len() as u64,
-        if argv.is_empty() { 0 } else { arg_array },
-        if envp.is_empty() { 0 } else { env_array },
-    ];
-    for (index, word) in bootstrap.iter().enumerate() {
-        if !write_user(root, top + (index * 8) as u64, &word.to_le_bytes()) {
+    for index in 0..envp.len() {
+        if !push_word(env_pointers[index], &mut at) {
             return None;
         }
     }
-    Some(top)
+    if !push_word(0, &mut at) {
+        return None;
+    }
+    let mut aux_words = [0u64; dynamic::MAX_AUXV * 2];
+    let aux_count = auxv.write_words(&mut aux_words);
+    for word in &aux_words[..aux_count] {
+        if !push_word(*word, &mut at) {
+            return None;
+        }
+    }
+    Some(rsp)
 }
 
 /// Create a ring-3 process from an embedded ELF image. Returns its pid, or None
@@ -263,16 +306,47 @@ fn spawn_bytes_priority_affinity(
 ) -> Option<u32> {
     // Validate before allocating the process root so malformed input cannot
     // even create an address space.
-    let _entry_check = elf::validate(bytes).ok()?;
+    if let Err(error) = elf::validate(bytes) {
+        crate::kprintln!("  [loader] {} rejected: {}", name, error);
+        return None;
+    }
     let root = paging::create_user_root()?;
-    let loaded = match elf::load(root, bytes) {
+    let loaded = match elf::load_program(root, bytes, uid, gid) {
         Ok(loaded) => loaded,
-        Err(_) => {
+        Err(error) => {
+            crate::kprintln!("  [loader] {} load failed: {}", name, error);
             paging::destroy_user_root(root);
             return None;
         }
     };
-    let user_rsp = match build_stack(root, argv, envp) {
+    let mut inherited_storage = [[0u8; procenv::ENV_ENTRY_MAX]; procenv::ENV_MAX];
+    let mut inherited_refs: [&[u8]; procenv::ENV_MAX] = [&[]; procenv::ENV_MAX];
+    let effective_envp: &[&[u8]] = if envp.is_empty() && parent_pid != 0 {
+        let count = process::environment_for_pid(parent_pid, &mut inherited_storage);
+        for index in 0..count {
+            let length = inherited_storage[index]
+                .iter()
+                .position(|byte| *byte == 0)
+                .unwrap_or(procenv::ENV_ENTRY_MAX);
+            inherited_refs[index] = &inherited_storage[index][..length];
+        }
+        &inherited_refs[..count]
+    } else {
+        envp
+    };
+    let stack_pages = loaded.stack_pages.clamp(DEFAULT_STACK_PAGES, 64);
+    let random_address = stack_random_address(stack_pages);
+    let auxv = dynamic::build_auxv(
+        loaded.phdr,
+        loaded.phnum,
+        loaded.main_entry,
+        loaded.interp_base,
+        memmap::PAGE_SIZE,
+        random_address,
+        None,
+    );
+    let seed = unsafe { core::arch::x86_64::_rdtsc() } ^ (bytes.as_ptr() as usize as u64);
+    let user_rsp = match build_stack(root, argv, effective_envp, stack_pages, auxv, seed) {
         Some(rsp) => rsp,
         None => {
             paging::destroy_user_root(root);
@@ -286,6 +360,12 @@ fn spawn_bytes_priority_affinity(
             return None;
         }
     };
+    process::inherit_cwd(parent_pid, index);
+    if !process::set_environment(index, effective_envp) {
+        process::release(index);
+        paging::destroy_user_root(root);
+        return None;
+    }
     let pid = process::pid(index);
     let Some(thread_id) = sched::spawn_user_affinity(
         cpu,

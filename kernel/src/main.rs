@@ -48,6 +48,7 @@ mod browser;
 mod clock;
 mod cpu;
 mod dma;
+mod dynamic;
 mod files_ui;
 mod fs_mount;
 mod gfx;
@@ -75,6 +76,7 @@ mod pkg_shell;
 mod pkg_sig;
 mod power;
 mod process;
+mod procenv;
 mod profile;
 mod sched;
 mod serial;
@@ -732,6 +734,11 @@ fn kernel_main() -> usize {
         if vfs_ready { ": PASS" } else { ": FAIL" }
     );
     kprintln!("[ vfs ] angelfs    {}", fs_mount::probe());
+    if elf::seed_test_library() {
+        kprintln!("[ vfs ] library    {} available for dynamic loading", elf::TEST_LIBRARY_PATH);
+    } else {
+        kprintln!("[ vfs ] library    {} unavailable", elf::TEST_LIBRARY_PATH);
+    }
     if store_ready {
         kprintln!(
             "[ vfs ] store      AngelData LBA {} | generation {} | persistent directories: PASS",
