@@ -1,23 +1,27 @@
-branch=fs-timestamps
-base=e2fa642b226d8e2f5a8f21a5b2e707ab28d92801
+branch=net-dns
+base=23fde826383e1c71baf24e0207fd5e184289b5ec
 reapply=false
-Switched to a new branch 'integrate/fs-timestamps'
+Switched to a new branch 'integrate/net-dns'
 M	build/gates.txt
-branch 'integrate/fs-timestamps' set up to track 'origin/main'.
+branch 'integrate/net-dns' set up to track 'origin/main'.
 checkout code=0
 Auto-merging CHANGELOG.md
-CONFLICT (content): Merge conflict in CHANGELOG.md
 Auto-merging kernel/src/shell/part02.rs
+CONFLICT (content): Merge conflict in kernel/src/shell/part02.rs
 Auto-merging kernel/src/shell/part12.rs
 Auto-merging scripts/test.sh
+CONFLICT (content): Merge conflict in scripts/test.sh
 Automatic merge failed; fix conflicts and then commit the result.
 merge code=1
-unmerged: CHANGELOG.md
+unmerged: kernel/src/shell/part02.rs scripts/test.sh
 main.rs: no conflict
-md union CHANGELOG.md code=0
+Updated 1 path from the index
+theirs kernel/src/shell/part02.rs code=0
+Updated 1 path from the index
+theirs scripts/test.sh code=0
 commit code=0
-head is now bf36c25
-bf36c25 fs: keep creation, modification and access times in AngelFS and VFS
+head is now c3283cd
+c3283cd net: add DNS resolver state machine and cache listing
 stage gates
 gate check=0 build=0 docs=0 smoke=0
 stage record
