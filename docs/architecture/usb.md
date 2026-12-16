@@ -1,11 +1,28 @@
 # USB keyboard and mouse
 
 The kernel gets key bytes from three places — the serial console, the 8042
-keyboard controller and an xHCI controller with one USB HID boot keyboard — and
-it gets pointer movement from the same xHCI controller with one USB HID boot
-mouse. All key bytes end in `kernel/src/input.rs` and use the one ASCII table in
-`kernel/src/keymap.rs`. Mouse reports end in the same file and move the cursor of
-the compositor.
+keyboard controller and an xHCI controller with up to two USB HID boot
+keyboards — and it gets pointer movement from the same xHCI controller with
+one USB HID boot mouse. All key bytes end in `kernel/src/input.rs` and use the
+one ASCII table in `kernel/src/keymap.rs`. Mouse reports end in the same file
+and move the cursor of the compositor.
+
+## WP-83 status
+
+* IMPLEMENTED: each USB keyboard has its own report decoder and held modifier
+  byte. Shift, Ctrl, Alt and Super are tracked per device, and new key presses
+  use the combined modifier state of PS/2 and all attached USB keyboards.
+  Alt+Tab, Shift+Alt+Tab, Alt+F4 and the Alt+1..3 proof hooks reach the same
+  window calls as PS/2. Shift and Ctrl reach the shared key translation. A
+  rollover report leaves the last valid state and held keys intact. Repeated
+  identical reports do not repeat keys. Disconnect clears only the removed
+  keyboard's held state.
+* BUILT: the kernel and UEFI images compile with this path.
+* TESTED IN QEMU: `scripts/windows-proof.sh` enumerates two USB keyboards on
+  separate root ports, checks the active title bar in framebuffer pixels after
+  USB Alt+Tab, removes one keyboard and switches again with the second one.
+* PLANNED: configurable keyboard layouts and Ctrl+Alt+L layout switching. The
+  current keymap has one ASCII layout.
 
 | File | Role |
 | --- | --- |
@@ -70,9 +87,10 @@ that was expected and the bound that expired, then the boot continues with PS/2
 and the console.
 
 The port scan does not stop at the first device. It walks every root port and
-keeps each device that fits the table: a keyboard, a mouse and up to two sticks
-(`MAX_DEVICES` = 4). A further device on a root port is logged and ignored.
-When no mouse is found the boot log has one line for it —
+keeps each device that fits the table: up to four devices, for example two
+keyboards, a mouse and one storage stick (`MAX_DEVICES` = 4). A further device
+on a root port is logged and ignored. When no mouse is found the boot log has
+one line for it —
 
     [ xhci ] hid         no HID boot mouse found; the keyboard keeps working
 
@@ -94,7 +112,7 @@ endpoint number (0x81, Device Context Index 3) in different slots. A control
 transfer on a stick uses the stick's endpoint-0 ring and slot, so it cannot move
 the keyboard's producer state.
 
-The class change: the keyboard and the mouse are armed only after the port scan
+The class change: the keyboards and the mouse are armed only after the port scan
 finished. An armed interrupt IN transfer stays pending, and its event arriving
 during a storage wait would be taken by the wrong caller. A storage device is
 never armed; its bulk rings are only used while one command is in flight. The
@@ -167,6 +185,30 @@ a plug or a pull without a reboot:
 
 `usb info` prints the same device list before the stick details.
 
+## Boot keyboard modifiers and shortcuts
+
+A boot keyboard report is eight bytes: one modifier byte followed by six key
+usage IDs. The modifier byte uses the HID boot layout: bit 0 left Ctrl, bit 1
+left Shift, bit 2 left Alt, bit 3 left Super, bit 4 right Ctrl, bit 5 right
+Shift, bit 6 right Alt and bit 7 right Super. `kernel/src/input.rs` stores the
+PS/2 modifier state in the same bit positions, and the xHCI drain passes the OR
+of the PS/2 state and the other attached keyboards into each keyboard's decoder
+(`feed_with_modifiers` in `kernel/src/xhci_core.rs`). Only the report owner's
+decoder updates its own byte.
+
+Each device slot has its own `Decoder` in the controller. A rollover report
+(ErrorRollOver, key bytes `0x01`) increments the rollover counter and returns
+without changing the decoder's modifier byte, held keys or `previous` buffer,
+so a release after a rollover still arrives. A report whose keys are already
+held is filtered by `previous` and produces no new key byte or shortcut.
+
+Shortcut edges are produced only for a new key press while Alt (either side)
+is held: Tab is `AltTab(shift)`, F4 is `AltF4`, and 1, 2, 3 open the proof
+windows. The controller drains those actions into `gfx::platform` in order.
+On a disconnect or a new attach, only that device's decoder is reset and its
+index is cleared, so a key held on the removed keyboard cannot stay stuck in
+the combined modifier state.
+
 ## The boot mouse report
 
 The mouse is put into boot protocol with `SET_PROTOCOL (0x0B)` and an indefinite
@@ -213,10 +255,8 @@ too.
 
        [mouse] click      buttons 0x01 at 640,400 | 12 report(s)
 
-Movement and clicks both go through `input.rs`, the queue that also carries key
-bytes to the shell. A click is therefore seen by the reader that owns keyboard
-input — the shell prompt — and not by a second, private path. There is no window
-focus yet: the click is reported at the cursor position and goes no further.
+Movement and clicks both go through `input.rs`. A click is passed to the window
+layer for focus and close-box hit testing before the shell resumes reading.
 
 Nothing is presented before the compositor has put a frame on the screen. Until
 then the boot console owns the display, and a mouse move must not paint the
@@ -225,10 +265,16 @@ frame after `gfx demo` shows it in the right place.
 
 ## What is proven, what is not
 
-Proven on a host (`tests/xhci_hid.rs`): the keyboard report decoder for letters,
-shift, caps lock, control, enter, backspace, tab, space, an unknown usage code, a
-rollover report, a held key and arrow keys; the enqueue and dequeue pointer wrap
-including the Link TRB cycle; and that both wait helpers stop at their bound.
+Proven on a host (`tests/xhci_hid.rs`, 19 cases): the keyboard report decoder
+for letters, shift, caps lock, control, enter, backspace, tab, space, an unknown
+usage code, rollover state, repeated reports, two independent keyboards,
+modifier release on disconnect, PS/2 Alt with a USB Tab press and arrow keys;
+the enqueue and dequeue pointer wrap including the Link TRB cycle; and that
+both wait helpers stop at their bound.
+
+Proven on a host (`tests/windows.rs`, 18 cases): focus order, close box hit
+testing, title bar colours, and a USB boot report that switches focus from
+Window 3 to Window 1 and shows the new active title bar in framebuffer pixels.
 
 Proven on a host (`tests/xhci_mouse.rs`): the three-byte report for a positive
 move, a negative move and the extreme steps `0x7F` and `0x80`; the three button
@@ -258,14 +304,18 @@ armed as HID. The removed-stick read error is proven in `tests/usb_storage.rs`
 (`reading_stops_when_the_stick_leaves_its_port` and
 `a_removed_stick_refuses_the_next_command_without_waiting`).
 
-Not proven: anything that needs the controller. No xHCI hardware was available,
-so the register sequence, the port reset, enumeration, the interrupt IN transfer,
-the three-byte short packet and the click line are unverified. The same holds for
-the bulk endpoints and the bulk-only transport of a stick, and for the hot-plug
-path: no port status event from a real plug or pull has been handled, Disable
-Slot has never run against hardware, and no device has been enumerated after the
-shell started. Expect the first real boot to need fixes in the TRB flags, the
-port power sequence and the report length of the mouse.
+Tested in QEMU (`scripts/windows-proof.sh`): two USB keyboards enumerate on
+ports 5 and 6 of the QEMU xHCI controller, and USB Alt+Tab changes the active
+title bar pixels. The proof removes the first keyboard with `device_del` and
+sends Alt+Tab on the second one; the serial log shows the hotplug disconnect
+line and a new USB Alt+Tab marker after it. Removing a keyboard while a key is
+held is covered by the host decoder test
+(`two_keyboards_share_modifiers_and_disconnect_clears_only_one`); the QEMU
+monitor cannot direct `sendkey` to a chosen USB root port.
+
+Physical xHCI hardware and a connect event after boot remain untested. The
+three-byte USB mouse report and the bulk-only stick path still have host
+coverage only; the QEMU proof uses the PS/2 mouse for the close-box click.
 
 ## Limits
 
@@ -277,13 +327,14 @@ port power sequence and the report length of the mouse.
 * No suspend or resume. A port is reset on connect and a device is addressed
   again on reconnect; link power management and selective suspend are not
   implemented.
-* Four tracked devices (`MAX_DEVICES`): one keyboard, one mouse and up to two
-  sticks. A further device on a root port is logged and ignored.
+* Four tracked devices (`MAX_DEVICES`): any mix that fits, for example two
+  keyboards, one mouse and one stick. A further device on a root port is logged
+  and ignored.
 * Boot protocol only: an interface with protocol 0 (report protocol) is skipped.
 * Three buttons and movement. The wheel, extra buttons, double-click timing and
   pointer acceleration are not implemented.
-* No window focus or hit testing: a click is reported at the cursor position and
-  reaches the shell reader, which prints the line above.
+* Pointer use is limited to cursor movement, window focus and close-box clicks;
+  drag, resize and wheel are not implemented.
 
 ## When the keyboard or the mouse does not work
 
@@ -304,9 +355,9 @@ boot mouse (protocol 2) or the port was not scanned; a line but no cursor means
 the reports or the compositor are at fault, and `INFO.mouse_bad` tells the two
 apart.
 
-Only after the USB keyboard has delivered its first key byte does it outrank
-PS/2; before that, PS/2 is asked first. `input.rs` decides that with
-`xhci::keyboard_live()`.
+`input.rs` drains USB reports before PS/2 scancodes, so a USB modifier report
+is visible when the next PS/2 key is translated. Serial input is read first,
+then unread and pending bytes.
 
 A stick that is not readable is a separate question, answered in
 [USB storage](usb-storage.md): `usb` and `block info` say whether a stick was

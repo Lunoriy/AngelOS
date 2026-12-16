@@ -25,6 +25,18 @@ a new `## [<version>] - <date>` section.
 
 ### Added
 
+- USB HID boot keyboards: each keyboard keeps its own report decoder and held
+  modifier byte; rollover reports leave the last valid state and held keys
+  intact; repeated reports do not repeat keys; PS/2 and USB modifiers combine
+  for Alt+Tab, Shift+Alt+Tab, Alt+F4, Alt+1..3, Shift and Ctrl. Two keyboards on
+  separate root ports work together, and removing one clears only its held
+  state. Host tests in `tests/xhci_hid.rs` (19 cases) and `tests/windows.rs`
+  (18 cases); `scripts/windows-proof.sh` drives two USB keyboards in QEMU and
+  checks the active title bar in framebuffer pixels, including after one
+  keyboard is removed; see `docs/WINDOWS.md` and `docs/architecture/usb.md`.
+- xHCI bring-up on QEMU: read `HCSPARAMS1.MaxPorts` from bits 31:24, start
+  interrupter 0 at offset 0x20 in the runtime block, write CRCR before command
+  ring use, and drop the extra USB 2 device reset after Address Device.
 - DNS: a network-tick-driven resolver state machine with 1 s/3 s retries, a 32-entry oldest-replaced TTL cache, `dns cache` listing and browser/package lookups through the kernel resolver.
 - File permissions: mode, owner and group in AngelFS inodes (version 3, old images mount as root with 0755/0644 defaults), enforced VFS checks with groups and umask, chmod/chown/umask/stat/lstat syscalls, `ls -l`, `chmod`, `chown`, `umask`, and permission tests.
 - Pipes and signals: 4096-byte ring-buffer pipes with blocking read/write, dup/dup2, EOF and EPIPE; pending signal masks with default actions for TERM, INT, KILL, STOP, CONT and CHLD, wait4 and a shell kill command.
