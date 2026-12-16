@@ -305,4 +305,3 @@ pub fn blend_over(dst: u32, src: u32) -> u32 {
     let blue = div_round((src & 0xFF) * sa + (dst & 0xFF) * keep, out_alpha);
     (out_alpha.min(255) << 24) | (red.min(255) << 16) | (green.min(255) << 8) | blue.min(255)
 }
-

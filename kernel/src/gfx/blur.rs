@@ -143,4 +143,3 @@ pub(super) fn blur_region(
 
     rect.area()
 }
-
