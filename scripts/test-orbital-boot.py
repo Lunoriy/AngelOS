@@ -94,16 +94,23 @@ def main() -> int:
                 FRAME.unlink(missing_ok=True)
                 monitor.sendall(f'screendump {FRAME}\n'.encode())
                 frame_deadline = time.monotonic() + 2
-                while not FRAME.exists() and time.monotonic() < frame_deadline:
+                width = height = None
+                rgb = b''
+                while time.monotonic() < frame_deadline:
+                    if FRAME.exists():
+                        try:
+                            width, height, rgb = ppm_pixels(FRAME)
+                            break
+                        except (OSError, ValueError):
+                            pass
                     time.sleep(0.01)
-                if not FRAME.exists():
-                    raise RuntimeError('QEMU screendump failed')
+                if width is None or height is None:
+                    raise RuntimeError('QEMU screendump did not finish')
                 # The login handoff intentionally clears the artwork. Do not
                 # count a screenshot whose capture crossed that handoff.
                 after = SERIAL.read_bytes()
                 if b'angelos login:' in after or b'AngelOS! first boot.' in after:
                     break
-                width, height, rgb = ppm_pixels(FRAME)
                 if not right_side_is_live(width, height, rgb):
                     raise AssertionError(f'right side went black before login (frame {checked + 1})')
                 checked += 1
