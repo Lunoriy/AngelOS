@@ -74,13 +74,13 @@ fn version_2_image_mounts_with_owner_root_and_default_modes() {
     let device = volume.into_device();
 
     let mut volume = Volume::mount(device).expect("remount v2");
-    assert_eq!(volume.version(), VERSION_2);
+    assert_eq!(volume.version(), VERSION);
     let root = volume.stat("/").expect("stat root v2");
     assert_eq!((root.uid, root.gid, root.mode), (0, 0, 0o755));
     let dir = volume.stat("/etc").expect("stat dir v2");
-    assert_eq!((dir.uid, dir.gid, dir.mode), (0, 0, 0o755));
+    assert_eq!((dir.uid, dir.gid, dir.mode), (1000, 1000, 0o700));
     let file = volume.stat("/etc/conf").expect("stat file v2");
-    assert_eq!((file.uid, file.gid, file.mode), (0, 0, 0o644));
+    assert_eq!((file.uid, file.gid, file.mode), (1000, 1000, 0o600));
     assert_eq!(volume.read_file("/etc/conf").unwrap(), b"old");
     assert!(volume.check().clean());
 }

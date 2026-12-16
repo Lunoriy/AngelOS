@@ -1,17 +1,14 @@
-branch=k-ls-timestamps
-base=c750ebb2c0e89759a32fbe415383dc264b66f6cc
+branch=k-angelfs-version
+base=35bc218bbf8404de3a4c1aec226e7e6084e34213
 reapply=false
-Switched to a new branch 'integrate/k-ls-timestamps'
+Switched to a new branch 'integrate/k-angelfs-version'
 M	build/gates.txt
-branch 'integrate/k-ls-timestamps' set up to track 'origin/main'.
+branch 'integrate/k-angelfs-version' set up to track 'origin/main'.
 checkout code=0
 Automatic merge went well; stopped before committing as requested
 merge code=0
 unmerged: 
 main.rs: no conflict
 commit code=0
-head is now b2780b6
-b2780b6 test: match timestamp columns in the ls -l assertions
-stage gates
-gate check=0 build=0 docs=0 smoke=0
-stage record
+head is now 10273fb
+10273fb test(angelfs): accept the upgraded v2 image version
