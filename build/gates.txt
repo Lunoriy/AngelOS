@@ -1,32 +1,227 @@
-branch=feat/login-screen
-base=1a88090278968558e8ea91a484a26c0ec875996c
+branch=feat/settings
+base=a4fdf87ffc9d4e3d4bea61ffdeb5da658507a503
 reapply=false
-Switched to a new branch 'integrate/feat/login-screen'
+Switched to a new branch 'integrate/feat/settings'
 M	build/gates.txt
-branch 'integrate/feat/login-screen' set up to track 'origin/main'.
+branch 'integrate/feat/settings' set up to track 'origin/main'.
 checkout code=0
-Auto-merging CHANGELOG.md
-CONFLICT (content): Merge conflict in CHANGELOG.md
 Auto-merging docs/README.md
-CONFLICT (content): Merge conflict in docs/README.md
-Auto-merging kernel/src/login.rs
 Auto-merging kernel/src/main.rs
-CONFLICT (content): Merge conflict in kernel/src/main.rs
+Auto-merging kernel/src/shell.rs
+CONFLICT (content): Merge conflict in kernel/src/shell.rs
+Auto-merging kernel/src/terminal/platform.rs
+Auto-merging scripts/build.sh
 Auto-merging scripts/test.sh
 CONFLICT (content): Merge conflict in scripts/test.sh
 Automatic merge failed; fix conflicts and then commit the result.
 merge code=1
-unmerged: CHANGELOG.md docs/README.md kernel/src/main.rs scripts/test.sh
-main.rs added: 1 line(s)
-  mod login_screen;
-main.rs code=0
-md union CHANGELOG.md code=0
-md union docs/README.md code=0
+unmerged: kernel/src/shell.rs scripts/test.sh
+main.rs: no conflict
+Updated 1 path from the index
+theirs kernel/src/shell.rs code=0
 Updated 1 path from the index
 theirs scripts/test.sh code=0
 commit code=0
-head is now d354c17
-d354c17 feat: add the login screen
+head is now cf7d243
+cf7d243 feat: add the settings app
 stage gates
-gate check=0 build=0 docs=0 smoke=0
+gate check=101 build=101 docs=0 smoke=1
+--- check tail
+[1m[92m    Checking[0m angel-bootinfo v0.1.0 (/home/runner/work/AngelOS/AngelOS/libs/angel-bootinfo)
+[1m[92m    Checking[0m angelfs v0.1.0 (/home/runner/work/AngelOS/AngelOS/libs/angelfs)
+[1m[92m    Checking[0m files-view v0.1.0 (/home/runner/work/AngelOS/AngelOS/libs/files-view)
+[1m[92m    Checking[0m angeldhcp v0.1.0 (/home/runner/work/AngelOS/AngelOS/libs/angeldhcp)
+[1m[92m    Checking[0m angel-splash v0.1.0 (/home/runner/work/AngelOS/AngelOS/libs/angel-splash)
+[1m[92m    Checking[0m angeldns v0.1.0 (/home/runner/work/AngelOS/AngelOS/libs/angeldns)
+[1m[92m    Checking[0m angel-installer v0.1.0 (/home/runner/work/AngelOS/AngelOS/boot/angel-installer)
+[1m[92m    Checking[0m angel-boot v0.1.0 (/home/runner/work/AngelOS/AngelOS/boot/angel-boot)
+[1m[91merror[0m[1m: couldn't read `boot/angel-installer/src/../../../build/esp/EFI/BOOT/BOOTX64.EFI`: No such file or directory (os error 2)[0m
+  [1m[94m--> [0mboot/angel-installer/src/main.rs:21:23
+   [1m[94m|[0m
+[1m[94m21[0m [1m[94m|[0m const LOADER: &[u8] = include_bytes!("../../../build/esp/EFI/BOOT/BOOTX64.EFI");
+   [1m[94m|[0m                       [1m[91m^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^[0m
+
+[1m[91merror[0m[1m: couldn't read `boot/angel-installer/src/../../../build/esp/EFI/BOOT/KERNEL.ELF`: No such file or directory (os error 2)[0m
+  [1m[94m--> [0mboot/angel-installer/src/main.rs:22:23
+   [1m[94m|[0m
+[1m[94m22[0m [1m[94m|[0m const KERNEL: &[u8] = include_bytes!("../../../build/esp/EFI/BOOT/KERNEL.ELF");
+   [1m[94m|[0m                       [1m[91m^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^[0m
+
+[1m[92m    Checking[0m angelos-kernel v0.1.0 (/home/runner/work/AngelOS/AngelOS/kernel)
+[1m[91merror[0m: could not compile `angel-installer` (bin "angel-installer") due to 2 previous errors
+[1m[33mwarning[0m: build failed, waiting for other jobs to finish...
+[1m[33mwarning[0m[1m: unused imports: `EFFECTIVE_CAP`, `flush`, and `path`[0m
+   [1m[94m--> [0mkernel/src/log.rs:470:32
+    [1m[94m|[0m
+[1m[94m470[0m [1m[94m|[0m pub use kernel_side::{capture, flush, init, path, EFFECTIVE_CAP};
+    [1m[94m|[0m                                [1m[33m^^^^^[0m        [1m[33m^^^^[0m  [1m[33m^^^^^^^^^^^^^[0m
+    [1m[94m|[0m
+    [1m[94m= [0m[1mnote[0m: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+[1m[33mwarning[0m[1m: value assigned to `block` is never read[0m
+   [1m[94m--> [0mkernel/src/browser/crypto.rs:446:25
+    [1m[94m|[0m
+[1m[94m446[0m [1m[94m|[0m         let mut block = [0u8; 16];
+    [1m[94m|[0m                         [1m[33m^^^^^^^^^[0m [1m[33mthis value is reassigned later and never used[0m
+[1m[94m...[0m
+[1m[94m450[0m [1m[94m|[0m             block = counter;
+    [1m[94m|[0m             [1m[94m---------------[0m [1m[94m`block` is overwritten here before the previous value is read[0m
+    [1m[94m|[0m
+    [1m[94m= [0m[1mnote[0m: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+[1m[33mwarning[0m[1m: value assigned to `block` is never read[0m
+   [1m[94m--> [0mkernel/src/browser/crypto.rs:479:25
+    [1m[94m|[0m
+[1m[94m479[0m [1m[94m|[0m         let mut block = [0u8; 16];
+    [1m[94m|[0m                         [1m[33m^^^^^^^^^[0m [1m[33mthis value is reassigned later and never used[0m
+[1m[94m...[0m
+[1m[94m483[0m [1m[94m|[0m             block = counter;
+    [1m[94m|[0m             [1m[94m---------------[0m [1m[94m`block` is overwritten here before the previous value is read[0m
+
+[1m[91merror[E0004][0m[1m: non-exhaustive patterns: `block::Device::Usb` not covered[0m
+    [1m[94m--> [0mkernel/src/shell.rs:2171:11
+     [1m[94m|[0m
+[1m[94m2171[0m [1m[94m|[0m     match device {
+     [1m[94m|[0m           [1m[91m^^^^^^[0m [1m[91mpattern `block::Device::Usb` not covered[0m
+     [1m[94m|[0m
+[1m[92mnote[0m: `block::Device` defined here
+    [1m[94m--> [0mkernel/src/block.rs:28:10
+     [1m[94m|[0m
+[1m[94m  28[0m [1m[94m|[0m pub enum Device {
+     [1m[94m|[0m          [1m[92m^^^^^^[0m
+[1m[94m...[0m
+[1m[94m  32[0m [1m[94m|[0m     Usb,
+     [1m[94m|[0m     [1m[94m---[0m [1m[94mnot covered[0m
+     [1m[94m= [0m[1mnote[0m: the matched value is of type `block::Device`
+[1m[96mhelp[0m: ensure that all possible cases are being handled by adding a match arm with a wildcard pattern or an explicit pattern as shown
+     [1m[94m|[0m
+[1m[94m2173[0m [92m~ [0m        crate::block::Device::Nvme => "nvme"[92m,[0m
+[1m[94m2174[0m [92m~         block::Device::Usb => todo!()[0m,
+     [1m[94m|[0m
+
+[1mFor more information about this error, try `rustc --explain E0004`.[0m
+[1m[33mwarning[0m: `angelos-kernel` (bin "angelos") generated 3 warnings
+[1m[91merror[0m: could not compile `angelos-kernel` (bin "angelos") due to 1 previous error; 3 warnings emitted
+--- build tail
+[splash] asset docs/images/banner-light.jpg -> build/splash/angelos.rgba (1672x595 RGBA8, inverted to white-on-black)
+[user] built 30 ELF images in /home/runner/work/AngelOS/AngelOS/build/user
+[packages] built hello, id and broken in /home/runner/work/AngelOS/AngelOS/build/packages
+-rw-r--r-- 1 runner runner 3584 Dec 16 00:02 /home/runner/work/AngelOS/AngelOS/build/packages/broken-1.0.0.tar
+-rw-r--r-- 1 runner runner 3584 Dec 16 00:02 /home/runner/work/AngelOS/AngelOS/build/packages/hello-1.0.0.tar
+-rw-r--r-- 1 runner runner 3584 Dec 16 00:02 /home/runner/work/AngelOS/AngelOS/build/packages/id-1.0.0.tar
+-rw-r--r-- 1 runner runner  295 Dec 16 00:02 /home/runner/work/AngelOS/AngelOS/build/packages/index
+[1m[92m   Compiling[0m angel-bootinfo v0.1.0 (/home/runner/work/AngelOS/AngelOS/libs/angel-bootinfo)
+[1m[92m   Compiling[0m angeldhcp v0.1.0 (/home/runner/work/AngelOS/AngelOS/libs/angeldhcp)
+[1m[92m   Compiling[0m angeldns v0.1.0 (/home/runner/work/AngelOS/AngelOS/libs/angeldns)
+[1m[92m   Compiling[0m angelfs v0.1.0 (/home/runner/work/AngelOS/AngelOS/libs/angelfs)
+[1m[92m   Compiling[0m angel-splash v0.1.0 (/home/runner/work/AngelOS/AngelOS/libs/angel-splash)
+[1m[92m   Compiling[0m files-view v0.1.0 (/home/runner/work/AngelOS/AngelOS/libs/files-view)
+[1m[92m   Compiling[0m angelos-kernel v0.1.0 (/home/runner/work/AngelOS/AngelOS/kernel)
+[1m[33mwarning[0m[1m: unused imports: `EFFECTIVE_CAP`, `flush`, and `path`[0m
+   [1m[94m--> [0mkernel/src/log.rs:470:32
+    [1m[94m|[0m
+[1m[94m470[0m [1m[94m|[0m pub use kernel_side::{capture, flush, init, path, EFFECTIVE_CAP};
+    [1m[94m|[0m                                [1m[33m^^^^^[0m        [1m[33m^^^^[0m  [1m[33m^^^^^^^^^^^^^[0m
+    [1m[94m|[0m
+    [1m[94m= [0m[1mnote[0m: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+[1m[33mwarning[0m[1m: value assigned to `block` is never read[0m
+   [1m[94m--> [0mkernel/src/browser/crypto.rs:446:25
+    [1m[94m|[0m
+[1m[94m446[0m [1m[94m|[0m         let mut block = [0u8; 16];
+    [1m[94m|[0m                         [1m[33m^^^^^^^^^[0m [1m[33mthis value is reassigned later and never used[0m
+[1m[94m...[0m
+[1m[94m450[0m [1m[94m|[0m             block = counter;
+    [1m[94m|[0m             [1m[94m---------------[0m [1m[94m`block` is overwritten here before the previous value is read[0m
+    [1m[94m|[0m
+    [1m[94m= [0m[1mnote[0m: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+[1m[33mwarning[0m[1m: value assigned to `block` is never read[0m
+   [1m[94m--> [0mkernel/src/browser/crypto.rs:479:25
+    [1m[94m|[0m
+[1m[94m479[0m [1m[94m|[0m         let mut block = [0u8; 16];
+    [1m[94m|[0m                         [1m[33m^^^^^^^^^[0m [1m[33mthis value is reassigned later and never used[0m
+[1m[94m...[0m
+[1m[94m483[0m [1m[94m|[0m             block = counter;
+    [1m[94m|[0m             [1m[94m---------------[0m [1m[94m`block` is overwritten here before the previous value is read[0m
+
+[1m[91merror[E0004][0m[1m: non-exhaustive patterns: `block::Device::Usb` not covered[0m
+    [1m[94m--> [0mkernel/src/shell.rs:2171:11
+     [1m[94m|[0m
+[1m[94m2171[0m [1m[94m|[0m     match device {
+     [1m[94m|[0m           [1m[91m^^^^^^[0m [1m[91mpattern `block::Device::Usb` not covered[0m
+     [1m[94m|[0m
+[1m[92mnote[0m: `block::Device` defined here
+    [1m[94m--> [0mkernel/src/block.rs:28:10
+     [1m[94m|[0m
+[1m[94m  28[0m [1m[94m|[0m pub enum Device {
+     [1m[94m|[0m          [1m[92m^^^^^^[0m
+[1m[94m...[0m
+[1m[94m  32[0m [1m[94m|[0m     Usb,
+     [1m[94m|[0m     [1m[94m---[0m [1m[94mnot covered[0m
+     [1m[94m= [0m[1mnote[0m: the matched value is of type `block::Device`
+[1m[96mhelp[0m: ensure that all possible cases are being handled by adding a match arm with a wildcard pattern or an explicit pattern as shown
+     [1m[94m|[0m
+[1m[94m2173[0m [92m~ [0m        crate::block::Device::Nvme => "nvme"[92m,[0m
+[1m[94m2174[0m [92m~         block::Device::Usb => todo!()[0m,
+     [1m[94m|[0m
+
+[1mFor more information about this error, try `rustc --explain E0004`.[0m
+[1m[33mwarning[0m: `angelos-kernel` (bin "angelos") generated 3 warnings
+[1m[91merror[0m: could not compile `angelos-kernel` (bin "angelos") due to 1 previous error; 3 warnings emitted
+--- smoke tail
+[1m[92m   Compiling[0m angelos-kernel v0.1.0 (/home/runner/work/AngelOS/AngelOS/kernel)
+[1m[33mwarning[0m[1m: unused imports: `EFFECTIVE_CAP`, `flush`, and `path`[0m
+   [1m[94m--> [0mkernel/src/log.rs:470:32
+    [1m[94m|[0m
+[1m[94m470[0m [1m[94m|[0m pub use kernel_side::{capture, flush, init, path, EFFECTIVE_CAP};
+    [1m[94m|[0m                                [1m[33m^^^^^[0m        [1m[33m^^^^[0m  [1m[33m^^^^^^^^^^^^^[0m
+    [1m[94m|[0m
+    [1m[94m= [0m[1mnote[0m: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+[1m[33mwarning[0m[1m: value assigned to `block` is never read[0m
+   [1m[94m--> [0mkernel/src/browser/crypto.rs:446:25
+    [1m[94m|[0m
+[1m[94m446[0m [1m[94m|[0m         let mut block = [0u8; 16];
+    [1m[94m|[0m                         [1m[33m^^^^^^^^^[0m [1m[33mthis value is reassigned later and never used[0m
+[1m[94m...[0m
+[1m[94m450[0m [1m[94m|[0m             block = counter;
+    [1m[94m|[0m             [1m[94m---------------[0m [1m[94m`block` is overwritten here before the previous value is read[0m
+    [1m[94m|[0m
+    [1m[94m= [0m[1mnote[0m: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+[1m[33mwarning[0m[1m: value assigned to `block` is never read[0m
+   [1m[94m--> [0mkernel/src/browser/crypto.rs:479:25
+    [1m[94m|[0m
+[1m[94m479[0m [1m[94m|[0m         let mut block = [0u8; 16];
+    [1m[94m|[0m                         [1m[33m^^^^^^^^^[0m [1m[33mthis value is reassigned later and never used[0m
+[1m[94m...[0m
+[1m[94m483[0m [1m[94m|[0m             block = counter;
+    [1m[94m|[0m             [1m[94m---------------[0m [1m[94m`block` is overwritten here before the previous value is read[0m
+
+[1m[91merror[E0004][0m[1m: non-exhaustive patterns: `block::Device::Usb` not covered[0m
+    [1m[94m--> [0mkernel/src/shell.rs:2171:11
+     [1m[94m|[0m
+[1m[94m2171[0m [1m[94m|[0m     match device {
+     [1m[94m|[0m           [1m[91m^^^^^^[0m [1m[91mpattern `block::Device::Usb` not covered[0m
+     [1m[94m|[0m
+[1m[92mnote[0m: `block::Device` defined here
+    [1m[94m--> [0mkernel/src/block.rs:28:10
+     [1m[94m|[0m
+[1m[94m  28[0m [1m[94m|[0m pub enum Device {
+     [1m[94m|[0m          [1m[92m^^^^^^[0m
+[1m[94m...[0m
+[1m[94m  32[0m [1m[94m|[0m     Usb,
+     [1m[94m|[0m     [1m[94m---[0m [1m[94mnot covered[0m
+     [1m[94m= [0m[1mnote[0m: the matched value is of type `block::Device`
+[1m[96mhelp[0m: ensure that all possible cases are being handled by adding a match arm with a wildcard pattern or an explicit pattern as shown
+     [1m[94m|[0m
+[1m[94m2173[0m [92m~ [0m        crate::block::Device::Nvme => "nvme"[92m,[0m
+[1m[94m2174[0m [92m~         block::Device::Usb => todo!()[0m,
+     [1m[94m|[0m
+
+[1mFor more information about this error, try `rustc --explain E0004`.[0m
+[1m[33mwarning[0m: `angelos-kernel` (bin "angelos") generated 3 warnings
+[1m[91merror[0m: could not compile `angelos-kernel` (bin "angelos") due to 1 previous error; 3 warnings emitted
+[smoke] build failed
 stage record
