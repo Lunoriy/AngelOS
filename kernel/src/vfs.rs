@@ -1795,6 +1795,39 @@ pub fn cwd_into(target: &mut [u8]) -> Option<usize> {
     Some(len)
 }
 
+/// Directory whose regular files seed every new home.
+pub const SKEL: &str = "/etc/skel";
+
+/// Create `/home/<name>` and copy the regular files from `/etc/skel` into it,
+/// owned by the new account. Directories inside the skeleton are skipped.
+pub fn populate_home(name: &str, uid: u32, gid: u32) {
+    if create_home(name, uid, gid).is_err() {
+        return;
+    }
+    let home = alloc::format!("/home/{}", name);
+    let root = Credentials::root();
+    let entries = match list_as(SKEL, root) {
+        Ok(entries) => entries,
+        Err(_) => return,
+    };
+    for item in entries {
+        if item.is_dir {
+            continue;
+        }
+        let source = alloc::format!("{}/{}", SKEL, item.name);
+        let Ok(bytes) = read_file_as(&source, root) else {
+            continue;
+        };
+        let target = alloc::format!("{}/{}", home, item.name);
+        if stat(&target).is_some() {
+            continue;
+        }
+        if create_file_mode_as(&target, &bytes, root, item.mode & 0o777).is_ok() {
+            let _ = chown_as(&target, root, Some(uid), Some(gid));
+        }
+    }
+}
+
 /// Create `/home/<name>` as a real directory owned by the new account.
 pub fn create_home(name: &str, uid: u32, gid: u32) -> Result<Entry, &'static str> {
     let path = alloc::format!("/home/{}", name);

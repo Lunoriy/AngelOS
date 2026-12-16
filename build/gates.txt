@@ -1,30 +1,24 @@
-branch=k-settings
-base=1871629063abaaf798d5b3efbb32f3c7eefc2b5b
+branch=k-useradmin
+base=651009df40ec2387ca1175cce1e489bf4c4b2667
 reapply=false
-Switched to a new branch 'integrate/k-settings'
+Switched to a new branch 'integrate/k-useradmin'
 M	build/gates.txt
-branch 'integrate/k-settings' set up to track 'origin/main'.
+branch 'integrate/k-useradmin' set up to track 'origin/main'.
 checkout code=0
+Auto-merging docs/LOGIN.md
+CONFLICT (content): Merge conflict in docs/LOGIN.md
 Auto-merging docs/README.md
-Auto-merging kernel/src/main.rs
-Auto-merging kernel/src/net/mod.rs
 Auto-merging kernel/src/shell.rs
 CONFLICT (content): Merge conflict in kernel/src/shell.rs
-Auto-merging kernel/src/terminal/platform.rs
-Auto-merging scripts/build.sh
+Auto-merging kernel/src/users.rs
 Auto-merging scripts/test.sh
-CONFLICT (content): Merge conflict in scripts/test.sh
 Automatic merge failed; fix conflicts and then commit the result.
 merge code=1
-unmerged: kernel/src/shell.rs scripts/test.sh
+unmerged: docs/LOGIN.md kernel/src/shell.rs
 main.rs: no conflict
+md union docs/LOGIN.md code=0
 Updated 1 path from the index
 theirs kernel/src/shell.rs code=0
-Updated 1 path from the index
-theirs scripts/test.sh code=0
 commit code=0
-head is now 7059806
-7059806 settings: add the settings window, pages, persistence and host tests
-stage gates
-gate check=0 build=0 docs=0 smoke=0
-stage record
+head is now 3b93126
+3b93126 feat: add, remove and password accounts from the shell

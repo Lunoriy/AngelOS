@@ -352,6 +352,11 @@ echo "[test] booting AngelOS! (headless, scripted shell input, $CPUS vCPUs)"
     sleep 1
     printf 'angel\r'
     sleep 2
+    # useradd asks for the new password twice, with no echo.
+    printf 'secret\r'
+    sleep 1
+    printf 'secret\r'
+    sleep 2
     printf 'sudo passwd bob\r'
     sleep 1
     printf 'angel\r'

@@ -167,6 +167,11 @@ share the salt, the iteration count, the constant-time comparison and the
 lockout counter. `passwd` derives a new salt and a new hash and stores them; it
 never stores the previous password, and an empty new password is refused.
 
+The account commands on top of this check are in [the accounts page](USERS.md):
+`useradd`, `userdel`, `passwd` and `users`. They live in `kernel/src/useradmin.rs`
+and read the password with no echo at all, so `useradd` and `passwd` do not show
+even the mask the `su` prompt still shows.
+
 ## Tests
 
 | Test | Covers |
@@ -174,6 +179,7 @@ never stores the previous password, and an empty new password is refused.
 | `tests/crypto.rs` (host, 16 tests) | SHA-256 against the NIST examples (empty, one block, two blocks, one million `a`, every streaming split), HMAC-SHA-256 against RFC 4231 cases 1, 2, 3, 6 and 7, PBKDF2-HMAC-SHA256 against RFC 7914 section 11 and the `password`/`salt` vectors at 1, 2 and 4096 iterations |
 | `tests/login.rs` (host, 13 tests) | correct and wrong password, empty password refused, unknown user, the lockout counter and its expiry, the prompt never showing a password, the first-boot screen, and that the stored credential is a hash |
 | `tests/login_screen.rs` (host, 23 tests) | the card at 1024x768 and at 800x600 (width, centring, radius, border, the stack from title to footer), the focus order, Enter from either field, dot masking, the length cap, the error line for every refusal, the lockout line and its seconds, disabled fields, the fallback decision for each missing device, the veil that darkens the wallpaper by 40 %, the fade and the pulse |
+| `tests/useradmin.rs` (host, 16 tests) | `useradd`, `userdel` and `passwd`: who may call them, the twice-asked password with no echo, duplicate and invalid names, root refused, an account with a session refused, the old password for your own account, and the `users` table |
 | `users test` (in the kernel) | 27 checks, including an unknown user and the gate closing on the third failure |
 
 Run the host tests directly:
@@ -187,6 +193,13 @@ rustc --edition 2021 --test tests/login_screen.rs -o build/login_screen_test && 
 `scripts/test.sh` runs the crypto, login and login_screen host tests with the
 rest of the host suite and fails the run when one of them fails or does not run;
 the boot part uses the test password from `scripts/login-input.sh`.
+rustc --edition 2021 --test tests/crypto.rs    -o build/crypto_test    && ./build/crypto_test
+rustc --edition 2021 --test tests/login.rs     -o build/login_test     && ./build/login_test
+rustc --edition 2021 --test tests/useradmin.rs -o build/useradmin_test && ./build/useradmin_test
+```
+
+`scripts/test.sh` boots the kernel and logs in with the test password from
+`scripts/login-input.sh`.
 
 ## What is still weak
 
@@ -209,11 +222,11 @@ the boot part uses the test password from `scripts/login-input.sh`.
 - **The lockout is per boot.** The counter is not stored, so a reboot clears it
   and an attacker with console access can reboot between guesses. It slows a
   person typing, not a script with a reset button.
-- **`su`, `sudo` and `passwd` still show a `*` per typed character.** They use
-  the shell's older secret reader, which is not the one the boot prompt uses.
-  The login prompt itself is fully silent; the shell prompts still reveal the
-  length of a password. Wiring them to `login::TerminalConsole` is the next
-  small step and belongs with the shell refactor, not this change.
+- **`su`, `sudo` and `fly` still show a `*` per typed character.** They use the
+  shell's older secret reader, which is not the one the boot prompt uses. The
+  login prompt, `useradd` and `passwd` are fully silent; these three prompts
+  still reveal the length of a password. Wiring them to the no-echo read that
+  `useradmin` uses is a small change and belongs with the shell refactor.
 - **No password rules.** Only an empty password is refused. Length, a minimum
   length, a dictionary check and a reuse check do not exist.
 - **A demo account ships with a known password.** `angel` has the password

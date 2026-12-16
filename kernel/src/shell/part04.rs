@@ -194,26 +194,7 @@ fn command_user(args: &[&str]) {
 }
 
 fn print_users() {
-    let (accounts, count) = users::snapshot();
-    crate::kprintln!("\x1b[1mANGEL USER MANAGER\x1b[0m  persistent account store; real VFS home directories");
-    for index in 0..count {
-        let account = &accounts[index];
-        crate::kprintln!(
-            "[users] account   {} uid={} gid={} home={} shell={} state={}",
-            account.name(),
-            account.uid,
-            account.gid,
-            account.home(),
-            account.shell(),
-            if account.is_root() {
-                "root"
-            } else if account.locked {
-                "locked"
-            } else {
-                "user"
-            }
-        );
-    }
+    useradmin::list(&mut ShellConsole, &mut KernelDirectory);
 }
 
 fn command_users(args: &[&str]) {

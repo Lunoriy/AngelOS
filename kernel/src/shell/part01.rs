@@ -2,7 +2,9 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::{acpi, ahci, apic, bench, bluetooth, bootinfo, clock, cpu, fs_mount, gpt, heap, input, installer, interrupts, irq, memmap, net, nvme, paging, pci, power, process, profile, sched, serial, smp, splash, user, users, vfs, xhci, CODENAME, VERSION};
+use crate::users::useradmin;
+
+use crate::{acpi, ahci, apic, bench, bluetooth, bootinfo, clock, cpu, fs_mount, gpt, heap, input, installer, interrupts, irq, login, memmap, net, nvme, paging, pci, power, process, profile, sched, serial, smp, splash, user, users, vfs, xhci, CODENAME, VERSION};
 
 pub const LINE_MAX: usize = 256;
 const HISTORY_MAX: usize = 16;
@@ -149,13 +151,15 @@ impl Shell {
         }
     }
 
-    /// Read a credential without recording it in history or echoing it. The
-    /// caller must consume the returned bytes before the next shell command.
+    /// Read a credential without recording it in history. `echo` false shows
+    /// nothing at all: no character and no mask, so the length of the password
+    /// stays off the glass. The caller must consume the returned bytes before
+    /// the next shell command.
     ///
     /// Input is UTF-8 bytes and the line keeps the exact code points the
-    /// keyboard produced; each code point is masked by one `*` and removed as
-    /// a whole character on Backspace.
-    fn read_secret(&mut self) -> Option<usize> {
+    /// keyboard produced; with `echo` true each code point is masked by one
+    /// `*` and removed as a whole character on Backspace.
+    fn read_secret(&mut self, echo: bool) -> Option<usize> {
         let mut len = 0usize;
         let mut utf8 = crate::keymap::text::Utf8Decoder::new();
         loop {
@@ -163,7 +167,9 @@ impl Shell {
             if utf8.is_pending() || byte >= 0x80 {
                 if let Some(ch) = utf8.feed(byte) {
                     if !ch.is_control() && push_line_char(&mut len, ch) {
-                        serial::write_byte(b'*');
+                        if echo {
+                            serial::write_byte(b'*');
+                        }
                     }
                 }
                 continue;
@@ -184,7 +190,9 @@ impl Shell {
                 }
                 0x20..=0x7E => {
                     if push_line_char(&mut len, byte as char) {
-                        serial::write_byte(b'*');
+                        if echo {
+                            serial::write_byte(b'*');
+                        }
                     }
                 }
                 _ => {}
@@ -340,7 +348,26 @@ fn print_prompt() {
 
 fn ask_secret(label: &str) -> Option<usize> {
     serial::write_str(label);
-    shell().read_secret()
+    shell().read_secret(true)
+}
+
+/// The shell as `login::Console`, so the account commands read and write with
+/// the same console the login prompt uses. A password read here has no echo at
+/// all (`docs/USERS.md`).
+struct ShellConsole;
+
+impl login::Console for ShellConsole {
+    fn write(&mut self, text: &str) {
+        serial::write_str(text);
+    }
+
+    fn read_line(&mut self, echo: bool) -> Option<usize> {
+        shell().read_secret(echo)
+    }
+
+    fn line(&self, length: usize) -> &str {
+        line_text(length)
+    }
 }
 
 fn print_welcome() {

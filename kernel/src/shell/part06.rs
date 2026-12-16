@@ -152,37 +152,90 @@ fn command_angelfs(args: &[&str]) {
     }
 }
 
+/// The account table, the VFS and the process table as `useradmin` sees them.
+struct KernelDirectory;
+
+fn entry_of(account: &users::Account) -> useradmin::Entry {
+    useradmin::Entry {
+        name: String::from(account.name()),
+        uid: account.uid,
+        gid: account.gid,
+        home: String::from(account.home()),
+        shell: String::from(account.shell()),
+        password_set: account.password_set,
+        locked: account.locked,
+    }
+}
+
+impl useradmin::Directory for KernelDirectory {
+    fn caller(&self) -> useradmin::Entry {
+        entry_of(&users::shell_account())
+    }
+
+    fn lookup(&self, name: &str) -> Option<useradmin::Entry> {
+        users::lookup(name).map(|account| entry_of(&account))
+    }
+
+    fn accounts(&self) -> Vec<useradmin::Entry> {
+        let (accounts, count) = users::snapshot();
+        (0..count).map(|index| entry_of(&accounts[index])).collect()
+    }
+
+    fn create(
+        &mut self,
+        name: &str,
+        password: &str,
+    ) -> Result<useradmin::Entry, useradmin::Refusal> {
+        if users::lookup(name).is_some() {
+            return Err(useradmin::Refusal::Duplicate);
+        }
+        match users::add_user(name, password) {
+            Some(account) => Ok(entry_of(&account)),
+            None if users::is_full() => Err(useradmin::Refusal::TableFull),
+            None => Err(useradmin::Refusal::StoreFailed),
+        }
+    }
+
+    fn remove(&mut self, name: &str) -> Result<useradmin::Entry, useradmin::Refusal> {
+        users::delete_user(name)
+            .map(|account| entry_of(&account))
+            .ok_or(useradmin::Refusal::NoSuchUser)
+    }
+
+    fn set_password(&mut self, name: &str, password: &str) -> bool {
+        users::set_password(name, password)
+    }
+
+    fn authenticate(&mut self, name: &str, password: &str) -> bool {
+        users::authenticate(name, password)
+    }
+
+    fn has_session(&self, name: &str) -> bool {
+        users::has_session(name)
+    }
+}
+
+fn print_home_state(path: &str) {
+    match vfs::stat(path) {
+        Some(entry) => crate::kprintln!(
+            "[users] home-dir  {} owner={}:{} mode={:#o} entries={}",
+            path,
+            entry.uid,
+            entry.gid,
+            entry.mode,
+            entry.children
+        ),
+        None => crate::kprintln!("[users] home-dir  {} MISSING", path),
+    }
+}
+
 fn command_useradd(args: &[&str]) {
     let Some(name) = args.first().copied() else {
         crate::kprintln!("[users] usage     useradd <name>");
         return;
     };
-    match users::add_user(name) {
-        Some(account) => {
-            crate::kprintln!(
-                "[users] useradd   {} uid={} gid={} home={} shell={} (locked; set a password)",
-                account.name(),
-                account.uid,
-                account.gid,
-                account.home(),
-                account.shell()
-            );
-            if let Some(entry) = vfs::stat(account.home()) {
-                crate::kprintln!(
-                    "[users] home-dir  {} owner={}:{} mode={:#o}",
-                    account.home(),
-                    entry.uid,
-                    entry.gid,
-                    entry.mode
-                );
-            } else {
-                crate::kprintln!("[users] home-dir  {} MISSING", account.home());
-            }
-        }
-        None => crate::kprintln!(
-            "[users] useradd   rejected '{}': invalid/duplicate name or account table full",
-            name
-        ),
+    if let Ok(account) = useradmin::add(&mut ShellConsole, &mut KernelDirectory, name) {
+        print_home_state(&account.home);
     }
 }
 
@@ -191,14 +244,7 @@ fn command_userdel(args: &[&str]) {
         crate::kprintln!("[users] usage     userdel <name>");
         return;
     };
-    if name == "root" {
-        crate::kprintln!("[users] userdel   refusing to remove root");
-        return;
-    }
-    match users::delete_user(name) {
-        Some(account) => crate::kprintln!("[users] userdel   {} uid={} removed", account.name(), account.uid),
-        None => crate::kprintln!("[users] userdel   unknown account '{}'", name),
-    }
+    let _ = useradmin::remove(&mut ShellConsole, &mut KernelDirectory, name);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -217,6 +263,13 @@ fn command_passwd(args: &[&str]) {
         Some("-s") => (PasswdMode::Status, args.get(1).copied()),
         other => (PasswdMode::Change, other),
     };
+    if mode == PasswdMode::Change {
+        // A password change belongs to the account commands: `useradmin` owns
+        // the root check, the old-password question and the twice-asked new
+        // password, so `passwd` and `useradd` cannot drift apart.
+        let _ = useradmin::passwd(&mut ShellConsole, &mut KernelDirectory, name_arg);
+        return;
+    }
     let target_name = name_arg.unwrap_or(current.name());
     let Some(target) = users::lookup(target_name) else {
         crate::kprintln!("[users] passwd    unknown account '{}'", target_name);
@@ -263,35 +316,4 @@ fn command_passwd(args: &[&str]) {
         }
         PasswdMode::Change => {}
     }
-
-    if !current.is_root() {
-        let Some(len) = ask_secret("Current password: ") else {
-            return;
-        };
-        if !users::authenticate(current.name(), line_text(len)) {
-            crate::kprintln!("[users] passwd    authentication failed");
-            return;
-        }
-    }
-
-    let Some(first_len) = ask_secret("New password: ") else {
-        return;
-    };
-    let mut first = [0u8; LINE_MAX];
-    for index in 0..first_len {
-        first[index] = read_line_byte(index);
-    }
-    let Some(second_len) = ask_secret("Retype new password: ") else {
-        return;
-    };
-    if first_len == 0 || first_len != second_len || first[..first_len] != line_text(second_len).as_bytes()[..] {
-        crate::kprintln!("[users] passwd    passwords do not match or are empty; unchanged");
-        return;
-    }
-    if users::set_password(target.name(), line_text(second_len)) {
-        crate::kprintln!("[users] passwd    {} updated", target.name());
-    } else {
-        crate::kprintln!("[users] passwd    could not update '{}'", target.name());
-    }
 }
-
