@@ -25,6 +25,7 @@ const COMMANDS: &[CommandHelp] = &[
     CommandHelp { name: "irq", argument: Some("[info|test [cpu]|alloc]"), description: "device IRQ routing, PCI INTx/PIRQ, vector allocation, IRQ affinity" },
     CommandHelp { name: "smp", argument: Some("[test]"), description: "MADT CPUs, AP states, parallel execution" },
     CommandHelp { name: "user", argument: Some("[run <name>|test|badelf]"), description: "Ring-3 ELF processes and syscalls" },
+    CommandHelp { name: "linux-run", argument: Some("<path> [--osabi-none-linux] [args...]"), description: "run a static Linux x86-64 ELF in Linux ABI mode" },
     CommandHelp { name: "users", argument: Some("[list|test]"), description: "persistent accounts, UIDs and real home directories" },
     CommandHelp { name: "ps", argument: None, description: "user-space process listing (M5 coreutil)" },
     CommandHelp { name: "pkg", argument: Some("[list|available|update|install|remove|info] [name] [version]"), description: "packages: list, install from disk or mirror, run, remove" },

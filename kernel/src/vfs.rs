@@ -720,6 +720,13 @@ pub fn list(path: &str, uid: u32, gid: u32) -> Result<Vec<Entry>, &'static str> 
 }
 
 pub fn mkdir(path: &str, uid: u32, gid: u32) -> Result<Entry, &'static str> {
+    mkdir_mode(path, uid, gid, MODE_DIR)
+}
+
+/// Create a directory with the given permission bits (already masked to
+/// 0o777 by the caller).
+pub fn mkdir_mode(path: &str, uid: u32, gid: u32, mode: u16) -> Result<Entry, &'static str> {
+    let mode = mode & 0o777;
     let mut mirrored = false;
     let result = {
         let mut state = TREE.lock();
@@ -729,10 +736,10 @@ pub fn mkdir(path: &str, uid: u32, gid: u32) -> Result<Entry, &'static str> {
             }
             // The volume is authoritative for a mounted subtree, so the disk
             // change happens before the mirror is touched.
-            fs_mount::mkdir(&relative, uid, gid, MODE_DIR)?;
+            fs_mount::mkdir(&relative, uid, gid, mode)?;
             mirrored = true;
         }
-        let index = mkdir_at(&mut state, path, uid, gid, MODE_DIR)?;
+        let index = mkdir_at(&mut state, path, uid, gid, mode)?;
         entry(&state, index).ok_or("directory disappeared")
     };
     if result.is_ok() && !mirrored {
@@ -842,6 +849,18 @@ pub fn create_file(
     uid: u32,
     gid: u32,
 ) -> Result<Entry, &'static str> {
+    create_file_mode(path, content, uid, gid, MODE_FILE)
+}
+
+/// Create a file with the given permission bits (already masked to 0o777).
+pub fn create_file_mode(
+    path: &str,
+    content: &[u8],
+    uid: u32,
+    gid: u32,
+    mode: u16,
+) -> Result<Entry, &'static str> {
+    let mode = mode & 0o777;
     let mut mirrored = false;
     let result = {
         let mut state = TREE.lock();
@@ -867,7 +886,7 @@ pub fn create_file(
             if live_file_count(&state) >= MAX_FILES {
                 return Err("file table full");
             }
-            fs_mount::create_file(&relative, uid, gid, MODE_FILE)?;
+            fs_mount::create_file(&relative, uid, gid, mode)?;
             if !content.is_empty() {
                 fs_mount::write_file(&relative, content)?;
             }
@@ -882,9 +901,9 @@ pub fn create_file(
             None
         };
         let index = if mirrored {
-            push_mirrored_file(&mut state, parent, name, uid, gid, MODE_FILE, content.len())?
+            push_mirrored_file(&mut state, parent, name, uid, gid, mode, content.len())?
         } else {
-            push_file(&mut state, parent, name, uid, gid, MODE_FILE, content)?
+            push_file(&mut state, parent, name, uid, gid, mode, content)?
         };
         if let Some(info) = mirrored_info {
             let node = &mut state.nodes[index];
@@ -905,11 +924,12 @@ pub fn write_file(path: &str, content: &[u8], uid: u32, gid: u32) -> Result<Entr
         return Err("file content exceeds 262144 bytes");
     }
     let mut mirrored = false;
+    let stamp = now_seconds();
     let result = {
         let mut state = TREE.lock();
         let index = resolve_in(&state, path).ok_or("file does not exist")?;
         if !live(&state, index) {
-            return Err("file is gone");
+            return Err("file does not exist");
         }
         if state.nodes[index].is_dir {
             return Err("not a regular file");
@@ -937,6 +957,104 @@ pub fn write_file(path: &str, content: &[u8], uid: u32, gid: u32) -> Result<Entr
         };
         state.nodes[index].modified = modified;
         entry(&state, index).ok_or("file disappeared")
+    };
+    if result.is_ok() && !mirrored {
+        let _ = persist_files();
+    }
+    result
+}
+
+/// Write `data` at `offset` without changing bytes outside the range. A gap
+/// between the old end and the offset is zero-filled. Works on RAM-backed
+/// files and on the mounted AngelFS volume.
+pub fn write_at(
+    path: &str,
+    offset: usize,
+    data: &[u8],
+    uid: u32,
+    gid: u32,
+) -> Result<usize, &'static str> {
+    let end = offset
+        .checked_add(data.len())
+        .ok_or("file content exceeds 262144 bytes")?;
+    if end > FILE_CONTENT_MAX {
+        return Err("file content exceeds 262144 bytes");
+    }
+    let mut mirrored = false;
+    let stamp = now_seconds();
+    let result = {
+        let mut state = TREE.lock();
+        let index = resolve_in(&state, path).ok_or("file does not exist")?;
+        if !live(&state, index) {
+            return Err("file does not exist");
+        }
+        if state.nodes[index].is_dir {
+            return Err("not a regular file");
+        }
+        if !permitted(&state.nodes[index], uid, gid, ACCESS_WRITE) {
+            return Err("permission denied");
+        }
+        if let Some(relative) = mount_relative(&state, path) {
+            fs_mount::write_at(&relative, offset, data)?;
+            let node = &mut state.nodes[index];
+            node.size = node.size.max(end);
+            node.modified = stamp;
+            mirrored = true;
+        } else {
+            let node = &mut state.nodes[index];
+            if node.content.len() < offset {
+                node.content.resize(offset, 0);
+            }
+            if node.content.len() < end {
+                node.content.resize(end, 0);
+            }
+            node.content[offset..end].copy_from_slice(data);
+            node.size = node.content.len();
+            node.modified = stamp;
+        }
+        Ok(data.len())
+    };
+    if result.is_ok() && !mirrored {
+        let _ = persist_files();
+    }
+    result
+}
+
+/// Set the length of a regular file. Growing zero-fills, shrinking drops the
+/// tail; the inode size and times are updated.
+pub fn truncate(path: &str, length: usize, uid: u32, gid: u32) -> Result<(), &'static str> {
+    if length > FILE_CONTENT_MAX {
+        return Err("file content exceeds 262144 bytes");
+    }
+    let mut mirrored = false;
+    let stamp = now_seconds();
+    let result = {
+        let mut state = TREE.lock();
+        let index = resolve_in(&state, path).ok_or("file does not exist")?;
+        if !live(&state, index) {
+            return Err("file does not exist");
+        }
+        if state.nodes[index].is_dir {
+            return Err("not a regular file");
+        }
+        if !permitted(&state.nodes[index], uid, gid, ACCESS_WRITE) {
+            return Err("permission denied");
+        }
+        if let Some(relative) = mount_relative(&state, path) {
+            let mut content = fs_mount::read_file(&relative)?;
+            content.resize(length, 0);
+            fs_mount::write_file(&relative, &content)?;
+            let node = &mut state.nodes[index];
+            node.size = length;
+            node.modified = stamp;
+            mirrored = true;
+        } else {
+            let node = &mut state.nodes[index];
+            node.content.resize(length, 0);
+            node.size = length;
+            node.modified = stamp;
+        }
+        Ok(())
     };
     if result.is_ok() && !mirrored {
         let _ = persist_files();
@@ -1056,10 +1174,12 @@ pub fn unlink(path: &str, uid: u32, gid: u32) -> Result<(), &'static str> {
             fs_mount::unlink(&relative)?;
             mirrored = true;
         }
+        let stamp = now_seconds();
         state.nodes[index].alive = false;
         state.nodes[index].size = 0;
         state.nodes[index].content.clear();
         state.nodes[parent].children.retain(|child| *child != index);
+        state.nodes[parent].modified = stamp;
         Ok(())
     };
     if result.is_ok() && !mirrored {

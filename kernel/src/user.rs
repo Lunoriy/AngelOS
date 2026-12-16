@@ -8,9 +8,38 @@
 
 use crate::{elf, fault, memmap, paging, process, sched, smp};
 
-/// User stack top. The 16 pages below it are guard + 15 mapped stack pages.
+/// Native AngelOS user stack top. The 16 pages below it are guard + 15 mapped
+/// stack pages. Linux processes use `LINUX_STACK_TOP` instead.
 pub const STACK_TOP: u64 = paging::USER_STACK_TOP;
+/// Linux stack sits near the top of the user window, far away from the native
+/// AngelOS stack and from the separate Linux brk/mmap window in `process.rs`.
+pub const LINUX_STACK_TOP: u64 = paging::USER_BASE + 0x3F00_0000;
+/// Built-in Linux probe path, served from the kernel image.
+pub const LINUX_PROBE_PATH: &str = "/system/bin/linux-probe";
 const STACK_PAGES: u64 = 15;
+
+#[derive(Clone, Copy, Debug)]
+pub enum SpawnError {
+    Elf(elf::Error),
+    NotLinux,
+    OutOfMemory,
+    Stack,
+    Process,
+    Scheduler,
+}
+
+impl SpawnError {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SpawnError::Elf(error) => error.as_str(),
+            SpawnError::NotLinux => "ELF OSABI 0 needs the --osabi-none-linux marker",
+            SpawnError::OutOfMemory => "out of memory",
+            SpawnError::Stack => "stack setup failed",
+            SpawnError::Process => "process table is full",
+            SpawnError::Scheduler => "scheduler rejected the thread",
+        }
+    }
+}
 
 fn image(name: &str) -> Option<&'static [u8]> {
     match name {
@@ -70,13 +99,11 @@ fn write_user(root: u64, address: u64, bytes: &[u8]) -> bool {
     true
 }
 
-fn build_stack(root: u64, argv: &[&[u8]], envp: &[&[u8]]) -> Option<u64> {
-    if argv.len() > MAX_ARGS || envp.len() > MAX_ARGS {
-        return None;
-    }
-    let guard = STACK_TOP - (STACK_PAGES + 1) * memmap::PAGE_SIZE;
-    let mut page = guard + memmap::PAGE_SIZE;
-    while page < STACK_TOP {
+fn map_stack(root: u64, stack_top: u64) -> Option<u64> {
+    let guard = stack_top.checked_sub((STACK_PAGES + 1) * memmap::PAGE_SIZE)?;
+    let bottom = guard + memmap::PAGE_SIZE;
+    let mut page = bottom;
+    while page < stack_top {
         let frame = memmap::alloc_zeroed_frame()?;
         if !paging::map_user_page(root, page, frame, true, false) {
             memmap::free_frames(frame, 1);
@@ -84,11 +111,28 @@ fn build_stack(root: u64, argv: &[&[u8]], envp: &[&[u8]]) -> Option<u64> {
         }
         page += memmap::PAGE_SIZE;
     }
+    Some(bottom)
+}
+
+fn build_stack(
+    root: u64,
+    stack_top: u64,
+    linux: bool,
+    argv: &[&[u8]],
+    envp: &[&[u8]],
+) -> Option<u64> {
+    if argv.len() > MAX_ARGS || envp.len() > MAX_ARGS {
+        return None;
+    }
+    let bottom = map_stack(root, stack_top)?;
+    if linux {
+        return build_linux_stack(root, stack_top, bottom, argv, envp);
+    }
     // Build strings and pointer tables at the bottom of the mapped stack, far
     // below the normal main frame. Placing them directly under the bootstrap
     // words lets the child's own stack frame overwrite them.
-    let top = STACK_TOP - 32;
-    let mut cursor = guard + memmap::PAGE_SIZE;
+    let top = stack_top - 32;
+    let mut cursor = bottom;
     let mut arg_pointers = [0u64; MAX_ARGS];
     let mut env_pointers = [0u64; MAX_ARGS];
 
@@ -154,6 +198,86 @@ fn build_stack(root: u64, argv: &[&[u8]], envp: &[&[u8]]) -> Option<u64> {
         }
     }
     Some(top)
+}
+
+/// Standard x86-64 Linux initial stack: 16-byte aligned RSP points at argc,
+/// followed by argv pointers, NULL, envp pointers, NULL and one AT_NULL auxv
+/// pair. Strings sit below the frame in the Linux stack region.
+fn build_linux_stack(
+    root: u64,
+    stack_top: u64,
+    bottom: u64,
+    argv: &[&[u8]],
+    envp: &[&[u8]],
+) -> Option<u64> {
+    let mut cursor = bottom;
+    let mut arg_pointers = [0u64; MAX_ARGS];
+    let mut env_pointers = [0u64; MAX_ARGS];
+    for index in 0..argv.len() {
+        let string = argv[index];
+        if string.len() + 1 > MAX_ARG_BYTES {
+            return None;
+        }
+        arg_pointers[index] = cursor;
+        if !write_user(root, cursor, string)
+            || !write_user(root, cursor + string.len() as u64, &[0])
+        {
+            return None;
+        }
+        cursor = cursor.checked_add((string.len() + 1) as u64)?;
+    }
+    for index in 0..envp.len() {
+        let string = envp[index];
+        if string.len() + 1 > MAX_ARG_BYTES {
+            return None;
+        }
+        env_pointers[index] = cursor;
+        if !write_user(root, cursor, string)
+            || !write_user(root, cursor + string.len() as u64, &[0])
+        {
+            return None;
+        }
+        cursor = cursor.checked_add((string.len() + 1) as u64)?;
+    }
+    let frame_start = cursor.checked_add(15)? & !15;
+    let frame_words = 1 + (argv.len() + 1) + (envp.len() + 1) + 2;
+    let frame_end = frame_start.checked_add((frame_words * 8) as u64)?;
+    if frame_end > stack_top.checked_sub(16)? {
+        return None;
+    }
+    if !write_user(root, frame_start, &(argv.len() as u64).to_le_bytes()) {
+        return None;
+    }
+    let mut pointer = frame_start + 8;
+    for index in 0..argv.len() {
+        if !write_user(root, pointer, &arg_pointers[index].to_le_bytes()) {
+            return None;
+        }
+        pointer += 8;
+    }
+    if !write_user(root, pointer, &0u64.to_le_bytes()) {
+        return None;
+    }
+    pointer += 8;
+    for index in 0..envp.len() {
+        if !write_user(root, pointer, &env_pointers[index].to_le_bytes()) {
+            return None;
+        }
+        pointer += 8;
+    }
+    if !write_user(root, pointer, &0u64.to_le_bytes()) {
+        return None;
+    }
+    pointer += 8;
+    // AT_NULL auxv pair.
+    if !write_user(root, pointer, &0u64.to_le_bytes()) {
+        return None;
+    }
+    pointer += 8;
+    if !write_user(root, pointer, &0u64.to_le_bytes()) {
+        return None;
+    }
+    Some(frame_start)
 }
 
 /// Create a ring-3 process from an embedded ELF image. Returns its pid, or None
@@ -245,8 +369,9 @@ fn spawn_as_priority_affinity(
 ) -> Option<u32> {
     let bytes = image(name)?;
     spawn_bytes_priority_affinity(
-        bytes, name, parent_pid, cpu, uid, gid, argv, envp, priority, pinned,
+        bytes, name, parent_pid, cpu, uid, gid, argv, envp, priority, pinned, false, false,
     )
+    .ok()
 }
 
 fn spawn_bytes_priority_affinity(
@@ -260,32 +385,40 @@ fn spawn_bytes_priority_affinity(
     envp: &[&[u8]],
     priority: u8,
     pinned: bool,
-) -> Option<u32> {
+    osabi_none_linux_marker: bool,
+    require_linux: bool,
+) -> Result<u32, SpawnError> {
     // Validate before allocating the process root so malformed input cannot
     // even create an address space.
-    let _entry_check = elf::validate(bytes).ok()?;
-    let root = paging::create_user_root()?;
+    elf::validate(bytes).map_err(SpawnError::Elf)?;
+    let abi = elf::abi_from_elf(bytes, osabi_none_linux_marker);
+    if require_linux && !abi.is_linux() {
+        return Err(SpawnError::NotLinux);
+    }
+    let root = paging::create_user_root().ok_or(SpawnError::OutOfMemory)?;
     let loaded = match elf::load(root, bytes) {
         Ok(loaded) => loaded,
-        Err(_) => {
+        Err(error) => {
             paging::destroy_user_root(root);
-            return None;
+            return Err(SpawnError::Elf(error));
         }
     };
-    let user_rsp = match build_stack(root, argv, envp) {
+    let stack_top = if abi.is_linux() { LINUX_STACK_TOP } else { STACK_TOP };
+    let user_rsp = match build_stack(root, stack_top, abi.is_linux(), argv, envp) {
         Some(rsp) => rsp,
         None => {
             paging::destroy_user_root(root);
-            return None;
+            return Err(SpawnError::Stack);
         }
     };
     let index = match process::allocate(parent_pid, root, name, uid, gid) {
         Some(index) => index,
         None => {
             paging::destroy_user_root(root);
-            return None;
+            return Err(SpawnError::Process);
         }
     };
+    process::set_linux_abi(index, abi.is_linux());
     let pid = process::pid(index);
     let Some(thread_id) = sched::spawn_user_affinity(
         cpu,
@@ -298,10 +431,10 @@ fn spawn_bytes_priority_affinity(
         pinned,
     ) else {
         process::release(index);
-        return None;
+        return Err(SpawnError::Scheduler);
     };
     process::set_thread(index, thread_id);
-    Some(pid)
+    Ok(pid)
 }
 
 /// Shell-side synchronous execution: spawn, wait for the child, return status.
@@ -365,7 +498,7 @@ pub fn run_file_as(
             return false;
         }
     };
-    let Some(pid) = spawn_bytes_priority_affinity(
+    let pid = match spawn_bytes_priority_affinity(
         &bytes,
         name,
         0,
@@ -376,18 +509,71 @@ pub fn run_file_as(
         envp,
         0,
         true,
-    ) else {
-        crate::kprintln!(
-            "  user        '{}' rejected (malformed ELF or out of memory)",
-            name
-        );
-        return false;
+        false,
+        false,
+    ) {
+        Ok(pid) => pid,
+        Err(error) => {
+            crate::kprintln!("  user        '{}' rejected: {}", name, error.as_str());
+            return false;
+        }
     };
     let code = process::wait(0, pid);
     if code == 0 {
         true
     } else {
         crate::kprintln!("  user        '{}' exited with status {}", name, code);
+        false
+    }
+}
+
+/// Run a Linux x86-64 ELF from the VFS with the explicit Linux loader policy.
+/// OSABI 3 selects Linux by itself; OSABI 0 requires the documented marker.
+/// The process receives the separate Linux stack and brk/mmap layout.
+pub fn run_linux_file(
+    path: &str,
+    uid: u32,
+    gid: u32,
+    argv: &[&[u8]],
+    envp: &[&[u8]],
+    osabi_none_linux_marker: bool,
+) -> bool {
+    let bytes = match crate::vfs::read_file(path, uid, gid) {
+        Ok(bytes) => bytes,
+        Err(_) if path == LINUX_PROBE_PATH => {
+            alloc::vec::Vec::from(elf::LINUX_PROBE)
+        }
+        Err(error) => {
+            crate::kprintln!("[linux] cannot load '{}': {}", path, error);
+            return false;
+        }
+    };
+    let name = path.rsplit('/').next().unwrap_or("linux-probe");
+    let pid = match spawn_bytes_priority_affinity(
+        &bytes,
+        name,
+        0,
+        smp::current_index(),
+        uid,
+        gid,
+        argv,
+        envp,
+        0,
+        true,
+        osabi_none_linux_marker,
+        true,
+    ) {
+        Ok(pid) => pid,
+        Err(error) => {
+            crate::kprintln!("[linux] rejected '{}': {}", path, error.as_str());
+            return false;
+        }
+    };
+    let code = process::wait(0, pid);
+    if code == 0 {
+        true
+    } else {
+        crate::kprintln!("[linux] '{}' exited with status {}", path, code);
         false
     }
 }

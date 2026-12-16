@@ -5,8 +5,11 @@
 //! lifecycle. Slots are released only after a parent has waited (or after a
 //! dedicated reaper in a later slice).
 
+use alloc::string::String;
 use core::sync::atomic::{fence, AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
+use crate::linux_syscall::{self, FdKind, FdTable, MAX_FDS};
+use crate::sync::SpinLock;
 use crate::{memmap, paging};
 
 pub const MAX_PROCESSES: usize = 16;
@@ -32,6 +35,12 @@ pub struct Process {
     /// clean exit, so a repeated crash in the same slot becomes not responding.
     pub faults: AtomicU32,
     faulted: AtomicBool,
+    /// 0 for the native AngelOS ABI, 1 for the Linux x86-64 ABI.
+    pub linux: AtomicU8,
+    /// Linux descriptors: 0/1/2 console, other slots VFS files.
+    pub linux_fds: FdTable,
+    /// Current program break of the Linux heap window.
+    pub brk: AtomicU64,
     pub name: [u8; 16],
 }
 
@@ -50,6 +59,9 @@ impl Process {
             fds: AtomicU32::new(0b111),
             faults: AtomicU32::new(0),
             faulted: AtomicBool::new(false),
+            linux: AtomicU8::new(0),
+            linux_fds: FdTable::console(),
+            brk: AtomicU64::new(BRK_BASE),
             name: [0; 16],
         }
     }
@@ -61,6 +73,50 @@ impl Process {
 }
 
 static PROCESSES: [Process; MAX_PROCESSES] = [const { Process::empty() }; MAX_PROCESSES];
+
+/// One open VFS file or directory behind a Linux descriptor.
+struct OpenFile {
+    path: String,
+    is_dir: bool,
+}
+
+static LINUX_OPEN: SpinLock<[Option<OpenFile>; MAX_PROCESSES * MAX_FDS]> =
+    SpinLock::new([const { None }; MAX_PROCESSES * MAX_FDS]);
+
+/// Anonymous private mappings created through Linux mmap. munmap accepts only
+/// a range that matches one complete entry.
+const MAX_LINUX_MAPS: usize = 32;
+static LINUX_MAPS: SpinLock<[Option<(u64, u64)>; MAX_PROCESSES * MAX_LINUX_MAPS]> =
+    SpinLock::new([None; MAX_PROCESSES * MAX_LINUX_MAPS]);
+
+fn linux_slot(index: usize, fd: u64) -> Option<usize> {
+    if index < MAX_PROCESSES && fd < MAX_FDS as u64 {
+        Some(index * MAX_FDS + fd as usize)
+    } else {
+        None
+    }
+}
+
+fn clear_linux_open(index: usize) {
+    let base = index * MAX_FDS;
+    let mut open = LINUX_OPEN.lock();
+    for slot in &mut open[base..base + MAX_FDS] {
+        *slot = None;
+    }
+}
+
+fn clear_linux_maps(index: usize) {
+    let base = index * MAX_LINUX_MAPS;
+    let mut maps = LINUX_MAPS.lock();
+    for slot in &mut maps[base..base + MAX_LINUX_MAPS] {
+        *slot = None;
+    }
+}
+
+fn clear_linux_state(index: usize) {
+    clear_linux_open(index);
+    clear_linux_maps(index);
+}
 
 pub fn allocate(parent: u32, root: u64, name: &str, uid: u32, gid: u32) -> Option<usize> {
     for (index, process) in PROCESSES.iter().enumerate() {
@@ -84,6 +140,9 @@ pub fn allocate(parent: u32, root: u64, name: &str, uid: u32, gid: u32) -> Optio
                 (*slot).next_mmap.store(MMAP_BASE, Ordering::Release);
                 (*slot).fds.store(0b111, Ordering::Release);
                 (*slot).faulted.store(false, Ordering::Release);
+                (*slot).linux.store(0, Ordering::Release);
+                (*slot).linux_fds.reset_console();
+                (*slot).brk.store(BRK_BASE, Ordering::Release);
                 (*slot).name = [0; 16];
                 let bytes = name.as_bytes();
                 let count = bytes.len().min(15);
@@ -91,6 +150,7 @@ pub fn allocate(parent: u32, root: u64, name: &str, uid: u32, gid: u32) -> Optio
                     (*slot).name[offset] = bytes[offset];
                 }
             }
+            clear_linux_state(index);
             fence(Ordering::SeqCst);
             return Some(index);
         }
@@ -114,8 +174,163 @@ pub fn close_fd(index: usize, fd: u64) -> bool {
     previous & bit != 0
 }
 
+/// Select the Linux x86-64 system call table for this process.
+pub fn set_linux_abi(index: usize, enabled: bool) {
+    if index < MAX_PROCESSES {
+        PROCESSES[index]
+            .linux
+            .store(enabled as u8, Ordering::Release);
+    }
+}
+
+pub fn uses_linux(index: usize) -> bool {
+    index < MAX_PROCESSES && PROCESSES[index].linux.load(Ordering::Acquire) != 0
+}
+
+/// Descriptor kind in the Linux table: 0 is console input, 1 and 2 are console
+/// output, other open slots are files. Unknown or closed descriptors report
+/// `FdKind::Closed`.
+pub fn linux_fd(index: usize, fd: u64) -> FdKind {
+    if index >= MAX_PROCESSES {
+        FdKind::Closed
+    } else {
+        PROCESSES[index].linux_fds.kind(fd)
+    }
+}
+
+pub fn linux_fd_flags(index: usize, fd: u64) -> u32 {
+    if index >= MAX_PROCESSES {
+        0
+    } else {
+        PROCESSES[index].linux_fds.flags(fd)
+    }
+}
+
+pub fn linux_fd_offset(index: usize, fd: u64) -> u64 {
+    if index >= MAX_PROCESSES {
+        0
+    } else {
+        PROCESSES[index].linux_fds.offset(fd)
+    }
+}
+
+pub fn linux_fd_set_offset(index: usize, fd: u64, offset: u64) -> bool {
+    index < MAX_PROCESSES && PROCESSES[index].linux_fds.set_offset(fd, offset)
+}
+
+/// Allocate the lowest closed Linux descriptor to a file.
+pub fn linux_fd_alloc(index: usize, flags: u32) -> Option<u64> {
+    if index >= MAX_PROCESSES {
+        None
+    } else {
+        PROCESSES[index].linux_fds.allocate(flags)
+    }
+}
+
+/// Close a Linux descriptor and drop its open file, if any.
+pub fn linux_fd_close(index: usize, fd: u64) -> bool {
+    if index >= MAX_PROCESSES {
+        return false;
+    }
+    let closed = PROCESSES[index].linux_fds.close(fd);
+    if closed {
+        if let Some(slot) = linux_slot(index, fd) {
+            LINUX_OPEN.lock()[slot] = None;
+        }
+    }
+    closed
+}
+
+/// Bind a path to an allocated descriptor slot.
+pub fn linux_open_store(index: usize, fd: u64, path: &str, is_dir: bool) -> bool {
+    let Some(slot) = linux_slot(index, fd) else {
+        return false;
+    };
+    LINUX_OPEN.lock()[slot] = Some(OpenFile {
+        path: String::from(path),
+        is_dir,
+    });
+    true
+}
+
+/// Path and directory flag behind an open Linux descriptor.
+pub fn linux_open_get(index: usize, fd: u64) -> Option<(String, bool)> {
+    let slot = linux_slot(index, fd)?;
+    LINUX_OPEN.lock()[slot]
+        .as_ref()
+        .map(|file| (file.path.clone(), file.is_dir))
+}
+
+/// Linux mmap(2): anonymous private memory only. The address comes from the
+/// per-process bump cursor; the range is recorded so munmap can require a
+/// complete mapping.
+pub fn linux_mmap(index: usize, length: u64, prot: u64) -> Result<u64, i64> {
+    if index >= MAX_PROCESSES {
+        return Err(linux_syscall::ENOMEM);
+    }
+    if length == 0 || prot & !7 != 0 {
+        return Err(linux_syscall::EINVAL);
+    }
+    let writable = prot & 2 != 0;
+    let executable = prot & 4 != 0;
+    if writable && executable {
+        return Err(linux_syscall::EINVAL);
+    }
+    let slot = {
+        let maps = LINUX_MAPS.lock();
+        let base = index * MAX_LINUX_MAPS;
+        (base..base + MAX_LINUX_MAPS)
+            .find(|slot| maps[*slot].is_none())
+            .ok_or(linux_syscall::ENOMEM)?
+    };
+    let Some(address) = mmap(index, length, prot) else {
+        return Err(linux_syscall::ENOMEM);
+    };
+    let size = (length + memmap::PAGE_SIZE - 1) & !(memmap::PAGE_SIZE - 1);
+    let end = address.checked_add(size).ok_or(linux_syscall::ENOMEM)?;
+    LINUX_MAPS.lock()[slot] = Some((address, end));
+    Ok(address)
+}
+
+/// Linux munmap(2): unmap one complete recorded mapping. A range that is only
+/// part of a mapping, or no mapping at all, returns -EINVAL and changes nothing.
+pub fn linux_munmap(index: usize, address: u64, length: u64) -> Result<(), i64> {
+    if index >= MAX_PROCESSES || address % memmap::PAGE_SIZE != 0 || length == 0 {
+        return Err(linux_syscall::EINVAL);
+    }
+    let Some(size) = length
+        .checked_add(memmap::PAGE_SIZE - 1)
+        .map(|value| value & !(memmap::PAGE_SIZE - 1))
+    else {
+        return Err(linux_syscall::EINVAL);
+    };
+    let Some(end) = address.checked_add(size) else {
+        return Err(linux_syscall::EINVAL);
+    };
+    let root = root(index);
+    if root == 0 {
+        return Err(linux_syscall::EINVAL);
+    }
+    let mut maps = LINUX_MAPS.lock();
+    let base = index * MAX_LINUX_MAPS;
+    let slot = (base..base + MAX_LINUX_MAPS)
+        .find(|slot| maps[*slot] == Some((address, end)))
+        .ok_or(linux_syscall::EINVAL)?;
+    let mut page = address;
+    while page < end {
+        if paging::translate_in(root, page).is_none() {
+            return Err(linux_syscall::EINVAL);
+        }
+        page += memmap::PAGE_SIZE;
+    }
+    unmap_user_pages(root, address, end);
+    maps[slot] = None;
+    Ok(())
+}
+
 pub fn release(index: usize) {
     if index < MAX_PROCESSES {
+        clear_linux_state(index);
         PROCESSES[index].state.store(FREE, Ordering::Release);
     }
 }
@@ -314,6 +529,69 @@ pub fn wait(parent_pid: u32, child_pid: u32) -> i32 {
 /// value 0x6000_0000 was inside the previous 1 GiB window; it is now derived
 /// from the window constants so the two cannot drift apart again.
 const MMAP_BASE: u64 = paging::USER_STACK_TOP + 0x0100_0000;
+
+/// Simple Linux heap window: 8 MiB directly above the user stack and below
+/// the first mmap cursor, so the two mappings can never overlap.
+const BRK_BASE: u64 = paging::USER_STACK_TOP + 0x0080_0000;
+const BRK_LIMIT: u64 = MMAP_BASE;
+
+fn page_end(address: u64) -> u64 {
+    (address + memmap::PAGE_SIZE - 1) & !(memmap::PAGE_SIZE - 1)
+}
+
+fn unmap_user_pages(root: u64, start: u64, end: u64) {
+    let mut page = start;
+    while page < end {
+        if let Some(physical) = paging::translate_in(root, page) {
+            if paging::unmap_user_page(root, page) {
+                memmap::free_frames(physical & !(memmap::PAGE_SIZE - 1), 1);
+            }
+        }
+        page += memmap::PAGE_SIZE;
+    }
+}
+
+/// Linux brk(2): move the program break inside the fixed heap window. Returns
+/// the requested break on success and the old break on an invalid request or
+/// when a frame cannot be mapped (the Linux convention; brk does not return an
+/// errno). Pages a failed call mapped are rolled back.
+pub fn brk(index: usize, requested: u64) -> u64 {
+    if index >= MAX_PROCESSES {
+        return 0;
+    }
+    let root = root(index);
+    if root == 0 {
+        return BRK_BASE;
+    }
+    let old = PROCESSES[index].brk.load(Ordering::Acquire);
+    if requested == 0 || requested == old {
+        return old;
+    }
+    if requested < BRK_BASE || requested > BRK_LIMIT {
+        return old;
+    }
+    let old_end = page_end(old);
+    let new_end = page_end(requested);
+    if new_end > old_end {
+        let mut page = old_end;
+        while page < new_end {
+            let Some(frame) = memmap::alloc_zeroed_frame() else {
+                unmap_user_pages(root, old_end, page);
+                return old;
+            };
+            if !paging::map_user_page(root, page, frame, true, false) {
+                memmap::free_frames(frame, 1);
+                unmap_user_pages(root, old_end, page);
+                return old;
+            }
+            page += memmap::PAGE_SIZE;
+        }
+    } else if new_end < old_end {
+        unmap_user_pages(root, new_end, old_end);
+    }
+    PROCESSES[index].brk.store(requested, Ordering::Release);
+    requested
+}
 
 /// Anonymous private mapping. The process's bump cursor starts above the ELF
 /// image and user stack; mappings are page-aligned, zero-filled and never W+X.
