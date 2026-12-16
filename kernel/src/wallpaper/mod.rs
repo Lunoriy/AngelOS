@@ -2,6 +2,8 @@
 
 use alloc::vec::Vec;
 
+pub mod video;
+
 /// The desktop image on the boot volume.
 ///
 /// The name is 8.3 on purpose: the boot-volume reader resolves short FAT names

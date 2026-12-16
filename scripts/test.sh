@@ -445,9 +445,18 @@ host_result() {
 }
 
 FAILED_HOST=0
-echo "[test] compositor host test"
 RUSTC="$(command -v rustc)"
 [ -n "$RUSTC" ] || RUSTC="$HOME/.cargo/bin/rustc"
+echo "[test] wallpaper video policy host test"
+VIDEO_HOST_LOG="$ROOT/build/wallpaper-video-host.log"
+if "$RUSTC" --edition 2021 --test "$ROOT/tests/wallpaper_video.rs" -o "$ROOT/build/wallpaper_video_test" \
+    >"$VIDEO_HOST_LOG" 2>&1 && "$ROOT/build/wallpaper_video_test" >>"$VIDEO_HOST_LOG" 2>&1; then
+    echo "  ok    wallpaper video policy host test"
+else
+    echo "  FAIL  wallpaper video policy host test, see build/wallpaper-video-host.log"
+    FAILED_HOST=1
+fi
+echo "[test] compositor host test"
 GFX_HOST_LOG="$ROOT/build/gfx-host.log"
 if "$RUSTC" --edition 2021 --test "$ROOT/tests/gfx.rs" -o "$ROOT/build/gfx_test" \
     >"$GFX_HOST_LOG" 2>&1 && "$ROOT/build/gfx_test" >>"$GFX_HOST_LOG" 2>&1; then

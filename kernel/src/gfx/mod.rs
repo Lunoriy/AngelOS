@@ -443,6 +443,52 @@ pub struct Framebuffer {
     pub base: u64,
     pub stride: i32,
     pub format: u32,
+    /// GOP PixelBitMask channels, in red, green, blue order.
+    pub mask: [u32; 3],
+}
+
+/// Reject masks that overlap, are fragmented, or leave no colour channel.
+/// A GOP mode with an invalid mask must not become the display owner.
+pub fn valid_pixel_mask(mask: [u32; 3]) -> bool {
+    let mut used = 0u32;
+    for channel in mask {
+        if channel == 0 || channel & used != 0 { return false; }
+        let shifted = channel >> channel.trailing_zeros();
+        if shifted & shifted.wrapping_add(1) != 0 { return false; }
+        used |= channel;
+    }
+    true
+}
+
+fn mask_channel(value: u32, mask: u32) -> u32 {
+    let shift = mask.trailing_zeros();
+    let maximum = (mask >> shift) as u64;
+    (((value as u64 * maximum + 127) / 255) as u32) << shift
+}
+
+fn unmask_channel(raw: u32, mask: u32) -> u32 {
+    let shift = mask.trailing_zeros();
+    let maximum = (mask >> shift) as u64;
+    ((((raw & mask) >> shift) as u64 * 255 + maximum / 2) / maximum) as u32
+}
+
+/// Encode a compositor pixel for the selected GOP scanout backend.
+pub fn encode_scanout(target: Framebuffer, pixel: u32) -> u32 {
+    if target.format != 2 { return encode_pixel(target.format, pixel); }
+    let red = (pixel >> 16) & 255;
+    let green = (pixel >> 8) & 255;
+    let blue = pixel & 255;
+    mask_channel(red, target.mask[0])
+        | mask_channel(green, target.mask[1])
+        | mask_channel(blue, target.mask[2])
+}
+
+/// Decode a GOP pixel for diagnostics and readback.
+pub fn decode_scanout(target: Framebuffer, raw: u32) -> u32 {
+    if target.format != 2 { return decode_pixel(target.format, raw); }
+    unmask_channel(raw, target.mask[0]) << 16
+        | unmask_channel(raw, target.mask[1]) << 8
+        | unmask_channel(raw, target.mask[2])
 }
 
 const CURSOR_WIDTH: i32 = 12;
@@ -882,7 +928,7 @@ impl Compositor {
                 let destination_row = target.base + (y as u64 * target.stride as u64) * 4;
                 for x in rect.x..rect.right() {
                     let pixel = self.back[source_row + x as usize];
-                    let encoded = encode_pixel(target.format, pixel);
+                    let encoded = encode_scanout(target, pixel);
                     let address = destination_row + x as u64 * 4;
                     // SAFETY: the base and stride come from the validated GOP
                     // surface; the rectangle is clipped to the screen above.

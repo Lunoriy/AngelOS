@@ -1,7 +1,7 @@
-P3 gates from 4dbf598e, 2026-12-16
-bash scripts/build.sh: PASS
-cargo check -p angelos-kernel --target x86_64-unknown-none: PASS
-python3 scripts/check-docs.py: PASS
-bash scripts/smoke.sh: PASS
-Host tests: wm 12/12, login_screen 6/6, terminal 27/27, shell_config 4/4
-Full scripts/test.sh: unavailable (parted, mkfs.fat and mtools absent)
+build.sh=0
+cargo check --workspace=0
+check-docs.py=0
+smoke.sh=0
+wallpaper_video_host=0 (7 passed)
+gfx_host=0 (33 passed)
+P6_QEMU_video_playback=NOT_RUN (decoder process absent)
