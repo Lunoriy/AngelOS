@@ -8,9 +8,11 @@ into the region that the live superblock does not point at, flushes, and then
 flips the superblock slot, so a crash leaves the old generation or the new one,
 never a mix.
 
-Format version 2 is the current format. Version 1 images still mount, read and
-write with their original geometry and stay version 1 until they are formatted
-again; there is no automatic upgrade.
+Format version 3 is the current format. Version 2 images still mount, read and
+write with the same geometry and double-indirect file maps; version 2 keeps
+zero timestamps and stays version 2 until formatted again. Version 1 images
+still mount, read and write with their original geometry and stay version 1;
+there is no automatic upgrade.
 
 The implementation is `libs/angelfs` (`no_std`, no external crates, no `unsafe`
 block). The kernel adapter is `kernel/src/fs_mount.rs`; mount and unmount in the
@@ -19,7 +21,7 @@ VFS are `vfs::mount_angelfs` and `vfs::unmount_angelfs`. The offline checker is
 
 ## 1. Geometry
 
-Version 2 (written by `Volume::format`):
+Versions 2 and 3 (version 3 is written by `Volume::format`):
 
 | Name | Value | Meaning |
 | --- | --- | --- |
@@ -47,8 +49,8 @@ DIR_NAME_MAX      56
 NAME_MAX          56           (API limit, matches the VFS)
 DIRECT_BLOCKS     8
 INDIRECT_POINTERS 1023         ((4096 - 4) / 4)
-MAX_FILE_BLOCKS   64           (8 direct + up to 56 through the indirect block)
-MAX_FILE_BYTES    262144       (256 KiB)
+MAX_FILE_BLOCKS   32736        (limited by the volume bitmap, not by the map)
+MAX_FILE_BYTES    134086656    (32736 x 4096; actual size is bounded by free blocks)
 META_BLOCKS       54           (1 + 20 + 32 + 1)
 SNAPSHOT_BLOCKS   108          (two snapshots)
 DATA_FIRST_BLOCK  110
@@ -117,7 +119,7 @@ generation field before the inode is used.
 | Offset | Size | Type | Field | Version 2 value |
 | --- | --- | --- | --- | --- |
 | 0 | 8 | bytes | magic `41 4E 47 45 4C 46 53 00` ("ANGELFS\0") | |
-| 8 | 4 | u32 LE | format version | `2` (version 1 image: `1`) |
+| 8 | 4 | u32 LE | format version | `3` (version 2 image: `2`; version 1: `1`) |
 | 12 | 4 | u32 LE | block size, `4096` | |
 | 16 | 8 | u64 LE | total blocks on the volume | |
 | 24 | 1 | u8 | slot number: 0 = A, 1 = B | |
@@ -134,8 +136,8 @@ generation field before the inode is used.
 
 A slot that does not carry the magic at all was never written (a fresh
 `format` clears the second slot) and counts as absent, not as damage. A slot is
-accepted only when the magic matches, the CRC validates, the version is `1` or
-`2`, the block size is `4096`, the geometry fields equal that version's
+accepted only when the magic matches, the CRC validates, the version is `1`,
+`2` or `3`, the block size is `4096`, the geometry fields equal that version's
 constants above, the slot byte matches the physical block, and `total_blocks` is
 within that version's `MIN_BLOCKS ..= MAX_BLOCKS`.
 
@@ -149,13 +151,14 @@ within that version's `MIN_BLOCKS ..= MAX_BLOCKS`.
 | 16 | 4 | u32 LE | version 1 only: directory-slot bitmap, bit *n* = directory block *n* in use |
 | 20 | 4 | u32 LE | free blocks in this snapshot |
 | 24 | 4 | u32 LE | used inodes in this snapshot |
-| 28 | 8 | u64 LE | version 2 only: directory-slot bitmap, bit *n* = directory block *n* in use (32 bits used) |
+| 28 | 8 | u64 LE | versions 2 and 3: directory-slot bitmap, bit *n* = directory block *n* in use (32 bits used) |
 | 36 | 4056 | bytes | zero |
 | 4092 | 4 | u32 LE | CRC-32 over bytes 0..4092 |
 
-Version 2 uses 32 directory slots so the bitmap fits in a `u32`; it is stored in
-a 64-bit field at offset 28 so the header can grow to 64 directory blocks
-without moving another field. Offsets 16..20 are zero in version 2.
+Versions 2 and 3 use 32 directory slots so the bitmap fits in a `u32`; it is
+stored in a 64-bit field at offset 28 so the header can grow to 64 directory
+blocks without moving another field. Offsets 16..20 are zero in versions 2 and
+3.
 
 ## 5. Inode, 128 bytes
 
@@ -173,16 +176,22 @@ Inode 0 is the root directory and is always a directory. Kind `0` means free.
 | 20 | 4 | u32 LE | directory slot index 0..31 (v1 0..15), or `0xFFFFFFFF` |
 | 24 | 4 | u32 LE | parent inode number |
 | 28 | 4 | bytes | zero |
-| 32 | 32 | 8 x u32 LE | version 2 direct data block pointers 0..7, `0xFFFFFFFF` = none |
-| 64 | 32 | bytes | version 2 reserved, zero |
-| 96 | 4 | u32 LE | version 2 indirect block pointer, or `0xFFFFFFFF` = none |
-| 100 | 24 | bytes | version 2 reserved, zero |
+| 32 | 32 | 8 x u32 LE | versions 2 and 3 direct data block pointers 0..7, `0xFFFFFFFF` = none |
+| 64 | 8 | u64 LE | version 3 only: created time; zero in version 2 |
+| 72 | 8 | u64 LE | version 3 only: modified time; zero in version 2 |
+| 80 | 8 | u64 LE | version 3 only: accessed time; zero in version 2 |
+| 88 | 8 | bytes | reserved, zero |
+| 96 | 4 | u32 LE | versions 2 and 3 single-indirect block pointer, or `0xFFFFFFFF` = none |
+| 100 | 4 | u32 LE | versions 2 and 3 double-indirect root pointer; `0` or `0xFFFFFFFF` = none (old version 2 images store zero here) |
+| 104 | 20 | bytes | reserved, zero |
 | 124 | 4 | u32 LE | CRC-32 over bytes 0..124 |
 
 In a version 1 inode, bytes 32..96 hold 16 direct data block pointers and the
-indirect pointer does not exist; bytes 96..124 are zero. Version 2 uses 8 direct
-pointers (bytes 32..64) plus one indirect pointer at byte 96. Bytes 64..96 and
-100..124 are reserved so the same 128-byte record serves both versions.
+indirect pointer does not exist; bytes 96..124 are zero. Versions 2 and 3 use 8
+direct pointers (bytes 32..64), one single-indirect pointer at byte 96 and one
+double-indirect root at byte 100. Version 3 uses bytes 64..88 for nanosecond
+timestamps; version 2 keeps those bytes zero. The same 128-byte record serves
+all three versions.
 
 An inode-table block holds 31 inodes at offsets 0..3968, zero padding at
 3968..4092, and the block CRC at 4092..4096.
@@ -225,26 +234,33 @@ for future callers.
 
 ## 7. File block map and indirect block
 
-Logical file block `i` maps as follows in version 2:
+Logical file block `i` maps as follows in versions 2 and 3:
 
 * `i < 8`: `inode.pointers[i]` (direct entry).
-* `i >= 8`: entry `i - 8` of the block named by `inode.indirect`.
+* `8 <= i < 8 + 1023`: entry `i - 8` of the block named by `inode.indirect`.
+* `i >= 8 + 1023`: group `(i - 8 - 1023) / 1023`, entry
+  `(i - 8 - 1023) % 1023` of the child indirect block named by entry `group`
+  of the double-indirect root named by `inode.pointers[8]` (on-disk word 100).
 
-An indirect block is a normal 4096-byte block in the data area:
+An indirect block (single or double root, and every double child) is a normal
+4096-byte block in the data area:
 
 ```
-offset 0 .. 4092   1023 x u32 LE data block pointers, 0xFFFFFFFF = none
+offset 0 .. 4092   1023 x u32 LE block pointers, 0xFFFFFFFF = none
 offset 4092 .. 4096 CRC-32 over bytes 0..4092
 ```
 
-Only entries `0 .. (block_count - 8)` are used when the file is shorter; the
-remaining pointers are written as `0xFFFFFFFF`. Reading, writing and the
-checker validate the indirect block checksum. A file with more than 8 blocks
-needs one indirect block in addition to its data blocks; the indirect block is
-allocated and freed with the file. Version 2 accepts 64 data blocks per file,
-which is 8 direct + 56 indirect entries, so `MAX_FILE_BYTES` is 262144 bytes.
-Writing `MAX_FILE_BYTES + 1` bytes returns `TooLarge`; reading a file whose
-missing pointer is `0xFFFFFFFF` reports damage instead of zero-filling.
+Only entries needed for the file length are used; the remaining pointers are
+written as `0xFFFFFFFF`. Reading, writing and the checker validate every
+indirect block checksum. The single-indirect and double-indirect root and child
+blocks are allocated with the file and released on unlink or rewrite. A
+failed allocation returns `NoSpace`, releases every fresh block from that
+attempt and leaves the old inode and bitmap intact. The bitmap limit
+`MAX_BLOCKS` (32736 blocks) bounds `MAX_FILE_BLOCKS` and `MAX_FILE_BYTES`
+(134086656 bytes); the actual file size is bounded further by free blocks.
+Reading a file whose pointer is missing reports damage instead of zero-filling;
+a version 2 image with zero in word 100 predates double indirection and maps no
+blocks beyond the single-indirect range.
 
 `write_file` replaces the whole file content in one commit and keeps the old
 blocks until the new generation commits. `write_at`, `write_range` and
@@ -306,10 +322,9 @@ Why no mix can be observed:
 Consequences and limits:
 
 * Every commit rewrites all 54 metadata blocks (216 KiB; 88 KiB in version 1).
-  Version 2 is bounded at 620 inodes, 32 directory blocks (chained, 63 entries
-  per block), 64 data blocks (256 KiB) per file, and at most 32736 blocks
-  (~128 MiB) per volume. That is the price for a simple, auditable commit path
-  with no journal.
+  Versions 2 and 3 are bounded at 620 inodes, 32 directory blocks (chained, 63
+  entries per block), at most 32736 blocks (~128 MiB) per file and per volume.
+  That is the price for a simple, auditable commit path with no journal.
 * Blocks written by an interrupted commit stay free in the live generation;
   they are reused by a later commit. No space is lost permanently, but the
   checker reports data blocks that are marked used while nothing references
@@ -333,9 +348,9 @@ Consequences and limits:
 `Volume::mount` reads both superblock slots and keeps the valid slot with the
 highest generation. Version 1 images use the version 1 geometry (4 inode blocks,
 16 directory blocks, 16 direct pointers, 46-block data start, one directory
-block per directory) and stay version 1 on every write; version 2 images use the
-version 2 geometry above. Formatting a mounted volume is not available from the
-shell. It then reads that slot's snapshot and checks:
+block per directory) and stay version 1 on every write; versions 2 and 3 use
+the geometry above, and version 3 reads and writes inode timestamps. Formatting
+a mounted volume is not available from the shell. It then reads that slot's snapshot and checks:
 
 1. the metadata header magic, version, CRC, and that its generation equals the
    superblock generation;
@@ -357,7 +372,7 @@ refused with the reason from the library, for example:
 * `no valid AngelFS superblock` (neither slot passes magic, version or CRC),
 * `both superblock slots failed their checksum`,
 * `metadata header checksum mismatch`,
-* `unsupported AngelFS format version` (a version other than 1 or 2),
+* `unsupported AngelFS format version` (a version other than 1, 2 or 3),
 * `free-space accounting: free count mismatch`.
 
 Mount also refuses a known geometry whose superblock fields disagree with the
@@ -412,9 +427,9 @@ angelfs unmount     # or: vfs unmount /mnt
   writable.
 * The mount point must exist, be a directory, be empty, and not be `/`.
 * Mount mirrors the volume into the VFS tree. The mirror keeps names, owners,
-  modes and sizes; it does not load file content into memory. The VFS limits are
-  1024 nodes, 620 files and 256 KiB per file, matching the volume; a volume that
-  exceeds them is refused with a clear reason instead of a partial tree.
+  modes and sizes; it does not load file content into memory. The VFS has no
+  fixed node or file-content caps; the volume's 620 inodes, 32 directory blocks
+  and free data blocks determine what fits.
 * Reads of mounted files go through AngelFS: `cat` and `vfs::read_at` read one
   4 KiB block at a time, and `vfs::read_file` is the convenience call for
   callers that want a buffer. Mutations below the mount point are committed to
@@ -435,11 +450,14 @@ angelfs unmount     # or: vfs unmount /mnt
 * `libs/angelfs/tests/format.rs` — format, geometry, superblock slots,
   create/read/write/append/delete/list, nested directories, many files, limits,
   checker counts, file-backed image across unmount/remount.
-* `libs/angelfs/tests/size.rs` — direct and indirect block map inspection,
-  a 64 KiB file read back in pieces with `read_at`/`read_range`, a file at
-  exactly `MAX_FILE_BYTES` and one byte over, 512 files created and removed in
-  one directory with free-block accounting, a version 1 image mounted and read,
-  and the out-of-space path on an exactly sized volume.
+* `libs/angelfs/tests/size.rs` — direct, single-indirect and double-indirect
+  block map inspection, large files read back in pieces with
+  `read_at`/`read_range`, a file at `MAX_FILE_BYTES` and one byte over, 512
+  files created and removed in one directory with free-block accounting, a
+  version 1 image mounted and read, a version 2 image with a double-indirect
+  file, recovery from `NoSpace` during double-indirect allocation with the
+  volume still clean, and a full-disk write that leaves the file and free list
+  consistent.
 * `libs/angelfs/tests/crash.rs` — one power loss after every possible sector
   write of a commit, for whole-file write, `write_at`, append, create, unlink,
   mkdir and rmdir. The volume must mount, pass the checker, and show the old or
@@ -467,8 +485,8 @@ change. Still to verify with a real boot (`make test`, `angelfs test`,
   `ls` of a directory with more than 63 entries;
 * `angelfs fsck` after format, mount, large-write and unmount on a real disk
   image, including a power cut during a write if the test harness supports it;
-* the boot log sink writing a line at the new 256 KiB cap and surviving a
-  remount;
+* the boot log sink writing a file larger than the old 256 KiB cap and
+  surviving a remount;
 * AHCI and NVMe flush behaviour on real hardware, which is the property the
   commit ordering relies on;
 * the legacy unmounted store warning when more than 16 files or a file over

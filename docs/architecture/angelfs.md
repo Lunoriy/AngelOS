@@ -4,12 +4,26 @@ Read from commit `e091c09`. Line numbers refer to that tree.
 
 > **Current status:** this page documents the legacy fixed-table store
 > (`ANGELDIR`, `ANGELUSR`, `ANGELFIL`) on the `AngelData` partition. The
-> current on-disk filesystem is AngelFS format version 2 in `libs/angelfs`,
-> documented in [`docs/ANGELFS.md`](../ANGELFS.md): 620 inodes, 32 chained
-> directory blocks, 8 direct plus one indirect block pointer per file (256 KiB),
+> current on-disk filesystem is AngelFS in `libs/angelfs`, documented in
+> [`docs/ANGELFS.md`](../ANGELFS.md): format version 3 (version 2 images still
+> mount and write), 620 inodes, 32 chained directory blocks, 8 direct pointers
+> plus single- and double-indirect blocks per file,
 > checksummed copy-on-write snapshots and an offline checker. The legacy tables
 > remain the unmounted VFS fallback (16 files of 4096 bytes) and print a warning
 > when a file does not fit them.
+
+## WP-84 status
+
+- **IMPLEMENTED:** Version 2 and 3 file maps use a reserved inode word for a
+  double-indirect root. Old version 2 images have zero in that word and remain
+  readable; version 3 keeps the same layout with inode timestamps at bytes
+  64..96. Double-indirect allocation checks free space before writing and
+  releases all fresh blocks on `NoSpace`. The one-block free-space bitmap
+  describes at most 32,736 blocks; actual file capacity depends on free blocks,
+  including pointer blocks.
+- **BUILT:** The kernel and UEFI images build with the new AngelFS library.
+- **TESTED IN QEMU:** Not yet tested in this work item.
+- **PLANNED:** None for this work item.
 
 The code does not call this AngelFS. `kernel/src/store.rs:1` calls it the
 "Angel directory store", and that name is accurate: three fixed tables with
@@ -224,10 +238,8 @@ there is no upgrade path.
 ## Limits
 
 - Legacy store limits: 64 directory records, 16 files, 8 accounts, 4096 bytes
-  per file. The VFS now holds 1024 nodes and 620 files, and mounted AngelFS
-  version 2 volumes hold up to 256 KiB per file; these legacy caps only apply
-  to paths outside a mount, where the shell reports a warning when a file does
-  not fit.
+  per file. These caps apply to its unmounted fallback. Mounted AngelFS
+  version 2 volumes use their free blocks for file data and pointer maps.
 - No journal, no copy-on-write, no per-record checksum, no rename, no
   timestamps, no links, no permissions beyond a 16-bit mode.
 - The whole table is rewritten on every change. A directory create rewrites

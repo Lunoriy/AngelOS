@@ -8,8 +8,8 @@ and the program files, packed as a ustar tar, with a `.sha256` file next to it.
 Packages can come from the persistent VFS store on the `AngelData` partition or
 from one HTTP/HTTPS mirror. The local path stays first: a machine with no
 network still installs from files on disk. The mirror path adds a signed index,
-size and sha256 checks, an optional package signature, bounded downloads and a
-transfer line that shows whether the network works.
+size and sha256 checks, an optional package signature, streamed downloads in
+bounded memory and a transfer line that shows whether the network works.
 
 ## Paths
 
@@ -87,11 +87,27 @@ shape `sha256sum` writes:
 c8591e5e6780c5e6fd46e71be9ed57da04c1eaae6d13dea90333e59cdbcbddda  hello-1.0.0.tar
 ```
 
-Because the archive is stored in the VFS file table, the archive and every
-installed file must fit **4096 bytes**. The VFS also has a fixed ceiling of 16
-files and 64 directory nodes in this slice. The example package programs are
-therefore tiny single-segment ELFs linked with `user/pkg.ld`, stripped of
-section headers, so each archive is 3584 bytes.
+The legacy unmounted store holds 16 files of 4096 bytes each. A mounted
+AngelFS volume stores files up to its addressable size and free blocks. The
+package installer streams archives to the VFS in chunks of at most
+`pkg::STREAM_BUFFER_BYTES` (4096 bytes), hashes them incrementally, verifies
+signatures by reading the stored archive in bounded chunks, and scans and
+extracts tar entries through `read_at`/`write_at`. Memory use does not grow
+with file size; the only package size limit is the AngelFS volume geometry and
+free space. The example package programs are tiny single-segment ELFs linked
+with `user/pkg.ld`, stripped of section headers, so each archive is 3584 bytes.
+
+## WP-84 status
+
+- **IMPLEMENTED:** AngelFS double-indirect file maps in format versions 2 and
+  3, VFS removal of fixed node and content caps, incremental SHA-256,
+  minisign verification from disk in 4096-byte chunks, streamed mirror
+  downloads that write to the VFS with `write_at` and hash each chunk as it
+  arrives, tar scanning and extraction through bounded file reads, and removal
+  of partial archives on transport, size, hash or signature failure.
+- **BUILT:** The kernel, loader and installer build with these changes.
+- **TESTED IN QEMU:** Not yet tested in this work item.
+- **PLANNED:** None for this work item.
 
 ## Commands
 
@@ -154,14 +170,23 @@ host before relying on HTTPS.
 
 ## What a download checks
 
-The index and the archive are checked in this order, before anything is written
-to the package area:
+The index is checked before it is written. The archive is streamed into
+`/system/packages/<name>-<version>.tar` in chunks of at most
+`pkg::STREAM_BUFFER_BYTES` (4096 bytes); no buffer holds the whole archive. The
+checks are:
 
 1. HTTP status. Only `200` is accepted; `404` is reported as not on the mirror.
-2. Size. The archive length must equal the index `size`.
-3. SHA-256. The archive digest must equal the index `sha256`.
-4. Signature. If `<archive>.minisig` exists on the mirror, it must verify with
-   the release key. If it is absent, the archive relies on the sha256 in the
+2. Chunk and declared size. A transport chunk over the 4096-byte limit and a
+   `Content-Length` over the index `size` are refused. The body must not exceed
+   the index `size`.
+3. Size. After the final chunk the downloaded byte count must equal the index
+   `size`.
+4. SHA-256. The incremental digest over the received chunks must equal the
+   index `sha256`.
+5. Signature. If `<archive>.minisig` exists on the mirror, it must verify with
+   the release key. The verifier reads the stored archive from disk in
+   4096-byte chunks and hashes those chunks; it never loads the archive into
+   memory. If the signature is absent, the archive relies on the sha256 in the
    signed index.
 
 For the index itself, the size must fit the volume, the text must parse, and
@@ -170,8 +195,11 @@ success: the shell prints the key ID and the trust limit, then requires the
 exact word `yes`. Anything else refuses and writes nothing. A present but
 invalid signature is always refused; there is no override.
 
-A download that fails a check is discarded in memory. No archive, sidecar or
-index is written, so a failed install leaves the previous files untouched.
+While an archive downloads, a partial file exists at its destination path. On
+any transport failure, truncation, size mismatch, hash mismatch or invalid
+signature, that partial archive is removed before the command returns; no
+sidecar, index update or installed file is left from a failed download. Each
+retry starts again at offset 0 of the archive.
 
 ## Failure messages
 
@@ -179,10 +207,10 @@ index is written, so a failed install leaves the previous files untouched.
 | --- | --- |
 | network stack down | `no network: the network stack is not up; nothing was downloaded` |
 | package missing | `package 'hello' 1.0.0 is not on the mirror: ... answered HTTP 404; nothing was installed` |
-| stall or timeout | `download stalled at ... (3 attempts, 5000 ms each); nothing was written` |
-| short body | `download from ... was truncated: the response promised ... bytes, ... arrived (3 attempts); nothing was written` |
-| wrong size | `size mismatch for 'hello' 1.0.0: the index says ... bytes, the mirror sent ... bytes; the download was discarded and nothing was written` |
-| wrong sha256 | `sha256 mismatch for 'hello' 1.0.0: the index says ..., the download has ...; the download was discarded and nothing was written` |
+| stall or timeout | `download stalled at ... (3 attempts, 5000 ms each); no partial file was kept` |
+| short body | `download from ... was truncated: the response promised ... bytes, ... arrived (3 attempts); no partial file was kept` |
+| wrong size | `size mismatch for 'hello' 1.0.0: the index says ... bytes, the mirror sent ... bytes; the partial download was removed and nothing was installed` |
+| wrong sha256 | `sha256 mismatch for 'hello' 1.0.0: the index says ..., the download has ...; the partial download was removed and nothing was installed` |
 | bad index signature | `the index signature from ... is not valid: ...; the index was refused and nothing was written` |
 | unsigned index declined | `the index is not signed and was not confirmed with 'yes'; nothing was written` |
 
@@ -332,7 +360,19 @@ The script builds `build/packages` and compiles `tests/packages.rs` with
 - a truncated body, a stall retried twice and then succeeding, a stall that
   gives up after three attempts, and a 404 for a package;
 - a wrong size, a wrong sha256, a bad package signature, a successful mirror
-  install, and a local install that never touches the mirror.
+  install, and a local install that never touches the mirror;
+- a signed 68,608-byte package (a 65,553-byte program, larger than
+  `STREAM_BUFFER_BYTES`) streamed to disk in 4096-byte chunks, verified from
+  disk and installed, with every write, read and download chunk checked for
+  the limit;
+- a direct minisign check over a 65,553-byte file that reads it in 4096-byte
+  chunks, for both prehashed and legacy signatures, and refuses a changed
+  file;
+- a download interrupted halfway through each of three attempts, which writes
+  partial chunks, removes the partial archive every time and leaves no
+  archive, sidecar, index or staging entry behind;
+- the streaming HTTP decoder with chunked transfer encoding split at byte
+  boundaries, and rejection of a truncated chunked body.
 
 ## Not there yet
 
@@ -352,9 +392,9 @@ The script builds `build/packages` and compiles `tests/packages.rs` with
   system is rolled back cleanly, but power loss between staging and commit is
   not journaled; a stale `.staging-*` directory may remain and is cleaned by the
   next install of that name and version.
-- **Fixed VFS limits.** 16 files, 64 directory nodes and 4096 bytes per file
-  are still the store limits. Only a small number of small packages fit on a
-  volume in this slice. Larger programs need a larger file store or AngelFS.
+- **Legacy store limits.** 16 files and 4096 bytes per file remain the
+  unmounted store limits. On a mounted AngelFS volume, package and file size
+  are limited by the AngelFS geometry and free blocks, not by a RAM buffer.
 - **No in-place upgrade.** An installed version must be removed before it can
   be installed again. `pkg remove <name>` removes all installed versions of
   that name.

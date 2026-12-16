@@ -22,6 +22,21 @@ a new `## [<version>] - <date>` section.
 - Linux probe (part 3): freestanding OSABI-3 ELF in `user/linux-probe/`, static-only loader checks that reject wrong machine, OSABI, dynamic/interpreter requests cleanly, separate Linux stack/brk layout, kernel shell `linux-run <path>` (ELFOSABI_NONE needs `--osabi-none-linux`) with built-in `/system/bin/linux-probe`, QEMU proof `scripts/linux-probe-proof.sh`, and extended host tests in `tests/linux_syscall_part3.rs`.
 - Design: specify the native monochrome glass desktop, tiling, browser, login, shell, ORBITAL and low-resource fallback; documentation only (docs/design/desktop-glass-spec.md).
 
+### WP-84 status
+
+- **IMPLEMENTED:** AngelFS files use single- and double-indirect blocks in
+  format versions 2 and 3; old version 2 images remain readable and
+  double-indirect allocation rolls back cleanly on `NoSpace`. The VFS no
+  longer imposes fixed node or content caps. SHA-256 runs incrementally.
+  Package archives stream to the VFS through `write_at` in chunks of at most
+  `pkg::STREAM_BUFFER_BYTES` (4096 bytes); minisign verification reads the
+  stored archive from disk in 4096-byte chunks; tar scanning and extraction use
+  bounded `read_at`/`write_at` calls. Partial archives are removed on transport
+  failure, truncation, size mismatch, hash mismatch and invalid signature.
+- **BUILT:** The kernel, loader and installer build with these changes.
+- **TESTED IN QEMU:** Not yet tested for this work item.
+- **PLANNED:** None for this work item.
+
 ### Added
 
 - DNS: a network-tick-driven resolver state machine with 1 s/3 s retries, a 32-entry oldest-replaced TTL cache, `dns cache` listing and browser/package lookups through the kernel resolver.
@@ -41,10 +56,9 @@ a new `## [<version>] - <date>` section.
   from one `mirror=` line in `/etc/pkg.conf`, and `pkg install` falls back to
   the mirror when the local volume lacks the index, archive or sidecar.
   Downloads have a 5000 ms attempt timeout, two retries on stall, timeout or
-  truncation, size and sha256 checks before anything is written, an optional
-  package signature, a typed `yes` warning for an unsigned index, and a
-  transfer line with bytes and speed; see `docs/PACKAGES.md` and
-  `tests/packages.rs`.
+  truncation, size and sha256 checks, an optional package signature, a typed
+  `yes` warning for an unsigned index, and a transfer line with bytes and
+  speed; see `docs/PACKAGES.md` and `tests/packages.rs`.
 - A hybrid UEFI ISO: the `iso` workflow builds and boot-tests `AngelOS-<version>-x86_64.iso` for CD-ROM and USB (`docs/ISO.md`).
 - Runtime USB hot plug on root ports: a port status event runs reset, Enable
   Slot, Address Device, descriptor read and configuration for that one port, so
@@ -173,10 +187,9 @@ a new `## [<version>] - <date>` section.
 
 ### Changed
 
-- AngelFS format version 2 raises the filesystem limits to 620 inodes, 32
-  chained directory blocks and 256 KiB per file with an 8-entry direct map plus
-  an indirect block; version 1 images still mount with their old geometry. The
-  VFS accepts 1024 nodes, 620 files and 256 KiB per file, mirrors mounted files
+- AngelFS format version 2 raises the filesystem limits to 620 inodes and 32
+  chained directory blocks; version 1 images still mount with their old geometry. The
+  VFS mirrors mounted files
   without loading their content, and reads them block-wise. Host tests cover the
   block map, limits, 512 files, version 1 compatibility, free-space accounting,
   out-of-space handling and crashes; a real boot with the new format is still
