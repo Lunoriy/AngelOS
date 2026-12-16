@@ -1,17 +1,17 @@
-branch=k-harden
-base=4297d2d269ecb0a1f5d80de86933d7864b94b334
+branch=k-prep-linux
+base=5ee908998a3c866f340c98f76f528bcc21348534
 reapply=false
-Switched to a new branch 'integrate/k-harden'
+Switched to a new branch 'integrate/k-prep-linux'
 M	build/gates.txt
-branch 'integrate/k-harden' set up to track 'origin/main'.
+branch 'integrate/k-prep-linux' set up to track 'origin/main'.
 checkout code=0
 Automatic merge went well; stopped before committing as requested
 merge code=0
 unmerged: 
 main.rs: no conflict
 commit code=0
-head is now 6fade84
-6fade84 test: wait for the user-parallel peak with a bounded deadline
+head is now 693640e
+693640e ci: prep script for the linux-syscalls merge
 stage gates
 gate check=0 build=0 docs=0 smoke=0
 stage record
