@@ -190,6 +190,7 @@ fn program_structures(ctl: &mut Controller, scratchpad: u32) -> Result<(), &'sta
             control: TRB_TC | (TRB_LINK << TRB_TYPE_SHIFT) | TRB_CYCLE,
         },
     );
+    ctl.write64(ctl.op, CRCR, page_address(ptr::addr_of_mut!(CMD_RING)) | 1);
 
     if scratchpad > 0 {
         if scratchpad as usize > MAX_SCRATCHPAD {
@@ -592,6 +593,7 @@ fn configure_endpoint(
         control: (TRB_CONFIGURE_ENDPOINT << TRB_TYPE_SHIFT) | ((slot as u32) << 24),
     })?;
     if code != CC_SUCCESS {
+        kprintln!("[ xhci ] endpoint    Configure Endpoint completion code {}", code);
         return Err("Configure Endpoint failed");
     }
     Ok(dci)

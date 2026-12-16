@@ -45,18 +45,19 @@ pub fn init() -> Info {
     let hcsparams1 = ctl.read32(base, HCSPARAMS1);
     let max_slots = (hcsparams1 & 0xFF) as u8;
     let max_intrs = ((hcsparams1 >> 8) & 0xFF) as u8;
-    let ports = ((hcsparams1 >> 16) & 0xFF) as u8;
+    let ports = ((hcsparams1 >> 24) & 0xFF) as u8;
     let hcsparams2 = ctl.read32(base, HCSPARAMS2);
     let scratchpad = (hcsparams2 >> 16) & 0x1F | (((hcsparams2 >> 21) & 0x1F) << 5);
     let dboff = ctl.read32(base, DBOFF) as u64;
     let rtsoff = ctl.read32(base, RTSOFF) as u64;
     let version = ctl.read32(base, HCIVERSION) as u16;
     let op = base + caplength;
-    let rt = base + rtsoff;
+    // Interrupter 0 registers start 0x20 bytes into the runtime block.
+    let rt = base + rtsoff + 0x20;
     let db = base + dboff;
 
     let needed = core::cmp::max(
-        core::cmp::max(rt + 0x40, db + (max_slots as u64 + 1) * 4),
+        core::cmp::max(rtsoff + 0x20 + 0x40, dboff + (max_slots as u64 + 1) * 4),
         PORT_BASE + ports as u64 * PORT_STRIDE + 0x10,
     );
     let needed = (needed + 0xFFF) & !0xFFF;
@@ -407,12 +408,6 @@ fn attach_device(
         slot,
         address
     );
-
-    // A USB 2 device needs the device-level reset after it has been addressed;
-    // the port itself was reset before Address Device.
-    if (1..=3).contains(&speed) {
-        reset_device(ctl, slot)?;
-    }
 
     let length = ctl.get_descriptor(device, 1, 18)?;
     if length < 18 {
