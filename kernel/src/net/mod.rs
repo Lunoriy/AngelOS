@@ -2,7 +2,8 @@
 //!
 //! Scope of this slice: find a NIC during PCI enumeration, bring it up, and
 //! speak Ethernet/ARP/IPv4/ICMP echo, UDP and DNS. UDP also carries the DHCP
-//! client in [`dhcp`]. There is no TCP, IPv6, routing or socket layer yet.
+//! client in [`dhcp`], which boot starts in the background. There is no TCP,
+//! IPv6 or general routing layer yet; off-subnet traffic goes to the gateway.
 //!
 //! Receive is polled. Interrupts stay masked in the controller (`IMS = 0`) and
 //! [`poll`] drains the ring on demand: the boot path is single-threaded, there is
@@ -73,6 +74,7 @@ static UDP_DELIVERED: AtomicU64 = AtomicU64::new(0);
 static UDP_INVALID: AtomicU64 = AtomicU64::new(0);
 static TX_FAILED: AtomicU64 = AtomicU64::new(0);
 static IDENTIFICATION: AtomicU32 = AtomicU32::new(1);
+static LAST_BACKGROUND_MS: AtomicU64 = AtomicU64::new(0);
 
 static PING_SEQUENCE: AtomicU32 = AtomicU32::new(0);
 static PING_SEEN: AtomicU64 = AtomicU64::new(0);
@@ -222,12 +224,45 @@ pub fn configuration() -> Config {
     *CONFIG.lock()
 }
 
-/// Adopt a configuration that did not come from `/etc/network.conf`, which in
-/// this slice means a DHCP lease. One entry point, one store: ARP, IPv4, DNS and
-/// the boot probe read the address through [`configuration`] either way.
+/// Adopt a configuration that did not come from `/etc/network.conf`: a DHCP
+/// lease or the link-local fallback. One entry point, one store, so ARP, IPv4
+/// and DNS read the address through [`configuration`] either way.
 pub fn adopt(config: Config) -> Config {
     *CONFIG.lock() = config;
     CACHE.lock().clear();
+    config
+}
+
+/// Set the active DNS server by hand. The server goes first and stays marked
+/// `dns_manual`; the previous servers remain listed behind it. `0.0.0.0`
+/// disables DNS, as in `config.rs`.
+pub fn set_dns_server(server: Ipv4) -> Config {
+    let mut guard = CONFIG.lock();
+    let mut config = *guard;
+    config.dns = server;
+    config.dns_manual = true;
+    if server != [0, 0, 0, 0] {
+        let mut servers = [[0, 0, 0, 0]; config::MAX_DNS];
+        let mut count = 0usize;
+        servers[count] = server;
+        count += 1;
+        for slot in 0..config.dns_count.min(config::MAX_DNS as u8) as usize {
+            let address = config.dns_servers[slot];
+            if address == [0, 0, 0, 0] || address == server {
+                continue;
+            }
+            if count >= config::MAX_DNS {
+                break;
+            }
+            servers[count] = address;
+            count += 1;
+        }
+        config.dns_servers = servers;
+        config.dns_count = count as u8;
+    }
+    *guard = config;
+    drop(guard);
+    dns::clear_cache();
     config
 }
 
@@ -286,8 +321,27 @@ pub fn poll() -> usize {
             }
         }
     }
-    dns::tick(now_ms());
+    let now = now_ms();
+    dns::tick(now);
+    dhcp::tick(now);
     handled
+}
+
+/// Drive the polled stack from input wait loops (login, shell and UI). The
+/// DHCP client and the DNS state machine advance there without blocking boot.
+/// Calls are throttled to one poll per 10 ms so a tight UI loop does not read
+/// the NIC registers on every spin.
+pub fn background_tick() {
+    if !e1000::is_ready() {
+        return;
+    }
+    let now = now_ms();
+    let last = LAST_BACKGROUND_MS.load(Ordering::Relaxed);
+    if last != 0 && now.saturating_sub(last) < 10 {
+        return;
+    }
+    LAST_BACKGROUND_MS.store(now, Ordering::Relaxed);
+    let _ = poll();
 }
 
 /// One network tick: drain the receive ring and drive the DNS state machine

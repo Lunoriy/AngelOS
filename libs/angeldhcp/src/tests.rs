@@ -68,66 +68,137 @@ fn hex_into(text: &str, out: &mut [u8]) -> usize {
     count
 }
 
-/// One option in a server reply: code, length, up to four value bytes.
+/// One option in a server reply: code, length and up to 16 value bytes (four
+/// DNS servers).
+#[derive(Clone, Copy)]
 struct ReplyOption {
     code: u8,
     length: u8,
-    value: [u8; 4],
+    value: [u8; 16],
 }
 
-/// Assemble a server reply with a chosen option order. `reversed` writes the
-/// same set from the last option to the first, which a parser must accept: the
-/// order of options in a DHCP message is not significant.
-fn reply_bytes(kind: Kind, transaction: u32, mask: Option<Ipv4>, reversed: bool) -> [u8; 400] {
-    let mut bytes = [0u8; 400];
+struct ReplySpec<'a> {
+    kind: Kind,
+    transaction: u32,
+    your_address: Ipv4,
+    server: Option<Ipv4>,
+    lease_seconds: Option<u32>,
+    mask: Option<Ipv4>,
+    router: Option<Ipv4>,
+    dns: &'a [Ipv4],
+    reversed: bool,
+}
+
+impl<'a> ReplySpec<'a> {
+    fn offer(dns: &'a [Ipv4]) -> Self {
+        ReplySpec {
+            kind: Kind::Offer,
+            transaction: TRANSACTION,
+            your_address: OFFERED,
+            server: Some(SERVER),
+            lease_seconds: Some(LEASE_SECONDS),
+            mask: Some([255, 255, 255, 0]),
+            router: Some(ROUTER),
+            dns,
+            reversed: false,
+        }
+    }
+
+    fn ack() -> Self {
+        ReplySpec {
+            kind: Kind::Ack,
+            transaction: TRANSACTION,
+            your_address: OFFERED,
+            server: Some(SERVER),
+            lease_seconds: Some(LEASE_SECONDS),
+            mask: Some([255, 255, 255, 0]),
+            router: Some(ROUTER),
+            dns: &[DNS],
+            reversed: false,
+        }
+    }
+}
+
+fn build_reply(spec: ReplySpec<'_>) -> [u8; 500] {
+    let mut bytes = [0u8; 500];
     bytes[0] = BOOTREPLY;
     bytes[1] = HTYPE_ETHERNET;
     bytes[2] = HLEN_ETHERNET;
     bytes[3] = 0;
-    bytes[4..8].copy_from_slice(&transaction.to_be_bytes());
-    bytes[16..20].copy_from_slice(&OFFERED);
+    bytes[4..8].copy_from_slice(&spec.transaction.to_be_bytes());
+    bytes[16..20].copy_from_slice(&spec.your_address);
     bytes[28..34].copy_from_slice(&OUR_MAC);
     bytes[236..240].copy_from_slice(&MAGIC_COOKIE);
-    let mut options = [
-        ReplyOption {
-            code: OPTION_MESSAGE_TYPE,
-            length: 1,
-            value: [kind.code(), 0, 0, 0],
-        },
-        ReplyOption {
+    let mut options = [ReplyOption {
+        code: 0,
+        length: 0,
+        value: [0; 16],
+    }; 6];
+    let mut count = 0usize;
+    options[count] = ReplyOption {
+        code: OPTION_MESSAGE_TYPE,
+        length: 1,
+        value: [spec.kind.code(), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    };
+    count += 1;
+    if let Some(server) = spec.server {
+        let mut value = [0u8; 16];
+        value[..4].copy_from_slice(&server);
+        options[count] = ReplyOption {
             code: OPTION_SERVER_IDENTIFIER,
             length: 4,
-            value: SERVER,
-        },
-        ReplyOption {
+            value,
+        };
+        count += 1;
+    }
+    if let Some(lease) = spec.lease_seconds {
+        let mut value = [0u8; 16];
+        value[..4].copy_from_slice(&lease.to_be_bytes());
+        options[count] = ReplyOption {
             code: OPTION_LEASE_TIME,
             length: 4,
-            value: LEASE_SECONDS.to_be_bytes(),
-        },
-        ReplyOption {
+            value,
+        };
+        count += 1;
+    }
+    if let Some(mask) = spec.mask {
+        let mut value = [0u8; 16];
+        value[..4].copy_from_slice(&mask);
+        options[count] = ReplyOption {
             code: OPTION_SUBNET_MASK,
             length: 4,
-            value: mask.unwrap_or([0; 4]),
-        },
-        ReplyOption {
+            value,
+        };
+        count += 1;
+    }
+    if let Some(router) = spec.router {
+        let mut value = [0u8; 16];
+        value[..4].copy_from_slice(&router);
+        options[count] = ReplyOption {
             code: OPTION_ROUTER,
             length: 4,
-            value: ROUTER,
-        },
-        ReplyOption {
+            value,
+        };
+        count += 1;
+    }
+    if !spec.dns.is_empty() {
+        let mut value = [0u8; 16];
+        let stored = spec.dns.len().min(MAX_DNS_SERVERS);
+        for (slot, address) in spec.dns.iter().take(stored).enumerate() {
+            value[slot * 4..slot * 4 + 4].copy_from_slice(address);
+        }
+        options[count] = ReplyOption {
             code: OPTION_DOMAIN_NAME_SERVER,
-            length: 4,
-            value: DNS,
-        },
-    ];
-    if reversed {
-        options.reverse();
+            length: (stored * 4) as u8,
+            value,
+        };
+        count += 1;
+    }
+    if spec.reversed {
+        options[..count].reverse();
     }
     let mut index = HEADER_LEN;
-    for option in options {
-        if option.code == OPTION_SUBNET_MASK && mask.is_none() {
-            continue;
-        }
+    for option in &options[..count] {
         bytes[index] = option.code;
         bytes[index + 1] = option.length;
         let length = option.length as usize;
@@ -138,12 +209,17 @@ fn reply_bytes(kind: Kind, transaction: u32, mask: Option<Ipv4>, reversed: bool)
     bytes
 }
 
-fn offer(mask: Option<Ipv4>, reversed: bool) -> [u8; 400] {
-    reply_bytes(Kind::Offer, TRANSACTION, mask, reversed)
+fn offer(mask: Option<Ipv4>, reversed: bool) -> [u8; 500] {
+    let mut spec = ReplySpec::offer(&[DNS]);
+    spec.mask = mask;
+    spec.reversed = reversed;
+    build_reply(spec)
 }
 
-fn ack(mask: Option<Ipv4>) -> [u8; 400] {
-    reply_bytes(Kind::Ack, TRANSACTION, mask, false)
+fn ack(mask: Option<Ipv4>) -> [u8; 500] {
+    let mut spec = ReplySpec::ack();
+    spec.mask = mask;
+    build_reply(spec)
 }
 
 #[test]
@@ -161,19 +237,29 @@ fn discover_matches_the_written_bytes() {
     assert_eq!(actual[0], BOOTREQUEST, "op is BOOTREQUEST");
     assert_eq!(actual[1], HTYPE_ETHERNET, "hardware type is Ethernet");
     assert_eq!(actual[2], HLEN_ETHERNET, "hardware length is 6");
+    assert_eq!(actual[3], 0, "hops start at zero");
     assert_eq!(
         u32::from_be_bytes([actual[4], actual[5], actual[6], actual[7]]),
         TRANSACTION,
         "the transaction id is the one the caller passed"
     );
+    assert_eq!(&actual[8..10], &[0, 0], "seconds start at zero");
     assert_eq!(
         u16::from_be_bytes([actual[10], actual[11]]),
         FLAG_BROADCAST,
         "the broadcast flag is set"
     );
+    assert_eq!(&actual[12..28], &[0u8; 16], "ciaddr, yiaddr, siaddr and giaddr are zero");
     assert_eq!(&actual[28..34], &OUR_MAC, "chaddr carries the client MAC");
+    assert_eq!(&actual[34..44], &[0u8; 10], "chaddr padding is zero");
+    assert_eq!(&actual[44..108], &[0u8; 64], "sname is zero");
+    assert_eq!(&actual[108..236], &[0u8; 128], "file is zero");
     assert_eq!(&actual[236..240], &MAGIC_COOKIE, "cookie at 236");
     assert_eq!(&actual[240..243], &[53, 1, 1], "message type is DISCOVER");
+    assert_eq!(&actual[243..250], &[12, 5, b'a', b'n', b'g', b'e', b'l'], "host name option 12");
+    assert_eq!(&actual[250..256], &[55, 4, 1, 3, 6, 51], "parameter list option 55");
+    assert_eq!(actual[256], OPTION_END, "end marker follows the options");
+    assert!(&actual[257..300].iter().all(|byte| *byte == OPTION_PAD), "padding to 300 octets");
     assert_eq!(&actual[..written], &expected[..], "DISCOVER bytes differ");
 }
 
@@ -185,11 +271,49 @@ fn request_names_the_offered_address_and_server() {
         Err(_) => panic!("write_request refused a 400-byte buffer"),
     };
     assert_eq!(written, MIN_MESSAGE, "builder pads to the minimum message");
+    assert_eq!(bytes[0], BOOTREQUEST);
+    assert_eq!(
+        u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+        TRANSACTION
+    );
+    assert_eq!(
+        u16::from_be_bytes([bytes[10], bytes[11]]),
+        FLAG_BROADCAST,
+        "the initial REQUEST also asks for a broadcast answer"
+    );
+    assert_eq!(&bytes[12..20], &[0u8; 8], "ciaddr and yiaddr are zero");
     assert_eq!(&bytes[240..243], &[53, 1, 3], "message type is REQUEST");
     assert_eq!(&bytes[243..249], &[50, 4, 10, 0, 2, 20], "option 50");
     assert_eq!(&bytes[249..255], &[54, 4, 10, 0, 2, 2], "option 54");
     assert_eq!(&bytes[255..261], &[55, 4, 1, 3, 6, 51], "option 55");
     assert_eq!(bytes[261], OPTION_END, "end marker follows the last option");
+}
+
+#[test]
+fn renew_is_unicast_with_ciaddr_and_no_requested_address() {
+    let mut bytes = [0u8; 400];
+    let written = match write_renew(&mut bytes, OUR_MAC, TRANSACTION, OFFERED, None) {
+        Ok(written) => written,
+        Err(_) => panic!("write_renew refused a 400-byte buffer"),
+    };
+    assert_eq!(written, MIN_MESSAGE, "builder pads to the minimum message");
+    assert_eq!(bytes[0], BOOTREQUEST);
+    assert_eq!(
+        u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+        TRANSACTION
+    );
+    assert_eq!(
+        u16::from_be_bytes([bytes[10], bytes[11]]),
+        0,
+        "the renewal clears the broadcast flag"
+    );
+    assert_eq!(&bytes[12..16], &OFFERED, "ciaddr holds the bound address");
+    assert_eq!(&bytes[16..28], &[0u8; 12], "yiaddr, siaddr and giaddr are zero");
+    assert_eq!(&bytes[28..34], &OUR_MAC);
+    assert_eq!(&bytes[240..243], &[53, 1, 3], "message type is REQUEST");
+    assert_eq!(&bytes[243..249], &[55, 4, 1, 3, 6, 51], "option 55");
+    assert_eq!(bytes[249], OPTION_END, "end marker follows the options");
+    assert_eq!(bytes[250..].iter().filter(|byte| **byte != 0).count(), 0, "padding is zero");
 }
 
 #[test]
@@ -206,7 +330,62 @@ fn server_reply_reads_the_fields_it_needs() {
     assert_eq!(reply.lease_seconds, LEASE_SECONDS);
     assert_eq!(reply.subnet_mask, Some([255, 255, 255, 0]));
     assert_eq!(reply.router, Some(ROUTER));
-    assert_eq!(reply.dns, Some(DNS));
+    assert_eq!(reply.dns_count, 1);
+    assert_eq!(reply.dns_servers[0], DNS);
+    assert_eq!(reply.dns_first(), Some(DNS));
+    let lease = reply.lease().expect("the OFFER yields a lease");
+    assert_eq!(lease.address, OFFERED);
+    assert_eq!(lease.mask, [255, 255, 255, 0]);
+    assert_eq!(lease.prefix, 24);
+    assert_eq!(lease.gateway, Some(ROUTER));
+    assert_eq!(lease.server, SERVER);
+    assert_eq!(lease.lease_seconds, LEASE_SECONDS);
+    assert_eq!(lease.dns_first(), Some(DNS));
+    assert_eq!(lease.dns_count, 1);
+}
+
+#[test]
+fn all_dns_servers_from_option_6_are_kept_up_to_the_cap() {
+    let dns = [
+        DNS,
+        [10, 0, 2, 4],
+        [1, 1, 1, 1],
+        [8, 8, 8, 8],
+        [9, 9, 9, 9],
+    ];
+    let bytes = build_reply(ReplySpec::offer(&dns));
+    let reply = match parse(&bytes[..]) {
+        Ok(reply) => reply,
+        Err(_) => panic!("an OFFER with five DNS servers was refused"),
+    };
+    assert_eq!(reply.dns_count, MAX_DNS_SERVERS as u8, "the list is capped at four");
+    assert_eq!(&reply.dns_servers, &[DNS, [10, 0, 2, 4], [1, 1, 1, 1], [8, 8, 8, 8]]);
+    let lease = reply.lease().expect("the OFFER yields a lease");
+    assert_eq!(lease.dns_count, MAX_DNS_SERVERS as u8);
+    assert_eq!(lease.dns_first(), Some(DNS));
+
+    let two = build_reply(ReplySpec::offer(&[DNS, [10, 0, 2, 4]]));
+    let reply = parse(&two[..]).expect("an OFFER with two DNS servers parses");
+    assert_eq!(reply.dns_count, 2);
+    assert_eq!(reply.dns_servers[0], DNS);
+    assert_eq!(reply.dns_servers[1], [10, 0, 2, 4]);
+}
+
+#[test]
+fn an_offer_without_dns_option_has_no_dns_server() {
+    let bytes = build_reply(ReplySpec::offer(&[]));
+    let reply = match parse(&bytes[..]) {
+        Ok(reply) => reply,
+        Err(_) => panic!("an OFFER without option 6 was refused"),
+    };
+    assert_eq!(reply.dns_count, 0, "no DNS server is claimed");
+    assert_eq!(reply.dns_first(), None);
+    assert_eq!(reply.server, Some(SERVER));
+    assert_eq!(reply.router, Some(ROUTER));
+    let lease = reply.lease().expect("the OFFER still yields a lease");
+    assert_eq!(lease.dns_count, 0);
+    assert_eq!(lease.dns_first(), None);
+    assert_eq!(lease.gateway, Some(ROUTER));
 }
 
 #[test]
@@ -223,7 +402,7 @@ fn options_in_a_different_order_are_read_the_same() {
     };
     assert_eq!(first, second, "option order changed the reply");
     assert_eq!(second.subnet_mask, Some([255, 255, 255, 0]));
-    assert_eq!(second.dns, Some(DNS));
+    assert_eq!(second.dns_first(), Some(DNS));
     assert_eq!(second.lease_seconds, LEASE_SECONDS);
 }
 
@@ -268,37 +447,64 @@ fn a_supplied_mask_is_reported_as_such() {
     assert_eq!(lease.mask, [255, 255, 255, 128]);
     assert_eq!(lease.prefix, 25);
     assert_eq!(lease.gateway, Some(ROUTER));
-    assert_eq!(lease.dns, Some(DNS));
+    assert_eq!(lease.dns_first(), Some(DNS));
     assert_eq!(lease.server, SERVER);
 }
 
 #[test]
-fn an_option_past_the_end_is_refused() {
-    let mut bytes = [0u8; 280];
-    bytes[0] = BOOTREPLY;
-    bytes[4..8].copy_from_slice(&TRANSACTION.to_be_bytes());
-    bytes[16..20].copy_from_slice(&OFFERED);
-    bytes[236..240].copy_from_slice(&MAGIC_COOKIE);
-    bytes[240] = OPTION_SUBNET_MASK;
-    bytes[241] = 40; // 40 value bytes claimed, 38 left in the packet
-    assert_eq!(
-        parse(&bytes[..]),
-        Err(Error::OptionOverrun),
-        "a length that runs past the packet is refused"
-    );
+fn a_short_lease_renews_at_half_its_time() {
+    let mut spec = ReplySpec::offer(&[DNS]);
+    spec.lease_seconds = Some(4);
+    let bytes = build_reply(spec);
+    let reply = parse(&bytes[..]).expect("the short-lease OFFER parses");
+    assert_eq!(reply.lease_seconds, 4);
+    let lease = reply.lease().expect("the short-lease OFFER yields a lease");
+    assert_eq!(lease.lease_seconds, 4);
+    assert_eq!(lease.renew_after_ms(), Some(2_000), "T1 is half the lease time");
+
+    let mut one = lease;
+    one.lease_seconds = 1;
+    assert_eq!(one.renew_after_ms(), Some(500));
+    let mut infinite = lease;
+    infinite.lease_seconds = u32::MAX;
+    assert_eq!(infinite.renew_after_ms(), None, "an infinite lease never renews");
+    let mut zero = lease;
+    zero.lease_seconds = 0;
+    assert_eq!(zero.renew_after_ms(), None, "a zero lease has no renewal time");
+    let mut normal = lease;
+    normal.lease_seconds = 86_400;
+    assert_eq!(normal.renew_after_ms(), Some(43_200_000));
+}
+
+#[test]
+fn a_truncated_packet_is_refused() {
+    let bytes = offer(Some([255, 255, 255, 0]), false);
+    assert_eq!(parse(&[]), Err(Error::Truncated));
+    assert_eq!(parse(&bytes[..1]), Err(Error::Truncated));
+    assert_eq!(parse(&bytes[..12]), Err(Error::Truncated));
+    assert_eq!(parse(&bytes[..236]), Err(Error::Truncated));
+    assert_eq!(parse(&bytes[..239]), Err(Error::Truncated), "cookie cut short");
+    assert_eq!(parse(&bytes[..240]), Err(Error::NoMessageType), "header only has no options");
+    assert_eq!(parse(&bytes[..242]), Err(Error::OptionOverrun), "type option without its value");
+
+    let mut broken = [0u8; 280];
+    broken[0] = BOOTREPLY;
+    broken[4..8].copy_from_slice(&TRANSACTION.to_be_bytes());
+    broken[16..20].copy_from_slice(&OFFERED);
+    broken[236..240].copy_from_slice(&MAGIC_COOKIE);
+    broken[240] = OPTION_SUBNET_MASK;
+    broken[241] = 40; // 40 value bytes claimed, 38 left in the packet
+    assert_eq!(parse(&broken[..]), Err(Error::OptionOverrun));
     // A packet that ends right after an option code has no length byte at all.
-    bytes[240] = OPTION_SUBNET_MASK;
-    bytes[241] = 0;
-    assert_eq!(
-        parse(&bytes[..241]),
-        Err(Error::OptionOverrun),
-        "a missing length byte is refused"
-    );
-    // Shorter than the fixed part and the cookie.
-    assert_eq!(parse(&bytes[..200]), Err(Error::Truncated));
-    // Wrong cookie.
-    bytes[236] = 0;
-    assert_eq!(parse(&bytes[..280]), Err(Error::BadCookie));
+    broken[240] = OPTION_SUBNET_MASK;
+    broken[241] = 0;
+    assert_eq!(parse(&broken[..241]), Err(Error::OptionOverrun));
+    // A reply whose message is not a server reply, and a wrong cookie.
+    broken[0] = BOOTREQUEST;
+    assert_eq!(parse(&broken[..243]), Err(Error::NotAReply));
+    broken[0] = BOOTREPLY;
+    broken[236] = 0;
+    assert_eq!(parse(&broken[..243]), Err(Error::BadCookie));
 }
 
 #[test]
@@ -314,6 +520,8 @@ fn the_exchange_reaches_the_ack_in_four_messages() {
         "step 1 is sending the DISCOVER"
     );
     assert_eq!(client.sent(), 1);
+    assert_eq!(client.attempt(), 0);
+    assert_eq!(client.timeout_ms(), 1_000);
 
     let offer_bytes = offer(Some([255, 255, 255, 0]), true);
     assert_eq!(
@@ -334,7 +542,7 @@ fn the_exchange_reaches_the_ack_in_four_messages() {
         Step::Complete(lease) => {
             assert_eq!(lease.address, OFFERED, "step 4 is the ACK");
             assert_eq!(lease.prefix, 24);
-            assert_eq!(lease.dns, Some(DNS));
+            assert_eq!(lease.dns_first(), Some(DNS));
         }
         other => panic!("the ACK did not complete the exchange: {:?}", other),
     }
@@ -344,7 +552,44 @@ fn the_exchange_reaches_the_ack_in_four_messages() {
 }
 
 #[test]
-fn a_deadline_in_each_of_the_first_three_steps_ends_in_timeout() {
+fn the_retry_schedule_doubles_and_ends_in_timeout() {
+    assert_eq!(RETRY_TIMEOUTS_MS, [1_000, 2_000, 4_000]);
+    assert_eq!(TOTAL_TIMEOUT_MS, 7_000);
+    assert_eq!(MAX_ATTEMPTS, 3);
+    let mut client = Client::new(TRANSACTION);
+    client.begin();
+    assert_eq!(client.timeout_ms(), 1_000);
+    assert_eq!(client.on_deadline(), Step::Failed(Error::Timeout));
+    assert_eq!(
+        client.retry(),
+        Step::SendDiscover {
+            transaction: TRANSACTION,
+            retry: true
+        }
+    );
+    assert_eq!(client.attempt(), 1);
+    assert_eq!(client.timeout_ms(), 2_000);
+    assert_eq!(client.on_deadline(), Step::Failed(Error::Timeout));
+    assert_eq!(
+        client.retry(),
+        Step::SendDiscover {
+            transaction: TRANSACTION,
+            retry: true
+        }
+    );
+    assert_eq!(client.attempt(), 2);
+    assert_eq!(client.timeout_ms(), 4_000);
+    assert_eq!(client.on_deadline(), Step::Failed(Error::Timeout));
+    assert_eq!(
+        client.retry(),
+        Step::Failed(Error::Timeout),
+        "no fourth attempt after the schedule is spent"
+    );
+    assert_eq!(Error::Timeout.as_str(), "no reply before the deadline");
+}
+
+#[test]
+fn a_deadline_in_each_waiting_step_ends_in_timeout() {
     // Step 1: waiting for the OFFER.
     let mut first = Client::new(TRANSACTION);
     first.begin();
@@ -365,26 +610,33 @@ fn a_deadline_in_each_of_the_first_three_steps_ends_in_timeout() {
     );
     assert_eq!(second.on_deadline(), Step::Failed(Error::Timeout));
 
-    // Step 3: waiting for the OFFER again after the retry.
-    let mut third = Client::new(TRANSACTION);
-    third.begin();
-    assert_eq!(third.on_deadline(), Step::Failed(Error::Timeout));
+    // After the retry the exchange starts at DISCOVER again.
     assert_eq!(
-        third.retry(),
+        second.retry(),
         Step::SendDiscover {
             transaction: TRANSACTION,
             retry: true
         }
     );
-    assert_eq!(third.on_deadline(), Step::Failed(Error::Timeout));
-    assert_eq!(Error::Timeout.as_str(), "no reply before the deadline");
+    assert_eq!(second.phase(), Phase::Discover);
+    assert_eq!(second.on_deadline(), Step::Failed(Error::Timeout));
 }
 
 #[test]
 fn a_nak_ends_in_a_clear_error() {
     let mut client = Client::new(TRANSACTION);
     client.begin();
-    let nak = reply_bytes(Kind::Nak, TRANSACTION, None, false);
+    let nak = build_reply(ReplySpec {
+        kind: Kind::Nak,
+        transaction: TRANSACTION,
+        your_address: [0; 4],
+        server: Some(SERVER),
+        lease_seconds: None,
+        mask: None,
+        router: None,
+        dns: &[],
+        reversed: false,
+    });
     assert_eq!(client.on_packet(&nak[..]), Step::Failed(Error::Nak));
     assert_eq!(Error::Nak.as_str(), "server refused the request with a NAK");
     assert_eq!(client.phase(), Phase::Discover, "the NAK did not advance");
@@ -447,7 +699,9 @@ fn replies_that_do_not_belong_are_ignored() {
     // Too short to be a message.
     assert_eq!(client.on_packet(&[0u8; 12]), Step::Ignore);
     // A REQUEST is not something a server sends us.
-    let request = reply_bytes(Kind::Request, TRANSACTION, None, false);
+    let mut request = ReplySpec::offer(&[DNS]);
+    request.kind = Kind::Request;
+    let request = build_reply(request);
     assert_eq!(client.on_packet(&request[..]), Step::Ignore);
     // An ACK before an OFFER is not part of the exchange.
     let early = ack(Some([255, 255, 255, 0]));
@@ -458,17 +712,9 @@ fn replies_that_do_not_belong_are_ignored() {
 
 #[test]
 fn a_reply_without_a_server_identifier_is_refused() {
-    // An OFFER whose only option is its message type: no option 54, so there is
-    // no address to send the REQUEST to.
-    let mut bytes = [0u8; 260];
-    bytes[0] = BOOTREPLY;
-    bytes[4..8].copy_from_slice(&TRANSACTION.to_be_bytes());
-    bytes[16..20].copy_from_slice(&OFFERED);
-    bytes[236..240].copy_from_slice(&MAGIC_COOKIE);
-    bytes[240] = OPTION_MESSAGE_TYPE;
-    bytes[241] = 1;
-    bytes[242] = Kind::Offer.code();
-    bytes[243] = OPTION_END;
+    let mut spec = ReplySpec::offer(&[DNS]);
+    spec.server = None;
+    let bytes = build_reply(spec);
     let reply = match parse(&bytes[..]) {
         Ok(reply) => reply,
         Err(_) => panic!("the packet was refused before the option walk"),
@@ -498,4 +744,108 @@ fn a_small_buffer_is_refused_without_writing() {
         Err(Error::BufferTooSmall)
     );
     assert_eq!(&bytes[..], &[0u8; 128][..], "a refused build wrote nothing");
+    assert_eq!(
+        write_renew(&mut bytes, OUR_MAC, TRANSACTION, OFFERED, None),
+        Err(Error::BufferTooSmall)
+    );
+}
+
+fn bound_lease() -> Lease {
+    let bytes = offer(Some([255, 255, 255, 0]), false);
+    parse(&bytes[..]).expect("offer parses").lease().expect("offer yields lease")
+}
+
+#[test]
+fn renewal_sends_a_unicast_request_and_takes_the_new_ack() {
+    let lease = bound_lease();
+    let mut client = Client::new(0x1122_3344);
+    assert_eq!(
+        client.begin_renew(lease),
+        Step::SendRenew {
+            transaction: 0x1122_3344,
+            address: OFFERED,
+            server: SERVER,
+            retry: false
+        }
+    );
+    assert_eq!(client.phase(), Phase::Renewing);
+    assert_eq!(client.attempt(), 0);
+    assert_eq!(client.timeout_ms(), 1_000);
+
+    let mut spec = ReplySpec::ack();
+    spec.transaction = 0x1122_3344;
+    spec.lease_seconds = Some(3_600);
+    spec.dns = &[DNS, [10, 0, 2, 4]];
+    let bytes = build_reply(spec);
+    match client.on_packet(&bytes[..]) {
+        Step::Complete(renewed) => {
+            assert_eq!(renewed.address, OFFERED);
+            assert_eq!(renewed.lease_seconds, 3_600);
+            assert_eq!(renewed.renew_after_ms(), Some(1_800_000));
+            assert_eq!(renewed.dns_count, 2);
+            assert_eq!(renewed.dns_first(), Some(DNS));
+        }
+        other => panic!("the renewal ACK did not complete: {:?}", other),
+    }
+    assert_eq!(client.phase(), Phase::Bound);
+    assert_eq!((client.sent(), client.received()), (1, 1));
+}
+
+#[test]
+fn renewal_ack_without_server_id_or_yiaddr_uses_the_bound_lease() {
+    let lease = bound_lease();
+    let mut client = Client::new(0x1122_3344);
+    client.begin_renew(lease);
+    let mut spec = ReplySpec::ack();
+    spec.transaction = 0x1122_3344;
+    spec.your_address = [0; 4];
+    spec.server = None;
+    let bytes = build_reply(spec);
+    match client.on_packet(&bytes[..]) {
+        Step::Complete(renewed) => {
+            assert_eq!(renewed.address, OFFERED);
+            assert_eq!(renewed.server, SERVER);
+            assert_eq!(renewed.prefix, 24);
+        }
+        other => panic!("the renewal ACK was not accepted: {:?}", other),
+    }
+}
+
+#[test]
+fn renewal_nak_fails_and_renewal_retry_keeps_the_transaction() {
+    let lease = bound_lease();
+    let mut client = Client::new(0x1122_3344);
+    client.begin_renew(lease);
+    assert_eq!(client.on_deadline(), Step::Failed(Error::Timeout));
+    assert_eq!(
+        client.retry(),
+        Step::SendRenew {
+            transaction: 0x1122_3344,
+            address: OFFERED,
+            server: SERVER,
+            retry: true
+        }
+    );
+    assert_eq!(client.attempt(), 1);
+    assert_eq!(client.timeout_ms(), 2_000);
+    let nak = build_reply(ReplySpec {
+        kind: Kind::Nak,
+        transaction: 0x1122_3344,
+        your_address: [0; 4],
+        server: Some(SERVER),
+        lease_seconds: None,
+        mask: None,
+        router: None,
+        dns: &[],
+        reversed: false,
+    });
+    assert_eq!(client.on_packet(&nak[..]), Step::Failed(Error::Nak));
+    assert_eq!(
+        angeldhcp_error_text(Error::Nak),
+        "server refused the request with a NAK"
+    );
+}
+
+fn angeldhcp_error_text(error: Error) -> &'static str {
+    error.as_str()
 }

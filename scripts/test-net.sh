@@ -1,17 +1,18 @@
 #!/usr/bin/env bash
-# Headless network test: QEMU user-mode networking, one Intel e1000, real pings.
+# Headless network test: QEMU user-mode networking, one Intel e1000, DHCP lease.
 #
 #   scripts/test-net.sh
 #
 # Two boots, both without shell input — the network slice reports from the boot
 # log, like the other subsystem self-tests:
-#   1. with `-netdev user` and `-device e1000`: parser suite, ARP resolution and
-#      three echo requests to the gateway 10.0.2.2 answered by QEMU's slirp.
+#   1. with `-netdev user` and `-device e1000`: parser suite and the background
+#      DHCP client, which adopts 10.0.2.15/24 gw 10.0.2.2 from QEMU's slirp.
 #   2. with `-nic none`: the boot log must report the absent adapter and an
 #      unavailable stack, and nothing may fail.
 #
-# The pings are answered by QEMU's user-mode network stack, not by the guest.
-# This is emulator evidence, not hardware.
+# The lease comes from QEMU's user-mode network stack, not from a real server.
+# This is emulator evidence, not hardware. `scripts/test-dhcp.sh` adds the
+# shell `ip` and DNS lookup proof in 30 seconds.
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -109,12 +110,12 @@ expect "$CLEAN" "Kernel initialization successful."
 expect "$CLEAN" "[ net ] adapter    Intel 8086:100e"
 expect "$CLEAN" "[ net ] link       mac 52:54:00:12:34:56 | link yes"
 expect "$CLEAN" "interrupts masked, receive polled"
-expect "$CLEAN" "[ net ] config     10.0.2.15/24 gw 10.0.2.2 (default)"
+expect "$CLEAN" "[ net ] config     0.0.0.0/0 gw 0.0.0.0 (default)"
 expect "$CLEAN" "[ net ] stack      ethernet + arp + ipv4 + icmp echo | ready"
+expect "$CLEAN" "[dhcp] start      DISCOVER"
+expect_pattern "$CLEAN" '\[dhcp\] lease +10\.0\.2\.15/24 gw 10\.0\.2\.2 dns 10\.0\.2\.3 \| server 10\.0\.2\.2 \| lease 86400 s'
 expect_pattern "$CLEAN" '\[net\] self-test  [0-9]+ checks, 0 failures: PASS'
-expect "$CLEAN" "[net] live       gateway 10.0.2.2 | arp resolved yes | 3/3 replies"
-expect_pattern "$CLEAN" '\[net\] live       gateway 10\.0\.2\.2 \| arp resolved yes \| 3/3 replies \| rtt [0-9]+ us \| 0 timeouts'
-expect_absent "$CLEAN" "arp unresolved"
+expect_absent "$CLEAN" "[dhcp] fallback"
 expect_absent "$CLEAN" "FAIL"
 expect_absent "$CLEAN" "[ net ] stack      unavailable"
 
@@ -123,6 +124,7 @@ expect "$NONIC_CLEAN" "[ net ] adapter    none | no supported NIC (Intel e1000) 
 expect "$NONIC_CLEAN" "[ net ] stack      unavailable: no supported NIC"
 expect_pattern "$NONIC_CLEAN" '\[net\] self-test  [0-9]+ checks, 0 failures: PASS'
 expect_absent "$NONIC_CLEAN" "[net] live"
+expect_absent "$NONIC_CLEAN" "[dhcp] start"
 expect "$NONIC_CLEAN" "Kernel initialization successful."
 
 echo "[test] $PASSED assertions passed, $FAILED failed"
@@ -130,4 +132,4 @@ if [ "$FAILED" -ne 0 ]; then
     echo "[test] logs: $CLEAN $NONIC_CLEAN" >&2
     exit 1
 fi
-echo "[test] PASS - e1000 brought up, ARP resolved and ICMP echo replies received"
+echo "[test] PASS - e1000 brought up and the background DHCP lease was adopted"

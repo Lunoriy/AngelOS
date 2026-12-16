@@ -1,16 +1,18 @@
 //! ANGEL DHCP — the DISCOVER/OFFER/REQUEST/ACK codec and its state machine.
 //!
-//! The crate knows nothing about a NIC, a clock or a socket. It builds the two
-//! messages a client has to send, reads the two it has to receive, and keeps the
-//! exchange in one [`Client`] that only ever moves forward on an input it was
+//! The crate knows nothing about a NIC, a clock or a socket. It builds the
+//! messages a client has to send, reads the replies it has to receive, and keeps
+//! an exchange in one [`Client`] that only ever moves forward on an input it was
 //! given: a packet, or a deadline. `kernel/src/net/dhcp.rs` owns the device, the
-//! timers and the poll loop, so the exchange itself can be driven and asserted in
-//! a host test.
+//! timers and the poll loop, so the exchange itself can be driven and asserted
+//! in a host test.
 //!
-//! Scope: one lease, one transaction, one retry. There is no renewal, no release,
-//! no decline and no INFORM; every reply that is not part of the exchange is
-//! ignored. The rules that matter here are RFC 2131 §4.3.1 (the four steps),
-//! RFC 2132 (the options) and RFC 951 (the 300-octet minimum message).
+//! Scope: one lease at a time, the four-message initial exchange with the
+//! 1 s / 2 s / 4 s retry schedule, and the unicast renewal at half the lease
+//! time (RFC 2131 §4.3.2). There is no release, decline or INFORM; every reply
+//! that is not part of the exchange is ignored. The rules that matter here are
+//! RFC 2131 §4.3.1 and §4.3.2 (the four steps and renewal), RFC 2132 (the
+//! options) and RFC 951 (the 300-octet minimum message).
 //!
 //! The crate is `no_std` and dependency-free, and contains no `unsafe` block.
 
@@ -36,12 +38,15 @@ pub const HEADER_LEN: usize = FIXED_LEN + COOKIE_LEN;
 /// RFC 951 minimum message length. Short options are followed by padding.
 pub const MIN_MESSAGE: usize = 300;
 
+/// Most DNS servers kept from option 6.
+pub const MAX_DNS_SERVERS: usize = 4;
+
 pub const BOOTREQUEST: u8 = 1;
 pub const BOOTREPLY: u8 = 2;
 pub const HTYPE_ETHERNET: u8 = 1;
 pub const HLEN_ETHERNET: u8 = 6;
-/// Broadcast flag. Set because the client has no address to receive a unicast
-/// reply on until the lease is bound.
+/// Broadcast flag. Set while the client has no address to receive a unicast
+/// reply on; clear in the renewal request, which is unicast.
 pub const FLAG_BROADCAST: u16 = 0x8000;
 
 pub const MAGIC_COOKIE: [u8; 4] = [99, 130, 83, 99];
@@ -65,6 +70,20 @@ pub const PARAMETER_LIST: [u8; 4] = [
     OPTION_DOMAIN_NAME_SERVER,
     OPTION_LEASE_TIME,
 ];
+
+/// Wait for a reply on each attempt. A retry doubles the wait: 1 s, 2 s, 4 s.
+pub const RETRY_TIMEOUTS_MS: [u64; 3] = [1_000, 2_000, 4_000];
+/// Number of sends one exchange may make before it times out.
+pub const MAX_ATTEMPTS: u8 = RETRY_TIMEOUTS_MS.len() as u8;
+/// Whole budget for one exchange: the sum of the three waits.
+pub const TOTAL_TIMEOUT_MS: u64 = RETRY_TIMEOUTS_MS[0] + RETRY_TIMEOUTS_MS[1] + RETRY_TIMEOUTS_MS[2];
+
+/// Wait for reply attempt `attempt`, counting from zero. Past the last entry
+/// the schedule stays at the longest wait.
+pub fn attempt_timeout_ms(attempt: u8) -> u64 {
+    let index = (attempt as usize).min(RETRY_TIMEOUTS_MS.len() - 1);
+    RETRY_TIMEOUTS_MS[index]
+}
 
 /// DHCP message type (option 53).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -177,9 +196,31 @@ pub struct Lease {
     /// Prefix length taken from `mask`.
     pub prefix: u8,
     pub gateway: Option<Ipv4>,
-    pub dns: Option<Ipv4>,
+    /// Servers from option 6, in the order the server listed them.
+    pub dns_servers: [Ipv4; MAX_DNS_SERVERS],
+    pub dns_count: u8,
     pub lease_seconds: u32,
     pub server: Ipv4,
+}
+
+impl Lease {
+    /// First DNS server from option 6, or `None` when the reply had no option 6.
+    pub fn dns_first(&self) -> Option<Ipv4> {
+        if self.dns_count == 0 {
+            None
+        } else {
+            Some(self.dns_servers[0])
+        }
+    }
+
+    /// RFC 2131 T1: half the lease time, in milliseconds. A zero lease is
+    /// treated as no lease and `0xFFFF_FFFF` as infinite; both return `None`.
+    pub fn renew_after_ms(&self) -> Option<u64> {
+        if self.lease_seconds == 0 || self.lease_seconds == u32::MAX {
+            return None;
+        }
+        Some(self.lease_seconds as u64 * 500)
+    }
 }
 
 /// Address class default mask (RFC 791 §3.2). Used when a server sends no
@@ -218,10 +259,20 @@ pub struct Reply {
     pub lease_seconds: u32,
     pub subnet_mask: Option<Ipv4>,
     pub router: Option<Ipv4>,
-    pub dns: Option<Ipv4>,
+    pub dns_servers: [Ipv4; MAX_DNS_SERVERS],
+    pub dns_count: u8,
 }
 
 impl Reply {
+    /// First DNS server from option 6, or `None` when the reply had no option 6.
+    pub fn dns_first(&self) -> Option<Ipv4> {
+        if self.dns_count == 0 {
+            None
+        } else {
+            Some(self.dns_servers[0])
+        }
+    }
+
     /// Turn an OFFER or ACK into the values the stack stores. A missing option 1
     /// is replaced by the class default of the offered address and reported
     /// through [`Lease::mask_source`].
@@ -243,7 +294,8 @@ impl Reply {
             mask_source,
             prefix: prefix_of(mask),
             gateway: self.router,
-            dns: self.dns,
+            dns_servers: self.dns_servers,
+            dns_count: self.dns_count,
             lease_seconds: self.lease_seconds,
             server,
         })
@@ -277,7 +329,8 @@ pub fn parse(packet: &[u8]) -> Result<Reply, Error> {
         lease_seconds: 0,
         subnet_mask: None,
         router: None,
-        dns: None,
+        dns_servers: [[0; 4]; MAX_DNS_SERVERS],
+        dns_count: 0,
     };
     let mut seen_type = false;
     let mut index = HEADER_LEN;
@@ -328,9 +381,12 @@ pub fn parse(packet: &[u8]) -> Result<Reply, Error> {
                 }
             }
             OPTION_DOMAIN_NAME_SERVER => {
-                if length >= 4 {
-                    reply.dns = Some(ipv4_at(value, 0));
+                let count = (length / 4).min(MAX_DNS_SERVERS);
+                reply.dns_servers = [[0; 4]; MAX_DNS_SERVERS];
+                for slot in 0..count {
+                    reply.dns_servers[slot] = ipv4_at(value, slot * 4);
                 }
+                reply.dns_count = count as u8;
             }
             _ => {}
         }
@@ -402,6 +458,8 @@ fn write_header<'a>(
     client: Mac,
     transaction: u32,
     host: Option<&str>,
+    ciaddr: Ipv4,
+    broadcast: bool,
 ) -> Result<Writer<'a>, Error> {
     if out.len() < MIN_MESSAGE {
         return Err(Error::BufferTooSmall);
@@ -413,11 +471,9 @@ fn write_header<'a>(
     writer.u8(0)?; // hops
     writer.u32(transaction)?;
     writer.u16(0)?; // seconds since the exchange started
-    writer.u16(FLAG_BROADCAST)?;
-    writer.zeros(4)?; // ciaddr
-    writer.zeros(4)?; // yiaddr
-    writer.zeros(4)?; // siaddr
-    writer.zeros(4)?; // giaddr
+    writer.u16(if broadcast { FLAG_BROADCAST } else { 0 })?;
+    writer.push(&ciaddr)?;
+    writer.zeros(12)?; // yiaddr, siaddr, giaddr
     writer.push(&client)?;
     writer.zeros(10)?; // client hardware address padding
     writer.zeros(64)?; // server name
@@ -442,14 +498,22 @@ pub fn write_discover(
     transaction: u32,
     host: Option<&str>,
 ) -> Result<usize, Error> {
-    let mut writer = write_header(out, Kind::Discover, client, transaction, host)?;
+    let mut writer = write_header(
+        out,
+        Kind::Discover,
+        client,
+        transaction,
+        host,
+        [0; 4],
+        true,
+    )?;
     writer.option(OPTION_PARAMETER_LIST, &PARAMETER_LIST)?;
     writer.finish()
 }
 
-/// Build a REQUEST for the address a server offered. `server` is option 54 from
-/// that OFFER and `requested` is its `yiaddr`; both are echoed so a second
-/// server cannot answer for a lease it did not offer.
+/// Build the broadcast REQUEST for the address a server offered. `server` is
+/// option 54 from that OFFER and `requested` is its `yiaddr`; both are echoed so
+/// a second server cannot answer for a lease it did not offer.
 pub fn write_request(
     out: &mut [u8],
     client: Mac,
@@ -458,9 +522,25 @@ pub fn write_request(
     server: Ipv4,
     host: Option<&str>,
 ) -> Result<usize, Error> {
-    let mut writer = write_header(out, Kind::Request, client, transaction, host)?;
+    let mut writer = write_header(out, Kind::Request, client, transaction, host, [0; 4], true)?;
     writer.option(OPTION_REQUESTED_ADDRESS, &requested)?;
     writer.option(OPTION_SERVER_IDENTIFIER, &server)?;
+    writer.option(OPTION_PARAMETER_LIST, &PARAMETER_LIST)?;
+    writer.finish()
+}
+
+/// Build the unicast REQUEST sent when the lease reaches half its time
+/// (RFC 2131 §4.3.2, RENEWING state). `ciaddr` is the address the client
+/// already owns; option 50 and option 54 are omitted and the broadcast flag is
+/// clear, so the server answers to that unicast address.
+pub fn write_renew(
+    out: &mut [u8],
+    client: Mac,
+    transaction: u32,
+    ciaddr: Ipv4,
+    host: Option<&str>,
+) -> Result<usize, Error> {
+    let mut writer = write_header(out, Kind::Request, client, transaction, host, ciaddr, false)?;
     writer.option(OPTION_PARAMETER_LIST, &PARAMETER_LIST)?;
     writer.finish()
 }
@@ -474,6 +554,8 @@ pub enum Phase {
     Request,
     /// ACK read, lease held.
     Bound,
+    /// Renewal REQUEST sent, ACK expected.
+    Renewing,
 }
 
 /// What the caller has to do next.
@@ -489,6 +571,12 @@ pub enum Step {
         server: Ipv4,
         retry: bool,
     },
+    SendRenew {
+        transaction: u32,
+        address: Ipv4,
+        server: Ipv4,
+        retry: bool,
+    },
     Complete(Lease),
     Failed(Error),
     /// The input was not part of this exchange: another transaction, another
@@ -497,7 +585,8 @@ pub enum Step {
     Ignore,
 }
 
-/// One DHCP exchange: one transaction id, four messages, one retry.
+/// One DHCP exchange: one transaction id, DISCOVER/OFFER/REQUEST/ACK or the
+/// renewal REQUEST/ACK, with backoff retries.
 pub struct Client {
     transaction: u32,
     phase: Phase,
@@ -505,6 +594,7 @@ pub struct Client {
     server: Ipv4,
     sent: u8,
     received: u8,
+    attempt: u8,
     retried: bool,
     lease: Option<Lease>,
 }
@@ -518,6 +608,7 @@ impl Client {
             server: [0; 4],
             sent: 0,
             received: 0,
+            attempt: 0,
             retried: false,
             lease: None,
         }
@@ -531,14 +622,24 @@ impl Client {
         self.phase
     }
 
-    /// Messages sent so far. Two when the lease is bound.
+    /// Messages sent so far. Two when the initial lease is bound.
     pub fn sent(&self) -> u8 {
         self.sent
     }
 
-    /// Messages read so far. Two when the lease is bound.
+    /// Messages read so far. Two when the initial lease is bound.
     pub fn received(&self) -> u8 {
         self.received
+    }
+
+    /// Retries spent on this exchange: 0 for the first attempt, then 1 and 2.
+    pub fn attempt(&self) -> u8 {
+        self.attempt
+    }
+
+    /// Wait to give the current attempt before it is retried.
+    pub fn timeout_ms(&self) -> u64 {
+        attempt_timeout_ms(self.attempt)
     }
 
     pub fn lease(&self) -> Option<Lease> {
@@ -548,10 +649,29 @@ impl Client {
     /// Start the exchange: the DISCOVER to send.
     pub fn begin(&mut self) -> Step {
         self.phase = Phase::Discover;
+        self.attempt = 0;
+        self.retried = false;
         self.sent += 1;
         Step::SendDiscover {
             transaction: self.transaction,
-            retry: self.retried,
+            retry: false,
+        }
+    }
+
+    /// Start a renewal for a bound lease: the unicast REQUEST to send.
+    pub fn begin_renew(&mut self, lease: Lease) -> Step {
+        self.phase = Phase::Renewing;
+        self.offered = lease.address;
+        self.server = lease.server;
+        self.lease = Some(lease);
+        self.attempt = 0;
+        self.retried = false;
+        self.sent += 1;
+        Step::SendRenew {
+            transaction: self.transaction,
+            address: self.offered,
+            server: self.server,
+            retry: false,
         }
     }
 
@@ -593,7 +713,28 @@ impl Client {
                 self.lease = Some(lease);
                 Step::Complete(lease)
             }
-            (Phase::Discover, Kind::Nak) | (Phase::Request, Kind::Nak) => {
+            (Phase::Renewing, Kind::Ack) => {
+                // A renewal ACK from the same server may omit option 54; the
+                // server and address of the bound lease are already known.
+                let mut reply = reply;
+                if reply.server.is_none() {
+                    reply.server = Some(self.server);
+                }
+                if reply.your_address == [0, 0, 0, 0] {
+                    reply.your_address = self.offered;
+                }
+                let lease = match reply.lease() {
+                    Ok(lease) => lease,
+                    Err(_) => return Step::Ignore,
+                };
+                self.received += 1;
+                self.phase = Phase::Bound;
+                self.lease = Some(lease);
+                Step::Complete(lease)
+            }
+            (Phase::Discover, Kind::Nak)
+            | (Phase::Request, Kind::Nak)
+            | (Phase::Renewing, Kind::Nak) => {
                 self.received += 1;
                 Step::Failed(Error::Nak)
             }
@@ -602,28 +743,49 @@ impl Client {
     }
 
     /// The deadline passed while waiting for a reply. Every waiting step ends
-    /// the same way: one clear error, and the caller decides whether to spend its
-    /// single retry. A bound lease has nothing to wait for.
+    /// the same way: one clear error, and the caller decides whether to spend a
+    /// retry. A bound lease has nothing to wait for.
     pub fn on_deadline(&mut self) -> Step {
         match self.phase {
-            Phase::Discover | Phase::Request => Step::Failed(Error::Timeout),
+            Phase::Discover | Phase::Request | Phase::Renewing => Step::Failed(Error::Timeout),
             Phase::Bound => Step::Ignore,
         }
     }
 
-    /// The caller's single retry: start again at DISCOVER with the same
-    /// transaction id, so a late reply to the first attempt is still recognised
-    /// as this exchange and the server sees one client, not two.
+    /// Spend the next retry. The wait doubles each time (1 s, 2 s, 4 s); once
+    /// the schedule is used up the exchange ends in `Failed(Timeout)`. The
+    /// transaction id stays the same, so a late reply to the first attempt is
+    /// still recognised.
     pub fn retry(&mut self) -> Step {
-        self.phase = Phase::Discover;
-        self.offered = [0; 4];
-        self.server = [0; 4];
-        self.lease = None;
+        if self.phase == Phase::Bound {
+            return Step::Ignore;
+        }
+        if self.attempt as usize + 1 >= RETRY_TIMEOUTS_MS.len() {
+            return Step::Failed(Error::Timeout);
+        }
+        self.attempt += 1;
         self.retried = true;
-        self.sent += 1;
-        Step::SendDiscover {
-            transaction: self.transaction,
-            retry: true,
+        match self.phase {
+            Phase::Renewing => {
+                self.sent += 1;
+                Step::SendRenew {
+                    transaction: self.transaction,
+                    address: self.offered,
+                    server: self.server,
+                    retry: true,
+                }
+            }
+            _ => {
+                self.phase = Phase::Discover;
+                self.offered = [0; 4];
+                self.server = [0; 4];
+                self.lease = None;
+                self.sent += 1;
+                Step::SendDiscover {
+                    transaction: self.transaction,
+                    retry: true,
+                }
+            }
         }
     }
 
