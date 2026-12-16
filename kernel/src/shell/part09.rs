@@ -215,6 +215,21 @@ fn command_nvme(args: &[&str]) {
                 "[nvme] self-test  read-only LBA-0 path: {}",
                 status(ok.read_ok)
             );
+            let mut sector = [0u8; crate::block::SECTOR_BYTES];
+            match crate::block::read(crate::block::Device::Nvme, 0, &mut sector) {
+                Ok(()) => crate::kprintln!(
+                    "[block] nvme read  LBA 0 | {} bytes | first {:02x} {:02x} {:02x} {:02x}",
+                    crate::block::SECTOR_BYTES,
+                    sector[0],
+                    sector[1],
+                    sector[2],
+                    sector[3]
+                ),
+                Err(error) => crate::kprintln!(
+                    "[block] nvme read  LBA 0 FAILED: {}",
+                    error.as_str()
+                ),
+            }
         }
         "write" => {
             let ok = nvme::init();
@@ -233,6 +248,14 @@ fn command_nvme(args: &[&str]) {
                 "[nvme] self-test  write/readback LBA 1: {} ({})",
                 status(report.ok),
                 report.error
+            );
+            let mut sector = [0u8; crate::block::SECTOR_BYTES];
+            let verified = crate::block::read(crate::block::Device::Nvme, 1, &mut sector).is_ok()
+                && sector.starts_with(b"ANGEL-BLOCK-WRITE");
+            crate::block::invalidate(crate::block::Device::Nvme);
+            crate::kprintln!(
+                "[block] nvme write LBA 1 | 512 bytes | readback {}",
+                status(verified)
             );
             let _ = ok;
         }
