@@ -17,6 +17,7 @@ use super::{decode_bmp, fit_to_screen, WALLPAPER_FILE};
 use crate::block;
 use crate::gfx::{self, OPAQUE};
 use crate::installer::plan::{self, SectorReader};
+use crate::settings::Wallpaper;
 
 /// Bytes the desktop image may take on the boot volume. A 4096x2304 24-bit BMP
 /// is 28 MiB, so this covers every image the reader accepts.
@@ -37,6 +38,23 @@ pub struct Report {
     pub bytes: usize,
     /// `ok`, or why the flat background colour is still on screen.
     pub note: &'static str,
+}
+
+/// The one desktop surface. It is created the first time a desktop is installed
+/// and then reused, so switching the wallpaper never adds a surface.
+static mut DESKTOP: Option<u32> = None;
+
+fn desktop_id() -> Option<u32> {
+    // SAFETY: written once when the desktop is installed, read afterwards on
+    // the same shell thread.
+    unsafe { *core::ptr::addr_of!(DESKTOP) }
+}
+
+fn set_desktop(id: u32) {
+    // SAFETY: single writer, the shell thread that owns the compositor.
+    unsafe {
+        *core::ptr::addr_of_mut!(DESKTOP) = Some(id);
+    }
 }
 
 /// Sector reader over the AHCI disk, the same read-only path the GPT parser
@@ -126,9 +144,16 @@ pub fn load() -> Report {
         report.note = "image could not be fitted to the screen";
         return report;
     };
-    let Some(id) = compositor.add_surface(screen_width, screen_height) else {
-        report.note = "desktop surface refused";
-        return report;
+    let id = match desktop_id() {
+        Some(id) => id,
+        None => {
+            let Some(id) = compositor.add_surface(screen_width, screen_height) else {
+                report.note = "desktop surface refused";
+                return report;
+            };
+            set_desktop(id);
+            id
+        }
     };
     let Some(surface) = compositor.surface_mut(id) else {
         report.note = "desktop surface missing";
@@ -149,4 +174,56 @@ pub fn load() -> Report {
     report.loaded = true;
     report.note = "ok";
     report
+}
+
+/// Apply the wallpaper the settings window chose.
+///
+/// `BootImage` reads `WALL.BMP` again, so a wallpaper that failed at boot has a
+/// second chance; `Solid` fills the desktop layer with the compositor
+/// background and presents it, so the change is visible at once.
+pub fn apply(choice: Wallpaper) -> &'static str {
+    match choice {
+        Wallpaper::BootImage => {
+            let report = load();
+            if report.loaded {
+                "wallpaper: WALL.BMP"
+            } else {
+                report.note
+            }
+        }
+        Wallpaper::Solid => solid(),
+    }
+}
+
+/// Flat desktop: one opaque surface in the compositor background colour.
+fn solid() -> &'static str {
+    let Some(compositor) = gfx::platform::compositor() else {
+        return "no compositor";
+    };
+    let (width, height) = (compositor.width(), compositor.height());
+    let id = match desktop_id() {
+        Some(id) => id,
+        None => {
+            let Some(id) = compositor.add_surface(width, height) else {
+                return "desktop surface refused";
+            };
+            set_desktop(id);
+            id
+        }
+    };
+    let Some(surface) = compositor.surface_mut(id) else {
+        return "desktop surface missing";
+    };
+    if surface.pixels.len() != (width as usize).saturating_mul(height as usize) {
+        return "desktop surface has the wrong size";
+    }
+    surface.pixels.fill(gfx::BACKGROUND);
+    surface.x = 0;
+    surface.y = 0;
+    surface.z = DESKTOP_Z;
+    surface.opacity = OPAQUE;
+    surface.invalidate_all();
+    compositor.invalidate_all();
+    compositor.frame();
+    "solid background"
 }

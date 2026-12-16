@@ -21,7 +21,7 @@
 //! the sender did not compute it, which IPv4 permits, and the transaction id and
 //! option walk still guard the message.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use angeldhcp::{self, Lease, MaskSource, Step};
 
@@ -72,6 +72,11 @@ static SENT: AtomicU64 = AtomicU64::new(0);
 static RECEIVED: AtomicU64 = AtomicU64::new(0);
 static IGNORED: AtomicU64 = AtomicU64::new(0);
 static INVALID_CHECKSUM: AtomicU64 = AtomicU64::new(0);
+
+/// When the last lease was adopted, in the same milliseconds-from-boot unit as
+/// [`super::now_ms`]. A zero age with `ADOPTED` false means no lease this boot.
+static ADOPTED_MS: AtomicU64 = AtomicU64::new(0);
+static ADOPTED: AtomicBool = AtomicBool::new(false);
 
 /// What the boot path reports after one client run.
 #[derive(Clone, Copy)]
@@ -286,7 +291,20 @@ fn adopt(lease: Lease) -> super::Config {
         dns: lease.dns.unwrap_or(current.dns),
         source: "dhcp",
     };
+    // Record when the lease was taken before the flag turns it visible, so a
+    // reader never sees an age counted from an older lease.
+    ADOPTED_MS.store(super::now_ms(), Ordering::Relaxed);
+    ADOPTED.store(true, Ordering::Relaxed);
     super::adopt(config)
+}
+
+/// Age of the lease this boot adopted, in milliseconds, or `None` when no lease
+/// was taken since the last boot.
+pub fn lease_age_ms() -> Option<u64> {
+    if !ADOPTED.load(Ordering::Relaxed) {
+        return None;
+    }
+    Some(super::now_ms().saturating_sub(ADOPTED_MS.load(Ordering::Relaxed)))
 }
 
 /// A `0.0.0.0` resolver address is what disables DNS in `config.rs`, so the
