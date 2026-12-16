@@ -51,6 +51,8 @@ impl Device {
 pub fn boot_device() -> Device {
     if ahci::ata_available() {
         Device::Ahci
+    } else if info(Device::Nvme).available {
+        Device::Nvme
     } else if ehci::available() {
         Device::Usb
     } else if ahci::atapi_available() {
@@ -91,6 +93,12 @@ pub enum Error {
     Io,
     Busy,
     ReadOnly,
+    /// The NVMe poll loop expired before the command completed.
+    Timeout,
+    /// The NVMe controller returned a non-zero completion status field.
+    ControllerError { status: u16 },
+    /// The NVMe controller reports no usable namespace 1.
+    NamespaceMissing,
 }
 
 impl Error {
@@ -103,7 +111,21 @@ impl Error {
             Self::Io => "device I/O failed",
             Self::Busy => "request gate busy",
             Self::ReadOnly => "media is read-only",
+            Self::Timeout => "device command timed out",
+            Self::ControllerError { .. } => "controller returned an error status",
+            Self::NamespaceMissing => "namespace missing",
         }
+    }
+}
+
+fn nvme_error(error: nvme::Error) -> Error {
+    match error {
+        nvme::Error::OutOfRange => Error::OutOfRange,
+        nvme::Error::DmaUnavailable => Error::DmaUnavailable,
+        nvme::Error::Timeout => Error::Timeout,
+        nvme::Error::ControllerError { status } => Error::ControllerError { status },
+        nvme::Error::NamespaceMissing => Error::NamespaceMissing,
+        _ => Error::Io,
     }
 }
 
@@ -381,20 +403,18 @@ pub fn read(device: Device, lba: u64, out: &mut [u8; SECTOR_BYTES]) -> Result<()
     if !report.contains(lba) {
         return Err(record_error(Error::OutOfRange));
     }
-    let ok = match device {
-        Device::Ahci => ahci::read_sector(lba, out),
-        Device::Nvme => nvme::read_sector(lba, out),
-        Device::Cd => ahci::cd_read_sector(lba, out),
-        Device::Usb => {
-            if ehci::available() {
-                ehci::read_sector(lba, out)
-            } else {
-                usb_storage::read_sector(lba, out)
-            }
-        }
+    let result = match device {
+        Device::Ahci => bool_result(ahci::read_sector(lba, out)),
+        Device::Nvme => nvme::read_block(lba, out).map_err(nvme_error),
+        Device::Cd => bool_result(ahci::cd_read_sector(lba, out)),
+        Device::Usb => bool_result(if ehci::available() {
+            ehci::read_sector(lba, out)
+        } else {
+            usb_storage::read_sector(lba, out)
+        }),
     };
-    if !ok {
-        return Err(record_error(Error::Io));
+    if let Err(error) = result {
+        return Err(record_error(error));
     }
     let mut state = STATE.lock();
     state.stats.reads = state.stats.reads.saturating_add(1);
@@ -421,16 +441,16 @@ pub fn write(device: Device, lba: u64, input: &[u8; SECTOR_BYTES]) -> Result<(),
     if !report.contains(lba) {
         return Err(record_error(Error::OutOfRange));
     }
-    let ok = match device {
-        Device::Ahci => ahci::write_sector(lba, input),
-        Device::Nvme => nvme::write_sector(lba, input),
-        Device::Cd => false,
-        Device::Usb => ehci::write_sector(lba, input),
+    let result = match device {
+        Device::Ahci => bool_result(ahci::write_sector(lba, input)),
+        Device::Nvme => nvme::write_block(lba, input).map_err(nvme_error),
+        Device::Cd => Err(Error::Io),
+        Device::Usb => bool_result(ehci::write_sector(lba, input)),
     };
-    if !ok {
+    if let Err(error) = result {
         // A failed device write must never make stale cache data authoritative.
         invalidate(device);
-        return Err(record_error(Error::Io));
+        return Err(record_error(error));
     }
     {
         let mut state = STATE.lock();
@@ -455,21 +475,29 @@ pub fn flush(device: Device) -> Result<(), Error> {
             Error::NotReady
         }));
     }
-    let ok = match device {
-        Device::Ahci => ahci::flush_cache(),
-        Device::Nvme => nvme::flush_cache(),
-        Device::Cd => false,
-        Device::Usb => ehci::flush_cache(),
+    let result = match device {
+        Device::Ahci => bool_result(ahci::flush_cache()),
+        Device::Nvme => nvme::flush().map_err(nvme_error),
+        Device::Cd => Err(Error::Io),
+        Device::Usb => bool_result(ehci::flush_cache()),
     };
-    if !ok {
+    if let Err(error) = result {
         invalidate(device);
-        return Err(record_error(Error::Io));
+        return Err(record_error(error));
     }
     let mut state = STATE.lock();
     state.stats.flushes = state.stats.flushes.saturating_add(1);
     drop(state);
     invalidate(device);
     Ok(())
+}
+
+fn bool_result(ok: bool) -> Result<(), Error> {
+    if ok {
+        Ok(())
+    } else {
+        Err(Error::Io)
+    }
 }
 
 // Compatibility wrappers for the metadata store and GPT parser. New code
@@ -497,15 +525,17 @@ pub fn queue_info() -> QueueInfo {
     }
 }
 
-/// Checks for the cache, error and AHCI DMA path. The cache part never writes to
-/// a device; the AHCI part rewrites the sectors it just read with identical
-/// bytes, so the medium keeps its content while the write path is exercised.
+/// Checks for the cache, error and AHCI/NVMe DMA path. The cache part never
+/// writes to a device; the AHCI part rewrites the sectors it just read with
+/// identical bytes, so the medium keeps its content while the write path is
+/// exercised.
 pub fn self_test() -> (usize, usize) {
     let mut checks = 0usize;
     let mut failures = 0usize;
 
     let ahci = info(Device::Ahci);
-    if !ahci.available {
+    let nvme = info(Device::Nvme);
+    if !ahci.available && !nvme.available {
         return (1, 1);
     }
 
@@ -514,8 +544,10 @@ pub fn self_test() -> (usize, usize) {
     // page written back and read again. No byte on the medium changes. The AHCI
     // test prints its own result line with its own counters, so its failures
     // count here and the block-layer check total below stays its own number.
-    let transfer = ahci::transfer_test();
-    failures += transfer.failures;
+    if ahci.available {
+        let transfer = ahci::transfer_test();
+        failures += transfer.failures;
+    }
 
     let mut check = |condition: bool| {
         checks += 1;
@@ -524,21 +556,25 @@ pub fn self_test() -> (usize, usize) {
         }
     };
 
-    invalidate(Device::Ahci);
+    let primary = if ahci.available {
+        Device::Ahci
+    } else {
+        Device::Nvme
+    };
+    invalidate(primary);
     let mut first = [0u8; SECTOR_BYTES];
-    check(read(Device::Ahci, 0, &mut first).is_ok());
+    check(read(primary, 0, &mut first).is_ok());
     let after_first = stats();
     let mut second = [0u8; SECTOR_BYTES];
-    check(read(Device::Ahci, 0, &mut second).is_ok());
+    check(read(primary, 0, &mut second).is_ok());
     check(first == second);
     check(stats().cache_hits > after_first.cache_hits);
 
-    invalidate(Device::Ahci);
+    invalidate(primary);
     let misses_before = stats().cache_misses;
-    check(read(Device::Ahci, 0, &mut second).is_ok());
+    check(read(primary, 0, &mut second).is_ok());
     check(stats().cache_misses > misses_before);
 
-    let nvme = info(Device::Nvme);
     if nvme.available && nvme.sectors > 0 {
         let mut beyond = [0u8; SECTOR_BYTES];
         check(read(Device::Nvme, nvme.sectors, &mut beyond) == Err(Error::OutOfRange));
