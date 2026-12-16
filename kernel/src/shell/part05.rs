@@ -384,6 +384,38 @@ fn command_cat(args: &[&str]) {
     }
 }
 
+fn command_layout(args: &[&str]) {
+    match args.first().copied() {
+        None | Some("") => {
+            let layout = crate::keymap::current();
+            let next = layout.other();
+            crate::kprintln!(
+                "[keymap] layout    {} ({}) | switch: Ctrl+Alt+L or layout {} (next: {})",
+                layout.label(),
+                layout.token(),
+                next.token(),
+                next.label()
+            );
+        }
+        Some(value) => match crate::keymap::Layout::parse(value) {
+            Some(layout) => {
+                let saved = crate::keymap::set_and_save(layout);
+                crate::kprintln!(
+                    "[keymap] layout    {} ({}) | switch: Ctrl+Alt+L or layout {} | saved: {}",
+                    layout.label(),
+                    layout.token(),
+                    layout.other().token(),
+                    if saved { "yes" } else { "no (settings file not writable; active until reboot)" }
+                );
+            }
+            None => crate::kprintln!(
+                "[keymap] usage     layout [us|de]  (got '{}')",
+                value
+            ),
+        },
+    }
+}
+
 fn command_edit(args: &[&str]) {
     let Some(path) = args.first().copied() else {
         crate::kprintln!("[edit] usage     edit <path>");

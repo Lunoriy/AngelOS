@@ -58,6 +58,7 @@ const COMMANDS: &[CommandHelp] = &[
     CommandHelp { name: "fault", argument: None, description: "trigger #BP to verify exception entry (halts by design)" },
     CommandHelp { name: "mem", argument: Some("[map|alloc|free|test]"), description: "physical memory and frame allocator" },
     CommandHelp { name: "heap", argument: Some("[info|test|trim|audit]"), description: "slab heap, GlobalAlloc (Box, Vec), invariants" },
+    CommandHelp { name: "layout", argument: Some("[us|de]"), description: "keyboard layout: show or switch US/German" },
     CommandHelp { name: "profile", argument: Some("[max|latency|network|storage|balanced]"), description: "switch performance profile" },
     CommandHelp { name: "bench", argument: Some("[tsc|mem|alu|alloc|all]"), description: "live measurements" },
     CommandHelp { name: "date", argument: None, description: "calendar date from the CMOS real-time clock (UTC)" },
