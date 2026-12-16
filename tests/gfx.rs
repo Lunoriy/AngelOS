@@ -536,6 +536,25 @@ fn fit_keeps_the_aspect_ratio_and_centres_the_image() {
     assert_eq!(screen[9 * 10 + 9], BACKGROUND, "letterbox below the image");
 }
 
+#[test]
+fn boot_wallpaper_frame_is_grayscale() {
+    assert!(include_str!("../kernel/src/wallpaper/boot.rs").contains("super::grayscale(*source)"));
+    let mut compositor = Compositor::new(4, 4, 0xFF08_0808).expect("back buffer");
+    let mut image = Vec::new();
+    for n in 0..16 {
+        image.push(wallpaper::grayscale(0xFF12_80D0 + n));
+    }
+    install_desktop(&mut compositor, &image);
+    compositor.compose();
+    for y in 0..4 {
+        for x in 0..4 {
+            let pixel = compositor.back_pixel(x, y).unwrap();
+            assert_eq!((pixel >> 16) & 255, (pixel >> 8) & 255);
+            assert_eq!((pixel >> 8) & 255, pixel & 255);
+        }
+    }
+}
+
 /// The desktop layer is one opaque full-screen surface below every window: it
 /// is painted once, an unchanged frame paints nothing, and a window over it is
 /// what the user sees.

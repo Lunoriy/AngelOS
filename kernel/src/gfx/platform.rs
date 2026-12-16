@@ -29,8 +29,8 @@ pub const WINDOW_BODY_COLOR: u32 = 0xFF10_1010;
 pub const TITLE_BAR_COLOR: u32 = 0xFF30_3030;
 /// Title text colour.
 pub const TITLE_TEXT_COLOR: u32 = 0xFFFF_FFFF;
-const SHELL_BACKGROUND: u32 = 0xFF08_0808;
-const SHELL_PANEL: u32 = 0x8030_3030;
+pub const SHELL_BACKGROUND: u32 = 0xFF08_0808;
+pub const SHELL_PANEL: u32 = 0x8030_3030;
 
 /// Cell of the small title font, in pixels.
 const GLYPH_WIDTH: i32 = 5;

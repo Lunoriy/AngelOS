@@ -122,7 +122,7 @@ pub fn load() -> Report {
     report.width = bitmap.width;
     report.height = bitmap.height;
     let (screen_width, screen_height) = (compositor.width(), compositor.height());
-    let Some(screen) = fit_to_screen(&bitmap, screen_width, screen_height, gfx::BACKGROUND) else {
+    let Some(screen) = fit_to_screen(&bitmap, screen_width, screen_height, gfx::platform::SHELL_BACKGROUND) else {
         report.note = "image could not be fitted to the screen";
         return report;
     };
@@ -138,7 +138,9 @@ pub fn load() -> Report {
         report.note = "desktop surface has the wrong size";
         return report;
     }
-    surface.pixels.copy_from_slice(&screen);
+    for (target, source) in surface.pixels.iter_mut().zip(screen.iter()) {
+        *target = super::grayscale(*source);
+    }
     surface.x = 0;
     surface.y = 0;
     surface.z = DESKTOP_Z;

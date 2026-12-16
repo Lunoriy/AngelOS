@@ -587,7 +587,7 @@ fn kernel_main() -> usize {
         kprintln!(
             "[ gfx ] wallpaper    none ({}) | background stays {:#010X}",
             desktop.note,
-            gfx::BACKGROUND
+            gfx::platform::SHELL_BACKGROUND
         );
     }
 

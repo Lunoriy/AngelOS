@@ -145,7 +145,7 @@ fn demo(sink: &mut dyn fmt::Write) -> fmt::Result {
         sink,
         "[gfx] demo         background {:#010X} | panel {:#010X} at {},{} {}x{} radius {} | cursor on top",
         compositor.background(),
-        PANEL_COLOR,
+        platform::SHELL_PANEL,
         panel.x,
         panel.y,
         panel.width,
