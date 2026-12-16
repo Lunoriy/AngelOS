@@ -1,19 +1,21 @@
 #!/usr/bin/env bash
 # Boot AngelOS! under OVMF/QEMU and prove the live window layer.
 #
-#   timeout 180 bash scripts/windows-proof.sh
+#   PYTHONPATH=/path/to/Pillow timeout 35 bash scripts/windows-proof.sh
 #
-# Drives the real PS/2 keyboard and mouse through the QEMU monitor:
-#   1. close the Files window with Escape over the serial console
-#   2. open three windows with the test hooks Alt+1, Alt+2, Alt+3
-#   3. press Alt+Tab twice
+# Drives two USB boot keyboards and the real PS/2 mouse through the QEMU
+# monitor:
+#   1. answer the first-boot setup and login prompts on the serial console,
+#      then close the Files window with Escape
+#   2. open three windows with the USB test hooks Alt+1, Alt+2, Alt+3
+#   3. press Alt+Tab twice over USB
 #   4. click the close box of the middle window
+#   5. remove the first USB keyboard and press Alt+Tab on the second one
 # A screendump is taken after each state, the title bar pixels are read back
 # from the PPM (the framebuffer) and checked, and the serial log records the
 # colours the kernel itself read back from the GOP surface.
 #
-# Every QEMU run is bounded by the Python driver deadline (90 s) and by the
-# caller's timeout. Output: build/windows-proof/
+# The QEMU process is stopped by a 29 s Python deadline. Output: build/windows-proof/
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -36,6 +38,7 @@ cp -f "$OVMF_VARS" "$VARS"
 python3 - "$ROOT" "$OUT" "$MON" "$VARS" "$LOG" "$ANGEL_QEMU" "$OVMF_CODE" <<'PY'
 import pathlib
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -44,7 +47,7 @@ import time
 root, out, mon_path, vars_fd, log_path, qemu, ovmf_code = sys.argv[1:8]
 out = pathlib.Path(out)
 log_path = pathlib.Path(log_path)
-wait_budget = 90.0
+wait_budget = 27.0
 
 log_file = open(log_path, "wb")
 command = [
@@ -62,6 +65,9 @@ command = [
     "-drive", "if=pflash,format=raw,file=" + vars_fd,
     "-drive", "format=raw,file=fat:rw:" + root + "/build/esp",
     "-monitor", "unix:" + mon_path + ",server=on,wait=off",
+    "-device", "qemu-xhci,id=xhci",
+    "-device", "usb-kbd,bus=xhci.0,port=1,id=kbd1",
+    "-device", "usb-kbd,bus=xhci.0,port=2,id=kbd2",
 ]
 vm = subprocess.Popen(
     command,
@@ -69,6 +75,13 @@ vm = subprocess.Popen(
     stdout=log_file,
     stderr=subprocess.STDOUT,
 )
+
+def deadline_expired(_signum, _frame):
+    vm.terminate()
+    raise TimeoutError("QEMU proof exceeded 29 seconds")
+
+signal.signal(signal.SIGALRM, deadline_expired)
+signal.setitimer(signal.ITIMER_REAL, 29.0)
 
 ansi_re = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 
@@ -132,7 +145,7 @@ started = time.monotonic()
 
 
 def wait_for(patterns, label, budget=wait_budget):
-    deadline = min(started + budget, time.monotonic() + 45)
+    deadline = min(started + 28.0, time.monotonic() + budget)
     while time.monotonic() < deadline:
         if vm.poll() is not None:
             raise SystemExit("QEMU exited with %d while waiting for %s" % (vm.returncode, label))
@@ -159,54 +172,82 @@ def shot(name):
 
 
 try:
-    wait_for(["to shell prompt"], "the boot shell marker", budget=75)
-    # The Files window waits for a key; Escape closes it as a person would.
-    time.sleep(0.4)
+    wait_for(["[ boot ] ready"], "the boot marker", budget=75)
+    # First boot asks for a root password, then for the login. The values are
+    # the test values from scripts/login-input.sh, not shipped defaults.
+    wait_for(["New password: "], "the first-boot password prompt", budget=45)
+    time.sleep(0.1)
+    vm.stdin.write(b"angelos\r")
+    vm.stdin.flush()
+    wait_for(["Retype new password: "], "the password confirmation prompt", budget=10)
+    time.sleep(0.1)
+    vm.stdin.write(b"angelos\r")
+    vm.stdin.flush()
+    wait_for(["Password set for root."], "the password confirmation", budget=10)
+    wait_for(["angelos login: "], "the login prompt", budget=10)
+    time.sleep(0.1)
+    vm.stdin.write(b"root\r")
+    vm.stdin.flush()
+    wait_for(["Password: "], "the password prompt", budget=10)
+    time.sleep(0.1)
+    vm.stdin.write(b"angelos\r")
+    vm.stdin.flush()
+    wait_for(["Welcome, root."], "the login success marker", budget=10)
+    time.sleep(0.3)
+    # Files opens after login and starts the PS/2 mouse. Escape closes it.
     vm.stdin.write(b"\x1b")
     vm.stdin.flush()
-    wait_for(["angelos login: ", "New password: ", "Password: "], "the login prompt", budget=45)
-    time.sleep(0.4)
+    wait_for(["root@angelos:"], "the shell prompt", budget=10)
+    time.sleep(0.2)
 
     # Open three cascaded windows with the test hooks Alt+1, Alt+2, Alt+3.
     for key in ("alt-1", "alt-2", "alt-3"):
         monitor.run("sendkey " + key)
-        time.sleep(0.6)
-    time.sleep(0.5)
+        time.sleep(0.25)
+    time.sleep(0.2)
     shot("state-1-open-three")
 
     # First Alt+Tab wraps from Window 3 to Window 1.
     monitor.run("sendkey alt-tab")
-    time.sleep(0.6)
+    time.sleep(0.25)
     shot("state-2-alt-tab-1")
 
     # Second Alt+Tab moves from Window 1 to Window 2 (the middle window).
     monitor.run("sendkey alt-tab")
-    time.sleep(0.6)
+    time.sleep(0.25)
     shot("state-3-alt-tab-2")
 
     # Click Window 2's close box. Cursor starts at 634,391; the box centre is
     # 710,184 on the 1280x800 frame: dx +76, dy -207.
     monitor.run("mouse_move 76 -207")
-    time.sleep(0.4)
+    time.sleep(0.2)
     monitor.run("mouse_button 1")
-    time.sleep(0.25)
+    time.sleep(0.15)
     monitor.run("mouse_button 0")
-    time.sleep(0.8)
+    time.sleep(0.3)
     shot("state-4-close-middle")
+
+    # Remove the keyboard on port 5. Port 6 must still accept Alt+Tab.
+    # A mid-press removal is covered by the decoder host test; QEMU's monitor
+    # does not route sendkey to a selected USB root port.
+    monitor.run("device_del kbd1")
+    time.sleep(0.3)
+    monitor.run("sendkey alt-tab")
+    time.sleep(0.25)
+    shot("state-5-after-keyboard-removal")
 finally:
-    try:
-        monitor.run("quit")
-    except (SystemExit, OSError):
-        pass
+    if vm.poll() is None:
+        vm.terminate()
     try:
         vm.stdin.close()
     except (OSError, ValueError):
         pass
     try:
-        vm.wait(timeout=10)
+        vm.wait(timeout=2)
     except subprocess.TimeoutExpired:
         vm.kill()
-        vm.wait(timeout=5)
+        vm.wait(timeout=2)
+    signal.setitimer(signal.ITIMER_REAL, 0)
     log_file.close()
 
 # Check the framebuffer pixels of every state and convert to PNG.
@@ -225,6 +266,7 @@ STATES = [
     ("state-2-alt-tab-1", "Window 1", {"Window 1": ACCENT, "Window 2": GREY, "Window 3": GREY}),
     ("state-3-alt-tab-2", "Window 2", {"Window 1": GREY, "Window 2": ACCENT, "Window 3": GREY}),
     ("state-4-close-middle", "Window 3", {"Window 1": GREY, "Window 2": BACKGROUND, "Window 3": ACCENT}),
+    ("state-5-after-keyboard-removal", "Window 1", {"Window 1": ACCENT, "Window 2": BACKGROUND, "Window 3": GREY}),
 ]
 for name, active, expected in STATES:
     ppm = out / (name + ".ppm")
@@ -244,6 +286,16 @@ for name, active, expected in STATES:
         print("[win-proof] %s: %s" % (name, "; ".join(lines[1:])))
 
 serial = serial_text()
+usb_port_5 = "[ xhci ] keyboard    slot 1 | address 1"
+usb_port_6 = "[ xhci ] keyboard    slot 2 | address 2"
+usb_switch = "[ xhci ] shortcut    USB port 6 alt+tab"
+usb_disconnect = "[ xhci ] hotplug   port 5 disconnected | slot 1 | keyboard gone"
+if usb_port_5 not in serial or usb_port_6 not in serial:
+    raise SystemExit("QEMU did not enumerate both USB keyboards")
+if serial.count(usb_switch) != 3 or usb_disconnect not in serial:
+    raise SystemExit("USB Alt+Tab or keyboard removal marker count is wrong")
+if serial.rfind(usb_switch) < serial.find(usb_disconnect):
+    raise SystemExit("no USB Alt+Tab arrived after removing the other keyboard")
 must = [
     "[gfx] windows    open | active 'Window 1'",
     "[gfx] windows    open | active 'Window 3'",
