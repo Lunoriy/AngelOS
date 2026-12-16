@@ -98,50 +98,14 @@ pub struct Thread {
     /// Index in the process table, or `usize::MAX` for a kernel thread.
     pub process: usize,
     pub exit_code: AtomicI32,
+    /// Kernel-visible thread id (Linux gettid); the leader uses its pid.
+    pub tid: u64,
+    pub kill_requested: AtomicBool,
+    pub kill_code: AtomicI32,
+    /// Address-space root handed over by the last thread of a process.
+    pub owned_root: AtomicU64,
     /// TSC deadline while [`STATE_BLOCKED`]; zero otherwise.
     wake_at: AtomicU64,
-}
-
-const MAX_TRACKED_THREADS: usize = 64;
-
-struct Registry {
-    threads: [u64; MAX_TRACKED_THREADS],
-}
-
-/// Lock around thread state transitions that involve blocking and waking, and
-/// around the live-thread registry used to wake a process by thread id. It is
-/// held only for short non-blocking sections; `switch_to` updates `current`
-/// before the lock is released so a concurrent wake can never miss a switch.
-static SCHED_WAKE_LOCK: SpinLock<Registry> = SpinLock::new(Registry {
-    threads: [0; MAX_TRACKED_THREADS],
-});
-
-fn register_thread(thread: *mut Thread) {
-    let flags = interrupts::irq_save();
-    {
-        let mut registry = SCHED_WAKE_LOCK.lock();
-        for slot in registry.threads.iter_mut() {
-            if *slot == 0 {
-                *slot = thread as u64;
-                break;
-            }
-        }
-    }
-    interrupts::irq_restore(flags);
-}
-
-fn unregister_thread(thread: *mut Thread) {
-    let flags = interrupts::irq_save();
-    {
-        let mut registry = SCHED_WAKE_LOCK.lock();
-        for slot in registry.threads.iter_mut() {
-            if *slot == thread as u64 {
-                *slot = 0;
-                break;
-            }
-        }
-    }
-    interrupts::irq_restore(flags);
 }
 
 impl Thread {
@@ -163,7 +127,7 @@ impl Thread {
             frame.add(18).write(top); // used only if iretq takes a 5-word frame
             frame.add(19).write(arch::KERNEL_DATA as u64);
         }
-        let thread = Box::into_raw(Box::new(Thread {
+        Box::into_raw(Box::new(Thread {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             state: AtomicU8::new(STATE_READY),
             rsp: AtomicU64::new(sp),
@@ -182,10 +146,12 @@ impl Thread {
             address_space: 0,
             process: usize::MAX,
             exit_code: AtomicI32::new(0),
+            tid: 0,
+            kill_requested: AtomicBool::new(false),
+            kill_code: AtomicI32::new(0),
+            owned_root: AtomicU64::new(0),
             wake_at: AtomicU64::new(0),
-        }));
-        register_thread(thread);
-        thread
+        }))
     }
 
     /// Build a ring-3 thread. The 20-word context frame lives on the thread's
@@ -217,7 +183,7 @@ impl Thread {
             frame.add(18).write(user_rsp);
             frame.add(19).write(arch::USER_DATA as u64);
         }
-        let thread = Box::into_raw(Box::new(Thread {
+        Box::into_raw(Box::new(Thread {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             state: AtomicU8::new(STATE_READY),
             rsp: AtomicU64::new(sp),
@@ -236,10 +202,79 @@ impl Thread {
             address_space,
             process,
             exit_code: AtomicI32::new(0),
+            tid: 0,
+            kill_requested: AtomicBool::new(false),
+            kill_code: AtomicI32::new(0),
+            owned_root: AtomicU64::new(0),
             wake_at: AtomicU64::new(0),
-        }));
-        register_thread(thread);
-        thread
+        }))
+    }
+
+    /// Build a cloned ring-3 thread from an explicit register context. The
+    /// frame is copied onto the child's own kernel stack, so the child has a
+    /// private saved register set and stack pointer.
+    fn new_user_from_context(
+        cpu: usize,
+        priority: u8,
+        context: &Context,
+        address_space: u64,
+        process: usize,
+        name: &'static str,
+        pinned: bool,
+    ) -> *mut Thread {
+        let mut stack = Vec::with_capacity(STACK_BYTES / 16);
+        stack.resize(STACK_BYTES / 16, 0u128);
+        let top = unsafe { stack.as_mut_ptr().add(stack.len()) } as u64;
+        let sp = top - (CONTEXT_QWORDS as u64 * 8);
+        // SAFETY: the new kernel stack owns this frame; IRET consumes 20 words.
+        unsafe {
+            let frame = sp as *mut u64;
+            frame.add(0).write(context.rax);
+            frame.add(1).write(context.rcx);
+            frame.add(2).write(context.rdx);
+            frame.add(3).write(context.rbx);
+            frame.add(4).write(context.rbp);
+            frame.add(5).write(context.rsi);
+            frame.add(6).write(context.rdi);
+            frame.add(7).write(context.r8);
+            frame.add(8).write(context.r9);
+            frame.add(9).write(context.r10);
+            frame.add(10).write(context.r11);
+            frame.add(11).write(context.r12);
+            frame.add(12).write(context.r13);
+            frame.add(13).write(context.r14);
+            frame.add(14).write(context.r15);
+            frame.add(15).write(context.rip);
+            frame.add(16).write(context.cs);
+            frame.add(17).write(context.rflags);
+            frame.add(18).write(context.user_rsp);
+            frame.add(19).write(context.user_ss);
+        }
+        Box::into_raw(Box::new(Thread {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            state: AtomicU8::new(STATE_READY),
+            rsp: AtomicU64::new(sp),
+            _stack: stack,
+            entry: user_thread_placeholder,
+            arg: 0,
+            cpu,
+            pinned,
+            on_cpu: AtomicBool::new(false),
+            stealable: false,
+            priority,
+            quantum: AtomicU32::new(QUANTUM_TICKS),
+            name,
+            user: true,
+            kernel_stack: top,
+            address_space,
+            process,
+            exit_code: AtomicI32::new(0),
+            tid: 0,
+            kill_requested: AtomicBool::new(false),
+            kill_code: AtomicI32::new(0),
+            owned_root: AtomicU64::new(0),
+            wake_at: AtomicU64::new(0),
+        }))
     }
 }
 
@@ -379,6 +414,57 @@ impl Zombies {
 static QUEUES: [SpinLock<Queue>; smp::MAX_CPUS] =
     [const { SpinLock::new(Queue::new()) }; smp::MAX_CPUS];
 static ZOMBIES: SpinLock<Zombies> = SpinLock::new(Zombies::new());
+const MAX_LIVE_THREADS: usize = 64;
+static LIVE_THREADS: SpinLock<[u64; MAX_LIVE_THREADS]> = SpinLock::new([0; MAX_LIVE_THREADS]);
+
+fn register_user(thread: *mut Thread) -> bool {
+    let flags = interrupts::irq_save();
+    let mut slots = LIVE_THREADS.lock();
+    let mut registered = false;
+    for slot in slots.iter_mut() {
+        if *slot == 0 {
+            *slot = thread as u64;
+            registered = true;
+            break;
+        }
+    }
+    drop(slots);
+    interrupts::irq_restore(flags);
+    registered
+}
+
+fn unregister_user(thread: *mut Thread) {
+    let flags = interrupts::irq_save();
+    let mut slots = LIVE_THREADS.lock();
+    for slot in slots.iter_mut() {
+        if *slot == thread as u64 {
+            *slot = 0;
+            break;
+        }
+    }
+    drop(slots);
+    interrupts::irq_restore(flags);
+}
+
+fn retire_pointer(retired: u64) {
+    if retired == 0 {
+        return;
+    }
+    // SAFETY: the pointer was current on this CPU before the preceding switch;
+    // the live registry keeps its allocation alive until it is reaped.
+    unsafe {
+        let thread = retired as *mut Thread;
+        (*thread).on_cpu.store(false, Ordering::Release);
+        if (*thread).state.load(Ordering::Acquire) == STATE_DEAD {
+            let _ = ZOMBIES.lock().push(retired);
+        }
+    }
+}
+
+fn retire_retired(cpu: usize) {
+    let retired = RETIRED[cpu].swap(0, Ordering::AcqRel);
+    retire_pointer(retired);
+}
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static REAPED: AtomicU64 = AtomicU64::new(0);
 static SCHED_GATE: AtomicBool = AtomicBool::new(false);
@@ -515,31 +601,316 @@ impl SleepQueue {
         None
     }
 
-    /// Remove a sleeper whose process has a pending kill request so its
-    /// blocked sleep returns without waiting for the deadline.
-    fn pop_killed(&mut self) -> Option<Sleeper> {
+    fn remove(&mut self, thread: u64) {
         let mut index = 0;
         while index < self.len {
-            let thread = self.entries[index].thread as *mut Thread;
-            let killed = !thread.is_null()
-                && unsafe {
-                    (*thread).user && crate::process::kill_requested((*thread).process)
-                };
-            if killed {
-                let sleeper = self.entries[index];
+            if self.entries[index].thread == thread {
                 for slot in index..self.len - 1 {
                     self.entries[slot] = self.entries[slot + 1];
                 }
                 self.len -= 1;
-                return Some(sleeper);
+            } else {
+                index += 1;
             }
-            index += 1;
         }
-        None
     }
 }
 
 static SLEEPERS: SpinLock<SleepQueue> = SpinLock::new(SleepQueue::new());
+
+const MAX_FUTEX_WAITERS: usize = 64;
+
+#[derive(Clone, Copy)]
+struct FutexWaiter {
+    process: usize,
+    address: u64,
+    thread: u64,
+}
+
+struct FutexQueue {
+    entries: [FutexWaiter; MAX_FUTEX_WAITERS],
+    len: usize,
+}
+
+impl FutexQueue {
+    const fn new() -> Self {
+        Self {
+            entries: [FutexWaiter {
+                process: usize::MAX,
+                address: 0,
+                thread: 0,
+            }; MAX_FUTEX_WAITERS],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, waiter: FutexWaiter) -> bool {
+        if self.len >= MAX_FUTEX_WAITERS {
+            return false;
+        }
+        self.entries[self.len] = waiter;
+        self.len += 1;
+        true
+    }
+
+    fn remove_thread(&mut self, thread: u64) {
+        let mut index = 0;
+        while index < self.len {
+            if self.entries[index].thread == thread {
+                for slot in index..self.len - 1 {
+                    self.entries[slot] = self.entries[slot + 1];
+                }
+                self.len -= 1;
+            } else {
+                index += 1;
+            }
+        }
+    }
+
+    /// Remove up to `count` waiters for one virtual address in FIFO order.
+    fn wake(&mut self, process: usize, address: u64, count: usize, out: &mut [u64]) -> usize {
+        let mut woken = 0usize;
+        let mut index = 0usize;
+        while index < self.len && woken < count && woken < out.len() {
+            let entry = self.entries[index];
+            if entry.process == process && entry.address == address {
+                out[woken] = entry.thread;
+                woken += 1;
+                for slot in index..self.len - 1 {
+                    self.entries[slot] = self.entries[slot + 1];
+                }
+                self.len -= 1;
+            } else {
+                index += 1;
+            }
+        }
+        woken
+    }
+}
+
+static FUTEX: SpinLock<FutexQueue> = SpinLock::new(FutexQueue::new());
+
+fn read_user_u32(root: u64, address: u64) -> Option<u32> {
+    if address % 4 != 0 || !paging::user_range_ok(root, address, 4, false, false) {
+        return None;
+    }
+    let mut value = 0u32;
+    for offset in 0..4 {
+        let physical = paging::translate_in(root, address + offset as u64)?;
+        paging::user_access_begin();
+        let byte = unsafe { core::ptr::read_volatile(physical as *const u8) };
+        paging::user_access_end();
+        value |= (byte as u32) << (offset * 8);
+    }
+    Some(value)
+}
+
+/// Return a pending kill status for the current user thread, if any. A killed
+/// process has no user-visible continuation, so syscall and scheduler paths
+/// turn this into a thread exit.
+pub fn current_kill_code() -> Option<i32> {
+    let current = current_ptr();
+    if current.is_null() {
+        return None;
+    }
+    unsafe {
+        if !(*current).user {
+            return None;
+        }
+        let index = (*current).process;
+        if (*current).kill_requested.load(Ordering::Acquire) || crate::process::kill_requested(index) {
+            let code = (*current).kill_code.load(Ordering::Acquire);
+            if code != 0 {
+                Some(code)
+            } else {
+                Some(crate::process::exit_code(index))
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Block on a futex word until woken by [`futex_wake`] or killed. Only the
+/// no-timeout form is supported; a non-null timeout pointer returns -ENOSYS.
+pub fn futex_wait(root: u64, address: u64, expected: u32, timeout: u64) -> Result<(), i64> {
+    const EFAULT: i64 = 14;
+    const EAGAIN: i64 = 11;
+    const EINVAL: i64 = 22;
+    const ENOSYS: i64 = 38;
+    if address % 4 != 0 {
+        return Err(EINVAL);
+    }
+    if timeout != 0 {
+        return Err(ENOSYS);
+    }
+    let current = current_ptr();
+    if current.is_null() || unsafe { !(*current).user } {
+        return Err(EINVAL);
+    }
+    if let Some(code) = current_kill_code() {
+        exit_code(code);
+    }
+    let flags = interrupts::irq_save();
+    let mut queue = FUTEX.lock();
+    let Some(value) = read_user_u32(root, address) else {
+        drop(queue);
+        interrupts::irq_restore(flags);
+        return Err(EFAULT);
+    };
+    if value != expected {
+        drop(queue);
+        interrupts::irq_restore(flags);
+        return Err(EAGAIN);
+    }
+    let process = unsafe { (*current).process };
+    if !queue.push(FutexWaiter {
+        process,
+        address,
+        thread: current as u64,
+    }) {
+        drop(queue);
+        interrupts::irq_restore(flags);
+        return Err(EAGAIN);
+    }
+    unsafe {
+        (*current).wake_at.store(0, Ordering::Release);
+        (*current).state.store(STATE_BLOCKED, Ordering::Release);
+    }
+    drop(queue);
+    interrupts::irq_restore(flags);
+    loop {
+        if let Some(code) = current_kill_code() {
+            FUTEX.lock().remove_thread(current as u64);
+            exit_code(code);
+        }
+        if unsafe { (*current).state.load(Ordering::Acquire) } != STATE_BLOCKED {
+            break;
+        }
+        interrupts::idle();
+    }
+    if let Some(code) = current_kill_code() {
+        FUTEX.lock().remove_thread(current as u64);
+        exit_code(code);
+    }
+    unsafe { (*current).wake_at.store(0, Ordering::Release) };
+    Ok(())
+}
+
+fn wake_futex_thread(thread: *mut Thread) {
+    if thread.is_null() {
+        return;
+    }
+    unsafe {
+        let cpu = (*thread).cpu;
+        if smp::cpu_state(cpu).current.load(Ordering::Acquire) == thread as u64 {
+            (*thread).state.store(STATE_READY, Ordering::Release);
+            return;
+        }
+        if (*thread).state.load(Ordering::Acquire) != STATE_BLOCKED {
+            return;
+        }
+        (*thread).state.store(STATE_READY, Ordering::Release);
+        if !enqueue(cpu, thread) {
+            (*thread).state.store(STATE_BLOCKED, Ordering::Release);
+        }
+    }
+}
+
+/// Wake up to `count` waiters on one virtual address in this process. The
+/// waiters are selected in FIFO order and enqueued in that same order.
+pub fn futex_wake(process: usize, address: u64, count: u64) -> Result<u64, i64> {
+    const EINVAL: i64 = 22;
+    if address % 4 != 0 {
+        return Err(EINVAL);
+    }
+    let limit = (count as usize).min(MAX_FUTEX_WAITERS);
+    if limit == 0 {
+        return Ok(0);
+    }
+    let mut woken = [0u64; MAX_FUTEX_WAITERS];
+    let total = {
+        let flags = interrupts::irq_save();
+        let mut queue = FUTEX.lock();
+        let total = queue.wake(process, address, limit, &mut woken);
+        drop(queue);
+        interrupts::irq_restore(flags);
+        total
+    };
+    for slot in woken.iter().take(total) {
+        wake_futex_thread(*slot as *mut Thread);
+    }
+    Ok(total as u64)
+}
+
+fn remove_blocked_queues(thread: u64) {
+    SLEEPERS.lock().remove(thread);
+    FUTEX.lock().remove_thread(thread);
+}
+
+/// Kill every thread of a process. Blocked siblings leave the sleep/futex
+/// queues and become runnable so they can observe the kill flag and exit.
+pub fn kill_process(index: usize, code: i32) {
+    let flags = interrupts::irq_save();
+    {
+        let slots = LIVE_THREADS.lock();
+        for slot in slots.iter() {
+            let pointer = *slot;
+            if pointer == 0 {
+                continue;
+            }
+            let thread = pointer as *mut Thread;
+            unsafe {
+                if !(*thread).user || (*thread).process != index {
+                    continue;
+                }
+                (*thread).kill_requested.store(true, Ordering::Release);
+                (*thread).kill_code.store(code, Ordering::Release);
+            }
+        }
+        for slot in slots.iter() {
+            let pointer = *slot;
+            if pointer == 0 {
+                continue;
+            }
+            let thread = pointer as *mut Thread;
+            unsafe {
+                if !(*thread).user || (*thread).process != index {
+                    continue;
+                }
+                if (*thread).state.load(Ordering::Acquire) != STATE_BLOCKED {
+                    continue;
+                }
+                let cpu = (*thread).cpu;
+                if smp::cpu_state(cpu).current.load(Ordering::Acquire) == pointer {
+                    continue;
+                }
+                remove_blocked_queues(pointer);
+                (*thread).wake_at.store(0, Ordering::Release);
+                if (*thread)
+                    .state
+                    .compare_exchange(STATE_BLOCKED, STATE_READY, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    if !enqueue(cpu, thread) {
+                        (*thread).state.store(STATE_BLOCKED, Ordering::Release);
+                    }
+                }
+            }
+        }
+    }
+    interrupts::irq_restore(flags);
+}
+
+/// Process-wide exit through exit_group(231) or the fault path. The caller's
+/// thread exits last; siblings observe the kill flag and exit as well.
+pub fn exit_group(code: i32) -> ! {
+    if let Some(index) = crate::process::current_index() {
+        crate::process::request_kill(index, code);
+        kill_process(index, code);
+    }
+    exit_code(code)
+}
 
 /// Block the current thread until `milliseconds` have elapsed on the TSC.
 /// The thread leaves every run queue while blocked, so a persistent user-space
@@ -586,101 +957,22 @@ pub fn sleep_ms(milliseconds: u64) {
     }
 
     while unsafe { (*current).state.load(Ordering::Acquire) } == STATE_BLOCKED {
+        if let Some(code) = current_kill_code() {
+            exit_code(code);
+        }
         interrupts::idle();
     }
     unsafe { (*current).wake_at.store(0, Ordering::Release) };
-}
-
-/// Block the current thread in the scheduler. The caller normally holds a
-/// condition lock so a waker cannot observe a missing waiter; the thread stays
-/// on its stack and is switched out by the next timer tick.
-pub fn block_current() {
-    let current = current_ptr();
-    if current.is_null() {
-        return;
-    }
-    let flags = interrupts::irq_save();
-    {
-        let _guard = SCHED_WAKE_LOCK.lock();
-        // SAFETY: current is the live thread executing on this CPU.
-        unsafe { (*current).state.store(STATE_BLOCKED, Ordering::Release) };
-    }
-    interrupts::irq_restore(flags);
-}
-
-/// Wait until the scheduler marks the current thread runnable again. `idle`
-/// enables interrupts and halts; the timer gate switches to another thread.
-pub fn wait_blocked() {
-    let current = current_ptr();
-    if current.is_null() {
-        return;
-    }
-    loop {
-        // SAFETY: current is the live thread on this CPU.
-        if unsafe { (*current).state.load(Ordering::Acquire) } != STATE_BLOCKED {
-            return;
-        }
-        interrupts::idle();
-    }
-}
-
-/// Wake a blocked thread by its scheduler id. Used by pipes, signals and
-/// wait4. A wake that races with the timer switch is ordered by the scheduler
-/// wake lock: either the thread is still current and resumes its wait loop,
-/// or it is already switched out and is enqueued for its CPU.
-pub fn wake_by_id(id: u64) {
-    if id == 0 {
-        return;
-    }
-    let flags = interrupts::irq_save();
-    {
-        let registry = SCHED_WAKE_LOCK.lock();
-        for slot in registry.threads.iter() {
-            if *slot == 0 {
-                continue;
-            }
-            let thread = *slot as *mut Thread;
-            // SAFETY: registered threads are live until the reaper unregisters
-            // them under this same lock.
-            if unsafe { (*thread).id } != id {
-                continue;
-            }
-            if unsafe { (*thread).state.load(Ordering::Acquire) } == STATE_BLOCKED {
-                let cpu = unsafe { (*thread).cpu };
-                unsafe { (*thread).state.store(STATE_READY, Ordering::Release) };
-                let current = smp::cpu_state(cpu).current.load(Ordering::Acquire);
-                if current != *slot && !enqueue(cpu, thread) {
-                    unsafe { (*thread).state.store(STATE_BLOCKED, Ordering::Release) };
-                }
-            }
-            break;
-        }
-    }
-    interrupts::irq_restore(flags);
-}
-
-pub fn current_thread_id() -> u64 {
-    let thread = current_ptr();
-    if thread.is_null() {
-        0
-    } else {
-        // SAFETY: current is the live thread on this CPU.
-        unsafe { (*thread).id }
+    if let Some(code) = current_kill_code() {
+        exit_code(code);
     }
 }
 
 fn wake_sleepers() {
     let now = unsafe { core::arch::x86_64::_rdtsc() };
     loop {
-        let sleeper = {
-            let mut queue = SLEEPERS.lock();
-            match queue.pop_due(now) {
-                Some(sleeper) => sleeper,
-                None => match queue.pop_killed() {
-                    Some(sleeper) => sleeper,
-                    None => return,
-                },
-            }
+        let Some(sleeper) = SLEEPERS.lock().pop_due(now) else {
+            return;
         };
         let thread = sleeper.thread as *mut Thread;
         if thread.is_null() {
@@ -858,14 +1150,7 @@ pub extern "C" fn angel_pit_sched_tick(frame: *mut Context) -> *mut Context {
 
 fn sched_tick(frame: *mut Context) -> *mut Context {
     let cpu = smp::current_index();
-    let retired = RETIRED[cpu].swap(0, Ordering::AcqRel);
-    if retired != 0 {
-        // SAFETY: the pointer was current on this CPU before the preceding
-        // context switch. A full timer tick has since elapsed on the new stack,
-        // so the old stack can no longer be executing. The allocation is kept
-        // alive by the run queue or by the blocked/exiting path.
-        unsafe { (*(retired as *mut Thread)).on_cpu.store(false, Ordering::Release) };
-    }
+    retire_retired(cpu);
     if cpu == 0 {
         // Global tick accounting is the BSP's clock; AP ticks are local.
         interrupts::TICKS.fetch_add(1, Ordering::Relaxed);
@@ -886,37 +1171,21 @@ fn sched_tick(frame: *mut Context) -> *mut Context {
 
     wake_sleepers();
 
-    // A pending signal is handled at the next return to ring 3, which includes
-    // the timer return to an interrupted user frame.
-    if unsafe { (*current).user } && unsafe { (*frame).cs & 3 == 3 } {
-        match crate::signals::poll_tick() {
-            crate::signals::TickAction::Exit(signal) => exit_signal(signal),
-            crate::signals::TickAction::Stopped => {}
-            crate::signals::TickAction::None => {}
-        }
+    // A kill (SIGKILL, exit_group, sibling fault) terminates this thread even
+    // if it is currently blocked or still has quantum left.
+    if let Some(code) = current_kill_code() {
+        return terminate_current(cpu, current, code);
     }
 
     // A blocked thread is not runnable; never put it back on the run queue.
     if unsafe { (*current).state.load(Ordering::Acquire) } == STATE_BLOCKED {
-        let guard = SCHED_WAKE_LOCK.lock();
-        if unsafe { (*current).state.load(Ordering::Acquire) } == STATE_BLOCKED {
-            let next = if let Some(next) = pop_best(cpu) {
-                next
-            } else if current != idle {
-                idle
-            } else {
-                current
-            };
-            if next != current {
-                let context = switch_to(cpu, next);
-                drop(guard);
-                return context;
-            }
+        if let Some(next) = pop_best(cpu) {
+            return switch_to(cpu, next);
         }
-        drop(guard);
-        if current == idle {
-            return frame;
+        if current != idle {
+            return switch_to(cpu, idle);
         }
+        return frame;
     }
 
     if smp::take_resched() {
@@ -964,7 +1233,29 @@ fn sched_tick(frame: *mut Context) -> *mut Context {
     switch_to(cpu, next)
 }
 
+fn terminate_current(cpu: usize, current: *mut Thread, code: i32) -> *mut Context {
+    let idle = smp::current().idle.load(Ordering::Acquire) as *mut Thread;
+    if current.is_null() {
+        return unsafe { (*idle).rsp.load(Ordering::Acquire) as *mut Context };
+    }
+    unsafe {
+        (*current).exit_code.store(code, Ordering::Release);
+        if (*current).user {
+            note_user_active(cpu, false);
+            let owned = crate::process::thread_exit((*current).process, code);
+            if owned != 0 {
+                (*current).owned_root.store(owned, Ordering::Release);
+            }
+        }
+        (*current).state.store(STATE_DEAD, Ordering::Release);
+    }
+    // Switch through idle so the dead thread's stack is retired and reaped at
+    // the next idle entry, never while this frame still runs on it.
+    switch_to(cpu, idle)
+}
+
 fn reap_zombies() {
+    retire_retired(smp::current_index());
     loop {
         let pointer = {
             let mut zombies = ZOMBIES.lock();
@@ -973,13 +1264,14 @@ fn reap_zombies() {
         let Some(pointer) = pointer else {
             return;
         };
+        unregister_user(pointer as *mut Thread);
         // SAFETY: a thread is put on this list only after it has switched away
         // from its own stack; it is no longer current or queued.
-        unregister_thread(pointer as *mut Thread);
         unsafe {
             let thread = Box::from_raw(pointer as *mut Thread);
-            if thread.user && thread.address_space != 0 {
-                crate::paging::destroy_user_root(thread.address_space);
+            let owned = thread.owned_root.load(Ordering::Acquire);
+            if owned != 0 {
+                crate::paging::destroy_user_root(owned);
             }
             drop(thread);
         }
@@ -1087,39 +1379,27 @@ pub fn yield_now() {
         unsafe { (*current).quantum.store(0, Ordering::Relaxed) };
     }
     interrupts::idle();
+    if let Some(code) = current_kill_code() {
+        exit_code(code);
+    }
 }
 
 pub fn exit_code(code: i32) -> ! {
-    exit_inner(code, 0)
-}
-
-/// Terminate the current process through the default action of a signal. The
-/// exit status carries the signal and `wait4` reports WIFSIGNALED with that
-/// signal number.
-pub fn exit_signal(signal: u32) -> ! {
-    exit_inner(128 + signal as i32, signal)
-}
-
-fn exit_inner(code: i32, term_signal: u32) -> ! {
-    interrupts::disable();
+    let cpu = smp::current_index();
     let current = current_ptr();
-    let mut parent_pid = 0u32;
     if !current.is_null() {
         unsafe {
             (*current).exit_code.store(code, Ordering::Release);
         }
         if unsafe { (*current).user } {
-            note_user_active(smp::current_index(), false);
-            let index = unsafe { (*current).process };
-            parent_pid = crate::process::parent(index);
-            // Release pipe ends before the parent observes the child as done.
-            crate::pipes::close_all(index);
-            crate::process::mark_exit_with_signal(index, code, term_signal);
+            note_user_active(cpu, false);
+            let owned = crate::process::thread_exit(unsafe { (*current).process }, code);
+            if owned != 0 {
+                unsafe { (*current).owned_root.store(owned, Ordering::Release) };
+            }
         }
     }
-    if parent_pid != 0 {
-        crate::signals::notify_child_exit(parent_pid);
-    }
+    interrupts::disable();
     let pcpu = smp::current();
     let current = pcpu.current.load(Ordering::Acquire) as *mut Thread;
     let idle = pcpu.idle.load(Ordering::Acquire) as *mut Thread;
@@ -1129,10 +1409,9 @@ fn exit_inner(code: i32, term_signal: u32) -> ! {
     unsafe {
         (*current).state.store(STATE_DEAD, Ordering::Release);
     }
-    {
-        let mut zombies = ZOMBIES.lock();
-        let _ = zombies.push(current as u64);
-    }
+    // Publish the dead thread through RETIRED; idle_entry retires and reaps it
+    // after the stack switch, so freeing never happens on the exiting stack.
+    RETIRED[cpu].store(current as u64, Ordering::Release);
     pcpu.current.store(idle as u64, Ordering::Release);
     // The exiting user address space may be reclaimed by the idle thread. Leave
     // it before switching so CR3 never points at freed page tables.
@@ -1151,6 +1430,93 @@ fn exit_inner(code: i32, term_signal: u32) -> ! {
 
 pub fn current_thread() -> *mut Thread {
     current_ptr()
+}
+
+pub fn current_tid() -> u64 {
+    let current = current_ptr();
+    if current.is_null() {
+        return 0;
+    }
+    unsafe {
+        if (*current).user {
+            (*current).tid
+        } else {
+            0
+        }
+    }
+}
+
+pub fn current_priority() -> u8 {
+    let current = current_ptr();
+    if current.is_null() {
+        0
+    } else {
+        unsafe { (*current).priority }
+    }
+}
+
+/// True when `tid` is a live thread in process table slot `process`.
+pub fn thread_exists(process: usize, tid: u64) -> bool {
+    if tid == 0 || process >= crate::process::MAX_PROCESSES {
+        return false;
+    }
+    let flags = interrupts::irq_save();
+    let slots = LIVE_THREADS.lock();
+    let mut found = false;
+    for slot in slots.iter() {
+        if *slot == 0 {
+            continue;
+        }
+        let thread = *slot as *mut Thread;
+        unsafe {
+            if (*thread).user
+                && (*thread).process == process
+                && (*thread).tid == tid
+                && (*thread).state.load(Ordering::Acquire) != STATE_DEAD
+            {
+                found = true;
+                break;
+            }
+        }
+    }
+    drop(slots);
+    interrupts::irq_restore(flags);
+    found
+}
+
+/// Copy live user-thread rows for the grouped `ps` output.
+pub fn thread_snapshot(out: &mut [crate::process::ThreadInfo]) -> usize {
+    let flags = interrupts::irq_save();
+    let slots = LIVE_THREADS.lock();
+    let mut count = 0usize;
+    for slot in slots.iter() {
+        if count == out.len() {
+            break;
+        }
+        if *slot == 0 {
+            continue;
+        }
+        let thread = *slot as *mut Thread;
+        unsafe {
+            let state = (*thread).state.load(Ordering::Acquire);
+            if !(*thread).user
+                || (*thread).process >= crate::process::MAX_PROCESSES
+                || state == STATE_DEAD
+            {
+                continue;
+            }
+            out[count] = crate::process::ThreadInfo {
+                pid: crate::process::pid((*thread).process),
+                tid: (*thread).tid as u32,
+                state: state as u32,
+                cpu: (*thread).cpu as u32,
+            };
+            count += 1;
+        }
+    }
+    drop(slots);
+    interrupts::irq_restore(flags);
+    count
 }
 
 /// Create and enqueue a ring-3 thread. `address_space` must be a live PML4
@@ -1202,16 +1568,63 @@ pub fn spawn_user_affinity(
         name,
         pinned,
     );
+    unsafe {
+        (*thread).tid = crate::process::pid(process) as u64;
+    }
     let id = unsafe { (*thread).id };
+    if !register_user(thread) {
+        unsafe { drop(Box::from_raw(thread)); }
+        return None;
+    }
     if enqueue(cpu, thread) {
         Some(id)
     } else {
-        // SAFETY: the thread was never published.
-        unregister_thread(thread);
-        unsafe {
-            crate::paging::destroy_user_root(address_space);
-            drop(Box::from_raw(thread));
-        }
+        // SAFETY: the thread was never published. The process owns the root;
+        // its caller releases the process slot (and root) on failure.
+        unregister_user(thread);
+        unsafe { drop(Box::from_raw(thread)); }
+        None
+    }
+}
+
+/// Create and enqueue a thread that shares the parent's address space and
+/// process state. `context` is the parent's saved user register frame with
+/// RAX=0 and `user_rsp` set to the child stack.
+pub fn spawn_user_clone(
+    cpu: usize,
+    priority: u8,
+    context: &Context,
+    address_space: u64,
+    process: usize,
+    tid: u64,
+    name: &'static str,
+    pinned: bool,
+) -> Option<u64> {
+    let cpu = if cpu < smp::MAX_CPUS { cpu } else { 0 };
+    if context.rip == 0 || context.user_rsp == 0 || address_space == 0 || tid == 0 {
+        return None;
+    }
+    let thread = Thread::new_user_from_context(
+        cpu,
+        priority.min(3),
+        context,
+        address_space,
+        process,
+        name,
+        pinned,
+    );
+    unsafe {
+        (*thread).tid = tid;
+    }
+    if !register_user(thread) {
+        unsafe { drop(Box::from_raw(thread)); }
+        return None;
+    }
+    if enqueue(cpu, thread) {
+        Some(tid)
+    } else {
+        unregister_user(thread);
+        unsafe { drop(Box::from_raw(thread)); }
         None
     }
 }
@@ -1228,7 +1641,6 @@ pub fn spawn(cpu: usize, priority: u8, entry: extern "C" fn(u64) -> !, argument:
         Some(id)
     } else {
         // SAFETY: the thread was never published.
-        unregister_thread(thread);
         unsafe { drop(Box::from_raw(thread)) };
         None
     }

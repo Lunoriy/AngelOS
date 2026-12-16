@@ -209,46 +209,11 @@ fn command_time() {
     );
 }
 
-fn print_dns_cache() {
-    let status = net::dns::cache_status();
-    crate::kprintln!(
-        "[dns] cache      {}/{} entries | hits {} misses {} inserts {} evictions {}",
-        status.entries,
-        status.capacity,
-        status.hits,
-        status.misses,
-        status.inserts,
-        status.evictions
-    );
-    let entries = net::dns::cache_entries();
-    let mut shown = 0usize;
-    for slot in entries.iter() {
-        if let Some(entry) = slot {
-            let seconds = entry.remaining_ms.saturating_add(999) / 1000;
-            crate::kprintln!(
-                "[dns] cache      {}  {}  ttl {} s remaining",
-                net::dns::name_text(&entry.name),
-                net::ip_text(entry.address),
-                seconds
-            );
-            shown += 1;
-        }
-    }
-    if shown == 0 {
-        crate::kprintln!("[dns] cache      empty");
-    }
-}
-
 fn command_dns(args: &[&str]) {
-    let Some(argument) = args.first() else {
-        crate::kprintln!("[dns] usage      dns <name> | dns cache   (e.g. dns example.com)");
+    let Some(name) = args.first() else {
+        crate::kprintln!("[dns] usage      dns <name>   (fully qualified, e.g. dns example.com)");
         return;
     };
-    if *argument == "cache" {
-        print_dns_cache();
-        return;
-    }
-    let name = *argument;
     let started = net::now_ms();
     match net::dns::resolve4(name) {
         Ok(address) => {
@@ -303,36 +268,8 @@ fn command_shutdown(args: &[&str]) {
         return;
     }
     crate::kprintln!("[angel] shutting down through ACPI S5");
-    crate::syscall::request_init_shutdown();
-    let mut waited = 0u64;
-    while !crate::syscall::init_shutdown_done() && waited < 4000 {
-        sched::sleep_ms(50);
-        waited += 50;
-    }
-    if crate::syscall::init_shutdown_done() {
-        crate::kprintln!("[angel] shutdown   init stopped all services");
-    } else {
-        crate::kprintln!("[angel] shutdown   init stop timeout after {} ms", waited);
-    }
     power::init();
     power::shutdown()
-}
-
-/// `init status`: show the state line published by the ring-3 supervisor.
-fn command_init(args: &[&str]) {
-    match args.first().copied().unwrap_or("status") {
-        "status" => {
-            let mut buffer = [0u8; 512];
-            let count = crate::syscall::init_status(&mut buffer);
-            if count == 0 {
-                crate::kprintln!("[init] status     init has not published a status");
-            } else {
-                let text = core::str::from_utf8(&buffer[..count]).unwrap_or("?");
-                crate::kprintln!("[init] status     {}", text);
-            }
-        }
-        other => crate::kprintln!("[init] usage      init status  (got '{}')", other),
-    }
 }
 
 /// Same guard for `reboot`.
@@ -375,7 +312,11 @@ fn command_linux_run(args: &[&str]) {
         &[],
         osabi_none_linux,
     );
-    crate::kprintln!("[linux] {} {}", path, status(ok));
+    if ok {
+        crate::kprintln!("[linux] {} {}", path, status(true));
+    } else {
+        crate::kprintln!("[linux] {} non-zero exit", path);
+    }
 }
 
 fn execute(text: &str) {
@@ -448,17 +389,10 @@ fn execute(text: &str) {
         "linux-run" => command_linux_run(args),
         "users" => command_users(args),
         "ps" => command_ps(),
-        "init" => command_init(args),
-        "kill" => command_kill(args),
         "pkg" => crate::pkg_shell::command(args),
         "vfs" => command_vfs(args),
         "angelfs" => command_angelfs(args),
-        "git" => crate::git_cmd::command(text),
         "ls" => command_ls(args),
-        "stat" => command_stat(args),
-        "chmod" => command_chmod(args),
-        "chown" => command_chown(args),
-        "umask" => command_umask(args),
         "mkdir" => command_mkdir(args),
         "rmdir" => command_rmdir(args),
         "write" => command_write(args),

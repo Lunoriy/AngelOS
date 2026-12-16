@@ -4,9 +4,11 @@
 #![allow(dead_code)]
 
 use linux_syscall::{
-    Abi, FdKind, FdTable, Outcome, Services, Stat, TimeSpec, UserBounds, EAGAIN, EBADF, EFAULT,
-    EINVAL, ENOSYS, ESPIPE, MAP_PRIVATE, PROT_READ, SEEK_SET, SYS_CLOCK_GETTIME, SYS_FSTAT,
-    SYS_LSEEK, SYS_MMAP, SYS_READ, SYS_WRITE,
+    Abi, FdKind, FdTable, Outcome, Services, Stat, TimeSpec, UserBounds, CLONE_FILES, CLONE_FS,
+    CLONE_PARENT_SETTID, CLONE_SETTLS, CLONE_THREAD, CLONE_VM, EAGAIN, EBADF, EFAULT, EINVAL,
+    ENOSYS, ESPIPE, FUTEX_PRIVATE_FLAG, FUTEX_WAIT, FUTEX_WAKE, MAP_PRIVATE, PROT_READ, SEEK_SET,
+    SYS_CLOCK_GETTIME, SYS_CLONE, SYS_FSTAT, SYS_FUTEX, SYS_GETTID, SYS_LSEEK, SYS_MMAP,
+    SYS_READ, SYS_SCHED_YIELD, SYS_TGKILL, SYS_WRITE,
 };
 
 mod memmap {
@@ -62,6 +64,14 @@ struct Fake {
     base: u64,
     memory: Vec<u8>,
     fds: FdTable,
+    gettid_value: u64,
+    clone_tid: u64,
+    clone_calls: Vec<(u64, u64, u64, u64, u64)>,
+    tgkill_calls: Vec<(u64, u64, u64)>,
+    futex_waits: Vec<(u64, u64, u64)>,
+    futex_wakes: Vec<(u64, u64)>,
+    futex_wake_result: u64,
+    yield_calls: usize,
 }
 
 impl Fake {
@@ -74,6 +84,14 @@ impl Fake {
             base: USER_BASE + 64,
             memory: vec![0u8; 4096],
             fds: FdTable::console(),
+            gettid_value: 7,
+            clone_tid: 100,
+            clone_calls: Vec::new(),
+            tgkill_calls: Vec::new(),
+            futex_waits: Vec::new(),
+            futex_wakes: Vec::new(),
+            futex_wake_result: 0,
+            yield_calls: 0,
         }
     }
 
@@ -230,6 +248,43 @@ impl Services for Fake {
 
     fn brk(&mut self, requested: u64) -> u64 {
         requested
+    }
+
+    fn gettid(&mut self) -> u64 {
+        self.gettid_value
+    }
+
+    fn clone_thread(
+        &mut self,
+        flags: u64,
+        child_stack: u64,
+        parent_tid: u64,
+        child_tid: u64,
+        tls: u64,
+    ) -> Result<u64, i64> {
+        self.clone_calls
+            .push((flags, child_stack, parent_tid, child_tid, tls));
+        Ok(self.clone_tid)
+    }
+
+    fn tgkill(&mut self, tgid: u64, tid: u64, signal: u64) -> Result<(), i64> {
+        self.tgkill_calls.push((tgid, tid, signal));
+        Ok(())
+    }
+
+    fn futex_wait(&mut self, address: u64, expected: u64, timeout: u64) -> Result<(), i64> {
+        self.futex_waits.push((address, expected, timeout));
+        Ok(())
+    }
+
+    fn futex_wake(&mut self, address: u64, count: u64) -> Result<u64, i64> {
+        self.futex_wakes.push((address, count));
+        Ok(self.futex_wake_result)
+    }
+
+    fn yield_thread(&mut self) -> Result<(), i64> {
+        self.yield_calls += 1;
+        Ok(())
     }
 }
 
@@ -390,5 +445,111 @@ fn checked_argument_and_errno_mapping_stays_negative() {
     assert_eq!(
         fake.call(9999, [0, 0, 0, 0, 0, 0]),
         Outcome::Return(-ENOSYS)
+    );
+}
+
+#[test]
+fn clone_flags_tid_and_errors_are_validated() {
+    let mut fake = Fake::new();
+    let stack = USER_BASE + 0x1000;
+    let parent_tid = fake.address();
+    let valid = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_THREAD | CLONE_PARENT_SETTID;
+    fake.clone_tid = 100;
+    assert_eq!(
+        fake.call(SYS_CLONE, [valid, stack, parent_tid, 0, 0, 0]),
+        Outcome::Return(100)
+    );
+    assert_eq!(fake.clone_calls.len(), 1);
+    assert_eq!(fake.clone_calls[0].0, valid);
+    assert_eq!(fake.clone_calls[0].1, stack);
+    assert_eq!(fake.clone_calls[0].2, parent_tid);
+    let written = u32::from_le_bytes(fake.memory[0..4].try_into().unwrap());
+    assert_eq!(written, 100);
+
+    let base = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_THREAD;
+    let bad_flags = [
+        CLONE_VM,
+        CLONE_VM | CLONE_FS | CLONE_FILES,
+        base | CLONE_SETTLS,
+        base | (1 << 30),
+        base | CLONE_PARENT_SETTID | 0x8000,
+    ];
+    for flags in bad_flags {
+        let before = fake.clone_calls.len();
+        assert_eq!(
+            fake.call(SYS_CLONE, [flags, stack, parent_tid, 0, 0, 0]),
+            Outcome::Return(-EINVAL),
+            "flags {:#x}",
+            flags
+        );
+        assert_eq!(fake.clone_calls.len(), before, "service must not run");
+    }
+    assert_eq!(
+        fake.call(SYS_CLONE, [base, 0, 0, 0, 0, 0]),
+        Outcome::Return(-EINVAL)
+    );
+    assert_eq!(
+        fake.call(SYS_CLONE, [base, stack + 1, 0, 0, 0, 0]),
+        Outcome::Return(-EINVAL)
+    );
+    let before = fake.clone_calls.len();
+    assert_eq!(
+        fake.call(SYS_CLONE, [base | CLONE_PARENT_SETTID, stack, 0, 0, 0, 0]),
+        Outcome::Return(-EFAULT)
+    );
+    assert_eq!(fake.clone_calls.len(), before);
+}
+
+#[test]
+fn gettid_tgkill_futex_and_sched_yield_dispatch() {
+    let mut fake = Fake::new();
+    fake.gettid_value = 1234;
+    assert_eq!(
+        fake.call(SYS_GETTID, [0, 0, 0, 0, 0, 0]),
+        Outcome::Return(1234)
+    );
+    assert_eq!(
+        fake.call(SYS_SCHED_YIELD, [0, 0, 0, 0, 0, 0]),
+        Outcome::Return(0)
+    );
+    assert_eq!(fake.yield_calls, 1);
+
+    assert_eq!(
+        fake.call(SYS_TGKILL, [7, 1234, 9, 0, 0, 0]),
+        Outcome::Return(0)
+    );
+    assert_eq!(fake.tgkill_calls, vec![(7, 1234, 9)]);
+    assert_eq!(
+        fake.call(SYS_TGKILL, [7, 1234, 65, 0, 0, 0]),
+        Outcome::Return(-EINVAL)
+    );
+    assert_eq!(fake.tgkill_calls.len(), 1);
+
+    let address = fake.address();
+    fake.futex_wake_result = 2;
+    assert_eq!(
+        fake.call(SYS_FUTEX, [address, FUTEX_WAKE, 2, 0, 0, 0]),
+        Outcome::Return(2)
+    );
+    assert_eq!(fake.futex_wakes, vec![(address, 2)]);
+    assert_eq!(
+        fake.call(
+            SYS_FUTEX,
+            [address, FUTEX_WAIT | FUTEX_PRIVATE_FLAG, 0, 0, 0, 0]
+        ),
+        Outcome::Return(0)
+    );
+    assert_eq!(fake.futex_waits, vec![(address, 0, 0)]);
+    assert_eq!(
+        fake.call(SYS_FUTEX, [address, 4096, 0, 0, 0, 0]),
+        Outcome::Return(-ENOSYS)
+    );
+    assert_eq!(
+        fake.call(SYS_FUTEX, [address + 1, FUTEX_WAKE, 1, 0, 0, 0]),
+        Outcome::Return(-EINVAL)
+    );
+    assert_eq!(
+        fake.call(SYS_FUTEX, [USER_LIMIT, FUTEX_WAIT, 0, 0, 0, 0]),
+        Outcome::Return(-EFAULT)
     );
 }
