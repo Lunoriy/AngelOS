@@ -13,7 +13,7 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::{arch, paging, process, sched, serial};
+use crate::{arch, linux_syscall, paging, process, sched, serial};
 
 pub const SYS_WRITE: u64 = 0;
 pub const SYS_READ: u64 = 1;
@@ -278,6 +278,437 @@ fn write_serial(bytes: &[u8]) -> u64 {
     bytes.len() as u64
 }
 
+/// Turn a VFS reason string into the matching Linux errno.
+fn vfs_errno(message: &'static str) -> i64 {
+    match message {
+        "file does not exist"
+        | "directory does not exist"
+        | "parent directory does not exist"
+        | "source does not exist"
+        | "file is gone" => linux_syscall::ENOENT,
+        "name already exists" | "destination already exists" => linux_syscall::EEXIST,
+        "permission denied" => linux_syscall::EACCES,
+        "not a regular file" | "not a directory" => linux_syscall::EISDIR,
+        "parent is not a directory"
+        | "source parent is not a directory"
+        | "destination parent is not a directory" => linux_syscall::ENOTDIR,
+        "directory is not empty" => linux_syscall::ENOTEMPTY,
+        "directory table full" | "file table full" | "VFS node table full" => {
+            linux_syscall::ENOSPC
+        }
+        "file content exceeds 262144 bytes" => linux_syscall::EFBIG,
+        "directory contains the current working directory" => linux_syscall::EBUSY,
+        _ => linux_syscall::EIO,
+    }
+}
+
+/// Kernel services behind the Linux syscall table.
+struct LinuxServices {
+    index: usize,
+    root: u64,
+}
+
+impl LinuxServices {
+    fn credentials(&self) -> (u32, u32) {
+        process::credentials(self.index).unwrap_or((0, 0))
+    }
+
+    fn open_path(&self, fd: u64) -> Result<(alloc::string::String, bool), i64> {
+        process::linux_open_get(self.index, fd).ok_or(linux_syscall::EBADF)
+    }
+
+    fn stat_entry(entry: &crate::vfs::Entry) -> linux_syscall::Stat {
+        let kind = if entry.is_dir {
+            linux_syscall::S_IFDIR
+        } else {
+            linux_syscall::S_IFREG
+        };
+        let mode = kind | (entry.mode as u32 & 0o7777);
+        let blocks = ((entry.size as i64) + 511) / 512;
+        linux_syscall::Stat {
+            dev: 0,
+            ino: entry.ino,
+            nlink: if entry.is_dir { 2 } else { 1 },
+            mode,
+            uid: entry.uid,
+            gid: entry.gid,
+            rdev: 0,
+            size: entry.size as i64,
+            blksize: 4096,
+            blocks,
+            atime_sec: entry.atime,
+            atime_nsec: 0,
+            mtime_sec: entry.mtime,
+            mtime_nsec: 0,
+            ctime_sec: entry.ctime,
+            ctime_nsec: 0,
+        }
+    }
+
+    fn console_stat() -> linux_syscall::Stat {
+        let now = crate::clock::now().unix();
+        linux_syscall::Stat {
+            nlink: 1,
+            mode: linux_syscall::S_IFCHR | 0o600,
+            blksize: 4096,
+            atime_sec: now,
+            mtime_sec: now,
+            ctime_sec: now,
+            ..linux_syscall::Stat::default()
+        }
+    }
+}
+
+impl linux_syscall::Services for LinuxServices {
+    fn mapped_user_range(&mut self, address: u64, length: u64, writable: bool) -> bool {
+        paging::user_range_ok(self.root, address, length, writable, false)
+    }
+
+    fn read_user_bytes(&mut self, address: u64, out: &mut [u8]) -> bool {
+        let Some(bytes) = copy_user_bytes(self.root, address, out.len() as u64, false) else {
+            return false;
+        };
+        paging::user_access_begin();
+        out.copy_from_slice(bytes);
+        paging::user_access_end();
+        true
+    }
+
+    fn write_user_bytes(&mut self, address: u64, input: &[u8]) -> bool {
+        let Some(destination) = copy_user_bytes_mut(self.root, address, input.len() as u64) else {
+            return false;
+        };
+        paging::user_access_begin();
+        destination.copy_from_slice(input);
+        paging::user_access_end();
+        true
+    }
+
+    fn console_write(&mut self, address: u64, length: u64) -> Result<u64, i64> {
+        let Some(bytes) = copy_user_bytes(self.root, address, length, false) else {
+            return Err(linux_syscall::EFAULT);
+        };
+        paging::user_access_begin();
+        let written = write_serial(bytes);
+        paging::user_access_end();
+        Ok(written)
+    }
+
+    fn console_read(&mut self, address: u64, length: u64) -> Result<u64, i64> {
+        let Some(buffer) = copy_user_bytes_mut(self.root, address, length) else {
+            return Err(linux_syscall::EFAULT);
+        };
+        let mut count = 0usize;
+        paging::user_access_begin();
+        while count < buffer.len() {
+            match serial::try_read() {
+                Some(byte) => {
+                    buffer[count] = byte;
+                    count += 1;
+                }
+                None => break,
+            }
+        }
+        paging::user_access_end();
+        if count == 0 {
+            Err(linux_syscall::EAGAIN)
+        } else {
+            Ok(count as u64)
+        }
+    }
+
+    fn fd_kind(&mut self, fd: u64) -> linux_syscall::FdKind {
+        process::linux_fd(self.index, fd)
+    }
+
+    fn fd_flags(&mut self, fd: u64) -> u32 {
+        process::linux_fd_flags(self.index, fd)
+    }
+
+    fn fd_offset(&mut self, fd: u64) -> u64 {
+        process::linux_fd_offset(self.index, fd)
+    }
+
+    fn fd_set_offset(&mut self, fd: u64, offset: u64) -> bool {
+        process::linux_fd_set_offset(self.index, fd, offset)
+    }
+
+    fn open_file(&mut self, path: &str, flags: u32, mode: u32) -> Result<u64, i64> {
+        let (uid, gid) = self.credentials();
+        let existing = crate::vfs::stat(path);
+        let mut is_dir = false;
+        match existing {
+            Some(entry) => {
+                if entry.is_dir {
+                    if flags & (linux_syscall::O_WRONLY | linux_syscall::O_TRUNC | linux_syscall::O_APPEND | linux_syscall::O_CREAT) != 0 {
+                        return Err(linux_syscall::EISDIR);
+                    }
+                    is_dir = true;
+                } else if flags & linux_syscall::O_TRUNC != 0 && flags & linux_syscall::O_WRONLY != 0 {
+                    if let Err(reason) = crate::vfs::truncate(path, 0, uid, gid) {
+                        return Err(vfs_errno(reason));
+                    }
+                }
+            }
+            None => {
+                if flags & linux_syscall::O_CREAT == 0 {
+                    return Err(linux_syscall::ENOENT);
+                }
+                let fd = process::linux_fd_alloc(self.index, flags).ok_or(linux_syscall::EMFILE)?;
+                if let Err(reason) = crate::vfs::create_file_mode(path, &[], uid, gid, mode as u16) {
+                    process::linux_fd_close(self.index, fd);
+                    return Err(vfs_errno(reason));
+                }
+                if !process::linux_open_store(self.index, fd, path, false) {
+                    process::linux_fd_close(self.index, fd);
+                    return Err(linux_syscall::EMFILE);
+                }
+                return Ok(fd);
+            }
+        }
+        let fd = process::linux_fd_alloc(self.index, flags).ok_or(linux_syscall::EMFILE)?;
+        if !process::linux_open_store(self.index, fd, path, is_dir) {
+            process::linux_fd_close(self.index, fd);
+            return Err(linux_syscall::EMFILE);
+        }
+        Ok(fd)
+    }
+
+    fn close_fd(&mut self, fd: u64) -> bool {
+        process::linux_fd_close(self.index, fd)
+    }
+
+    fn file_read(
+        &mut self,
+        fd: u64,
+        offset: u64,
+        address: u64,
+        count: u64,
+    ) -> Result<u64, i64> {
+        let (path, is_dir) = self.open_path(fd)?;
+        if is_dir {
+            return Err(linux_syscall::EISDIR);
+        }
+        let Ok(offset) = usize::try_from(offset) else {
+            return Ok(0);
+        };
+        let mut buffer = alloc::vec![0u8; count as usize];
+        let (uid, gid) = self.credentials();
+        let amount = crate::vfs::read_at(&path, offset, &mut buffer, uid, gid)
+            .map_err(vfs_errno)?;
+        if amount > 0 && !self.write_user_bytes(address, &buffer[..amount]) {
+            return Err(linux_syscall::EFAULT);
+        }
+        Ok(amount as u64)
+    }
+
+    fn file_write(
+        &mut self,
+        fd: u64,
+        offset: u64,
+        address: u64,
+        count: u64,
+    ) -> Result<u64, i64> {
+        let (path, is_dir) = self.open_path(fd)?;
+        if is_dir {
+            return Err(linux_syscall::EISDIR);
+        }
+        let Ok(offset) = usize::try_from(offset) else {
+            return Err(linux_syscall::EFBIG);
+        };
+        let Some(source) = copy_user_bytes(self.root, address, count, false) else {
+            return Err(linux_syscall::EFAULT);
+        };
+        let mut data = alloc::vec![0u8; count as usize];
+        paging::user_access_begin();
+        data.copy_from_slice(source);
+        paging::user_access_end();
+        let (uid, gid) = self.credentials();
+        crate::vfs::write_at(&path, offset, &data, uid, gid).map_err(vfs_errno)?;
+        Ok(data.len() as u64)
+    }
+
+    fn file_size(&mut self, fd: u64) -> Result<u64, i64> {
+        let (path, _) = self.open_path(fd)?;
+        let entry = crate::vfs::stat(&path).ok_or(linux_syscall::ENOENT)?;
+        Ok(entry.size as u64)
+    }
+
+    fn fstat(&mut self, fd: u64) -> Result<linux_syscall::Stat, i64> {
+        match process::linux_fd(self.index, fd) {
+            linux_syscall::FdKind::Closed => Err(linux_syscall::EBADF),
+            linux_syscall::FdKind::ConsoleIn | linux_syscall::FdKind::ConsoleOut => {
+                Ok(Self::console_stat())
+            }
+            linux_syscall::FdKind::File => {
+                let (path, _) = self.open_path(fd)?;
+                let entry = crate::vfs::stat(&path).ok_or(linux_syscall::ENOENT)?;
+                Ok(Self::stat_entry(&entry))
+            }
+        }
+    }
+
+    fn stat_at(&mut self, dirfd: u64, path: &str, _flags: u32) -> Result<linux_syscall::Stat, i64> {
+        let entry = if path.starts_with('/') || dirfd == linux_syscall::AT_FDCWD {
+            crate::vfs::stat(path).ok_or(linux_syscall::ENOENT)?
+        } else {
+            let (base, is_dir) = self.open_path(dirfd)?;
+            if !is_dir {
+                return Err(linux_syscall::ENOTDIR);
+            }
+            if path.is_empty() {
+                return Err(linux_syscall::ENOENT);
+            }
+            let joined = alloc::format!("{}/{}", base.trim_end_matches('/'), path);
+            if joined.len() > linux_syscall::PATH_MAX {
+                return Err(linux_syscall::ENAMETOOLONG);
+            }
+            crate::vfs::stat(&joined).ok_or(linux_syscall::ENOENT)?
+        };
+        Ok(Self::stat_entry(&entry))
+    }
+
+    fn unlink_path(&mut self, path: &str) -> Result<(), i64> {
+        let (uid, gid) = self.credentials();
+        crate::vfs::unlink(path, uid, gid).map_err(|reason| {
+            if reason == "not a regular file" {
+                linux_syscall::EISDIR
+            } else {
+                vfs_errno(reason)
+            }
+        })
+    }
+
+    fn mkdir_path(&mut self, path: &str, mode: u32) -> Result<(), i64> {
+        let (uid, gid) = self.credentials();
+        crate::vfs::mkdir_mode(path, uid, gid, mode as u16)
+            .map(|_| ())
+            .map_err(vfs_errno)
+    }
+
+    fn getdents64(&mut self, fd: u64, address: u64, count: u64) -> Result<u64, i64> {
+        let (path, is_dir) = self.open_path(fd)?;
+        if !is_dir {
+            return Err(linux_syscall::ENOTDIR);
+        }
+        let directory = crate::vfs::stat(&path).ok_or(linux_syscall::ENOENT)?;
+        if !directory.is_dir {
+            return Err(linux_syscall::ENOTDIR);
+        }
+        let (uid, gid) = self.credentials();
+        let children = crate::vfs::list(&path, uid, gid).map_err(vfs_errno)?;
+        let total = children.len() + 2;
+        let start = process::linux_fd_offset(self.index, fd);
+        let mut index = usize::try_from(start).unwrap_or(usize::MAX);
+        if index >= total {
+            return Ok(0);
+        }
+        let mut written = 0u64;
+        let mut record = [0u8; 64];
+        while index < total {
+            let (ino, kind, name, next): (u64, u8, &str, u64) = match index {
+                0 => (directory.ino, linux_syscall::DT_DIR, ".", 1),
+                1 => (directory.parent, linux_syscall::DT_DIR, "..", 2),
+                _ => {
+                    let child = &children[index - 2];
+                    (
+                        child.ino,
+                        if child.is_dir {
+                            linux_syscall::DT_DIR
+                        } else {
+                            linux_syscall::DT_REG
+                        },
+                        child.name.as_str(),
+                        (index + 1) as u64,
+                    )
+                }
+            };
+            let length = linux_syscall::dirent64_len(name.len());
+            if written + length as u64 > count {
+                if written == 0 {
+                    return Err(linux_syscall::EINVAL);
+                }
+                break;
+            }
+            let Some(amount) = linux_syscall::write_dirent64(&mut record, ino, next, kind, name)
+            else {
+                return Err(linux_syscall::EIO);
+            };
+            if !self.write_user_bytes(address + written, &record[..amount]) {
+                process::linux_fd_set_offset(self.index, fd, index as u64);
+                if written == 0 {
+                    return Err(linux_syscall::EFAULT);
+                }
+                return Ok(written);
+            }
+            written += amount as u64;
+            index += 1;
+        }
+        process::linux_fd_set_offset(self.index, fd, index as u64);
+        Ok(written)
+    }
+
+    fn mmap(&mut self, length: u64, prot: u64) -> Result<u64, i64> {
+        process::linux_mmap(self.index, length, prot)
+    }
+
+    fn munmap(&mut self, address: u64, length: u64) -> Result<(), i64> {
+        process::linux_munmap(self.index, address, length)
+    }
+
+    fn clock_gettime(&mut self, clock: u8) -> Result<linux_syscall::TimeSpec, i64> {
+        let (seconds, nanoseconds) = match clock {
+            linux_syscall::CLOCK_REALTIME => crate::clock::realtime_timespec(),
+            linux_syscall::CLOCK_MONOTONIC => crate::clock::monotonic_timespec(),
+            _ => return Err(linux_syscall::EINVAL),
+        };
+        Ok(linux_syscall::TimeSpec {
+            seconds,
+            nanoseconds,
+        })
+    }
+
+    fn nanosleep(&mut self, seconds: u64, nanoseconds: u64) -> Result<(), i64> {
+        let millis = seconds
+            .saturating_mul(1000)
+            .saturating_add((nanoseconds + 999_999) / 1_000_000);
+        if millis == 0 {
+            sched::yield_now();
+        } else {
+            // The scheduler blocks this thread and keeps the timer tick
+            // running, so other threads run while it sleeps.
+            sched::sleep_ms(millis.min(60_000));
+        }
+        Ok(())
+    }
+
+    fn getpid(&mut self) -> u64 {
+        process::current_pid() as u64
+    }
+
+    fn brk(&mut self, requested: u64) -> u64 {
+        process::brk(self.index, requested)
+    }
+}
+
+fn dispatch_linux(number: u64, args: [u64; 6]) -> u64 {
+    let Some(index) = process::current_index() else {
+        return (-linux_syscall::ENOSYS) as u64;
+    };
+    let Some(root) = current_root() else {
+        return (-linux_syscall::EFAULT) as u64;
+    };
+    let bounds = linux_syscall::UserBounds {
+        base: paging::USER_BASE,
+        limit: paging::USER_LIMIT,
+    };
+    let mut services = LinuxServices { index, root };
+    match linux_syscall::dispatch(number, args, bounds, &mut services) {
+        linux_syscall::Outcome::Return(value) => value as u64,
+        linux_syscall::Outcome::Exit(code) => sched::exit_code(code),
+    }
+}
+
 /// Rust syscall dispatcher. The assembly stub has already switched stacks and
 /// saved the complete user register frame.
 #[no_mangle]
@@ -295,7 +726,13 @@ pub extern "C" fn angel_syscall_dispatch(frame: *mut SyscallFrame) -> u64 {
     let r8 = unsafe { (*frame).r8 };
     let r9 = unsafe { (*frame).r9 };
 
-    match number {
+    let abi = match process::current_index() {
+        Some(index) if process::uses_linux(index) => linux_syscall::Abi::Linux,
+        _ => linux_syscall::Abi::Native,
+    };
+    linux_syscall::route(
+        abi,
+        || match number {
         SYS_WRITE => {
             let Some(root) = current_root() else {
                 return ERROR;
@@ -501,5 +938,7 @@ pub extern "C" fn angel_syscall_dispatch(frame: *mut SyscallFrame) -> u64 {
             }
         }
         _ => ERROR,
-    }
+    },
+        || dispatch_linux(number, [rdi, rsi, rdx, r10, r8, r9]),
+    )
 }
