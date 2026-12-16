@@ -1170,7 +1170,7 @@ pub extern "C" fn angel_syscall_dispatch(frame: *mut SyscallFrame) -> u64 {
             request[..rsi as usize].copy_from_slice(source);
             paging::user_access_end();
             let result = crate::ipc::TABLE.lock().transact(
-                process::pid(index), &request[..rsi as usize], &mut response[..r10 as usize]
+                process::pid(index), &request[..rsi as usize], &mut response[..r10 as usize], &crate::ipc::KernelServices
             );
             let Ok(length) = result else { return ERROR; };
             let Some(destination) = copy_user_bytes_mut(root, rdx, length as u64) else { return ERROR; };
