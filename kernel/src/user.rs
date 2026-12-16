@@ -6,7 +6,7 @@
 //! executes user code in ring 0: the initial and subsequent entries use an
 //! IRETQ frame with CS=0x33 / SS=0x2B.
 
-use crate::{elf, memmap, paging, process, sched, smp};
+use crate::{elf, fault, memmap, paging, process, sched, smp};
 
 /// Native AngelOS user stack top. The 16 pages below it are guard + 15 mapped
 /// stack pages. Linux processes use `LINUX_STACK_TOP` instead.
@@ -16,6 +16,7 @@ pub const STACK_TOP: u64 = paging::USER_STACK_TOP;
 pub const LINUX_STACK_TOP: u64 = paging::USER_BASE + 0x3F00_0000;
 /// Built-in Linux probe path, served from the kernel image.
 pub const LINUX_PROBE_PATH: &str = "/system/bin/linux-probe";
+pub const LINUX_PROBE_CHILD_PATH: &str = "/system/bin/linux-probe-child";
 const STACK_PAGES: u64 = 15;
 
 #[derive(Clone, Copy, Debug)]
@@ -70,12 +71,14 @@ fn image(name: &str) -> Option<&'static [u8]> {
         "exitstatus" => Some(elf::EXITSTATUS),
         "args" => Some(elf::ARGS),
         "argspawn" => Some(elf::ARGSPAWN),
+        "permtest" => Some(elf::PERMTEST),
+        "ipc_test" => Some(elf::IPC_TEST),
         _ => None,
     }
 }
 
-const MAX_ARGS: usize = 8;
-const MAX_ARG_BYTES: usize = 128;
+const MAX_ARGS: usize = crate::linux_syscall::MAX_EXEC_ARGS;
+const MAX_ARG_BYTES: usize = crate::linux_syscall::MAX_EXEC_ARG_BYTES;
 
 fn write_user(root: u64, address: u64, bytes: &[u8]) -> bool {
     let mut offset = 0usize;
@@ -200,11 +203,9 @@ fn build_stack(
     Some(top)
 }
 
-/// Standard x86-64 Linux initial stack near the top of the mapped stack:
-/// strings sit highest, the 16-byte aligned argc/argv/envp/auxv frame sits
-/// just below them, and the stack grows down into the empty pages below the
-/// frame. Leaking almost the whole stack above the initial RSP (the old
-/// bottom-up layout) made the very first push fault below the mapped range.
+/// Standard x86-64 Linux initial stack: 16-byte aligned RSP points at argc,
+/// followed by argv pointers, NULL, envp pointers, NULL and one AT_NULL auxv
+/// pair. Strings sit below the frame in the Linux stack region.
 fn build_linux_stack(
     root: u64,
     stack_top: u64,
@@ -219,13 +220,32 @@ fn build_linux_stack(
         }
         string_bytes = string_bytes.checked_add((string.len() + 1) as u64)?;
     }
-    let strings_start = stack_top.checked_sub(16)?.checked_sub(string_bytes)?;
-    if strings_start < bottom {
+    let frame_words = 1 + (argv.len() + 1) + (envp.len() + 1) + 2;
+    let frame_bytes = (frame_words * 8) as u64;
+    let frame_span = (frame_bytes.checked_add(15)?) & !15;
+    let stack_bytes = stack_top.checked_sub(bottom)?;
+    if frame_span
+        .checked_add(string_bytes)?
+        .checked_add(16)?
+        > stack_bytes
+    {
         return None;
     }
-    let mut cursor = strings_start;
+
+    // Strings sit at the high end of the mapped stack. The argc/argv/envp
+    // frame sits below them, 16-byte aligned, so the program grows its stack
+    // downward into the remaining mapped pages.
+    let strings_end = stack_top.checked_sub(16)?;
+    let strings_start = strings_end.checked_sub(string_bytes)?;
+    let frame_end = strings_start & !15;
+    let frame_start = frame_end.checked_sub(frame_span)?;
+    if frame_start < bottom {
+        return None;
+    }
+
     let mut arg_pointers = [0u64; MAX_ARGS];
     let mut env_pointers = [0u64; MAX_ARGS];
+    let mut cursor = strings_start;
     for index in 0..argv.len() {
         let string = argv[index];
         arg_pointers[index] = cursor;
@@ -245,12 +265,6 @@ fn build_linux_stack(
             return None;
         }
         cursor = cursor.checked_add((string.len() + 1) as u64)?;
-    }
-    let frame_words = 1 + (argv.len() + 1) + (envp.len() + 1) + 2;
-    let frame_bytes = (frame_words * 8) as u64;
-    let frame_start = strings_start.checked_sub(frame_bytes)? & !15;
-    if frame_start < bottom.checked_add(1024)? {
-        return None;
     }
     if !write_user(root, frame_start, &(argv.len() as u64).to_le_bytes()) {
         return None;
@@ -381,6 +395,22 @@ fn spawn_as_priority_affinity(
     .ok()
 }
 
+/// Spawn an embedded image with inherited credentials, groups and umask.
+pub fn spawn_with_credentials(
+    name: &str,
+    parent_pid: u32,
+    cpu: usize,
+    creds: crate::permissions::Credentials,
+    argv: &[&[u8]],
+    envp: &[&[u8]],
+) -> Option<u32> {
+    let bytes = image(name)?;
+    spawn_bytes_credentials_affinity(
+        bytes, name, parent_pid, cpu, creds, argv, envp, 0, true, false, false,
+    )
+    .ok()
+}
+
 fn spawn_bytes_priority_affinity(
     bytes: &[u8],
     name: &str,
@@ -388,6 +418,36 @@ fn spawn_bytes_priority_affinity(
     cpu: usize,
     uid: u32,
     gid: u32,
+    argv: &[&[u8]],
+    envp: &[&[u8]],
+    priority: u8,
+    pinned: bool,
+    osabi_none_linux_marker: bool,
+    require_linux: bool,
+) -> Result<u32, SpawnError> {
+    let creds = crate::permissions::Credentials::from_uid_gid(uid, gid)
+        .with_umask(crate::users::shell_umask());
+    spawn_bytes_credentials_affinity(
+        bytes,
+        name,
+        parent_pid,
+        cpu,
+        creds,
+        argv,
+        envp,
+        priority,
+        pinned,
+        osabi_none_linux_marker,
+        require_linux,
+    )
+}
+
+fn spawn_bytes_credentials_affinity(
+    bytes: &[u8],
+    name: &str,
+    parent_pid: u32,
+    cpu: usize,
+    creds: crate::permissions::Credentials,
     argv: &[&[u8]],
     envp: &[&[u8]],
     priority: u8,
@@ -418,7 +478,7 @@ fn spawn_bytes_priority_affinity(
             return Err(SpawnError::Stack);
         }
     };
-    let index = match process::allocate(parent_pid, root, name, uid, gid) {
+    let index = match process::allocate_credentials(parent_pid, root, name, creds) {
         Some(index) => index,
         None => {
             paging::destroy_user_root(root);
@@ -427,7 +487,7 @@ fn spawn_bytes_priority_affinity(
     };
     process::set_linux_abi(index, abi.is_linux());
     let pid = process::pid(index);
-    let Some(_thread_id) = sched::spawn_user_affinity(
+    let Some(_sched_id) = sched::spawn_user_affinity(
         cpu,
         priority,
         loaded.entry,
@@ -499,20 +559,26 @@ pub fn run_file_as(
     argv: &[&[u8]],
     envp: &[&[u8]],
 ) -> bool {
-    let bytes = match crate::vfs::read_file(path, uid, gid) {
+    let creds = crate::permissions::Credentials::from_uid_gid(uid, gid)
+        .with_umask(crate::users::shell_umask());
+    let bytes = match crate::vfs::execute_file_as(path, creds) {
         Ok(bytes) => bytes,
         Err(error) => {
-            crate::kprintln!("  user        '{}' cannot be loaded from {}: {}", name, path, error);
+            crate::kprintln!(
+                "  user        '{}' cannot be loaded from {}: {}",
+                name,
+                path,
+                error.message
+            );
             return false;
         }
     };
-    let pid = match spawn_bytes_priority_affinity(
+    let pid = match spawn_bytes_credentials_affinity(
         &bytes,
         name,
         0,
         smp::current_index(),
-        uid,
-        gid,
+        creds,
         argv,
         envp,
         0,
@@ -551,6 +617,9 @@ pub fn run_linux_file(
         Err(_) if path == LINUX_PROBE_PATH => {
             alloc::vec::Vec::from(elf::LINUX_PROBE)
         }
+        Err(_) if path == LINUX_PROBE_CHILD_PATH => {
+            alloc::vec::Vec::from(elf::LINUX_PROBE_CHILD)
+        }
         Err(error) => {
             crate::kprintln!("[linux] cannot load '{}': {}", path, error);
             return false;
@@ -584,6 +653,144 @@ pub fn run_linux_file(
         crate::kprintln!("[linux] '{}' exited with status {}", path, code);
         false
     }
+}
+
+fn exec_errno(error: elf::Error) -> i64 {
+    match error {
+        elf::Error::OutOfMemory => crate::linux_syscall::ENOMEM,
+        elf::Error::Interpreter
+        | elf::Error::Dynamic
+        | elf::Error::NotStatic
+        | elf::Error::WrongType
+        | elf::Error::WrongMachine
+        | elf::Error::BadMagic
+        | elf::Error::TooShort
+        | elf::Error::Not64Bit
+        | elf::Error::NotLittleEndian
+        | elf::Error::UnsupportedOsabi
+        | elf::Error::BadHeaderSize
+        | elf::Error::BadProgramHeaders
+        | elf::Error::BadSegment
+        | elf::Error::BadAlignment
+        | elf::Error::BadAddress
+        | elf::Error::WriteExecute
+        | elf::Error::Overlap
+        | elf::Error::NoEntry
+        | elf::Error::EntryNotExecutable => crate::linux_syscall::ENOEXEC,
+    }
+}
+
+fn exec_permitted(entry: &crate::vfs::Entry, uid: u32, gid: u32) -> bool {
+    let bits = if uid == entry.uid {
+        (entry.mode >> 6) & 0o7
+    } else if gid == entry.gid {
+        (entry.mode >> 3) & 0o7
+    } else {
+        entry.mode & 0o7
+    };
+    if uid == 0 {
+        entry.mode & 0o111 != 0
+    } else {
+        bits & 0o1 != 0
+    }
+}
+
+/// Replace the current Linux process image from already loaded ELF bytes.
+/// Every failure before `linux_replace_root` leaves the old address space and
+/// program untouched.
+pub fn exec_linux_bytes(
+    index: usize,
+    bytes: &[u8],
+    name: &str,
+    argv: &[&[u8]],
+    envp: &[&[u8]],
+) -> Result<crate::linux_syscall::ExecImage, i64> {
+    if argv.len() > MAX_ARGS || envp.len() > MAX_ARGS {
+        return Err(crate::linux_syscall::E2BIG);
+    }
+    elf::validate(bytes).map_err(exec_errno)?;
+    if !elf::abi_from_elf(bytes, false).is_linux() {
+        return Err(crate::linux_syscall::ENOEXEC);
+    }
+    let root = paging::create_user_root().ok_or(crate::linux_syscall::ENOMEM)?;
+    let loaded = match elf::load(root, bytes) {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            paging::destroy_user_root(root);
+            return Err(exec_errno(error));
+        }
+    };
+    let user_rsp = match build_stack(root, LINUX_STACK_TOP, true, argv, envp) {
+        Some(rsp) => rsp,
+        None => {
+            paging::destroy_user_root(root);
+            return Err(crate::linux_syscall::ENOMEM);
+        }
+    };
+    let old_root = match process::linux_replace_root(index, root, name) {
+        Some(old) => old,
+        None => {
+            paging::destroy_user_root(root);
+            return Err(crate::linux_syscall::EINVAL);
+        }
+    };
+    let thread = sched::current_thread();
+    if !thread.is_null() {
+        // SAFETY: the current thread owns this kernel stack and is running the
+        // execve syscall; its saved user frame is updated before sysret.
+        unsafe {
+            (*thread).address_space = root;
+        }
+    }
+    paging::switch_user_root(root);
+    if old_root != 0 {
+        paging::destroy_user_root(old_root);
+    }
+    Ok(crate::linux_syscall::ExecImage {
+        entry: loaded.entry,
+        stack: user_rsp,
+    })
+}
+
+/// Load a static Linux ELF from AngelFS (or the built-in probe path) and
+/// replace the current process image. Missing execute permission, missing
+/// files, non-ELF images, dynamic interpreters and unsupported ABIs return a
+/// Linux errno before the address space is touched.
+pub fn exec_linux_path(
+    index: usize,
+    path: &str,
+    argv: &[&[u8]],
+    envp: &[&[u8]],
+) -> Result<crate::linux_syscall::ExecImage, i64> {
+    let (uid, gid) = process::credentials(index).ok_or(crate::linux_syscall::EINVAL)?;
+    let mut builtin = false;
+    let bytes = match crate::vfs::read_file(path, uid, gid) {
+        Ok(bytes) => bytes,
+        Err(_) if path == LINUX_PROBE_PATH => {
+            builtin = true;
+            alloc::vec::Vec::from(elf::LINUX_PROBE)
+        }
+        Err(_) if path == LINUX_PROBE_CHILD_PATH => {
+            builtin = true;
+            alloc::vec::Vec::from(elf::LINUX_PROBE_CHILD)
+        }
+        Err(error) => {
+            return Err(match error {
+                "file does not exist" | "directory does not exist" => crate::linux_syscall::ENOENT,
+                "permission denied" => crate::linux_syscall::EACCES,
+                "not a regular file" => crate::linux_syscall::EACCES,
+                _ => crate::linux_syscall::EIO,
+            });
+        }
+    };
+    if !builtin {
+        let entry = crate::vfs::stat(path).ok_or(crate::linux_syscall::ENOENT)?;
+        if entry.is_dir || !exec_permitted(&entry, uid, gid) {
+            return Err(crate::linux_syscall::EACCES);
+        }
+    }
+    let name = path.rsplit('/').next().unwrap_or("linux");
+    exec_linux_bytes(index, &bytes, name, argv, envp)
 }
 
 /// Run a user image under a shell login identity.
@@ -732,14 +939,29 @@ pub fn clone_thread(
 /// group through the process-wide kill path; the kernel remains alive and the
 /// shell continues. Kernel faults still use the fatal stage-2 policy.
 pub fn handle_user_fault(vector: u64, error: u64, rip: u64, cr2: u64) -> ! {
-    crate::kprintln!(
-        "[user] fault     cpu={} vector {} error={:#x} rip={:#x} cr2={:#x} pid={}",
-        smp::current_index(),
+    let index = process::current_index();
+    let pid = index.map(process::pid).unwrap_or(0);
+    let faults = index.map(process::record_fault).unwrap_or(1);
+    let report = fault::FaultReport {
+        cpu: smp::current_index(),
+        pid,
         vector,
         error,
         rip,
         cr2,
-        process::current_pid()
-    );
+        faults,
+    };
+    struct Console;
+    impl core::fmt::Write for Console {
+        fn write_str(&mut self, text: &str) -> core::fmt::Result {
+            crate::serial::write_str(text);
+            Ok(())
+        }
+    }
+    let _ = fault::write_report(&mut Console, &report);
+    crate::serial::write_str("\n");
+    // The existing exit path marks the process, closes its handles and
+    // releases surfaces; the idle reaper frees its address space and the
+    // parent's wait releases the slot.
     sched::exit_group(-1)
 }

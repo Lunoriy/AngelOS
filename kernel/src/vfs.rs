@@ -27,10 +27,11 @@ use alloc::vec::Vec;
 
 use angelfs::EntryInfo;
 use crate::fs_mount;
+use crate::permissions::{self, Credentials, EACCES, EEXIST, EINVAL, EIO, ENOENT, ENOTDIR, ENOTEMPTY, EPERM};
 use crate::store::{self, FileRecord, Record};
 use crate::sync::SpinLock;
 
-pub const NAME_MAX: usize = 32;
+pub const NAME_MAX: usize = 56;
 pub const PATH_MAX: usize = 160;
 /// Node table size. One fully loaded AngelFS volume (620 inodes) plus the
 /// default directories fits, with room for dead nodes that are not compacted.
@@ -40,13 +41,10 @@ pub const MAX_FILES: usize = angelfs::INODE_COUNT;
 /// Per-file limit, matching the AngelFS version 2 file limit.
 pub const FILE_CONTENT_MAX: usize = angelfs::MAX_FILE_BYTES;
 
-const MODE_DIR: u16 = 0o755;
-const MODE_PRIVATE: u16 = 0o700;
-const MODE_WORLD: u16 = 0o777;
-const MODE_FILE: u16 = 0o644;
-const ACCESS_READ: u16 = 0o4;
-const ACCESS_WRITE: u16 = 0o2;
-const ACCESS_EXEC: u16 = 0o1;
+const MODE_DIR: u16 = permissions::MODE_DIR_DEFAULT;
+const MODE_PRIVATE: u16 = permissions::MODE_PRIVATE;
+const MODE_WORLD: u16 = permissions::MODE_WORLD;
+const MODE_FILE: u16 = permissions::MODE_FILE_DEFAULT;
 
 #[derive(Clone)]
 pub struct Entry {
@@ -62,9 +60,12 @@ pub struct Entry {
     pub children: usize,
     pub size: usize,
     pub is_dir: bool,
-    pub atime: i64,
-    pub mtime: i64,
-    pub ctime: i64,
+    /// Creation (birth) time, seconds since the UNIX epoch.
+    pub created: u64,
+    /// Last modification time, seconds since the UNIX epoch.
+    pub modified: u64,
+    /// Last access time, seconds since the UNIX epoch.
+    pub accessed: u64,
 }
 
 impl Entry {
@@ -75,6 +76,42 @@ impl Entry {
     pub fn is_file(&self) -> bool {
         !self.is_dir
     }
+}
+
+/// A VFS failure with the Linux errno code and a shell-friendly message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VfsError {
+    pub code: i64,
+    pub message: &'static str,
+}
+
+impl VfsError {
+    pub const fn new(code: i64, message: &'static str) -> Self {
+        Self { code, message }
+    }
+
+    pub fn permission_denied() -> Self {
+        Self::new(EACCES, "permission denied")
+    }
+
+    pub fn not_permitted() -> Self {
+        Self::new(EPERM, "operation not permitted")
+    }
+
+    pub fn with_message(mut self, message: &'static str) -> Self {
+        self.message = message;
+        self
+    }
+}
+
+impl core::fmt::Display for VfsError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.message)
+    }
+}
+
+fn storage_error(message: &'static str) -> VfsError {
+    VfsError::new(EIO, message)
 }
 
 struct Node {
@@ -90,14 +127,9 @@ struct Node {
     /// the content itself stays on disk and is read block-wise.
     size: usize,
     content: Vec<u8>,
-    /// Second-resolution inode timestamps from the kernel clock.
-    atime: i64,
-    mtime: i64,
-    ctime: i64,
-}
-
-fn now_seconds() -> i64 {
-    crate::clock::now().unix()
+    created: u64,
+    modified: u64,
+    accessed: u64,
 }
 
 struct State {
@@ -142,22 +174,78 @@ fn mount_relative(state: &State, path: &str) -> Option<String> {
 
 static TREE: SpinLock<State> = SpinLock::new(State::new());
 
+/// Seconds since the UNIX epoch from the kernel wall clock.
+fn now_seconds() -> u64 {
+    let unix = crate::clock::now().unix();
+    if unix < 0 {
+        0
+    } else {
+        unix as u64
+    }
+}
+
 fn live(state: &State, index: usize) -> bool {
     state.nodes.get(index).map(|node| node.alive).unwrap_or(false)
 }
 
-fn permitted(node: &Node, uid: u32, gid: u32, bits: u16) -> bool {
-    if uid == 0 {
-        return true;
+fn permitted(node: &Node, creds: &Credentials, bits: u16) -> bool {
+    permissions::check_access(node.mode, node.uid, node.gid, creds, bits).is_ok()
+}
+
+fn require(node: &Node, creds: &Credentials, bits: u16) -> Result<(), VfsError> {
+    permissions::check_access(node.mode, node.uid, node.gid, creds, bits)
+        .map_err(|_| VfsError::permission_denied())
+}
+
+/// Resolve a path while enforcing directory execute permission on every
+/// directory traversed, including the parent of the final component.
+fn resolve_checked(
+    state: &State,
+    path: &str,
+    creds: &Credentials,
+) -> Result<usize, VfsError> {
+    let mut current = if path.starts_with('/') { 0 } else { state.cwd };
+    if path.is_empty() {
+        return if live(state, current) {
+            Ok(current)
+        } else {
+            Err(VfsError::new(ENOENT, "file does not exist"))
+        };
     }
-    let allowed = if uid == node.uid {
-        (node.mode >> 6) & 0o7
-    } else if gid == node.gid {
-        (node.mode >> 3) & 0o7
+    for component in path.split('/') {
+        if component.is_empty() || component == "." {
+            continue;
+        }
+        let node = match state.nodes.get(current) {
+            Some(node) if node.alive => node,
+            _ => return Err(VfsError::new(ENOENT, "file does not exist")),
+        };
+        permissions::check_traverse(node.mode, node.uid, node.gid, creds)
+            .map_err(|_| VfsError::permission_denied())?;
+        if component == ".." {
+            current = node.parent;
+            continue;
+        }
+        if !node.is_dir {
+            return Err(VfsError::new(ENOTDIR, "not a directory"));
+        }
+        current = *node
+            .children
+            .iter()
+            .find(|index| {
+                state
+                    .nodes
+                    .get(**index)
+                    .map(|child| child.alive && child.name == component)
+                    .unwrap_or(false)
+            })
+            .ok_or(VfsError::new(ENOENT, "file does not exist"))?;
+    }
+    if live(state, current) {
+        Ok(current)
     } else {
-        node.mode & 0o7
-    };
-    allowed & bits == bits
+        Err(VfsError::new(ENOENT, "file does not exist"))
+    }
 }
 
 fn resolve_in(state: &State, path: &str) -> Option<usize> {
@@ -230,9 +318,9 @@ fn entry(state: &State, index: usize) -> Option<Entry> {
         children: node.children.iter().filter(|child| live(state, **child)).count(),
         size: node.size,
         is_dir: node.is_dir,
-        atime: node.atime,
-        mtime: node.mtime,
-        ctime: node.ctime,
+        created: node.created,
+        modified: node.modified,
+        accessed: node.accessed,
     })
 }
 
@@ -248,7 +336,7 @@ fn push_node(
         return Err("directory table full");
     }
     let index = state.nodes.len();
-    let stamp = now_seconds();
+    let now = now_seconds();
     state.nodes.push(Node {
         name: String::from(name),
         parent,
@@ -260,9 +348,9 @@ fn push_node(
         is_dir: true,
         size: 0,
         content: Vec::new(),
-        atime: stamp,
-        mtime: stamp,
-        ctime: stamp,
+        created: now,
+        modified: now,
+        accessed: now,
     });
     state.nodes[parent].children.push(index);
     Ok(index)
@@ -297,7 +385,7 @@ fn push_file_node(
         return Err("file content exceeds 262144 bytes");
     }
     let index = state.nodes.len();
-    let stamp = now_seconds();
+    let now = now_seconds();
     state.nodes.push(Node {
         name: String::from(name),
         parent,
@@ -309,9 +397,9 @@ fn push_file_node(
         is_dir: false,
         size,
         content: if mirrored { Vec::new() } else { content.to_vec() },
-        atime: stamp,
-        mtime: stamp,
-        ctime: stamp,
+        created: now,
+        modified: now,
+        accessed: now,
     });
     state.nodes[parent].children.push(index);
     Ok(index)
@@ -347,57 +435,100 @@ fn push_mirrored_file(
 fn mkdir_at(
     state: &mut State,
     path: &str,
-    uid: u32,
-    gid: u32,
+    creds: &Credentials,
     mode: u16,
-) -> Result<usize, &'static str> {
-    let (parent_path, name) = split_parent(path)?;
-    let parent = resolve_in(state, parent_path).ok_or("parent directory does not exist")?;
+) -> Result<usize, VfsError> {
+    let (parent_path, name) = split_parent(path).map_err(|message| VfsError::new(EINVAL, message))?;
+    let parent = resolve_checked(state, parent_path, creds).map_err(|error| {
+        if error.code == ENOENT {
+            error.with_message("parent directory does not exist")
+        } else {
+            error
+        }
+    })?;
     if !live(state, parent) {
-        return Err("parent directory is gone");
+        return Err(VfsError::new(ENOENT, "parent directory is gone"));
     }
-    if !permitted(&state.nodes[parent], uid, gid, ACCESS_WRITE | ACCESS_EXEC) {
-        return Err("permission denied");
+    if !state.nodes[parent].is_dir {
+        return Err(VfsError::new(ENOTDIR, "parent is not a directory"));
     }
+    permissions::check_modify_dir(
+        state.nodes[parent].mode,
+        state.nodes[parent].uid,
+        state.nodes[parent].gid,
+        creds,
+    )
+    .map_err(|_| VfsError::permission_denied())?;
     if state.nodes[parent]
         .children
         .iter()
         .any(|child| state.nodes[*child].alive && state.nodes[*child].name == name)
     {
-        return Err("name already exists");
+        return Err(VfsError::new(EEXIST, "name already exists"));
     }
-    push_node(state, parent, name, uid, gid, mode)
+    push_node(state, parent, name, creds.uid, creds.gid, permissions::normalize_mode(mode))
+        .map_err(storage_error)
 }
 
-fn remove_at(state: &mut State, path: &str, uid: u32, gid: u32) -> Result<(), &'static str> {
-    let (parent_path, _name) = split_parent(path)?;
-    let parent = resolve_in(state, parent_path).ok_or("parent directory does not exist")?;
-    let node = resolve_in(state, path).ok_or("directory does not exist")?;
-    if node == 0 {
-        return Err("cannot remove the root directory");
-    }
-    if !permitted(&state.nodes[parent], uid, gid, ACCESS_WRITE | ACCESS_EXEC) {
-        return Err("permission denied");
-    }
-    if !state.nodes[node].is_dir {
-        return Err("not a directory");
-    }
-    if !state.nodes[node].children.iter().all(|child| !live(state, *child)) {
-        return Err("directory is not empty");
-    }
-    let mut cursor = state.cwd;
-    while cursor != 0 {
-        if cursor == node {
-            return Err("directory contains the current working directory");
+fn remove_checked(
+    state: &mut State,
+    path: &str,
+    creds: &Credentials,
+    expect_dir: bool,
+) -> Result<usize, VfsError> {
+    let (parent_path, _name) = split_parent(path).map_err(|message| VfsError::new(EINVAL, message))?;
+    let parent = resolve_checked(state, parent_path, creds).map_err(|error| {
+        if error.code == ENOENT {
+            error.with_message("parent directory does not exist")
+        } else {
+            error
         }
-        cursor = state.nodes[cursor].parent;
+    })?;
+    let node = resolve_checked(state, path, creds).map_err(|error| {
+        if error.code == ENOENT {
+            error.with_message(if expect_dir {
+                "directory does not exist"
+            } else {
+                "file does not exist"
+            })
+        } else {
+            error
+        }
+    })?;
+    if node == 0 {
+        return Err(VfsError::new(EINVAL, "cannot remove the root directory"));
     }
-    if cursor == node {
-        return Err("directory contains the current working directory");
+    permissions::check_modify_dir(
+        state.nodes[parent].mode,
+        state.nodes[parent].uid,
+        state.nodes[parent].gid,
+        creds,
+    )
+    .map_err(|_| VfsError::permission_denied())?;
+    if expect_dir {
+        if !state.nodes[node].is_dir {
+            return Err(VfsError::new(ENOTDIR, "not a directory"));
+        }
+        if !state.nodes[node].children.iter().all(|child| !live(state, *child)) {
+            return Err(VfsError::new(ENOTEMPTY, "directory is not empty"));
+        }
+        let mut cursor = state.cwd;
+        loop {
+            if cursor == node {
+                return Err(VfsError::new(
+                    EINVAL,
+                    "directory contains the current working directory",
+                ));
+            }
+            if cursor == 0 {
+                break;
+            }
+            cursor = state.nodes[cursor].parent;
+        }
+    } else if state.nodes[node].is_dir {
+        return Err(VfsError::new(EINVAL, "not a regular file"));
     }
-    state.nodes[node].alive = false;
-    state.nodes[parent].children.retain(|child| *child != node);
-    Ok(())
+    Ok(node)
 }
 
 /// Create the base tree. Idempotent; returns false only if the initial tree
@@ -406,7 +537,8 @@ fn ensure_dir(state: &mut State, path: &str, uid: u32, gid: u32, mode: u16) -> b
     if resolve_in(state, path).is_some() {
         return true;
     }
-    let Ok(index) = mkdir_at(state, path, 0, 0, mode) else {
+    let root = Credentials::root();
+    let Ok(index) = mkdir_at(state, path, &root, mode) else {
         return false;
     };
     state.nodes[index].uid = uid;
@@ -566,7 +698,7 @@ pub fn init() -> bool {
     if !state.nodes.is_empty() {
         return true;
     }
-    let stamp = now_seconds();
+    let now = now_seconds();
     state.nodes.push(Node {
         name: String::from("/"),
         parent: 0,
@@ -578,9 +710,9 @@ pub fn init() -> bool {
         is_dir: true,
         size: 0,
         content: Vec::new(),
-        atime: stamp,
-        mtime: stamp,
-        ctime: stamp,
+        created: now,
+        modified: now,
+        accessed: now,
     });
     if let Some(mut records) = loaded {
         if !records.is_empty() {
@@ -690,19 +822,38 @@ pub fn stat(path: &str) -> Option<Entry> {
     entry(&state, index)
 }
 
-pub fn list(path: &str, uid: u32, gid: u32) -> Result<Vec<Entry>, &'static str> {
+/// Stat one path after enforcing traversal permission on its parent path.
+pub fn stat_as(path: &str, creds: Credentials) -> Result<Entry, VfsError> {
+    if let Some(entry) = crate::xhci::usb_mount::stat(path) {
+        return Ok(entry);
+    }
+    let state = TREE.lock();
+    let index = resolve_checked(&state, path, &creds)?;
+    entry(&state, index).ok_or(VfsError::new(ENOENT, "file does not exist"))
+}
+
+pub fn list_as(path: &str, creds: Credentials) -> Result<Vec<Entry>, VfsError> {
     // Below a mounted USB stick the volume is authoritative and read only, so
     // the listing comes from the stick before the tree is consulted.
     if let Some(result) = crate::xhci::usb_mount::list(path) {
-        return result;
+        return result.map_err(|message| VfsError::new(EIO, message));
     }
     let state = TREE.lock();
-    let index = resolve_in(&state, path).ok_or("directory does not exist")?;
-    if !permitted(&state.nodes[index], uid, gid, ACCESS_READ | ACCESS_EXEC) {
-        return Err("permission denied");
+    let index = resolve_checked(&state, path, &creds).map_err(|error| {
+        if error.code == ENOENT || error.code == ENOTDIR {
+            error.with_message("directory does not exist")
+        } else {
+            error
+        }
+    })?;
+    let node = &state.nodes[index];
+    if !node.is_dir {
+        return Err(VfsError::new(ENOTDIR, "not a directory"));
     }
+    permissions::check_list(node.mode, node.uid, node.gid, &creds)
+        .map_err(|_| VfsError::permission_denied())?;
     let mut result = Vec::new();
-    for child in &state.nodes[index].children {
+    for child in &node.children {
         if let Some(item) = entry(&state, *child) {
             result.push(item);
         }
@@ -711,28 +862,140 @@ pub fn list(path: &str, uid: u32, gid: u32) -> Result<Vec<Entry>, &'static str> 
     Ok(result)
 }
 
-pub fn mkdir(path: &str, uid: u32, gid: u32) -> Result<Entry, &'static str> {
-    mkdir_mode(path, uid, gid, MODE_DIR)
+pub fn list(path: &str, uid: u32, gid: u32) -> Result<Vec<Entry>, &'static str> {
+    list_as(path, Credentials::from_uid_gid(uid, gid)).map_err(|error| error.message)
 }
 
-/// Create a directory with the given permission bits (already masked to
-/// 0o777 by the caller).
-pub fn mkdir_mode(path: &str, uid: u32, gid: u32, mode: u16) -> Result<Entry, &'static str> {
-    let mode = mode & 0o777;
+/// Create a directory with the process umask applied to 0777.
+pub fn mkdir_as(path: &str, creds: Credentials) -> Result<Entry, VfsError> {
+    let mode = permissions::dir_create_mode(creds.umask);
     let mut mirrored = false;
     let result = {
         let mut state = TREE.lock();
-        if let Some(relative) = mount_relative(&state, path) {
-            if state.nodes.len() >= MAX_NODES {
-                return Err("directory table full");
+        let (parent_path, name) =
+            split_parent(path).map_err(|message| VfsError::new(EINVAL, message))?;
+        let parent = resolve_checked(&state, parent_path, &creds).map_err(|error| {
+            if error.code == ENOENT {
+                error.with_message("parent directory does not exist")
+            } else {
+                error
             }
-            // The volume is authoritative for a mounted subtree, so the disk
-            // change happens before the mirror is touched.
-            fs_mount::mkdir(&relative, uid, gid, mode)?;
+        })?;
+        if !live(&state, parent) || !state.nodes[parent].is_dir {
+            return Err(VfsError::new(ENOTDIR, "parent is not a directory"));
+        }
+        permissions::check_modify_dir(
+            state.nodes[parent].mode,
+            state.nodes[parent].uid,
+            state.nodes[parent].gid,
+            &creds,
+        )
+        .map_err(|_| VfsError::permission_denied())?;
+        if state.nodes[parent]
+            .children
+            .iter()
+            .any(|child| state.nodes[*child].alive && state.nodes[*child].name == name)
+        {
+            return Err(VfsError::new(EEXIST, "name already exists"));
+        }
+        if state.nodes.len() >= MAX_NODES {
+            return Err(storage_error("directory table full"));
+        }
+        if let Some(relative) = mount_relative(&state, path) {
+            if name.is_empty() || name.len() > NAME_MAX {
+                return Err(VfsError::new(EINVAL, "invalid directory name"));
+            }
+            fs_mount::mkdir(&relative, creds.uid, creds.gid, mode).map_err(storage_error)?;
             mirrored = true;
         }
-        let index = mkdir_at(&mut state, path, uid, gid, mode)?;
-        entry(&state, index).ok_or("directory disappeared")
+        let index = push_node(&mut state, parent, name, creds.uid, creds.gid, mode)
+            .map_err(storage_error)?;
+        entry(&state, index).ok_or(storage_error("directory disappeared"))
+    };
+    if result.is_ok() && !mirrored {
+        let _ = persist();
+    }
+    result
+}
+
+pub fn mkdir(path: &str, uid: u32, gid: u32) -> Result<Entry, &'static str> {
+    mkdir_as(path, Credentials::from_uid_gid(uid, gid)).map_err(|error| error.message)
+}
+
+/// Create a directory with explicit permission bits (no umask applied); used by
+/// the Linux syscall layer where the caller already applied its own rules.
+pub fn mkdir_mode(path: &str, uid: u32, gid: u32, mode: u16) -> Result<Entry, &'static str> {
+    mkdir_mode_checked(path, uid, gid, mode).map_err(|error| error.message)
+}
+
+fn mkdir_mode_checked(path: &str, uid: u32, gid: u32, mode: u16) -> Result<Entry, VfsError> {
+    let creds = Credentials::from_uid_gid(uid, gid);
+    let mode = permissions::normalize_mode(mode);
+    let mut mirrored = false;
+    let result = {
+        let mut state = TREE.lock();
+        let (parent_path, name) =
+            split_parent(path).map_err(|message| VfsError::new(EINVAL, message))?;
+        let parent = resolve_checked(&state, parent_path, &creds).map_err(|error| {
+            if error.code == ENOENT {
+                error.with_message("parent directory does not exist")
+            } else {
+                error
+            }
+        })?;
+        if !live(&state, parent) || !state.nodes[parent].is_dir {
+            return Err(VfsError::new(ENOTDIR, "parent is not a directory"));
+        }
+        permissions::check_modify_dir(
+            state.nodes[parent].mode,
+            state.nodes[parent].uid,
+            state.nodes[parent].gid,
+            &creds,
+        )
+        .map_err(|_| VfsError::permission_denied())?;
+        if state.nodes[parent]
+            .children
+            .iter()
+            .any(|child| state.nodes[*child].alive && state.nodes[*child].name == name)
+        {
+            return Err(VfsError::new(EEXIST, "name already exists"));
+        }
+        if state.nodes.len() >= MAX_NODES {
+            return Err(storage_error("directory table full"));
+        }
+        if let Some(relative) = mount_relative(&state, path) {
+            if name.is_empty() || name.len() > NAME_MAX {
+                return Err(VfsError::new(EINVAL, "invalid directory name"));
+            }
+            fs_mount::mkdir(&relative, creds.uid, creds.gid, mode).map_err(storage_error)?;
+            mirrored = true;
+        }
+        let index = push_node(&mut state, parent, name, creds.uid, creds.gid, mode)
+            .map_err(storage_error)?;
+        entry(&state, index).ok_or(storage_error("directory disappeared"))
+    };
+    if result.is_ok() && !mirrored {
+        let _ = persist();
+    }
+    result
+}
+
+pub fn rmdir_as(path: &str, creds: Credentials) -> Result<(), VfsError> {
+    let mut mirrored = false;
+    let result = {
+        let mut state = TREE.lock();
+        let node = remove_checked(&mut state, path, &creds, true)?;
+        let (parent_path, _) =
+            split_parent(path).map_err(|message| VfsError::new(EINVAL, message))?;
+        let parent = resolve_checked(&state, parent_path, &creds)?;
+        if let Some(relative) = mount_relative(&state, path) {
+            fs_mount::rmdir(&relative).map_err(storage_error)?;
+            mirrored = true;
+        }
+        state.nodes[node].alive = false;
+        state.nodes[node].children.clear();
+        state.nodes[parent].children.retain(|child| *child != node);
+        Ok(())
     };
     if result.is_ok() && !mirrored {
         let _ = persist();
@@ -741,54 +1004,88 @@ pub fn mkdir_mode(path: &str, uid: u32, gid: u32, mode: u16) -> Result<Entry, &'
 }
 
 pub fn rmdir(path: &str, uid: u32, gid: u32) -> Result<(), &'static str> {
-    let mut mirrored = false;
-    let result = {
-        let mut state = TREE.lock();
-        if let Some(relative) = mount_relative(&state, path) {
-            fs_mount::rmdir(&relative)?;
-            mirrored = true;
-        }
-        remove_at(&mut state, path, uid, gid)
-    };
-    if result.is_ok() && !mirrored {
-        let _ = persist();
-    }
-    result
+    rmdir_as(path, Credentials::from_uid_gid(uid, gid)).map_err(|error| error.message)
 }
 
 /// Move or rename a file or directory inside the VFS. The package manager
 /// stages an install in a temporary directory and commits it with one rename.
 /// Paths inside a mounted AngelFS volume are refused because that mirror has
 /// no rename operation.
-pub fn rename(from: &str, to: &str, uid: u32, gid: u32) -> Result<(), &'static str> {
+pub fn rename_as(from: &str, to: &str, creds: Credentials) -> Result<(), VfsError> {
     let mut state = TREE.lock();
+    let mut mirrored = false;
     if let Some(point) = state.mount.as_ref() {
-        if under_path(point, from) || under_path(point, to) {
-            return Err("rename is not supported inside a mounted volume");
+        let from_inside = under_path(point, from);
+        let to_inside = under_path(point, to);
+        if from_inside || to_inside {
+            if !(from_inside && to_inside) {
+                return Err(VfsError::new(EINVAL, "rename cannot cross the mount point"));
+            }
+            let relative_from = mount_relative(&state, from)
+                .ok_or(VfsError::new(EINVAL, "cannot rename the mount point"))?;
+            let relative_to = mount_relative(&state, to)
+                .ok_or(VfsError::new(EINVAL, "cannot rename the mount point"))?;
+            fs_mount::rename(&relative_from, &relative_to).map_err(storage_error)?;
+            mirrored = true;
         }
     }
-    let (from_parent_path, _from_name) = split_parent(from)?;
-    let (to_parent_path, to_name) = split_parent(to)?;
-    let from_parent = resolve_in(&state, from_parent_path).ok_or("source parent directory does not exist")?;
-    let to_parent = resolve_in(&state, to_parent_path).ok_or("destination parent directory does not exist")?;
-    let source = resolve_in(&state, from).ok_or("source does not exist")?;
+    let (from_parent_path, _from_name) =
+        split_parent(from).map_err(|message| VfsError::new(EINVAL, message))?;
+    let (to_parent_path, to_name) =
+        split_parent(to).map_err(|message| VfsError::new(EINVAL, message))?;
+    let from_parent = resolve_checked(&state, from_parent_path, &creds).map_err(|error| {
+        if error.code == ENOENT {
+            error.with_message("source parent directory does not exist")
+        } else {
+            error
+        }
+    })?;
+    let to_parent = resolve_checked(&state, to_parent_path, &creds).map_err(|error| {
+        if error.code == ENOENT {
+            error.with_message("destination parent directory does not exist")
+        } else {
+            error
+        }
+    })?;
+    let source = resolve_checked(&state, from, &creds).map_err(|error| {
+        if error.code == ENOENT {
+            error.with_message("source does not exist")
+        } else {
+            error
+        }
+    })?;
     if source == 0 {
-        return Err("cannot rename the root directory");
+        return Err(VfsError::new(EINVAL, "cannot rename the root directory"));
     }
     if !live(&state, source) {
-        return Err("source does not exist");
+        return Err(VfsError::new(ENOENT, "source does not exist"));
     }
     if !live(&state, from_parent) || !state.nodes[from_parent].is_dir {
-        return Err("source parent is not a directory");
+        return Err(VfsError::new(
+            ENOTDIR,
+            "source parent is not a directory",
+        ));
     }
     if !live(&state, to_parent) || !state.nodes[to_parent].is_dir {
-        return Err("destination parent is not a directory");
+        return Err(VfsError::new(
+            ENOTDIR,
+            "destination parent is not a directory",
+        ));
     }
-    if !permitted(&state.nodes[from_parent], uid, gid, ACCESS_WRITE | ACCESS_EXEC)
-        || !permitted(&state.nodes[to_parent], uid, gid, ACCESS_WRITE | ACCESS_EXEC)
-    {
-        return Err("permission denied");
-    }
+    permissions::check_modify_dir(
+        state.nodes[from_parent].mode,
+        state.nodes[from_parent].uid,
+        state.nodes[from_parent].gid,
+        &creds,
+    )
+    .map_err(|_| VfsError::permission_denied())?;
+    permissions::check_modify_dir(
+        state.nodes[to_parent].mode,
+        state.nodes[to_parent].uid,
+        state.nodes[to_parent].gid,
+        &creds,
+    )
+    .map_err(|_| VfsError::permission_denied())?;
     if state.nodes[to_parent]
         .children
         .iter()
@@ -800,12 +1097,15 @@ pub fn rename(from: &str, to: &str, uid: u32, gid: u32) -> Result<(), &'static s
                 .unwrap_or(false)
         })
     {
-        return Err("destination already exists");
+        return Err(VfsError::new(EEXIST, "destination already exists"));
     }
     let mut cursor = to_parent;
     loop {
         if cursor == source {
-            return Err("cannot move a directory into itself");
+            return Err(VfsError::new(
+                EINVAL,
+                "cannot move a directory into itself",
+            ));
         }
         if cursor == 0 {
             break;
@@ -817,9 +1117,120 @@ pub fn rename(from: &str, to: &str, uid: u32, gid: u32) -> Result<(), &'static s
     state.nodes[source].parent = to_parent;
     state.nodes[source].name = String::from(to_name);
     drop(state);
-    let _ = persist();
-    let _ = persist_files();
+    if !mirrored {
+        let _ = persist();
+        let _ = persist_files();
+    }
     Ok(())
+}
+
+pub fn rename(from: &str, to: &str, uid: u32, gid: u32) -> Result<(), &'static str> {
+    rename_as(from, to, Credentials::from_uid_gid(uid, gid)).map_err(|error| error.message)
+}
+
+pub fn create_file_mode_as(
+    path: &str,
+    content: &[u8],
+    creds: Credentials,
+    requested_mode: u16,
+) -> Result<Entry, VfsError> {
+    if content.len() > FILE_CONTENT_MAX {
+        return Err(storage_error("file content exceeds 262144 bytes"));
+    }
+    let mode = permissions::apply_umask(requested_mode, creds.umask);
+    let mut mirrored = false;
+    let result = {
+        let mut state = TREE.lock();
+        let (parent_path, name) =
+            split_parent(path).map_err(|message| VfsError::new(EINVAL, message))?;
+        let parent = resolve_checked(&state, parent_path, &creds).map_err(|error| {
+            if error.code == ENOENT {
+                error.with_message("parent directory does not exist")
+            } else {
+                error
+            }
+        })?;
+        if !live(&state, parent) || !state.nodes[parent].is_dir {
+            return Err(VfsError::new(ENOTDIR, "parent is not a directory"));
+        }
+        permissions::check_modify_dir(
+            state.nodes[parent].mode,
+            state.nodes[parent].uid,
+            state.nodes[parent].gid,
+            &creds,
+        )
+        .map_err(|_| VfsError::permission_denied())?;
+        if state.nodes[parent]
+            .children
+            .iter()
+            .any(|child| state.nodes[*child].alive && state.nodes[*child].name == name)
+        {
+            return Err(VfsError::new(EEXIST, "name already exists"));
+        }
+        if state.nodes.len() >= MAX_NODES {
+            return Err(storage_error("VFS node table full"));
+        }
+        if live_file_count(&state) >= MAX_FILES {
+            return Err(storage_error("file table full"));
+        }
+        if let Some(relative) = mount_relative(&state, path) {
+            fs_mount::create_file(&relative, creds.uid, creds.gid, mode).map_err(storage_error)?;
+            if !content.is_empty() {
+                fs_mount::write_file(&relative, content).map_err(storage_error)?;
+            }
+            mirrored = true;
+        }
+        let mirrored_info = if mirrored {
+            match mount_relative(&state, path) {
+                Some(relative) => fs_mount::stat(&relative).ok(),
+                None => None,
+            }
+        } else {
+            None
+        };
+        let index = if mirrored {
+            push_mirrored_file(
+                &mut state,
+                parent,
+                name,
+                creds.uid,
+                creds.gid,
+                mode,
+                content.len(),
+            )
+            .map_err(storage_error)?
+        } else {
+            push_file(
+                &mut state,
+                parent,
+                name,
+                creds.uid,
+                creds.gid,
+                mode,
+                content,
+            )
+            .map_err(storage_error)?
+        };
+        if let Some(info) = mirrored_info {
+            let node = &mut state.nodes[index];
+            node.created = info.created;
+            node.modified = info.modified;
+            node.accessed = info.accessed;
+        }
+        entry(&state, index).ok_or(storage_error("file disappeared"))
+    };
+    if result.is_ok() && !mirrored {
+        let _ = persist_files();
+    }
+    result
+}
+
+pub fn create_file_as(
+    path: &str,
+    content: &[u8],
+    creds: Credentials,
+) -> Result<Entry, VfsError> {
+    create_file_mode_as(path, content, creds, 0o666)
 }
 
 pub fn create_file(
@@ -828,10 +1239,12 @@ pub fn create_file(
     uid: u32,
     gid: u32,
 ) -> Result<Entry, &'static str> {
-    create_file_mode(path, content, uid, gid, MODE_FILE)
+    create_file_as(path, content, Credentials::from_uid_gid(uid, gid))
+        .map_err(|error| error.message)
 }
 
-/// Create a file with the given permission bits (already masked to 0o777).
+/// Create a file with explicit permission bits (no umask applied); used by the
+/// Linux syscall layer.
 pub fn create_file_mode(
     path: &str,
     content: &[u8],
@@ -839,44 +1252,69 @@ pub fn create_file_mode(
     gid: u32,
     mode: u16,
 ) -> Result<Entry, &'static str> {
-    let mode = mode & 0o777;
+    let creds = Credentials::from_uid_gid(uid, gid).with_umask(0);
+    create_file_mode_as(path, content, creds, mode)
+        .map_err(|error| error.message)
+}
+
+pub fn write_file_as(
+    path: &str,
+    content: &[u8],
+    creds: Credentials,
+) -> Result<Entry, VfsError> {
+    if content.len() > FILE_CONTENT_MAX {
+        return Err(storage_error("file content exceeds 262144 bytes"));
+    }
     let mut mirrored = false;
+    let stamp = now_seconds();
     let result = {
         let mut state = TREE.lock();
-        let (parent_path, name) = split_parent(path)?;
-        let parent = resolve_in(&state, parent_path).ok_or("parent directory does not exist")?;
-        if !live(&state, parent) || !state.nodes[parent].is_dir {
-            return Err("parent is not a directory");
+        let index = resolve_checked(&state, path, &creds).map_err(|error| {
+            if error.code == ENOENT {
+                error.with_message("file does not exist")
+            } else {
+                error
+            }
+        })?;
+        if !live(&state, index) {
+            return Err(VfsError::new(ENOENT, "file is gone"));
         }
-        if !permitted(&state.nodes[parent], uid, gid, ACCESS_WRITE | ACCESS_EXEC) {
-            return Err("permission denied");
+        if state.nodes[index].is_dir {
+            return Err(VfsError::new(EINVAL, "not a regular file"));
         }
-        if state.nodes[parent]
-            .children
-            .iter()
-            .any(|child| state.nodes[*child].alive && state.nodes[*child].name == name)
-        {
-            return Err("name already exists");
-        }
+        permissions::check_write(
+            state.nodes[index].mode,
+            state.nodes[index].uid,
+            state.nodes[index].gid,
+            &creds,
+        )
+        .map_err(|_| VfsError::permission_denied())?;
         if let Some(relative) = mount_relative(&state, path) {
-            if state.nodes.len() >= MAX_NODES {
-                return Err("VFS node table full");
-            }
-            if live_file_count(&state) >= MAX_FILES {
-                return Err("file table full");
-            }
-            fs_mount::create_file(&relative, uid, gid, mode)?;
-            if !content.is_empty() {
-                fs_mount::write_file(&relative, content)?;
-            }
+            fs_mount::write_file(&relative, content).map_err(storage_error)?;
+            state.nodes[index].content.clear();
+            state.nodes[index].size = content.len();
+            state.nodes[index].modified = stamp;
+            state.nodes[index].created = stamp;
             mirrored = true;
-        }
-        let index = if mirrored {
-            push_mirrored_file(&mut state, parent, name, uid, gid, mode, content.len())?
         } else {
-            push_file(&mut state, parent, name, uid, gid, mode, content)?
+            state.nodes[index].content.clear();
+            state.nodes[index].content.extend_from_slice(content);
+            state.nodes[index].size = content.len();
+            state.nodes[index].modified = stamp;
+            state.nodes[index].created = stamp;
+        }
+        let modified = if mirrored {
+            match mount_relative(&state, path) {
+                Some(relative) => fs_mount::stat(&relative)
+                    .map(|info| info.modified)
+                    .unwrap_or_else(|_| now_seconds()),
+                None => now_seconds(),
+            }
+        } else {
+            now_seconds()
         };
-        entry(&state, index).ok_or("file disappeared")
+        state.nodes[index].modified = modified;
+        entry(&state, index).ok_or(storage_error("file disappeared"))
     };
     if result.is_ok() && !mirrored {
         let _ = persist_files();
@@ -884,44 +1322,14 @@ pub fn create_file_mode(
     result
 }
 
-pub fn write_file(path: &str, content: &[u8], uid: u32, gid: u32) -> Result<Entry, &'static str> {
-    if content.len() > FILE_CONTENT_MAX {
-        return Err("file content exceeds 262144 bytes");
-    }
-    let mut mirrored = false;
-    let stamp = now_seconds();
-    let result = {
-        let mut state = TREE.lock();
-        let index = resolve_in(&state, path).ok_or("file does not exist")?;
-        if !live(&state, index) {
-            return Err("file does not exist");
-        }
-        if state.nodes[index].is_dir {
-            return Err("not a regular file");
-        }
-        if !permitted(&state.nodes[index], uid, gid, ACCESS_WRITE) {
-            return Err("permission denied");
-        }
-        if let Some(relative) = mount_relative(&state, path) {
-            fs_mount::write_file(&relative, content)?;
-            state.nodes[index].content.clear();
-            state.nodes[index].size = content.len();
-            state.nodes[index].mtime = stamp;
-            state.nodes[index].ctime = stamp;
-            mirrored = true;
-        } else {
-            state.nodes[index].content.clear();
-            state.nodes[index].content.extend_from_slice(content);
-            state.nodes[index].size = content.len();
-            state.nodes[index].mtime = stamp;
-            state.nodes[index].ctime = stamp;
-        }
-        entry(&state, index).ok_or("file disappeared")
-    };
-    if result.is_ok() && !mirrored {
-        let _ = persist_files();
-    }
-    result
+pub fn write_file(
+    path: &str,
+    content: &[u8],
+    uid: u32,
+    gid: u32,
+) -> Result<Entry, &'static str> {
+    write_file_as(path, content, Credentials::from_uid_gid(uid, gid))
+        .map_err(|error| error.message)
 }
 
 /// Write `data` at `offset` without changing bytes outside the range. A gap
@@ -934,32 +1342,52 @@ pub fn write_at(
     uid: u32,
     gid: u32,
 ) -> Result<usize, &'static str> {
+    let creds = Credentials::from_uid_gid(uid, gid);
+    write_at_as(path, offset, data, creds).map_err(|error| error.message)
+}
+
+pub fn write_at_as(
+    path: &str,
+    offset: usize,
+    data: &[u8],
+    creds: Credentials,
+) -> Result<usize, VfsError> {
     let end = offset
         .checked_add(data.len())
-        .ok_or("file content exceeds 262144 bytes")?;
+        .ok_or_else(|| storage_error("file content exceeds 262144 bytes"))?;
     if end > FILE_CONTENT_MAX {
-        return Err("file content exceeds 262144 bytes");
+        return Err(storage_error("file content exceeds 262144 bytes"));
     }
     let mut mirrored = false;
     let stamp = now_seconds();
     let result = {
         let mut state = TREE.lock();
-        let index = resolve_in(&state, path).ok_or("file does not exist")?;
+        let index = resolve_checked(&state, path, &creds).map_err(|error| {
+            if error.code == ENOENT {
+                error.with_message("file does not exist")
+            } else {
+                error
+            }
+        })?;
         if !live(&state, index) {
-            return Err("file does not exist");
+            return Err(VfsError::new(ENOENT, "file does not exist"));
         }
         if state.nodes[index].is_dir {
-            return Err("not a regular file");
+            return Err(VfsError::new(EINVAL, "not a regular file"));
         }
-        if !permitted(&state.nodes[index], uid, gid, ACCESS_WRITE) {
-            return Err("permission denied");
-        }
+        permissions::check_write(
+            state.nodes[index].mode,
+            state.nodes[index].uid,
+            state.nodes[index].gid,
+            &creds,
+        )
+        .map_err(|_| VfsError::permission_denied())?;
         if let Some(relative) = mount_relative(&state, path) {
-            fs_mount::write_at(&relative, offset, data)?;
+            fs_mount::write_at(&relative, offset, data).map_err(storage_error)?;
             let node = &mut state.nodes[index];
             node.size = node.size.max(end);
-            node.mtime = stamp;
-            node.ctime = stamp;
+            node.modified = stamp;
+            node.created = stamp;
             mirrored = true;
         } else {
             let node = &mut state.nodes[index];
@@ -971,8 +1399,8 @@ pub fn write_at(
             }
             node.content[offset..end].copy_from_slice(data);
             node.size = node.content.len();
-            node.mtime = stamp;
-            node.ctime = stamp;
+            node.modified = stamp;
+            node.created = stamp;
         }
         Ok(data.len())
     };
@@ -985,38 +1413,53 @@ pub fn write_at(
 /// Set the length of a regular file. Growing zero-fills, shrinking drops the
 /// tail; the inode size and times are updated.
 pub fn truncate(path: &str, length: usize, uid: u32, gid: u32) -> Result<(), &'static str> {
+    let creds = Credentials::from_uid_gid(uid, gid);
+    truncate_as(path, length, creds).map_err(|error| error.message)
+}
+
+pub fn truncate_as(path: &str, length: usize, creds: Credentials) -> Result<(), VfsError> {
     if length > FILE_CONTENT_MAX {
-        return Err("file content exceeds 262144 bytes");
+        return Err(storage_error("file content exceeds 262144 bytes"));
     }
     let mut mirrored = false;
     let stamp = now_seconds();
     let result = {
         let mut state = TREE.lock();
-        let index = resolve_in(&state, path).ok_or("file does not exist")?;
+        let index = resolve_checked(&state, path, &creds).map_err(|error| {
+            if error.code == ENOENT {
+                error.with_message("file does not exist")
+            } else {
+                error
+            }
+        })?;
         if !live(&state, index) {
-            return Err("file does not exist");
+            return Err(VfsError::new(ENOENT, "file does not exist"));
         }
         if state.nodes[index].is_dir {
-            return Err("not a regular file");
+            return Err(VfsError::new(EINVAL, "not a regular file"));
         }
-        if !permitted(&state.nodes[index], uid, gid, ACCESS_WRITE) {
-            return Err("permission denied");
-        }
+        permissions::check_write(
+            state.nodes[index].mode,
+            state.nodes[index].uid,
+            state.nodes[index].gid,
+            &creds,
+        )
+        .map_err(|_| VfsError::permission_denied())?;
         if let Some(relative) = mount_relative(&state, path) {
-            let mut content = fs_mount::read_file(&relative)?;
+            let mut content = fs_mount::read_file(&relative).map_err(storage_error)?;
             content.resize(length, 0);
-            fs_mount::write_file(&relative, &content)?;
+            fs_mount::write_file(&relative, &content).map_err(storage_error)?;
             let node = &mut state.nodes[index];
             node.size = length;
-            node.mtime = stamp;
-            node.ctime = stamp;
+            node.modified = stamp;
+            node.created = stamp;
             mirrored = true;
         } else {
             let node = &mut state.nodes[index];
             node.content.resize(length, 0);
             node.size = length;
-            node.mtime = stamp;
-            node.ctime = stamp;
+            node.modified = stamp;
+            node.created = stamp;
         }
         Ok(())
     };
@@ -1026,49 +1469,136 @@ pub fn truncate(path: &str, length: usize, uid: u32, gid: u32) -> Result<(), &'s
     result
 }
 
-/// True when `uid`/`gid` may overwrite `path` through [`write_file`].
+/// True when `creds` may overwrite `path` through [`write_file`].
 ///
 /// The editor asks this before it opens a file, so a file the shell account
 /// cannot write is marked read-only in the status row instead of failing at
 /// save time. The check reads the same permission bits `write_file` enforces;
 /// write_file still wins if the two disagree.
-pub fn writable(path: &str, uid: u32, gid: u32) -> bool {
+pub fn writable_as(path: &str, creds: Credentials) -> bool {
     let state = TREE.lock();
-    let Some(index) = resolve_in(&state, path) else {
+    let Ok(index) = resolve_checked(&state, path, &creds) else {
         return false;
     };
     if !live(&state, index) || state.nodes[index].is_dir {
         return false;
     }
-    permitted(&state.nodes[index], uid, gid, ACCESS_WRITE)
+    permissions::check_write(
+        state.nodes[index].mode,
+        state.nodes[index].uid,
+        state.nodes[index].gid,
+        &creds,
+    )
+    .is_ok()
+}
+
+pub fn writable(path: &str, uid: u32, gid: u32) -> bool {
+    writable_as(path, Credentials::from_uid_gid(uid, gid))
+}
+
+pub fn read_file_as(path: &str, creds: Credentials) -> Result<Vec<u8>, VfsError> {
+    if let Some(result) = crate::xhci::usb_mount::read_file(path) {
+        return result.map_err(|message| VfsError::new(EIO, message));
+    }
+    let mut state = TREE.lock();
+    let index = resolve_checked(&state, path, &creds).map_err(|error| {
+        if error.code == ENOENT {
+            error.with_message("file does not exist")
+        } else {
+            error
+        }
+    })?;
+    if !live(&state, index) || state.nodes[index].is_dir {
+        return Err(VfsError::new(EINVAL, "not a regular file"));
+    }
+    permissions::check_read(
+        state.nodes[index].mode,
+        state.nodes[index].uid,
+        state.nodes[index].gid,
+        &creds,
+    )
+    .map_err(|_| VfsError::permission_denied())?;
+    if let Some(relative) = mount_relative(&state, path) {
+        state.nodes[index].accessed = now_seconds();
+        drop(state);
+        let result = fs_mount::read_file(&relative);
+        if result.is_ok() {
+            let stamp = fs_mount::stat(&relative)
+                .map(|info| info.accessed)
+                .unwrap_or_else(|_| now_seconds());
+            let mut state = TREE.lock();
+            if let Some(index) = resolve_in(&state, path) {
+                if live(&state, index) {
+                    state.nodes[index].accessed = stamp;
+                }
+            }
+        }
+        return result.map_err(storage_error);
+    }
+    state.nodes[index].accessed = now_seconds();
+    Ok(state.nodes[index].content.clone())
 }
 
 pub fn read_file(path: &str, uid: u32, gid: u32) -> Result<Vec<u8>, &'static str> {
-    if let Some(result) = crate::xhci::usb_mount::read_file(path) {
-        return result;
-    }
-    let mut state = TREE.lock();
-    let index = resolve_in(&state, path).ok_or("file does not exist")?;
-    if !live(&state, index) || state.nodes[index].is_dir {
-        return Err("not a regular file");
-    }
-    if !permitted(&state.nodes[index], uid, gid, ACCESS_READ) {
-        return Err("permission denied");
-    }
-    if let Some(relative) = mount_relative(&state, path) {
-        state.nodes[index].atime = now_seconds();
-        drop(state);
-        return fs_mount::read_file(&relative);
-    }
-    let content = state.nodes[index].content.clone();
-    state.nodes[index].atime = now_seconds();
-    Ok(content)
+    read_file_as(path, Credentials::from_uid_gid(uid, gid)).map_err(|error| error.message)
 }
 
 /// Read up to `out.len()` bytes starting at `offset`. Files in a mounted
 /// volume are read block-wise through AngelFS without loading the rest of
 /// the file; RAM-backed files copy directly from their buffer. Returns the
 /// number of bytes copied, 0 at EOF.
+pub fn read_at_as(
+    path: &str,
+    offset: usize,
+    out: &mut [u8],
+    creds: Credentials,
+) -> Result<usize, VfsError> {
+    let mut state = TREE.lock();
+    let index = resolve_checked(&state, path, &creds).map_err(|error| {
+        if error.code == ENOENT {
+            error.with_message("file does not exist")
+        } else {
+            error
+        }
+    })?;
+    if !live(&state, index) || state.nodes[index].is_dir {
+        return Err(VfsError::new(EINVAL, "not a regular file"));
+    }
+    permissions::check_read(
+        state.nodes[index].mode,
+        state.nodes[index].uid,
+        state.nodes[index].gid,
+        &creds,
+    )
+    .map_err(|_| VfsError::permission_denied())?;
+    if let Some(relative) = mount_relative(&state, path) {
+        state.nodes[index].accessed = now_seconds();
+        drop(state);
+        let result = fs_mount::read_at(&relative, offset, out);
+        if result.is_ok() {
+            let stamp = fs_mount::stat(&relative)
+                .map(|info| info.accessed)
+                .unwrap_or_else(|_| now_seconds());
+            let mut state = TREE.lock();
+            if let Some(index) = resolve_in(&state, path) {
+                if live(&state, index) {
+                    state.nodes[index].accessed = stamp;
+                }
+            }
+        }
+        return result.map_err(storage_error);
+    }
+    let content = &state.nodes[index].content;
+    if offset >= content.len() || out.is_empty() {
+        state.nodes[index].accessed = now_seconds();
+        return Ok(0);
+    }
+    let amount = out.len().min(content.len() - offset);
+    out[..amount].copy_from_slice(&content[offset..offset + amount]);
+    state.nodes[index].accessed = now_seconds();
+    Ok(amount)
+}
+
 pub fn read_at(
     path: &str,
     offset: usize,
@@ -1076,44 +1606,48 @@ pub fn read_at(
     uid: u32,
     gid: u32,
 ) -> Result<usize, &'static str> {
-    let mut state = TREE.lock();
-    let index = resolve_in(&state, path).ok_or("file does not exist")?;
-    if !live(&state, index) || state.nodes[index].is_dir {
-        return Err("not a regular file");
-    }
-    if !permitted(&state.nodes[index], uid, gid, ACCESS_READ) {
-        return Err("permission denied");
-    }
-    if let Some(relative) = mount_relative(&state, path) {
-        state.nodes[index].atime = now_seconds();
-        drop(state);
-        return fs_mount::read_at(&relative, offset, out);
-    }
-    let content = &state.nodes[index].content;
-    if offset >= content.len() || out.is_empty() {
-        return Ok(0);
-    }
-    let amount = out.len().min(content.len() - offset);
-    out[..amount].copy_from_slice(&content[offset..offset + amount]);
-    state.nodes[index].atime = now_seconds();
-    Ok(amount)
+    read_at_as(path, offset, out, Credentials::from_uid_gid(uid, gid))
+        .map_err(|error| error.message)
 }
 
-pub fn unlink(path: &str, uid: u32, gid: u32) -> Result<(), &'static str> {
+/// Read a file for execution: execute permission is enforced, read permission
+/// is not required (as on Unix).
+pub fn execute_file_as(path: &str, creds: Credentials) -> Result<Vec<u8>, VfsError> {
+    let state = TREE.lock();
+    let index = resolve_checked(&state, path, &creds).map_err(|error| {
+        if error.code == ENOENT {
+            error.with_message("file does not exist")
+        } else {
+            error
+        }
+    })?;
+    if !live(&state, index) || state.nodes[index].is_dir {
+        return Err(VfsError::new(EINVAL, "not a regular file"));
+    }
+    permissions::check_execute(
+        state.nodes[index].mode,
+        state.nodes[index].uid,
+        state.nodes[index].gid,
+        &creds,
+    )
+    .map_err(|_| VfsError::permission_denied())?;
+    if let Some(relative) = mount_relative(&state, path) {
+        drop(state);
+        return fs_mount::read_file(&relative).map_err(storage_error);
+    }
+    Ok(state.nodes[index].content.clone())
+}
+
+pub fn unlink_as(path: &str, creds: Credentials) -> Result<(), VfsError> {
     let mut mirrored = false;
     let result = {
         let mut state = TREE.lock();
-        let (parent_path, _name) = split_parent(path)?;
-        let parent = resolve_in(&state, parent_path).ok_or("parent directory does not exist")?;
-        let index = resolve_in(&state, path).ok_or("file does not exist")?;
-        if state.nodes[index].is_dir {
-            return Err("not a regular file");
-        }
-        if !permitted(&state.nodes[parent], uid, gid, ACCESS_WRITE | ACCESS_EXEC) {
-            return Err("permission denied");
-        }
+        let index = remove_checked(&mut state, path, &creds, false)?;
+        let (parent_path, _) =
+            split_parent(path).map_err(|message| VfsError::new(EINVAL, message))?;
+        let parent = resolve_checked(&state, parent_path, &creds)?;
         if let Some(relative) = mount_relative(&state, path) {
-            fs_mount::unlink(&relative)?;
+            fs_mount::unlink(&relative).map_err(storage_error)?;
             mirrored = true;
         }
         let stamp = now_seconds();
@@ -1121,8 +1655,8 @@ pub fn unlink(path: &str, uid: u32, gid: u32) -> Result<(), &'static str> {
         state.nodes[index].size = 0;
         state.nodes[index].content.clear();
         state.nodes[parent].children.retain(|child| *child != index);
-        state.nodes[parent].mtime = stamp;
-        state.nodes[parent].ctime = stamp;
+        state.nodes[parent].modified = stamp;
+        state.nodes[parent].created = stamp;
         Ok(())
     };
     if result.is_ok() && !mirrored {
@@ -1131,14 +1665,94 @@ pub fn unlink(path: &str, uid: u32, gid: u32) -> Result<(), &'static str> {
     result
 }
 
-pub fn chdir(path: &str, uid: u32, gid: u32) -> Result<Entry, &'static str> {
+pub fn unlink(path: &str, uid: u32, gid: u32) -> Result<(), &'static str> {
+    unlink_as(path, Credentials::from_uid_gid(uid, gid)).map_err(|error| error.message)
+}
+
+pub fn chdir_as(path: &str, creds: Credentials) -> Result<Entry, VfsError> {
     let mut state = TREE.lock();
-    let index = resolve_in(&state, path).ok_or("directory does not exist")?;
-    if !permitted(&state.nodes[index], uid, gid, ACCESS_EXEC) {
-        return Err("permission denied");
+    let index = resolve_checked(&state, path, &creds)
+        .map_err(|error| error.with_message("directory does not exist"))?;
+    if !state.nodes[index].is_dir {
+        return Err(VfsError::new(ENOTDIR, "not a directory"));
     }
+    permissions::check_traverse(
+        state.nodes[index].mode,
+        state.nodes[index].uid,
+        state.nodes[index].gid,
+        &creds,
+    )
+    .map_err(|_| VfsError::permission_denied())?;
     state.cwd = index;
-    entry(&state, index).ok_or("directory disappeared")
+    entry(&state, index).ok_or(storage_error("directory disappeared"))
+}
+
+pub fn chdir(path: &str, uid: u32, gid: u32) -> Result<Entry, &'static str> {
+    chdir_as(path, Credentials::from_uid_gid(uid, gid)).map_err(|error| error.message)
+}
+
+/// Change mode bits. Root or the owner may chmod; other users get EPERM.
+pub fn chmod_as(path: &str, creds: Credentials, mode: u16) -> Result<Entry, VfsError> {
+    let mode = permissions::normalize_mode(mode);
+    let mut mirrored = false;
+    let result = {
+        let mut state = TREE.lock();
+        let index = resolve_checked(&state, path, &creds)?;
+        permissions::check_chmod(state.nodes[index].uid, &creds)
+            .map_err(|_| VfsError::not_permitted())?;
+        if let Some(relative) = mount_relative(&state, path) {
+            fs_mount::chmod(&relative, mode).map_err(storage_error)?;
+            mirrored = true;
+        }
+        state.nodes[index].mode = mode;
+        entry(&state, index).ok_or(storage_error("file disappeared"))
+    };
+    if let Ok(item) = &result {
+        if !mirrored {
+            if item.is_dir {
+                let _ = persist();
+            } else {
+                let _ = persist_files();
+            }
+        }
+    }
+    result
+}
+
+/// Change owner and/or group. Only root may chown; other users get EPERM.
+pub fn chown_as(
+    path: &str,
+    creds: Credentials,
+    uid: Option<u32>,
+    gid: Option<u32>,
+) -> Result<Entry, VfsError> {
+    permissions::check_chown(&creds).map_err(|_| VfsError::not_permitted())?;
+    let mut mirrored = false;
+    let result = {
+        let mut state = TREE.lock();
+        let index = resolve_checked(&state, path, &creds)?;
+        if let Some(relative) = mount_relative(&state, path) {
+            fs_mount::chown(&relative, uid, gid).map_err(storage_error)?;
+            mirrored = true;
+        }
+        if let Some(uid) = uid {
+            state.nodes[index].uid = uid;
+        }
+        if let Some(gid) = gid {
+            state.nodes[index].gid = gid;
+        }
+        entry(&state, index).ok_or(storage_error("file disappeared"))
+    };
+    if let Ok(item) = &result {
+        if !mirrored {
+            if item.is_dir {
+                let _ = persist();
+            } else {
+                let _ = persist_files();
+            }
+        }
+    }
+    result
 }
 
 /// True when the current working directory is `path`.
@@ -1192,7 +1806,8 @@ pub fn create_home(name: &str, uid: u32, gid: u32) -> Result<Entry, &'static str
         }
         return Err("home exists and is not a directory");
     }
-    let index = mkdir_at(&mut state, &path, 0, 0, MODE_DIR)?;
+    let root = Credentials::root();
+    let index = mkdir_at(&mut state, &path, &root, MODE_DIR).map_err(|error| error.message)?;
     state.nodes[index].uid = uid;
     state.nodes[index].gid = gid;
     let created = entry(&state, index).ok_or("home disappeared")?;
@@ -1235,8 +1850,8 @@ fn import_node(state: &mut State, path: &str, info: &EntryInfo) -> bool {
     let Some(parent) = resolve_in(state, parent_path) else {
         return false;
     };
-    if info.is_dir {
-        push_node(state, parent, name, info.uid, info.gid, info.mode).is_ok()
+    let result = if info.is_dir {
+        push_node(state, parent, name, info.uid, info.gid, info.mode)
     } else {
         push_mirrored_file(
             state,
@@ -1247,8 +1862,15 @@ fn import_node(state: &mut State, path: &str, info: &EntryInfo) -> bool {
             info.mode,
             info.size as usize,
         )
-        .is_ok()
-    }
+    };
+    let Ok(index) = result else {
+        return false;
+    };
+    let node = &mut state.nodes[index];
+    node.created = info.created;
+    node.modified = info.modified;
+    node.accessed = info.accessed;
+    true
 }
 
 fn detach_subtree(state: &mut State, index: usize) {
@@ -1275,6 +1897,7 @@ pub fn mount_angelfs(point: &str, uid: u32, gid: u32) -> Result<(), &'static str
     if state.mount.is_some() {
         return Err("an AngelFS volume is already mounted");
     }
+    let creds = Credentials::from_uid_gid(uid, gid);
     let index = resolve_in(&state, point).ok_or("mount point does not exist")?;
     if index == 0 {
         return Err("cannot mount over the root directory");
@@ -1282,7 +1905,7 @@ pub fn mount_angelfs(point: &str, uid: u32, gid: u32) -> Result<(), &'static str
     if !state.nodes[index].is_dir {
         return Err("mount point is not a directory");
     }
-    if !permitted(&state.nodes[index], uid, gid, ACCESS_WRITE | ACCESS_EXEC) {
+    if !permitted(&state.nodes[index], &creds, permissions::MODE_WRITE | permissions::MODE_EXEC) {
         return Err("permission denied");
     }
     if state.nodes[index]
@@ -1447,6 +2070,150 @@ pub fn self_test() -> (usize, usize) {
             && write_file("/tmp/vfs-owned-note", b"intruder", 2000, 2000).is_err()
             && unlink("/tmp/vfs-owned-note", 1000, 1000).is_ok(),
     );
+
+    // Permission metadata, matrix enforcement, umask, chmod and chown.
+    check(
+        stat("/etc")
+            .map(|item| item.uid == 0 && item.gid == 0 && item.mode == MODE_DIR)
+            .unwrap_or(false),
+    );
+    check(
+        stat("/home/angel")
+            .map(|item| item.uid == 1000 && item.gid == 1000 && item.mode == MODE_DIR)
+            .unwrap_or(false),
+    );
+    let root = Credentials::root();
+    let owner = Credentials::from_uid_gid(1000, 1000);
+    check(
+        create_file_as("/etc/vfs-denied", b"x", owner)
+            .err()
+            .map(|error| error.code)
+            == Some(EACCES),
+    );
+    let group = Credentials::with_groups(3000, 3000, &[2000]);
+    let other = Credentials::from_uid_gid(3000, 3000);
+    check(mkdir_as("/tmp/vfs-perm", root).is_ok());
+    check(chmod_as("/tmp/vfs-perm", root, 0o777).is_ok());
+    check(create_file_mode_as("/tmp/vfs-perm/file", b"data", root, 0o600).is_ok());
+    check(chown_as("/tmp/vfs-perm/file", root, Some(1000), Some(2000)).is_ok());
+    check(
+        stat("/tmp/vfs-perm/file")
+            .map(|item| item.uid == 1000 && item.gid == 2000 && item.mode == 0o600)
+            .unwrap_or(false),
+    );
+    check(
+        read_file_as("/tmp/vfs-perm/file", owner).is_ok()
+            && write_file_as("/tmp/vfs-perm/file", b"owner", owner).is_ok(),
+    );
+    check(
+        read_file_as("/tmp/vfs-perm/file", group).is_err()
+            && read_file_as("/tmp/vfs-perm/file", other).is_err(),
+    );
+    check(chmod_as("/tmp/vfs-perm/file", root, 0o640).is_ok());
+    check(
+        read_file_as("/tmp/vfs-perm/file", group).is_ok()
+            && write_file_as("/tmp/vfs-perm/file", b"no", group).is_err()
+            && read_file_as("/tmp/vfs-perm/file", other).is_err(),
+    );
+    check(chmod_as("/tmp/vfs-perm/file", root, 0o604).is_ok());
+    check(read_file_as("/tmp/vfs-perm/file", other).is_ok());
+    check(chmod_as("/tmp/vfs-perm/file", root, 0o000).is_ok());
+    check(
+        read_file_as("/tmp/vfs-perm/file", owner).is_err()
+            && read_file_as("/tmp/vfs-perm/file", root).is_ok()
+            && write_file_as("/tmp/vfs-perm/file", b"root", root).is_ok(),
+    );
+    check(chmod_as("/tmp/vfs-perm/file", root, 0o040).is_ok());
+    check(read_file_as("/tmp/vfs-perm/file", owner).is_err());
+    check(chmod_as("/tmp/vfs-perm/file", root, 0o644).is_ok());
+    check(
+        chmod_as("/tmp/vfs-perm/file", owner, 0o600).is_ok()
+            && stat("/tmp/vfs-perm/file")
+                .map(|item| item.mode == 0o600)
+                .unwrap_or(false),
+    );
+    check(
+        chmod_as("/tmp/vfs-perm/file", other, 0o777)
+            .err()
+            .map(|error| error.code)
+            == Some(EPERM),
+    );
+    check(
+        chown_as("/tmp/vfs-perm/file", owner, Some(3000), None)
+            .err()
+            .map(|error| error.code)
+            == Some(EPERM),
+    );
+    check(chown_as("/tmp/vfs-perm/file", root, Some(1000), Some(2000)).is_ok());
+    check(
+        chmod_as("/tmp/vfs-perm/file", root, 0o644).is_ok()
+            && execute_file_as("/tmp/vfs-perm/file", owner).is_err(),
+    );
+    check(
+        chmod_as("/tmp/vfs-perm/file", root, 0o611).is_ok()
+            && execute_file_as("/tmp/vfs-perm/file", owner).is_err()
+            && execute_file_as("/tmp/vfs-perm/file", group).is_ok()
+            && execute_file_as("/tmp/vfs-perm/file", other).is_ok(),
+    );
+    check(
+        chmod_as("/tmp/vfs-perm/file", root, 0o711).is_ok()
+            && execute_file_as("/tmp/vfs-perm/file", owner).is_ok(),
+    );
+    check(
+        mkdir_as("/tmp/vfs-perm/box", root).is_ok()
+            && chown_as("/tmp/vfs-perm/box", root, Some(1000), Some(2000)).is_ok(),
+    );
+    check(chmod_as("/tmp/vfs-perm/box", root, 0o700).is_ok());
+    check(
+        list_as("/tmp/vfs-perm/box", owner).is_ok()
+            && list_as("/tmp/vfs-perm/box", group).is_err(),
+    );
+    check(
+        create_file_as("/tmp/vfs-perm/box/child", b"box", owner).is_ok()
+            && chmod_as("/tmp/vfs-perm/box/child", root, 0o644).is_ok(),
+    );
+    check(chmod_as("/tmp/vfs-perm/box", root, 0o704).is_ok());
+    check(list_as("/tmp/vfs-perm/box", other).is_ok());
+    check(stat_as("/tmp/vfs-perm/box/child", other).is_err());
+    check(chmod_as("/tmp/vfs-perm/box", root, 0o710).is_ok());
+    check(list_as("/tmp/vfs-perm/box", group).is_err());
+    check(stat_as("/tmp/vfs-perm/box/child", group).is_ok());
+    check(create_file_as("/tmp/vfs-perm/box/group-file", b"g", group).is_err());
+    check(chmod_as("/tmp/vfs-perm/box", root, 0o730).is_ok());
+    check(create_file_as("/tmp/vfs-perm/box/group-file", b"g", group).is_ok());
+    check(list_as("/tmp/vfs-perm/box", group).is_err());
+    check(unlink_as("/tmp/vfs-perm/box/group-file", group).is_ok());
+    let masked = owner.with_umask(0o077);
+    check(
+        create_file_as("/tmp/vfs-perm/umask-file", b"m", masked).is_ok()
+            && stat("/tmp/vfs-perm/umask-file")
+                .map(|item| item.mode == 0o600)
+                .unwrap_or(false),
+    );
+    check(
+        mkdir_as("/tmp/vfs-perm/umask-dir", masked).is_ok()
+            && stat("/tmp/vfs-perm/umask-dir")
+                .map(|item| item.mode == 0o700)
+                .unwrap_or(false),
+    );
+    check(
+        create_file_as("/tmp/vfs-perm/umask-file2", b"m", owner.with_umask(0o022)).is_ok()
+            && stat("/tmp/vfs-perm/umask-file2")
+                .map(|item| item.mode == 0o644)
+                .unwrap_or(false),
+    );
+    check(
+        chmod_as("/tmp/vfs-perm/box", root, 0o000).is_ok()
+            && list_as("/tmp/vfs-perm/box", root).is_ok()
+            && stat_as("/tmp/vfs-perm/box/child", root).is_ok(),
+    );
+    let _ = unlink_as("/tmp/vfs-perm/box/child", root);
+    let _ = rmdir_as("/tmp/vfs-perm/box", root);
+    let _ = unlink_as("/tmp/vfs-perm/file", root);
+    let _ = unlink_as("/tmp/vfs-perm/umask-file", root);
+    let _ = unlink_as("/tmp/vfs-perm/umask-file2", root);
+    let _ = rmdir_as("/tmp/vfs-perm/umask-dir", root);
+    let _ = rmdir_as("/tmp/vfs-perm", root);
 
     (checks, failures)
 }
