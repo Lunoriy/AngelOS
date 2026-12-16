@@ -616,6 +616,33 @@ pub fn now() -> Timestamp {
     clock.now(crate::interrupts::ticks())
 }
 
+/// Wall clock as `(seconds, nanoseconds)` for clock_gettime(CLOCK_REALTIME).
+/// Seconds come from the anchored RTC value; the fraction comes from the timer
+/// ticks since that anchor.
+#[cfg(any(target_os = "none", target_os = "uefi"))]
+pub fn realtime_timespec() -> (i64, i64) {
+    if !ANCHORED.load(Ordering::Relaxed) {
+        return (0, 0);
+    }
+    let hz = BASE_HZ.load(Ordering::Relaxed).max(1) as u64;
+    let ticks = crate::interrupts::ticks();
+    let elapsed = ticks.saturating_sub(BASE_TICKS.load(Ordering::Relaxed));
+    let seconds = BASE_UNIX.load(Ordering::Relaxed).saturating_add((elapsed / hz) as i64);
+    let fraction = (elapsed % hz) as u128 * 1_000_000_000u128 / hz as u128;
+    (seconds, fraction as i64)
+}
+
+/// Monotonic clock since boot as `(seconds, nanoseconds)` for
+/// clock_gettime(CLOCK_MONOTONIC). It uses the same timer tick counter as the
+/// scheduler and never reads the RTC.
+#[cfg(any(target_os = "none", target_os = "uefi"))]
+pub fn monotonic_timespec() -> (i64, i64) {
+    let hz = crate::interrupts::tick_hz().max(1) as u64;
+    let ticks = crate::interrupts::ticks();
+    let fraction = (ticks % hz) as u128 * 1_000_000_000u128 / hz as u128;
+    ((ticks / hz) as i64, fraction as i64)
+}
+
 /// The clock settings file, `/etc/settings.conf`.
 ///
 /// One key per line, `key=value`, `#` starts a comment. The clock reads two
