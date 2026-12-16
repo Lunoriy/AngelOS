@@ -62,6 +62,12 @@ pub struct Entry {
     pub children: usize,
     pub size: usize,
     pub is_dir: bool,
+    /// Creation (birth) time, seconds since the UNIX epoch.
+    pub created: u64,
+    /// Last modification time, seconds since the UNIX epoch.
+    pub modified: u64,
+    /// Last access time, seconds since the UNIX epoch.
+    pub accessed: u64,
 }
 
 impl Entry {
@@ -87,6 +93,9 @@ struct Node {
     /// the content itself stays on disk and is read block-wise.
     size: usize,
     content: Vec<u8>,
+    created: u64,
+    modified: u64,
+    accessed: u64,
 }
 
 struct State {
@@ -130,6 +139,16 @@ fn mount_relative(state: &State, path: &str) -> Option<String> {
 }
 
 static TREE: SpinLock<State> = SpinLock::new(State::new());
+
+/// Seconds since the UNIX epoch from the kernel wall clock.
+fn now_seconds() -> u64 {
+    let unix = crate::clock::now().unix();
+    if unix < 0 {
+        0
+    } else {
+        unix as u64
+    }
+}
 
 fn live(state: &State, index: usize) -> bool {
     state.nodes.get(index).map(|node| node.alive).unwrap_or(false)
@@ -219,6 +238,9 @@ fn entry(state: &State, index: usize) -> Option<Entry> {
         children: node.children.iter().filter(|child| live(state, **child)).count(),
         size: node.size,
         is_dir: node.is_dir,
+        created: node.created,
+        modified: node.modified,
+        accessed: node.accessed,
     })
 }
 
@@ -234,6 +256,7 @@ fn push_node(
         return Err("directory table full");
     }
     let index = state.nodes.len();
+    let now = now_seconds();
     state.nodes.push(Node {
         name: String::from(name),
         parent,
@@ -245,6 +268,9 @@ fn push_node(
         is_dir: true,
         size: 0,
         content: Vec::new(),
+        created: now,
+        modified: now,
+        accessed: now,
     });
     state.nodes[parent].children.push(index);
     Ok(index)
@@ -279,6 +305,7 @@ fn push_file_node(
         return Err("file content exceeds 262144 bytes");
     }
     let index = state.nodes.len();
+    let now = now_seconds();
     state.nodes.push(Node {
         name: String::from(name),
         parent,
@@ -290,6 +317,9 @@ fn push_file_node(
         is_dir: false,
         size,
         content: if mirrored { Vec::new() } else { content.to_vec() },
+        created: now,
+        modified: now,
+        accessed: now,
     });
     state.nodes[parent].children.push(index);
     Ok(index)
@@ -544,6 +574,7 @@ pub fn init() -> bool {
     if !state.nodes.is_empty() {
         return true;
     }
+    let now = now_seconds();
     state.nodes.push(Node {
         name: String::from("/"),
         parent: 0,
@@ -555,6 +586,9 @@ pub fn init() -> bool {
         is_dir: true,
         size: 0,
         content: Vec::new(),
+        created: now,
+        modified: now,
+        accessed: now,
     });
     if let Some(mut records) = loaded {
         if !records.is_empty() {
@@ -729,9 +763,20 @@ pub fn rmdir(path: &str, uid: u32, gid: u32) -> Result<(), &'static str> {
 /// no rename operation.
 pub fn rename(from: &str, to: &str, uid: u32, gid: u32) -> Result<(), &'static str> {
     let mut state = TREE.lock();
+    let mut mirrored = false;
     if let Some(point) = state.mount.as_ref() {
-        if under_path(point, from) || under_path(point, to) {
-            return Err("rename is not supported inside a mounted volume");
+        let from_inside = under_path(point, from);
+        let to_inside = under_path(point, to);
+        if from_inside || to_inside {
+            if !(from_inside && to_inside) {
+                return Err("rename cannot cross the mount point");
+            }
+            let relative_from = mount_relative(&state, from)
+                .ok_or("cannot rename the mount point")?;
+            let relative_to = mount_relative(&state, to)
+                .ok_or("cannot rename the mount point")?;
+            fs_mount::rename(&relative_from, &relative_to)?;
+            mirrored = true;
         }
     }
     let (from_parent_path, _from_name) = split_parent(from)?;
@@ -784,8 +829,10 @@ pub fn rename(from: &str, to: &str, uid: u32, gid: u32) -> Result<(), &'static s
     state.nodes[source].parent = to_parent;
     state.nodes[source].name = String::from(to_name);
     drop(state);
-    let _ = persist();
-    let _ = persist_files();
+    if !mirrored {
+        let _ = persist();
+        let _ = persist_files();
+    }
     Ok(())
 }
 
@@ -826,11 +873,25 @@ pub fn create_file(
             }
             mirrored = true;
         }
+        let mirrored_info = if mirrored {
+            match mount_relative(&state, path) {
+                Some(relative) => fs_mount::stat(&relative).ok(),
+                None => None,
+            }
+        } else {
+            None
+        };
         let index = if mirrored {
             push_mirrored_file(&mut state, parent, name, uid, gid, MODE_FILE, content.len())?
         } else {
             push_file(&mut state, parent, name, uid, gid, MODE_FILE, content)?
         };
+        if let Some(info) = mirrored_info {
+            let node = &mut state.nodes[index];
+            node.created = info.created;
+            node.modified = info.modified;
+            node.accessed = info.accessed;
+        }
         entry(&state, index).ok_or("file disappeared")
     };
     if result.is_ok() && !mirrored {
@@ -866,6 +927,15 @@ pub fn write_file(path: &str, content: &[u8], uid: u32, gid: u32) -> Result<Entr
             state.nodes[index].content.extend_from_slice(content);
             state.nodes[index].size = content.len();
         }
+        let modified = if mirrored {
+            match mount_relative(&state, path) {
+                Some(relative) => fs_mount::stat(&relative).map(|info| info.modified).unwrap_or_else(|_| now_seconds()),
+                None => now_seconds(),
+            }
+        } else {
+            now_seconds()
+        };
+        state.nodes[index].modified = modified;
         entry(&state, index).ok_or("file disappeared")
     };
     if result.is_ok() && !mirrored {
@@ -895,7 +965,7 @@ pub fn read_file(path: &str, uid: u32, gid: u32) -> Result<Vec<u8>, &'static str
     if let Some(result) = crate::xhci::usb_mount::read_file(path) {
         return result;
     }
-    let state = TREE.lock();
+    let mut state = TREE.lock();
     let index = resolve_in(&state, path).ok_or("file does not exist")?;
     if !live(&state, index) || state.nodes[index].is_dir {
         return Err("not a regular file");
@@ -905,8 +975,21 @@ pub fn read_file(path: &str, uid: u32, gid: u32) -> Result<Vec<u8>, &'static str
     }
     if let Some(relative) = mount_relative(&state, path) {
         drop(state);
-        return fs_mount::read_file(&relative);
+        let result = fs_mount::read_file(&relative);
+        if result.is_ok() {
+            let stamp = fs_mount::stat(&relative)
+                .map(|info| info.accessed)
+                .unwrap_or_else(|_| now_seconds());
+            let mut state = TREE.lock();
+            if let Some(index) = resolve_in(&state, path) {
+                if live(&state, index) {
+                    state.nodes[index].accessed = stamp;
+                }
+            }
+        }
+        return result;
     }
+    state.nodes[index].accessed = now_seconds();
     Ok(state.nodes[index].content.clone())
 }
 
@@ -921,7 +1004,7 @@ pub fn read_at(
     uid: u32,
     gid: u32,
 ) -> Result<usize, &'static str> {
-    let state = TREE.lock();
+    let mut state = TREE.lock();
     let index = resolve_in(&state, path).ok_or("file does not exist")?;
     if !live(&state, index) || state.nodes[index].is_dir {
         return Err("not a regular file");
@@ -931,14 +1014,28 @@ pub fn read_at(
     }
     if let Some(relative) = mount_relative(&state, path) {
         drop(state);
-        return fs_mount::read_at(&relative, offset, out);
+        let result = fs_mount::read_at(&relative, offset, out);
+        if result.is_ok() {
+            let stamp = fs_mount::stat(&relative)
+                .map(|info| info.accessed)
+                .unwrap_or_else(|_| now_seconds());
+            let mut state = TREE.lock();
+            if let Some(index) = resolve_in(&state, path) {
+                if live(&state, index) {
+                    state.nodes[index].accessed = stamp;
+                }
+            }
+        }
+        return result;
     }
     let content = &state.nodes[index].content;
     if offset >= content.len() || out.is_empty() {
+        state.nodes[index].accessed = now_seconds();
         return Ok(0);
     }
     let amount = out.len().min(content.len() - offset);
     out[..amount].copy_from_slice(&content[offset..offset + amount]);
+    state.nodes[index].accessed = now_seconds();
     Ok(amount)
 }
 
@@ -1075,8 +1172,8 @@ fn import_node(state: &mut State, path: &str, info: &EntryInfo) -> bool {
     let Some(parent) = resolve_in(state, parent_path) else {
         return false;
     };
-    if info.is_dir {
-        push_node(state, parent, name, info.uid, info.gid, info.mode).is_ok()
+    let result = if info.is_dir {
+        push_node(state, parent, name, info.uid, info.gid, info.mode)
     } else {
         push_mirrored_file(
             state,
@@ -1087,8 +1184,15 @@ fn import_node(state: &mut State, path: &str, info: &EntryInfo) -> bool {
             info.mode,
             info.size as usize,
         )
-        .is_ok()
-    }
+    };
+    let Ok(index) = result else {
+        return false;
+    };
+    let node = &mut state.nodes[index];
+    node.created = info.created;
+    node.modified = info.modified;
+    node.accessed = info.accessed;
+    true
 }
 
 fn detach_subtree(state: &mut State, index: usize) {

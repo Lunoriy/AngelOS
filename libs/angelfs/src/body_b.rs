@@ -13,6 +13,8 @@ pub struct Volume<D: BlockDevice> {
     dir_used: u64,
     recovered: bool,
     poisoned: bool,
+    /// Returns seconds since the UNIX epoch for inode timestamps.
+    clock: alloc::boxed::Box<dyn Fn() -> u64 + Send>,
 }
 
 impl<D: BlockDevice> Volume<D> {
@@ -91,6 +93,7 @@ impl<D: BlockDevice> Volume<D> {
             dir_used: 1,
             recovered: false,
             poisoned: false,
+            clock: alloc::boxed::Box::new(|| 0u64),
         };
 
         // Write snapshot 0 and superblock slot 0. Slot 1 is cleared so a stale
@@ -103,11 +106,21 @@ impl<D: BlockDevice> Volume<D> {
         Ok(())
     }
 
+    /// Open a volume with a zero clock. Used by tests that do not inspect
+    /// timestamps; the kernel mounts through [`Volume::mount_with_clock`].
+    pub fn mount(dev: D) -> Result<Self, Error> {
+        Self::mount_with_clock(dev, || 0u64)
+    }
+
     /// Open a volume. The superblock slot with the highest valid generation is
     /// tried first; if its metadata is damaged the other slot is tried, which
     /// is the state before the interrupted commit. Version 1 images mount with
-    /// their old geometry and stay version 1.
-    pub fn mount(mut dev: D) -> Result<Self, Error> {
+    /// their old geometry and stay version 1. Version 2 images mount with the
+    /// old inode layout and upgrade to version 3 on the next write.
+    pub fn mount_with_clock<F>(mut dev: D, clock: F) -> Result<Self, Error>
+    where
+        F: Fn() -> u64 + Send + 'static,
+    {
         if dev.sector_count() < V1_MIN_BLOCKS as u64 * SECTORS_PER_BLOCK {
             return Err(Error::DeviceTooSmall);
         }
@@ -236,6 +249,7 @@ impl<D: BlockDevice> Volume<D> {
             dir_used: snapshot.dir_used,
             recovered,
             poisoned: false,
+            clock: alloc::boxed::Box::new(clock),
         })
     }
 
@@ -335,6 +349,11 @@ impl<D: BlockDevice> Volume<D> {
         }
         let target = 1 - self.live_slot;
         let generation = self.generation.wrapping_add(1);
+        // A version 2 volume keeps its geometry but upgrades to the current
+        // inode layout on its first write. Version 1 stays version 1.
+        if self.version == VERSION_2 {
+            self.version = VERSION;
+        }
         let result = (|| -> Result<(), Error> {
             self.write_snapshot(target, generation)?;
             let superblock = self.encode_superblock(target, generation);
@@ -397,6 +416,9 @@ impl<D: BlockDevice> Volume<D> {
                     blocks: 0,
                     dir_slot: NONE,
                     parent,
+                    created: 0,
+                    modified: 0,
+                    accessed: 0,
                     pointers: [NONE; 16],
                     indirect: NONE,
                 };
@@ -605,6 +627,9 @@ impl<D: BlockDevice> Volume<D> {
             uid: node.uid,
             gid: node.gid,
             mode: node.mode,
+            created: node.created,
+            modified: node.modified,
+            accessed: node.accessed,
         }
     }
 
@@ -705,6 +730,7 @@ impl<D: BlockDevice> Volume<D> {
         }
         let size = node.size as usize;
         if offset >= size || out.is_empty() {
+            self.touch_accessed(ino)?;
             return Ok(0);
         }
         let amount = out.len().min(size - offset);
@@ -722,7 +748,19 @@ impl<D: BlockDevice> Volume<D> {
             out[copied..copied + chunk].copy_from_slice(&block[in_block..in_block + chunk]);
             copied += chunk;
         }
+        self.touch_accessed(ino)?;
         Ok(copied)
+    }
+
+    /// Advance the access time of one inode. The commit only runs when the
+    /// second count changes, so repeated reads within one second are free.
+    fn touch_accessed(&mut self, ino: u32) -> Result<(), Error> {
+        let now = (self.clock)();
+        if self.inodes[ino as usize].accessed != now {
+            self.inodes[ino as usize].accessed = now;
+            self.commit()?;
+        }
+        Ok(())
     }
 
     /// Alias for [`Volume::read_at`]: block-wise read without a whole-file
@@ -773,10 +811,14 @@ impl<D: BlockDevice> Volume<D> {
             return Err(error);
         }
         {
+            let now = (self.clock)();
             let node = &mut self.inodes[ino as usize];
             node.uid = uid;
             node.gid = gid;
             node.mode = mode;
+            node.created = now;
+            node.modified = now;
+            node.accessed = now;
         }
         self.commit()?;
         Ok(ino)
@@ -907,6 +949,7 @@ impl<D: BlockDevice> Volume<D> {
             stored.indirect = new_indirect;
             stored.size = data.len() as u32;
             stored.blocks = new_blocks as u32;
+            stored.modified = (self.clock)();
         }
 
         let mut old_index = 0usize;
@@ -1093,6 +1136,7 @@ impl<D: BlockDevice> Volume<D> {
             stored.indirect = new_indirect;
             stored.size = new_size as u32;
             stored.blocks = new_blocks as u32;
+            stored.modified = (self.clock)();
         }
 
         let mut old_index = 0usize;
@@ -1125,6 +1169,51 @@ impl<D: BlockDevice> Volume<D> {
         self.write_at_ino(ino, size, data)
     }
 
+    /// Move or rename a file or directory inside the volume. The inode and
+    /// its three timestamps are not modified by the move.
+    pub fn rename(&mut self, from: &str, to: &str) -> Result<(), Error> {
+        if self.poisoned {
+            return Err(Error::Poisoned);
+        }
+        let (from_parent_path, from_name) = Self::split_parent(from)?;
+        let (to_parent_path, to_name) = Self::split_parent(to)?;
+        let from_parent = self.resolve(from_parent_path)?;
+        let to_parent = self.resolve(to_parent_path)?;
+        let from_slot = self.dir_slot_of(from_parent)?;
+        let to_slot = self.dir_slot_of(to_parent)?;
+        let ino = self.lookup(from_slot, from_name).ok_or(Error::NotFound)?;
+        if ino == 0 {
+            return Err(Error::IsADirectory);
+        }
+        if self.lookup(to_slot, to_name).is_some() {
+            return Err(Error::Exists);
+        }
+        let kind = if self.inodes[ino as usize].is_dir() { 2u8 } else { 1u8 };
+        if kind == 2 {
+            let mut cursor = to_parent;
+            let mut depth = 0u32;
+            loop {
+                if cursor == ino {
+                    return Err(Error::InvalidName);
+                }
+                if cursor == 0 || depth > MAX_DEPTH {
+                    break;
+                }
+                cursor = self.inodes[cursor as usize].parent;
+                depth += 1;
+            }
+        }
+        self.remove_entry(from_slot, from_name)?;
+        if let Err(error) = self.insert_entry(to_parent, to_name, ino, kind) {
+            // Put the old directory entry back so a full destination leaves
+            // the source where it was.
+            let _ = self.insert_entry(from_parent, from_name, ino, kind);
+            return Err(error);
+        }
+        self.inodes[ino as usize].parent = to_parent;
+        self.commit()
+    }
+
     /// Create a directory.
     pub fn mkdir(&mut self, path: &str, uid: u32, gid: u32, mode: u16) -> Result<u32, Error> {
         let (parent_path, name) = Self::split_parent(path)?;
@@ -1142,12 +1231,16 @@ impl<D: BlockDevice> Volume<D> {
             }
         };
         {
+            let now = (self.clock)();
             let node = &mut self.inodes[ino as usize];
             node.uid = uid;
             node.gid = gid;
             node.mode = mode;
             node.dir_slot = dir_slot;
             node.blocks = 1;
+            node.created = now;
+            node.modified = now;
+            node.accessed = now;
         }
         if let Err(error) = self.insert_entry(parent, name, ino, 2) {
             self.inodes[ino as usize] = Inode::EMPTY;
@@ -1179,7 +1272,7 @@ impl<D: BlockDevice> Volume<D> {
             }
             index += 1;
         }
-        if geo.version >= VERSION && node.indirect != NONE {
+        if geo.version >= VERSION_2 && node.indirect != NONE {
             self.release_block(node.indirect);
         }
         self.inodes[ino as usize] = Inode::EMPTY;

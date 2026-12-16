@@ -160,7 +160,14 @@ pub fn mount() -> Result<VolumeInfo, &'static str> {
         return Err(state.error);
     }
     let disk = AhciDisk::new(base, sectors);
-    match Volume::mount(disk) {
+    match Volume::mount_with_clock(disk, || {
+        let unix = crate::clock::now().unix();
+        if unix < 0 {
+            0
+        } else {
+            unix as u64
+        }
+    }) {
         Ok(volume) => {
             let info = volume.info();
             state.base_lba = base;
@@ -284,6 +291,11 @@ pub fn write_at(path: &str, offset: usize, data: &[u8]) -> Result<(), &'static s
 /// Append to a file; only the new tail is allocated.
 pub fn append_file(path: &str, data: &[u8]) -> Result<(), &'static str> {
     with_volume(&|volume| volume.append_file(path, data))
+}
+
+/// Move or rename one path inside the mounted volume.
+pub fn rename(from: &str, to: &str) -> Result<(), &'static str> {
+    with_volume(&|volume| volume.rename(from, to))
 }
 
 pub fn unlink(path: &str) -> Result<(), &'static str> {

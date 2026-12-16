@@ -356,6 +356,7 @@ fn execute(text: &str) {
         "vfs" => command_vfs(args),
         "angelfs" => command_angelfs(args),
         "ls" => command_ls(args),
+        "stat" => command_stat(args),
         "mkdir" => command_mkdir(args),
         "rmdir" => command_rmdir(args),
         "write" => command_write(args),

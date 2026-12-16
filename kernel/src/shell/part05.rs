@@ -9,30 +9,82 @@ fn print_cwd() {
     crate::kprintln!("[vfs] cwd       ?");
 }
 
-fn vfs_list(args: &[&str]) {
+fn format_stamp(seconds: u64) -> String {
+    let unix = seconds.min(i64::MAX as u64) as i64;
+    let text = clock::format(clock::Timestamp::from_unix(unix));
+    String::from(core::str::from_utf8(&text).unwrap_or("??????????????????"))
+}
+
+fn vfs_list_path(path: &str, long: bool) {
     let account = users::shell_account();
-    let path = args.first().copied().unwrap_or(".");
     match vfs::list(path, account.uid, account.gid) {
         Ok(entries) => {
             crate::kprintln!("[vfs] list      {} ({} entries)", path, entries.len());
             for entry in entries {
-                crate::kprintln!(
-                    "[vfs] entry     {:<16} uid={} gid={} mode={:#o} {} size={}",
-                    entry.name,
-                    entry.uid,
-                    entry.gid,
-                    entry.mode,
-                    if entry.is_dir() { "dir" } else { "file" },
-                    entry.size
-                );
+                if long {
+                    crate::kprintln!(
+                        "[vfs] entry     {:<16} uid={} gid={} mode={:#o} {} size={} modified={} accessed={}",
+                        entry.name,
+                        entry.uid,
+                        entry.gid,
+                        entry.mode,
+                        if entry.is_dir() { "dir" } else { "file" },
+                        entry.size,
+                        format_stamp(entry.modified),
+                        format_stamp(entry.accessed)
+                    );
+                } else {
+                    crate::kprintln!(
+                        "[vfs] entry     {:<16} uid={} gid={} mode={:#o} {} size={}",
+                        entry.name,
+                        entry.uid,
+                        entry.gid,
+                        entry.mode,
+                        if entry.is_dir() { "dir" } else { "file" },
+                        entry.size
+                    );
+                }
             }
         }
         Err(error) => crate::kprintln!("[vfs] error     ls {}: {}", path, error),
     }
 }
 
+fn vfs_list(args: &[&str]) {
+    let path = args.first().copied().unwrap_or(".");
+    vfs_list_path(path, false);
+}
+
 fn command_ls(args: &[&str]) {
-    vfs_list(args);
+    let mut long = false;
+    let mut path = None;
+    for argument in args {
+        if *argument == "-l" {
+            long = true;
+        } else if path.is_none() {
+            path = Some(*argument);
+        }
+    }
+    vfs_list_path(path.unwrap_or("."), long);
+}
+
+fn command_stat(args: &[&str]) {
+    let Some(path) = args.first().copied() else {
+        crate::kprintln!("[vfs] usage     stat <path>");
+        return;
+    };
+    match vfs::stat(path) {
+        Some(entry) => {
+            crate::kprintln!("[vfs] stat      {}", path);
+            crate::kprintln!("[vfs] name      {}", entry.name);
+            crate::kprintln!("[vfs] type      {}", if entry.is_dir() { "dir" } else { "file" });
+            crate::kprintln!("[vfs] size      {}", entry.size);
+            crate::kprintln!("[vfs] created   {}", format_stamp(entry.created));
+            crate::kprintln!("[vfs] modified  {}", format_stamp(entry.modified));
+            crate::kprintln!("[vfs] accessed  {}", format_stamp(entry.accessed));
+        }
+        None => crate::kprintln!("[vfs] error     stat {}: file does not exist", path),
+    }
 }
 
 fn store_warning() {
