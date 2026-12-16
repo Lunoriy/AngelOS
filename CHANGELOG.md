@@ -10,6 +10,7 @@ a new `## [<version>] - <date>` section.
 
 ## [Unreleased]
 
+- P5 IPC services: route owner-scoped PTY handles through bounded master/slave queues, route network handles through the TCP socket table, grant parent-owned PTY and message-channel peers to child processes, and test round trips and crash cleanup in QEMU.
 - P5 groundwork: add bounded owner-scoped ring-3 IPC handles for surface, event, PTY and network message types, reject malformed packets, release handles on exit, cap native anonymous mappings at 16 MiB, and exercise fault recovery in QEMU.
 - Linux syscall layer (part 4): execve(59) for static AngelFS ELFs with copied argv/envp, Linux stack layout and close-on-exec, ioctl(16) TCGETS/TCSETS console termios, AF_INET SOCK_STREAM socket/bind/listen/connect/accept/sendto/recvfrom with blocking scheduler waits and non-blocking `-EAGAIN`, probe `--exec`/`--net` modes and host tests in `tests/linux_syscall_part4.rs`.
 - Login gate: the Files window and browser autostart now start only after a
