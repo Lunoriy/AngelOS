@@ -104,7 +104,7 @@ fn print_rtc_reading() {
 fn command_date_set(args: &[&str]) {
     if !clock::may_set_clock(users::shell_uid()) {
         crate::kprintln!(
-            "\x1b[38;5;203mangel: permission denied\x1b[0m: 'date set' requires root (try fly date set <yyyy-mm-dd> <hh:mm:ss>)"
+            "angel: permission denied: 'date set' requires root (try fly date set <yyyy-mm-dd> <hh:mm:ss>)"
         );
         return;
     }
@@ -163,7 +163,7 @@ fn parse_signed(text: &str) -> Option<i32> {
 fn command_date_offset(args: &[&str]) {
     if !clock::may_set_clock(users::shell_uid()) {
         crate::kprintln!(
-            "\x1b[38;5;203mangel: permission denied\x1b[0m: 'date offset' requires root (try fly date offset <minutes>)"
+            "angel: permission denied: 'date offset' requires root (try fly date offset <minutes>)"
         );
         return;
     }
@@ -441,7 +441,8 @@ fn execute(text: &str) {
             }
             ["off"] => {
                 shell().show_banner = false;
-                crate::kprintln!("{}", Ink(DIM, "Welcome disabled for this session."));
+                serial::write_str("\x1b[2J\x1b[H");
+                crate::terminal::platform::restore_layout();
             }
             _ => crate::kprintln!("{}", Ink(ERROR, "usage: banner [on|off]")),
         },

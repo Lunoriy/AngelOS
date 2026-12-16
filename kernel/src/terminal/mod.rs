@@ -50,14 +50,14 @@ pub const DEFAULT_RADIUS: i32 = 12;
 /// Background colour of the widget, `0xRRGGBB`. The alpha that makes it
 /// see-through comes from [`DEFAULT_OPACITY`], and is applied while painting,
 /// so one value controls the transparency of the whole widget.
-pub const DEFAULT_BACKGROUND: u32 = 0x0010_1418;
+pub const DEFAULT_BACKGROUND: u32 = 0x0010_1010;
 
 /// Text colour, `0xRRGGBB`. Glyphs are always written opaque, whatever the
 /// background alpha is.
 pub const DEFAULT_TEXT: u32 = palette::TEXT;
 
-/// Accent colour, `0xRRGGBB`: the cursor, the selection fill and nothing else.
-pub const DEFAULT_ACCENT: u32 = palette::GOLD;
+/// Bright neutral ink for the cursor, selection and shell emphasis.
+pub const DEFAULT_ACCENT: u32 = palette::BRIGHT;
 
 /// Alpha of the selection fill, applied over the background.
 pub const SELECTION_ALPHA: u8 = 192;
@@ -146,7 +146,7 @@ pub struct Style {
 }
 
 impl Style {
-    /// The shipped look: dark slate at 88 %, amber accent, 12 px corners,
+    /// The shipped look: neutral grey at 88 %, white accent, 12 px corners,
     /// block cursor.
     pub const DEFAULT: Style = Style {
         background: DEFAULT_BACKGROUND,
@@ -389,6 +389,15 @@ impl Terminal {
     pub fn set_style(&mut self, style: Style) {
         self.style = style;
         self.pending = Rect::new(0, 0, self.width(), self.height());
+    }
+
+    /// The ring-3 shell uses bold white for the same accent cells as angel.
+    pub fn apply_sgr(&mut self, first: u32, second: u32) {
+        if first == 1 || second == 1 {
+            self.ink = palette::ACCENT;
+        } else if (first == 0 && second == 0) || first == 22 || second == 22 {
+            self.ink = palette::NORMAL;
+        }
     }
 
     /// Widget width in pixels: the grid plus the margin on both sides.

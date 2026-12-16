@@ -22,13 +22,15 @@ pub const TITLE_HEIGHT: i32 = 26;
 /// Title drawn centred in the title bar.
 pub const WINDOW_TITLE: &str = "AngelOS!";
 /// Border colour of the boot window.
-pub const WINDOW_FRAME_COLOR: u32 = 0xFF2F_3A46;
+pub const WINDOW_FRAME_COLOR: u32 = 0xFF40_4040;
 /// Body colour of the boot window.
-pub const WINDOW_BODY_COLOR: u32 = 0xFF16_1B21;
+pub const WINDOW_BODY_COLOR: u32 = 0xFF10_1010;
 /// Title bar colour of the boot window.
-pub const TITLE_BAR_COLOR: u32 = 0xFF3A_6EA5;
+pub const TITLE_BAR_COLOR: u32 = 0xFF30_3030;
 /// Title text colour.
 pub const TITLE_TEXT_COLOR: u32 = 0xFFFF_FFFF;
+pub const SHELL_BACKGROUND: u32 = 0xFF08_0808;
+pub const SHELL_PANEL: u32 = 0x8030_3030;
 
 /// Cell of the small title font, in pixels.
 const GLYPH_WIDTH: i32 = 5;
@@ -95,7 +97,7 @@ pub fn init() -> bool {
     let Some(mut compositor) = Compositor::new(
         screen.width as i32,
         screen.height as i32,
-        BACKGROUND,
+        SHELL_BACKGROUND,
     ) else {
         set_error("back buffer allocation refused");
         return false;
@@ -141,7 +143,7 @@ fn ensure_panel(compositor: &mut Compositor) -> bool {
         surface.fill_round_rect(
             Rect::new(0, 0, PANEL_RECT.width, PANEL_RECT.height),
             PANEL_RADIUS,
-            PANEL_COLOR,
+            SHELL_PANEL,
         );
     }
     set_panel(id);

@@ -24,6 +24,15 @@ pub const WALLPAPER_FILE: &str = "WALL.BMP";
 /// limit, so an image that fits here fits the screen surface too.
 pub const MAX_SOURCE_PIXELS: i64 = 4096 * 2304;
 
+/// Convert a desktop pixel to neutral grey while preserving its alpha.
+pub fn grayscale(pixel: u32) -> u32 {
+    let red = (pixel >> 16) & 255;
+    let green = (pixel >> 8) & 255;
+    let blue = pixel & 255;
+    let value = (77 * red + 150 * green + 29 * blue + 128) >> 8;
+    (pixel & 0xFF00_0000) | (value << 16) | (value << 8) | value
+}
+
 #[cfg(any(target_os = "none", target_os = "uefi"))]
 pub mod boot;
 

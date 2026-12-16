@@ -34,7 +34,7 @@ use terminal::{
 
 /// Desktop colour the widget is composed over. Deliberately not the widget's own
 /// background, so a blend is visible in the numbers.
-const DESKTOP: u32 = 0xFF2A_2F_3A;
+const DESKTOP: u32 = 0xFF08_0808;
 
 /// A compositor with the widget as its only surface, composed once.
 fn compose_widget(widget: &Terminal) -> Compositor {
@@ -302,15 +302,15 @@ fn a_half_transparent_background_blends_over_a_known_colour() {
     assert!(ink.is_some(), "the glyph must be written opaque over the blend");
 }
 
-/// The default look: 88 % background, 12 px corners, amber accent.
+/// The default look: 88 % background, 12 px corners, white accent.
 #[test]
 fn the_default_style_is_the_documented_one() {
     assert_eq!(Style::DEFAULT.opacity, 224);
     assert_eq!(DEFAULT_OPACITY, 224);
     assert_eq!(Style::DEFAULT.radius, 12);
     assert_eq!(DEFAULT_RADIUS, 12);
-    assert_eq!(Style::DEFAULT.accent, 0x00FF_C14D);
-    assert_eq!(DEFAULT_ACCENT, 0x00FF_C14D);
+    assert_eq!(Style::DEFAULT.accent, 0x00FF_FFFF);
+    assert_eq!(DEFAULT_ACCENT, 0x00FF_FFFF);
     assert_eq!(Style::DEFAULT.cursor, Cursor::Block);
 }
 
@@ -376,7 +376,7 @@ fn the_selection_uses_the_accent_colour() {
     terminal.write_str("hello");
     terminal.select(Some(Selection { row: 1, start: 1, end: 4 }));
     let expected_surface = blend_over(
-        0xE010_1418,
+        0xE010_1010,
         (DEFAULT_ACCENT & 0x00FF_FFFF) | ((SELECTION_ALPHA as u32) << 24),
     );
     let compositor = compose_widget(&terminal);
@@ -385,7 +385,7 @@ fn the_selection_uses_the_accent_colour() {
     assert_eq!(pixel, blend(DESKTOP, expected_surface));
     // The same column one row down is plain background.
     let plain = compositor.back_pixel(8 + 8 + 4, 8 + 32 + 4).expect("pixel");
-    assert_eq!(plain, blend(DESKTOP, 0xE010_1418));
+    assert_eq!(plain, blend(DESKTOP, 0xE010_1010));
 }
 
 /// A keystroke damages the old and the new cursor cell and nothing else, and a
@@ -420,7 +420,7 @@ fn the_cursor_is_drawn_in_the_accent_colour() {
     let mut hidden = widget(4, 1);
     hidden.set_cursor_visible(false);
     let compositor = compose_widget(&hidden);
-    assert_eq!(compositor.back_pixel(10, 10), Some(blend(DESKTOP, 0xE010_1418)));
+    assert_eq!(compositor.back_pixel(10, 10), Some(blend(DESKTOP, 0xE010_1010)));
 }
 
 #[test]
@@ -542,12 +542,12 @@ fn shell_palette_survives_cell_storage() {
         term.feed(b'A');
         assert_eq!(term.cell(0, column as u16).attr, ink);
     }
-    let colour = |ink| rgb(ink, TEXT, GOLD);
-    assert_eq!(colour(ACCENT), 0x00ff_c14d);
+    let colour = |ink| rgb(ink, TEXT, BRIGHT);
+    assert_eq!(colour(ACCENT), 0x00ff_ffff);
     assert_eq!(colour(NORMAL), terminal::DEFAULT_TEXT);
     assert!(colour(DIM) < colour(NORMAL));
-    assert!(colour(ERROR) >> 16 > (colour(ERROR) >> 8 & 255));
-    assert!(colour(OK) >> 16 < (colour(OK) >> 8 & 255));
+    assert_eq!(colour(ERROR), BRIGHT);
+    assert_eq!(colour(OK), TEXT);
     assert_eq!(shell_ui::status(true).0, OK);
     assert_eq!(shell_ui::status(false).0, ERROR);
 }
@@ -571,10 +571,90 @@ fn shell_banner_fits_eighty_columns() {
     for shell in ["angel", "angel-ush: ring 3"] {
         let banner = shell_ui::Banner("0.1.0", shell).to_string();
         let lines: Vec<_> = banner.lines().collect();
-        assert_eq!(lines.len(), 8);
+        assert_eq!(lines.len(), 17);
         assert!(lines.iter().all(|line| line.len() <= 80 && !line.contains('\x1b')));
-        assert!(lines[..6].iter().all(|row| !row.trim().is_empty()));
-        assert!(lines[6].contains("AngelOS 0.1.0") && lines[6].ends_with(shell));
-        assert!(lines[7].contains("help") && lines[7].contains("banner off"));
+        let mut screen = widget(80, 22);
+        screen.write_str(&banner.replace('\n', "\r\n"));
+        let mut left = 80usize;
+        let mut right = 0usize;
+        for (y, row) in lines[..15].iter().enumerate() {
+            assert_eq!(screen.row_text(y as u16).trim_end(), *row);
+            if let Some(first) = row.find(|ch: char| ch != ' ') {
+                let last = row.rfind(|ch: char| ch != ' ').unwrap();
+                assert!(first < 80 && last < 80);
+                left = left.min(first);
+                right = right.max(last);
+            }
+        }
+        assert!(left < right && left.abs_diff(80 - right - 1) <= 2);
+        assert!(lines[15].contains("AngelOS 0.1.0") && lines[15].ends_with(shell));
+        assert!(lines[16].contains("help") && lines[16].contains("banner off"));
+    }
+}
+
+fn contrast(foreground: u32, background: u32) -> f64 {
+    fn luminance(value: u32) -> f64 {
+        let channel = (value & 255) as f64 / 255.0;
+        if channel <= 0.04045 { channel / 12.92 } else { ((channel + 0.055) / 1.055).powf(2.4) }
+    }
+    let a = luminance(foreground);
+    let b = luminance(background);
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+#[test]
+fn first_shell_frame_has_readable_monochrome_ink() {
+    use terminal::palette::{self, ACCENT, DIM, NORMAL};
+    let main = include_str!("../kernel/src/main.rs");
+    let init = main.find("terminal::platform::init()").expect("boot initializes terminal");
+    let shell = main.rfind("sched::start_shell()").expect("shell handoff");
+    assert!(init < shell, "terminal must exist before its first prompt");
+
+    let style = Style::DEFAULT;
+    assert_eq!(style.accent, palette::BRIGHT);
+    for (label, attr) in [("prompt", ACCENT), ("banner", ACCENT), ("listing", NORMAL), ("hint", DIM)] {
+        let ink = palette::rgb(attr, style.text, style.accent);
+        assert!(contrast(ink, 0x0040_4040) >= 4.5, "{label} contrast");
+    }
+    let mut term = widget(80, 22);
+    term.ink = ACCENT;
+    term.write_str("root@angelos #\r\n");
+    term.write_str(&shell_ui::Banner("0.1.0", "angel").to_string().replace('\n', "\r\n"));
+    term.ink = NORMAL;
+    term.write_str("help       Show commands\r\n");
+    let frame = compose_widget(&term);
+    for y in 0..term.height() {
+        for x in 0..term.width() {
+            let pixel = frame.back_pixel(x, y).unwrap();
+            let red = (pixel >> 16) & 255;
+            let green = (pixel >> 8) & 255;
+            let blue = pixel & 255;
+            assert_eq!((red, green), (green, blue), "coloured pixel at ({x},{y})");
+        }
+    }
+    term.apply_sgr(0, 1);
+    assert_eq!(term.ink, ACCENT);
+    term.apply_sgr(0, 22);
+    assert_eq!(term.ink, NORMAL);
+}
+
+#[test]
+fn banner_off_restores_an_empty_terminal_frame() {
+    let command = include_str!("../kernel/src/shell/part12.rs");
+    assert!(command.contains("serial::write_str(\"\\x1b[2J\\x1b[H\")"));
+    assert!(command.contains("terminal::platform::restore_layout()"));
+
+    let mut term = widget(80, 22);
+    term.write_str(&shell_ui::Banner("0.1.0", "angel").to_string().replace('\n', "\r\n"));
+    assert_ne!(term.row_text(5).trim(), "");
+    term.clear();
+    assert_eq!(term.cursor(), (0, 0));
+    let empty = widget(80, 22);
+    let cleared = compose_widget(&term);
+    let fresh = compose_widget(&empty);
+    for y in 0..term.height() {
+        for x in 0..term.width() {
+            assert_eq!(cleared.back_pixel(x, y), fresh.back_pixel(x, y));
+        }
     }
 }

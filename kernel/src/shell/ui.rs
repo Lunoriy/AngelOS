@@ -49,7 +49,7 @@ impl Display for Prompt<'_> {
             path = &path[start..];
             write!(f, "...")?;
         }
-        write!(f, "{path}")?;
+        write!(f, "{}", Ink(DIM, path))?;
         write!(f, "{} ", Ink(ACCENT, marker))
     }
 }
@@ -59,15 +59,39 @@ pub struct Banner<'a>(pub &'a str, pub &'a str);
 impl Display for Banner<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         const FONT: &[u8] = include_bytes!("../../../assets/font/angel-13x15.fnt");
-        // Crop the empty margins and combine two alpha rows per text row.
-        for y in (3..15).step_by(2) {
-            let mut row = [b' '; 77];
-            for (i, &ch) in b"AngelOS".iter().enumerate() {
-                let start = 12 + usize::from(ch - b' ') * 13 * 15 + y * 13;
-                for x in 0..10 {
-                    let alpha = FONT[start + x] as usize + FONT[start + x + 13] as usize;
-                    row[11 * i + x] = b" .+#"[alpha / 135];
+        // Preserve every source row and pixel. Only the empty right margin
+        // of each glyph is removed so the wordmark fits an 80-column screen.
+        const WORD: &[u8] = b"AngelOS";
+        let mut widths = [0usize; 7];
+        let mut width = WORD.len() - 1;
+        for (i, &ch) in WORD.iter().enumerate() {
+            let start = 12 + usize::from(ch - b' ') * 13 * 15;
+            for y in 0..15 {
+                for x in 0..13 {
+                    if FONT[start + y * 13 + x] >= 64 {
+                        widths[i] = widths[i].max(x + 1);
+                    }
                 }
+            }
+            width += widths[i];
+        }
+        if width > 80 { return Err(fmt::Error); }
+        let left = (80 - width) / 2;
+        for y in 0..15 {
+            let mut row = [b' '; 80];
+            let mut column = left;
+            for (i, &ch) in WORD.iter().enumerate() {
+                let start = 12 + usize::from(ch - b' ') * 13 * 15 + y * 13;
+                for x in 0..widths[i] {
+                    let alpha = FONT[start + x];
+                    row[column + x] = match alpha {
+                        192..=255 => b'#',
+                        128..=191 => b'+',
+                        64..=127 => b'.',
+                        _ => b' ',
+                    };
+                }
+                column += widths[i] + 1;
             }
             let line = core::str::from_utf8(&row).map_err(|_| fmt::Error)?;
             writeln!(f, "{}", Ink(ACCENT, line.trim_end()))?;
