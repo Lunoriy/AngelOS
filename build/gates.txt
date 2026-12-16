@@ -1,17 +1,14 @@
-branch=k-ipc-signals
-base=1628bf59791b699c5e3cbf5783d608f649ce7380
+branch=k-ls-timestamps
+base=c750ebb2c0e89759a32fbe415383dc264b66f6cc
 reapply=false
-Switched to a new branch 'integrate/k-ipc-signals'
+Switched to a new branch 'integrate/k-ls-timestamps'
 M	build/gates.txt
-branch 'integrate/k-ipc-signals' set up to track 'origin/main'.
+branch 'integrate/k-ls-timestamps' set up to track 'origin/main'.
 checkout code=0
 Automatic merge went well; stopped before committing as requested
 merge code=0
 unmerged: 
 main.rs: no conflict
 commit code=0
-head is now f8eac6d
-f8eac6d test(ipc): follow stopped state and process info layout
-stage gates
-gate check=0 build=0 docs=0 smoke=0
-stage record
+head is now b2780b6
+b2780b6 test: match timestamp columns in the ls -l assertions

@@ -751,6 +751,15 @@ expect_absent() {
     fi
 }
 
+expect_re() {
+    if ! grep -qE -- "$1" "$CLEAN"; then
+        echo "  FAIL  missing: $1"
+        FAILED=$((FAILED + 1))
+    else
+        echo "  ok    $1"
+    fi
+}
+
 echo "[test] assertions"
 expect "AngelOS!"
 expect "Built for Performance. Engineered for Control."
@@ -974,13 +983,13 @@ expect "[users] whoami    angel"
 expect "[users] id        uid=1000(angel) gid=1000(angel)"
 expect "[users] home      /home/angel"
 expect "[users] home-dir  directory owner=1000:1000 mode=0o755"
-expect "[vfs] long      drwxr-xr-x owner=angel(1000) group=angel(1000) size=0 angel"
+expect_re '\[vfs\] long +drwxr-xr-x owner=angel\(1000\) group=angel\(1000\) size=0 modified=[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} accessed=[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} angel'
 expect "[vfs] error     write /etc/vfs-denied: permission denied"
 expect "[vfs] error     chmod /tmp/rootfile: operation not permitted"
 expect "[vfs] error     chown /tmp/rootfile: operation not permitted"
 expect "[vfs] chmod     /home/angel/ownfile mode=0o600 (-rw-------) owner=1000:1000"
 expect "[vfs] write     /home/angel/maskedfile (1 bytes, mode=0o600)"
-expect "[vfs] long      -rw------- owner=angel(1000) group=angel(1000) size=1 maskedfile"
+expect_re '\[vfs\] long +-rw------- owner=angel\(1000\) group=angel\(1000\) size=1 modified=[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} accessed=[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} maskedfile'
 expect "[vfs] error     mkdir /root/denied: permission denied"
 expect "[vfs] error     ls /root: permission denied"
 expect "[vfs] mkdir     /home/angel/work"
