@@ -30,6 +30,7 @@ pub const SYS_SPAWN_ARGS: u64 = 11;
 pub const SYS_GETUID: u64 = 12;
 pub const SYS_GETGID: u64 = 13;
 pub const SYS_PROC_LIST: u64 = 14;
+pub const SYS_THREAD_LIST: u64 = 15;
 
 const PROT_WRITE: u64 = 2;
 const PROT_EXEC: u64 = 4;
@@ -306,6 +307,7 @@ fn vfs_errno(message: &'static str) -> i64 {
 struct LinuxServices {
     index: usize,
     root: u64,
+    frame: *mut SyscallFrame,
 }
 
 impl LinuxServices {
@@ -689,9 +691,65 @@ impl linux_syscall::Services for LinuxServices {
     fn brk(&mut self, requested: u64) -> u64 {
         process::brk(self.index, requested)
     }
+
+    fn gettid(&mut self) -> u64 {
+        process::current_tid()
+    }
+
+    fn clone_thread(
+        &mut self,
+        flags: u64,
+        child_stack: u64,
+        parent_tid: u64,
+        child_tid: u64,
+        tls: u64,
+    ) -> Result<u64, i64> {
+        crate::user::clone_thread(
+            self.index,
+            self.frame,
+            flags,
+            child_stack,
+            parent_tid,
+            child_tid,
+            tls,
+        )
+    }
+
+    fn tgkill(&mut self, tgid: u64, tid: u64, signal: u64) -> Result<(), i64> {
+        if signal > 64 {
+            return Err(linux_syscall::EINVAL);
+        }
+        let Some(index) = process::thread_process(tgid as u32, tid) else {
+            return Err(linux_syscall::ESRCH);
+        };
+        if signal == 0 {
+            return Ok(());
+        }
+        if signal == 9 {
+            process::request_kill(index, -9);
+            sched::kill_process(index, -9);
+            return Ok(());
+        }
+        // No signal handlers yet: signals are process-wide state and a
+        // non-fatal signal is accepted without changing execution.
+        Ok(())
+    }
+
+    fn futex_wait(&mut self, address: u64, expected: u64, timeout: u64) -> Result<(), i64> {
+        sched::futex_wait(self.root, address, expected as u32, timeout)
+    }
+
+    fn futex_wake(&mut self, address: u64, count: u64) -> Result<u64, i64> {
+        sched::futex_wake(self.index, address, count)
+    }
+
+    fn yield_thread(&mut self) -> Result<(), i64> {
+        sched::yield_now();
+        Ok(())
+    }
 }
 
-fn dispatch_linux(number: u64, args: [u64; 6]) -> u64 {
+fn dispatch_linux(number: u64, args: [u64; 6], frame: *mut SyscallFrame) -> u64 {
     let Some(index) = process::current_index() else {
         return (-linux_syscall::ENOSYS) as u64;
     };
@@ -702,10 +760,16 @@ fn dispatch_linux(number: u64, args: [u64; 6]) -> u64 {
         base: paging::USER_BASE,
         limit: paging::USER_LIMIT,
     };
-    let mut services = LinuxServices { index, root };
+    let mut services = LinuxServices { index, root, frame };
     match linux_syscall::dispatch(number, args, bounds, &mut services) {
         linux_syscall::Outcome::Return(value) => value as u64,
-        linux_syscall::Outcome::Exit(code) => sched::exit_code(code),
+        linux_syscall::Outcome::Exit(code) => {
+            if number == linux_syscall::SYS_EXIT_GROUP {
+                sched::exit_group(code)
+            } else {
+                sched::exit_code(code)
+            }
+        }
     }
 }
 
@@ -730,7 +794,7 @@ pub extern "C" fn angel_syscall_dispatch(frame: *mut SyscallFrame) -> u64 {
         Some(index) if process::uses_linux(index) => linux_syscall::Abi::Linux,
         _ => linux_syscall::Abi::Native,
     };
-    linux_syscall::route(
+    let result = linux_syscall::route(
         abi,
         || match number {
         SYS_WRITE => {
@@ -817,10 +881,43 @@ pub extern "C" fn angel_syscall_dispatch(frame: *mut SyscallFrame) -> u64 {
                 uid: 0,
                 gid: 0,
                 name: [0; 16],
+                threads: 0,
             }; process::MAX_PROCESSES];
             let count = process::snapshot(&mut infos[..rsi as usize]);
             let source = unsafe {
                 core::slice::from_raw_parts(infos.as_ptr() as *const u8, count * entry_size)
+            };
+            let Some(destination) = copy_user_bytes_mut(root, rdi, source.len() as u64) else {
+                return ERROR;
+            };
+            paging::user_access_begin();
+            destination.copy_from_slice(source);
+            paging::user_access_end();
+            count as u64
+        }
+        SYS_THREAD_LIST => {
+            let Some(root) = current_root() else {
+                return ERROR;
+            };
+            if rdi == 0 || rsi == 0 || rsi > 64 {
+                return ERROR;
+            }
+            let entry_size = core::mem::size_of::<process::ThreadInfo>();
+            let Some(bytes) = (rsi as usize).checked_mul(entry_size) else {
+                return ERROR;
+            };
+            if bytes > 1 << 20 || !paging::user_range_ok(root, rdi, bytes as u64, true, false) {
+                return ERROR;
+            }
+            let mut rows = [process::ThreadInfo {
+                pid: 0,
+                tid: 0,
+                state: 0,
+                cpu: 0,
+            }; 64];
+            let count = process::thread_snapshot(&mut rows[..rsi as usize]);
+            let source = unsafe {
+                core::slice::from_raw_parts(rows.as_ptr() as *const u8, count * entry_size)
             };
             let Some(destination) = copy_user_bytes_mut(root, rdi, source.len() as u64) else {
                 return ERROR;
@@ -939,6 +1036,12 @@ pub extern "C" fn angel_syscall_dispatch(frame: *mut SyscallFrame) -> u64 {
         }
         _ => ERROR,
     },
-        || dispatch_linux(number, [rdi, rsi, rdx, r10, r8, r9]),
-    )
+        || dispatch_linux(number, [rdi, rsi, rdx, r10, r8, r9], frame),
+    );
+    // A signal, exit_group or sibling fault may have marked this thread for
+    // termination while the syscall was executing. Do not return to user mode.
+    if let Some(code) = sched::current_kill_code() {
+        sched::exit_code(code);
+    }
+    result
 }

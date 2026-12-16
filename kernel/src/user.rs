@@ -200,9 +200,11 @@ fn build_stack(
     Some(top)
 }
 
-/// Standard x86-64 Linux initial stack: 16-byte aligned RSP points at argc,
-/// followed by argv pointers, NULL, envp pointers, NULL and one AT_NULL auxv
-/// pair. Strings sit below the frame in the Linux stack region.
+/// Standard x86-64 Linux initial stack near the top of the mapped stack:
+/// strings sit highest, the 16-byte aligned argc/argv/envp/auxv frame sits
+/// just below them, and the stack grows down into the empty pages below the
+/// frame. Leaking almost the whole stack above the initial RSP (the old
+/// bottom-up layout) made the very first push fault below the mapped range.
 fn build_linux_stack(
     root: u64,
     stack_top: u64,
@@ -210,14 +212,22 @@ fn build_linux_stack(
     argv: &[&[u8]],
     envp: &[&[u8]],
 ) -> Option<u64> {
-    let mut cursor = bottom;
+    let mut string_bytes = 0u64;
+    for string in argv.iter().chain(envp.iter()) {
+        if string.len() + 1 > MAX_ARG_BYTES {
+            return None;
+        }
+        string_bytes = string_bytes.checked_add((string.len() + 1) as u64)?;
+    }
+    let strings_start = stack_top.checked_sub(16)?.checked_sub(string_bytes)?;
+    if strings_start < bottom {
+        return None;
+    }
+    let mut cursor = strings_start;
     let mut arg_pointers = [0u64; MAX_ARGS];
     let mut env_pointers = [0u64; MAX_ARGS];
     for index in 0..argv.len() {
         let string = argv[index];
-        if string.len() + 1 > MAX_ARG_BYTES {
-            return None;
-        }
         arg_pointers[index] = cursor;
         if !write_user(root, cursor, string)
             || !write_user(root, cursor + string.len() as u64, &[0])
@@ -228,9 +238,6 @@ fn build_linux_stack(
     }
     for index in 0..envp.len() {
         let string = envp[index];
-        if string.len() + 1 > MAX_ARG_BYTES {
-            return None;
-        }
         env_pointers[index] = cursor;
         if !write_user(root, cursor, string)
             || !write_user(root, cursor + string.len() as u64, &[0])
@@ -239,10 +246,10 @@ fn build_linux_stack(
         }
         cursor = cursor.checked_add((string.len() + 1) as u64)?;
     }
-    let frame_start = cursor.checked_add(15)? & !15;
     let frame_words = 1 + (argv.len() + 1) + (envp.len() + 1) + 2;
-    let frame_end = frame_start.checked_add((frame_words * 8) as u64)?;
-    if frame_end > stack_top.checked_sub(16)? {
+    let frame_bytes = (frame_words * 8) as u64;
+    let frame_start = strings_start.checked_sub(frame_bytes)? & !15;
+    if frame_start < bottom.checked_add(1024)? {
         return None;
     }
     if !write_user(root, frame_start, &(argv.len() as u64).to_le_bytes()) {
@@ -420,7 +427,7 @@ fn spawn_bytes_priority_affinity(
     };
     process::set_linux_abi(index, abi.is_linux());
     let pid = process::pid(index);
-    let Some(thread_id) = sched::spawn_user_affinity(
+    let Some(_thread_id) = sched::spawn_user_affinity(
         cpu,
         priority,
         loaded.entry,
@@ -433,7 +440,8 @@ fn spawn_bytes_priority_affinity(
         process::release(index);
         return Err(SpawnError::Scheduler);
     };
-    process::set_thread(index, thread_id);
+    // The kernel thread id of the leader is its process id.
+    process::set_thread(index, pid as u64);
     Ok(pid)
 }
 
@@ -642,9 +650,87 @@ pub fn run_bad_elf() -> bool {
     ok
 }
 
-/// Ring-3 exception path. A user fault terminates only the current process;
-/// the kernel remains alive and the shell continues. Kernel faults still use
-/// the fatal stage-2 policy in `interrupts`.
+/// Create a shared-memory thread through Linux clone(2). The child's saved
+/// register frame is derived from the parent's syscall frame with RAX=0 and
+/// the supplied user stack; its kernel stack is private.
+pub fn clone_thread(
+    index: usize,
+    frame: *mut crate::syscall::SyscallFrame,
+    flags: u64,
+    child_stack: u64,
+    parent_tid: u64,
+    child_tid: u64,
+    tls: u64,
+) -> Result<u64, i64> {
+    use crate::linux_syscall::{
+        CLONE_ALLOWED, CLONE_SETTLS, CLONE_THREAD_REQUIRED, EAGAIN, EFAULT, EINVAL, ESRCH,
+    };
+    let _ = (parent_tid, child_tid, tls);
+    if flags & CLONE_SETTLS != 0
+        || flags & CLONE_THREAD_REQUIRED != CLONE_THREAD_REQUIRED
+        || flags & !CLONE_ALLOWED != 0
+    {
+        return Err(EINVAL);
+    }
+    if process::state(index) != process::RUNNING || process::kill_requested(index) {
+        return Err(ESRCH);
+    }
+    let root = process::root(index);
+    if root == 0 {
+        return Err(ESRCH);
+    }
+    if child_stack == 0 || child_stack & 15 != 0 {
+        return Err(EINVAL);
+    }
+    if child_stack < 8 || !paging::user_range_ok(root, child_stack - 8, 8, true, false) {
+        return Err(EFAULT);
+    }
+    if frame.is_null() {
+        return Err(EFAULT);
+    }
+    // SAFETY: the syscall stub keeps the frame live on this thread's kernel
+    // stack while the dispatcher runs.
+    let parent = unsafe { &*frame };
+    let context = sched::Context {
+        rax: 0,
+        rcx: parent.rip,
+        rdx: parent.rdx,
+        rbx: parent.rbx,
+        rbp: parent.rbp,
+        rsi: parent.rsi,
+        rdi: parent.rdi,
+        r8: parent.r8,
+        r9: parent.r9,
+        r10: parent.r10,
+        r11: parent.rflags,
+        r12: parent.r12,
+        r13: parent.r13,
+        r14: parent.r14,
+        r15: parent.r15,
+        rip: parent.rip,
+        cs: crate::arch::USER_CODE as u64,
+        rflags: parent.rflags | 0x202,
+        user_rsp: child_stack,
+        user_ss: crate::arch::USER_DATA as u64,
+    };
+    if !process::add_thread(index) {
+        return Err(EAGAIN);
+    }
+    let tid = process::allocate_tid();
+    let cpu = smp::current_index();
+    let priority = sched::current_priority();
+    match sched::spawn_user_clone(cpu, priority, &context, root, index, tid, "thread", true) {
+        Some(tid) => Ok(tid),
+        None => {
+            process::cancel_thread(index);
+            Err(EAGAIN)
+        }
+    }
+}
+
+/// Ring-3 exception path. A fault in any thread terminates the whole process
+/// group through the process-wide kill path; the kernel remains alive and the
+/// shell continues. Kernel faults still use the fatal stage-2 policy.
 pub fn handle_user_fault(vector: u64, error: u64, rip: u64, cr2: u64) -> ! {
     crate::kprintln!(
         "[user] fault     cpu={} vector {} error={:#x} rip={:#x} cr2={:#x} pid={}",
@@ -655,5 +741,5 @@ pub fn handle_user_fault(vector: u64, error: u64, rip: u64, cr2: u64) -> ! {
         cr2,
         process::current_pid()
     );
-    sched::exit_code(-1)
+    sched::exit_group(-1)
 }

@@ -34,20 +34,42 @@ pub const SYS_MUNMAP: u64 = 11;
 pub const SYS_BRK: u64 = 12;
 pub const SYS_PREAD64: u64 = 17;
 pub const SYS_PWRITE64: u64 = 18;
+pub const SYS_SCHED_YIELD: u64 = 24;
 pub const SYS_NANOSLEEP: u64 = 35;
 pub const SYS_GETPID: u64 = 39;
+pub const SYS_CLONE: u64 = 56;
 pub const SYS_EXIT: u64 = 60;
 pub const SYS_MKDIR: u64 = 83;
 pub const SYS_UNLINK: u64 = 87;
 pub const SYS_ARCH_PRCTL: u64 = 158;
+pub const SYS_GETTID: u64 = 186;
+pub const SYS_FUTEX: u64 = 202;
 pub const SYS_GETDENTS64: u64 = 217;
 pub const SYS_CLOCK_GETTIME: u64 = 228;
 pub const SYS_EXIT_GROUP: u64 = 231;
 pub const SYS_NEWFSTATAT: u64 = 262;
+pub const SYS_TGKILL: u64 = 234;
+
+/// Linux clone(2) flags supported by the shared-memory thread model.
+pub const CLONE_VM: u64 = 0x0000_0100;
+pub const CLONE_FS: u64 = 0x0000_0200;
+pub const CLONE_FILES: u64 = 0x0000_0400;
+pub const CLONE_THREAD: u64 = 0x0001_0000;
+pub const CLONE_SETTLS: u64 = 0x0008_0000;
+pub const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
+pub const CLONE_THREAD_REQUIRED: u64 = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_THREAD;
+pub const CLONE_ALLOWED: u64 = CLONE_THREAD_REQUIRED | CLONE_PARENT_SETTID;
+
+/// futex(2) operations supported for the common wait/wake case.
+pub const FUTEX_WAIT: u64 = 0;
+pub const FUTEX_WAKE: u64 = 1;
+pub const FUTEX_PRIVATE_FLAG: u64 = 128;
 
 /// Positive errno values. A syscall returns them negated.
 pub const EPERM: i64 = 1;
 pub const ENOENT: i64 = 2;
+pub const ESRCH: i64 = 3;
+pub const EINTR: i64 = 4;
 pub const EIO: i64 = 5;
 pub const EBADF: i64 = 9;
 pub const EAGAIN: i64 = 11;
@@ -534,6 +556,40 @@ pub trait Services {
     /// Set the process break. Returns the new break, or the old break when the
     /// request is out of range or memory is exhausted (Linux brk convention).
     fn brk(&mut self, requested: u64) -> u64;
+    /// Thread id of the calling thread. Kernel process ids and thread ids
+    /// share the same namespace; the leader's tid equals its pid.
+    fn gettid(&mut self) -> u64 {
+        self.getpid()
+    }
+    /// Create a thread that shares address space, descriptors and process
+    /// state. Returns the new tid or a negative errno.
+    fn clone_thread(
+        &mut self,
+        _flags: u64,
+        _child_stack: u64,
+        _parent_tid: u64,
+        _child_tid: u64,
+        _tls: u64,
+    ) -> Result<u64, i64> {
+        Err(ENOSYS)
+    }
+    /// Send a signal to a thread selected by (tgid, tid). SIGKILL terminates
+    /// the whole process; other signals are recorded as process-wide pending.
+    fn tgkill(&mut self, _tgid: u64, _tid: u64, _signal: u64) -> Result<(), i64> {
+        Err(ENOSYS)
+    }
+    /// Sleep on a user futex word until woken, killed or the value differs.
+    fn futex_wait(&mut self, _address: u64, _expected: u64, _timeout: u64) -> Result<(), i64> {
+        Err(ENOSYS)
+    }
+    /// Wake up to `count` waiters on a futex word in FIFO order.
+    fn futex_wake(&mut self, _address: u64, _count: u64) -> Result<u64, i64> {
+        Err(ENOSYS)
+    }
+    /// Yield the calling thread to the scheduler.
+    fn yield_thread(&mut self) -> Result<(), i64> {
+        Ok(())
+    }
 }
 
 fn buffer_ok(
@@ -996,6 +1052,75 @@ pub fn dispatch(
         }
         SYS_BRK => Outcome::Return(services.brk(args[0]) as i64),
         SYS_GETPID => Outcome::Return(services.getpid() as i64),
+        SYS_GETTID => Outcome::Return(services.gettid() as i64),
+        SYS_SCHED_YIELD => match services.yield_thread() {
+            Ok(()) => Outcome::Return(0),
+            Err(errno) => error(errno),
+        },
+        SYS_CLONE => {
+            let flags = args[0];
+            let child_stack = args[1];
+            let parent_tid = args[2];
+            if flags & CLONE_SETTLS != 0
+                || flags & CLONE_THREAD_REQUIRED != CLONE_THREAD_REQUIRED
+                || flags & !CLONE_ALLOWED != 0
+            {
+                return error(EINVAL);
+            }
+            if child_stack == 0 || child_stack & 15 != 0 {
+                return error(EINVAL);
+            }
+            if flags & CLONE_PARENT_SETTID != 0
+                && !buffer_ok(bounds, services, parent_tid, 4, true)
+            {
+                return error(EFAULT);
+            }
+            let tid = match services.clone_thread(flags, child_stack, parent_tid, args[3], args[4]) {
+                Ok(tid) => tid,
+                Err(errno) => return error(errno),
+            };
+            if flags & CLONE_PARENT_SETTID != 0 {
+                let bytes = (tid as u32).to_le_bytes();
+                if !services.write_user_bytes(parent_tid, &bytes) {
+                    return error(EFAULT);
+                }
+            }
+            Outcome::Return(tid as i64)
+        }
+        SYS_TGKILL => {
+            let signal = args[2];
+            if signal > 64 {
+                return error(EINVAL);
+            }
+            match services.tgkill(args[0], args[1], signal) {
+                Ok(()) => Outcome::Return(0),
+                Err(errno) => error(errno),
+            }
+        }
+        SYS_FUTEX => {
+            let address = args[0];
+            let operation = args[1];
+            let value = args[2];
+            if address % 4 != 0 {
+                return error(EINVAL);
+            }
+            if operation & !FUTEX_PRIVATE_FLAG == FUTEX_WAIT {
+                if !buffer_ok(bounds, services, address, 4, false) {
+                    return error(EFAULT);
+                }
+                match services.futex_wait(address, value, args[3]) {
+                    Ok(()) => Outcome::Return(0),
+                    Err(errno) => error(errno),
+                }
+            } else if operation & !FUTEX_PRIVATE_FLAG == FUTEX_WAKE {
+                match services.futex_wake(address, value) {
+                    Ok(count) => Outcome::Return(count as i64),
+                    Err(errno) => error(errno),
+                }
+            } else {
+                error(ENOSYS)
+            }
+        }
         SYS_EXIT | SYS_EXIT_GROUP => Outcome::Exit(args[0] as i32),
         _ => error(ENOSYS),
     }

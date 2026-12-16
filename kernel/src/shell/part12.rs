@@ -312,7 +312,11 @@ fn command_linux_run(args: &[&str]) {
         &[],
         osabi_none_linux,
     );
-    crate::kprintln!("[linux] {} {}", path, status(ok));
+    if ok {
+        crate::kprintln!("[linux] {} {}", path, status(true));
+    } else {
+        crate::kprintln!("[linux] {} non-zero exit", path);
+    }
 }
 
 fn execute(text: &str) {

@@ -10,6 +10,8 @@ a new `## [<version>] - <date>` section.
 
 ## [Unreleased]
 
+- Threads: shared-memory clone with per-thread stacks, gettid/tgkill/futex/sched_yield, process-wide fault/exit_group kill, grouped `ps` thread rows and `linux-probe --threads` tests.
+
 - Login gate: the Files window and browser autostart now start only after a
   successful login, pre-auth user file access and desktop surface creation are
   refused, installer/recovery and serial/panic output stay available; host

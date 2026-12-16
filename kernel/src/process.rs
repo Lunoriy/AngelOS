@@ -6,13 +6,41 @@
 //! dedicated reaper in a later slice).
 
 use alloc::string::String;
-use core::sync::atomic::{fence, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{fence, AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use crate::linux_syscall::{self, FdKind, FdTable, MAX_FDS};
 use crate::sync::SpinLock;
 use crate::{memmap, paging};
 
 pub const MAX_PROCESSES: usize = 16;
+pub const MAX_THREADS_PER_PROCESS: u32 = 16;
+
+/// Per-process working directory. Cloned threads share the process state, so
+/// they see the same path and a future chdir changes it for the whole group.
+pub struct ProcessCwd {
+    len: u8,
+    bytes: [u8; 128],
+}
+
+impl ProcessCwd {
+    pub const fn root() -> Self {
+        let mut bytes = [0u8; 128];
+        bytes[0] = b'/';
+        Self { len: 1, bytes }
+    }
+
+    pub fn set(&mut self, path: &str) {
+        let copy = path.as_bytes();
+        let count = copy.len().min(self.bytes.len());
+        self.bytes[..count].copy_from_slice(&copy[..count]);
+        self.len = count as u8;
+    }
+
+    pub fn as_str(&self) -> &str {
+        let end = (self.len as usize).min(self.bytes.len());
+        core::str::from_utf8(&self.bytes[..end]).unwrap_or("/")
+    }
+}
 
 pub const FREE: u8 = 0;
 pub const RUNNING: u8 = 1;
@@ -28,6 +56,13 @@ pub struct Process {
     pub uid: AtomicU32,
     pub gid: AtomicU32,
     pub thread_id: AtomicU64,
+    /// Live threads in this process. The process dies when the last one exits.
+    pub threads: AtomicU32,
+    /// Set by tgkill(SIGKILL), exit_group or a sibling thread fault.
+    pub kill_requested: AtomicBool,
+    /// True when exit_group initiated the teardown; the group exit code wins.
+    pub group_exit: AtomicBool,
+    pub cwd: SpinLock<ProcessCwd>,
     pub next_mmap: AtomicU64,
     pub fds: AtomicU32,
     /// 0 for the native AngelOS ABI, 1 for the Linux x86-64 ABI.
@@ -50,6 +85,10 @@ impl Process {
             uid: AtomicU32::new(0),
             gid: AtomicU32::new(0),
             thread_id: AtomicU64::new(0),
+            threads: AtomicU32::new(0),
+            kill_requested: AtomicBool::new(false),
+            group_exit: AtomicBool::new(false),
+            cwd: SpinLock::new(ProcessCwd::root()),
             next_mmap: AtomicU64::new(MMAP_BASE),
             fds: AtomicU32::new(0b111),
             linux: AtomicU8::new(0),
@@ -130,6 +169,10 @@ pub fn allocate(parent: u32, root: u64, name: &str, uid: u32, gid: u32) -> Optio
                 (*slot).uid.store(uid, Ordering::Release);
                 (*slot).gid.store(gid, Ordering::Release);
                 (*slot).thread_id.store(0, Ordering::Release);
+                (*slot).threads.store(1, Ordering::Release);
+                (*slot).kill_requested.store(false, Ordering::Release);
+                (*slot).group_exit.store(false, Ordering::Release);
+                (*slot).cwd.lock().set("/");
                 (*slot).next_mmap.store(MMAP_BASE, Ordering::Release);
                 (*slot).fds.store(0b111, Ordering::Release);
                 (*slot).linux.store(0, Ordering::Release);
@@ -321,9 +364,20 @@ pub fn linux_munmap(index: usize, address: u64, length: u64) -> Result<(), i64> 
 }
 
 pub fn release(index: usize) {
-    if index < MAX_PROCESSES {
-        clear_linux_state(index);
-        PROCESSES[index].state.store(FREE, Ordering::Release);
+    if index >= MAX_PROCESSES {
+        return;
+    }
+    if PROCESSES[index].state.load(Ordering::Acquire) == FREE {
+        return;
+    }
+    clear_linux_state(index);
+    PROCESSES[index].threads.store(0, Ordering::Release);
+    PROCESSES[index].kill_requested.store(false, Ordering::Release);
+    PROCESSES[index].group_exit.store(false, Ordering::Release);
+    let root = PROCESSES[index].root.swap(0, Ordering::AcqRel);
+    PROCESSES[index].state.store(FREE, Ordering::Release);
+    if root != 0 {
+        paging::destroy_user_root(root);
     }
 }
 
@@ -343,6 +397,138 @@ pub fn mark_exit(index: usize, code: i32) {
         process.state.store(ZOMBIE, Ordering::Release);
     }
 }
+
+/// Reserve a thread slot in a live process. Fails once the process is leaving
+/// or the per-process thread limit is reached.
+pub fn add_thread(index: usize) -> bool {
+    if index >= MAX_PROCESSES || PROCESSES[index].state.load(Ordering::Acquire) != RUNNING {
+        return false;
+    }
+    let process = &PROCESSES[index];
+    loop {
+        let count = process.threads.load(Ordering::Acquire);
+        if count == 0 || count >= MAX_THREADS_PER_PROCESS {
+            return false;
+        }
+        if process
+            .threads
+            .compare_exchange(count, count + 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return true;
+        }
+    }
+}
+
+/// Undo a reservation when the scheduler could not publish the child thread.
+pub fn cancel_thread(index: usize) {
+    if index >= MAX_PROCESSES {
+        return;
+    }
+    let process = &PROCESSES[index];
+    loop {
+        let count = process.threads.load(Ordering::Acquire);
+        if count == 0 {
+            return;
+        }
+        if process
+            .threads
+            .compare_exchange(count, count - 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return;
+        }
+    }
+}
+
+/// Mark a thread's exit. The last thread turns the process into a zombie and
+/// transfers the address-space root to the caller for deferred destruction.
+pub fn thread_exit(index: usize, thread_code: i32) -> u64 {
+    if index >= MAX_PROCESSES {
+        return 0;
+    }
+    let process = &PROCESSES[index];
+    let last = loop {
+        let count = process.threads.load(Ordering::Acquire);
+        if count == 0 {
+            return 0;
+        }
+        if count == 1 {
+            if process
+                .threads
+                .compare_exchange(1, 0, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                break true;
+            }
+        } else if process
+            .threads
+            .compare_exchange(count, count - 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            break false;
+        }
+    };
+    if !last {
+        return 0;
+    }
+    let code = if process.group_exit.load(Ordering::Acquire) {
+        process.exit_code.load(Ordering::Acquire)
+    } else {
+        process.exit_code.store(thread_code, Ordering::Release);
+        thread_code
+    };
+    let _ = code;
+    if process.state.load(Ordering::Acquire) == RUNNING {
+        process.state.store(ZOMBIE, Ordering::Release);
+    }
+    process.root.swap(0, Ordering::AcqRel)
+}
+
+pub fn thread_count(index: usize) -> u32 {
+    if index >= MAX_PROCESSES {
+        0
+    } else {
+        PROCESSES[index].threads.load(Ordering::Acquire)
+    }
+}
+
+pub fn request_kill(index: usize, code: i32) {
+    if index < MAX_PROCESSES {
+        let process = &PROCESSES[index];
+        process.exit_code.store(code, Ordering::Release);
+        process.group_exit.store(true, Ordering::Release);
+        process.kill_requested.store(true, Ordering::Release);
+    }
+}
+
+pub fn kill_requested(index: usize) -> bool {
+    index < MAX_PROCESSES && PROCESSES[index].kill_requested.load(Ordering::Acquire)
+}
+
+pub fn is_group_exit(index: usize) -> bool {
+    index < MAX_PROCESSES && PROCESSES[index].group_exit.load(Ordering::Acquire)
+}
+
+static NEXT_TID: AtomicU64 = AtomicU64::new(100);
+
+pub fn allocate_tid() -> u64 {
+    NEXT_TID.fetch_add(1, Ordering::AcqRel)
+}
+
+pub fn set_cwd(index: usize, path: &str) {
+    if index < MAX_PROCESSES {
+        PROCESSES[index].cwd.lock().set(path);
+    }
+}
+
+pub fn cwd(index: usize) -> String {
+    if index >= MAX_PROCESSES {
+        return String::from("/");
+    }
+    String::from(PROCESSES[index].cwd.lock().as_str())
+}
+
 
 pub fn pid(index: usize) -> u32 {
     if index >= MAX_PROCESSES {
@@ -431,9 +617,11 @@ pub fn wait(parent_pid: u32, child_pid: u32) -> i32 {
         crate::interrupts::idle();
     }
     let code = exit_code(index);
-    // The scheduler's idle reaper owns the address space. The process slot can
-    // be released now; the pid cannot be observed by the parent after this.
-    PROCESSES[index].state.store(FREE, Ordering::Release);
+    // The scheduler's idle reaper owns the last thread's stack and address
+    // space. The process slot can be released now; the parent cannot observe
+    // the pid after this. On a spawn failure the root is still here, so
+    // release also covers that cleanup path.
+    release(index);
     code
 }
 
@@ -611,6 +799,22 @@ pub fn current_index() -> Option<usize> {
     (index < MAX_PROCESSES).then_some(index)
 }
 
+pub fn current_tid() -> u64 {
+    let tid = crate::sched::current_tid();
+    if tid != 0 {
+        tid
+    } else {
+        current_pid() as u64
+    }
+}
+
+/// Return the pid of a live thread's process, or None when `tid` is not a
+/// live thread. Used by tgkill to validate the target pair.
+pub fn thread_process(tgid: u32, tid: u64) -> Option<usize> {
+    let index = index_for_pid(tgid)?;
+    crate::sched::thread_exists(index, tid).then_some(index)
+}
+
 /// Stable, C-compatible process snapshot used by the user-space `ps` command.
 /// The kernel copies this array into a validated user buffer; it never hands
 /// out pointers into the process table.
@@ -623,6 +827,21 @@ pub struct Info {
     pub uid: u32,
     pub gid: u32,
     pub name: [u8; 16],
+    pub threads: u32,
+}
+
+/// One live thread row for the grouped `ps` output.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ThreadInfo {
+    pub pid: u32,
+    pub tid: u32,
+    pub state: u32,
+    pub cpu: u32,
+}
+
+pub fn thread_snapshot(out: &mut [ThreadInfo]) -> usize {
+    crate::sched::thread_snapshot(out)
 }
 
 pub fn snapshot(out: &mut [Info]) -> usize {
@@ -643,6 +862,7 @@ pub fn snapshot(out: &mut [Info]) -> usize {
             uid: process.uid.load(Ordering::Acquire),
             gid: process.gid.load(Ordering::Acquire),
             name: process.name,
+            threads: process.threads.load(Ordering::Acquire),
         };
         count += 1;
     }

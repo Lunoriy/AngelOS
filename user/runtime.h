@@ -20,6 +20,7 @@ typedef unsigned int u32;
 #define SYS_GETUID 12
 #define SYS_GETGID 13
 #define SYS_PROC_LIST 14
+#define SYS_THREAD_LIST 15
 
 #define PROT_READ 1
 #define PROT_WRITE 2

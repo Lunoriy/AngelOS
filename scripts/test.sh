@@ -78,7 +78,17 @@ APS=$((CPUS - 1))
 echo "[test] booting AngelOS! (headless, scripted shell input, $CPUS vCPUs)"
 
 (
-    sleep 9
+    # Wait for the first-boot or login prompt instead of a fixed sleep: OVMF
+    # and TCG boot time varies across hosts, and typing before the prompt loses
+    # the first password characters.
+    for _ in $(seq 1 240); do
+        if grep -qF "New password:" "$LOG" 2>/dev/null ||
+            grep -qF "angelos login:" "$LOG" 2>/dev/null; then
+            break
+        fi
+        sleep 0.25
+    done
+    sleep 0.5
     # The first boot asks for the root password once, then for the login.
     # `angelos` is the test value from scripts/login-input.sh.
     angel_set_root_password
@@ -166,6 +176,12 @@ echo "[test] booting AngelOS! (headless, scripted shell input, $CPUS vCPUs)"
     sleep 10
     printf 'ps\r'
     sleep 3
+    printf 'linux-run /system/bin/linux-probe --threads\r'
+    sleep 20
+    printf 'linux-run /system/bin/linux-probe --exit-group\r'
+    sleep 6
+    printf 'linux-run /system/bin/linux-probe --thread-fault\r'
+    sleep 6
     printf 'user run argspawn\r'
     sleep 3
     printf 'user smp\r'
@@ -665,10 +681,29 @@ expect "[init] start attempt=3"
 expect "[init] long-lived service started"
 expect "[svc] long-lived"
 expect "[init] supervisor alive"
-expect "[ps] pid ppid state uid gid name"
+expect "[ps] pid ppid state uid gid name threads"
 expect "[ps] pid=1 ppid=0 state=run uid=0 gid=0 name=init"
 expect "[ps] pid=2 ppid=1 state=run uid=0 gid=0 name=service"
+expect "[ps]   thread pid=1 tid=1"
+expect "[ps]   thread pid=2 tid=2"
 expect "[ps] done"
+expect "linux-probe: threads tid PASS"
+expect "linux-probe: threads bad-flags PASS"
+expect "linux-probe: threads result=2000 PASS"
+expect "linux-probe: threads shared-fd PASS"
+expect "linux-probe: threads stack-isolation PASS"
+expect "linux-probe: threads exit-one PASS"
+expect "linux-probe: threads futex-order PASS"
+expect "linux-probe: threads teardown PASS"
+expect "linux-probe: exit-group start"
+expect "linux-probe: exit-group worker calls exit_group"
+expect_absent "linux-probe: exit-group survived"
+expect "[linux] '/system/bin/linux-probe' exited with status 7"
+expect "linux-probe: fault-thread start"
+expect "linux-probe: fault-thread worker triggers"
+expect_absent "linux-probe: fault-thread survived"
+expect_absent "linux-probe: fault-thread main survived"
+expect "[linux] '/system/bin/linux-probe' exited with status -1"
 expect "ANGEL USER MANAGER"
 expect "[users] account   root uid=0 gid=0 home=/root"
 expect "[users] account   angel uid=1000 gid=1000 home=/home/angel"
