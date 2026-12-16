@@ -64,6 +64,9 @@ a new `## [<version>] - <date>` section.
   (BCD, binary, 12 and 24 hour, update-in-progress retry, torn read, invalid
   values), the offset across month and year changes, the `date set` parser and
   its root check, and a simulated day without drift. See `docs/CLOCK.md`.
+- A repository wiki under `docs/wiki/` with pages for build and run, boot, kernel,
+  files, shell, login, packages, drivers, graphics, network, testing and an FAQ,
+  linked from the README.
 - The Files window can copy, rename and delete. Delete asks `y/n` first, F2 and
   F5 open a name line, and one status line reports done or the error. Copy and
   rename are a host-tested tree walk over the calls AngelFS already has; the

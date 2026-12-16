@@ -1,26 +1,44 @@
-branch=git
-base=28e417ebe1d3c449773aa26a23e59de469ac1219
+branch=linux-syscalls
+base=e07a288f09384e50f03869b93d99efa6a3425031
 reapply=false
-Switched to a new branch 'integrate/git'
+Switched to a new branch 'integrate/linux-syscalls'
 M	build/gates.txt
-branch 'integrate/git' set up to track 'origin/main'.
+branch 'integrate/linux-syscalls' set up to track 'origin/main'.
 checkout code=0
 Auto-merging CHANGELOG.md
 CONFLICT (content): Merge conflict in CHANGELOG.md
 Auto-merging kernel/src/main.rs
+Auto-merging kernel/src/process.rs
+CONFLICT (content): Merge conflict in kernel/src/process.rs
+Auto-merging kernel/src/rtc.rs
+CONFLICT (content): Merge conflict in kernel/src/rtc.rs
 Auto-merging kernel/src/shell/part02.rs
 Auto-merging kernel/src/shell/part12.rs
+Auto-merging kernel/src/usb_mount.rs
+CONFLICT (content): Merge conflict in kernel/src/usb_mount.rs
+Auto-merging kernel/src/user.rs
 Auto-merging kernel/src/vfs.rs
-Auto-merging libs/angelfs/src/body_a.rs
+CONFLICT (content): Merge conflict in kernel/src/vfs.rs
 Auto-merging scripts/test.sh
+CONFLICT (content): Merge conflict in scripts/test.sh
 Automatic merge failed; fix conflicts and then commit the result.
 merge code=1
-unmerged: CHANGELOG.md
+unmerged: CHANGELOG.md kernel/src/process.rs kernel/src/rtc.rs kernel/src/usb_mount.rs kernel/src/vfs.rs scripts/test.sh
 main.rs: no conflict
 md union CHANGELOG.md code=0
+Updated 1 path from the index
+theirs kernel/src/process.rs code=0
+Updated 1 path from the index
+theirs kernel/src/rtc.rs code=0
+Updated 1 path from the index
+theirs kernel/src/usb_mount.rs code=0
+Updated 1 path from the index
+theirs kernel/src/vfs.rs code=0
+Updated 1 path from the index
+theirs scripts/test.sh code=0
 commit code=0
-head is now 9137ee5
-9137ee5 git: add native Git objects, index and kernel shell command
+head is now c480320
+c480320 kernel: add the Linux syscall layer, ELF OSABI 3 handling and the linux-run command
 stage gates
 gate check=0 build=0 docs=0 smoke=0
 stage record

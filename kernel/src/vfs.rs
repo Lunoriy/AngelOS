@@ -924,6 +924,7 @@ pub fn write_file(path: &str, content: &[u8], uid: u32, gid: u32) -> Result<Entr
         return Err("file content exceeds 262144 bytes");
     }
     let mut mirrored = false;
+    let stamp = now_seconds();
     let result = {
         let mut state = TREE.lock();
         let index = resolve_in(&state, path).ok_or("file does not exist")?;
@@ -940,11 +941,15 @@ pub fn write_file(path: &str, content: &[u8], uid: u32, gid: u32) -> Result<Entr
             fs_mount::write_file(&relative, content)?;
             state.nodes[index].content.clear();
             state.nodes[index].size = content.len();
+            state.nodes[index].modified = stamp;
+            state.nodes[index].created = stamp;
             mirrored = true;
         } else {
             state.nodes[index].content.clear();
             state.nodes[index].content.extend_from_slice(content);
             state.nodes[index].size = content.len();
+            state.nodes[index].modified = stamp;
+            state.nodes[index].created = stamp;
         }
         let modified = if mirrored {
             match mount_relative(&state, path) {
@@ -998,6 +1003,7 @@ pub fn write_at(
             let node = &mut state.nodes[index];
             node.size = node.size.max(end);
             node.modified = stamp;
+            node.created = stamp;
             mirrored = true;
         } else {
             let node = &mut state.nodes[index];
@@ -1010,6 +1016,7 @@ pub fn write_at(
             node.content[offset..end].copy_from_slice(data);
             node.size = node.content.len();
             node.modified = stamp;
+            node.created = stamp;
         }
         Ok(data.len())
     };
@@ -1046,12 +1053,14 @@ pub fn truncate(path: &str, length: usize, uid: u32, gid: u32) -> Result<(), &'s
             let node = &mut state.nodes[index];
             node.size = length;
             node.modified = stamp;
+            node.created = stamp;
             mirrored = true;
         } else {
             let node = &mut state.nodes[index];
             node.content.resize(length, 0);
             node.size = length;
             node.modified = stamp;
+            node.created = stamp;
         }
         Ok(())
     };
@@ -1091,6 +1100,7 @@ pub fn read_file(path: &str, uid: u32, gid: u32) -> Result<Vec<u8>, &'static str
         return Err("permission denied");
     }
     if let Some(relative) = mount_relative(&state, path) {
+        state.nodes[index].accessed = now_seconds();
         drop(state);
         let result = fs_mount::read_file(&relative);
         if result.is_ok() {
@@ -1130,6 +1140,7 @@ pub fn read_at(
         return Err("permission denied");
     }
     if let Some(relative) = mount_relative(&state, path) {
+        state.nodes[index].accessed = now_seconds();
         drop(state);
         let result = fs_mount::read_at(&relative, offset, out);
         if result.is_ok() {
@@ -1179,6 +1190,7 @@ pub fn unlink(path: &str, uid: u32, gid: u32) -> Result<(), &'static str> {
         state.nodes[index].content.clear();
         state.nodes[parent].children.retain(|child| *child != index);
         state.nodes[parent].modified = stamp;
+        state.nodes[parent].created = stamp;
         Ok(())
     };
     if result.is_ok() && !mirrored {

@@ -340,7 +340,7 @@ impl LinuxServices {
             atime_nsec: 0,
             mtime_sec: entry.modified as i64,
             mtime_nsec: 0,
-            ctime_sec: entry.modified as i64,
+            ctime_sec: entry.created as i64,
             ctime_nsec: 0,
         }
     }

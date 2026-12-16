@@ -155,6 +155,14 @@ fn command_user(args: &[&str]) {
                         None => failures += 1,
                     }
                 }
+                // Wait for the peak with a bounded deadline (10 s): the IPI and
+                // the timer tick race with the spawn, so sample no longer once.
+                let limit = cpu::info().tsc_hz.saturating_mul(10);
+                while (sched::user_parallelism() as usize) < count
+                    && unsafe { core::arch::x86_64::_rdtsc() }.saturating_sub(start) < limit
+                {
+                    core::hint::spin_loop();
+                }
                 for slot in 0..spawned {
                     if process::wait(0, pids[slot]) != 0 {
                         failures += 1;

@@ -616,6 +616,15 @@ pub fn now() -> Timestamp {
     clock.now(crate::interrupts::ticks())
 }
 
+/// The clock settings file, `/etc/settings.conf`.
+///
+/// One key per line, `key=value`, `#` starts a comment. The clock reads two
+/// keys: `timezone` is the label printed next to the time and
+/// `timezone_offset_minutes` is the number the formatter adds. The file is read
+/// on the first command that needs the local time, because the VFS is not
+/// mounted yet when the clock takes its boot reading. A missing file is created
+/// with the defaults: Europe/Berlin at +60 minutes, Central European Time in
+/// winter. Summer time is not applied automatically.
 /// Wall clock as `(seconds, nanoseconds)` for clock_gettime(CLOCK_REALTIME).
 /// Seconds come from the anchored RTC value; the fraction comes from the timer
 /// ticks since that anchor.
@@ -643,15 +652,6 @@ pub fn monotonic_timespec() -> (i64, i64) {
     ((ticks / hz) as i64, fraction as i64)
 }
 
-/// The clock settings file, `/etc/settings.conf`.
-///
-/// One key per line, `key=value`, `#` starts a comment. The clock reads two
-/// keys: `timezone` is the label printed next to the time and
-/// `timezone_offset_minutes` is the number the formatter adds. The file is read
-/// on the first command that needs the local time, because the VFS is not
-/// mounted yet when the clock takes its boot reading. A missing file is created
-/// with the defaults: Europe/Berlin at +60 minutes, Central European Time in
-/// winter. Summer time is not applied automatically.
 #[cfg(any(target_os = "none", target_os = "uefi"))]
 pub mod settings {
     use alloc::string::String;
