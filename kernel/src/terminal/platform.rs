@@ -45,10 +45,8 @@ pub const FRAME_Z: i32 = 19;
 /// Z-order of the terminal grid.
 pub const WIDGET_Z: i32 = 20;
 
-/// The one accent colour of the window, `0xRRGGBB`: the cursor, the title bar
-/// text and the active border all read it from here, so the whole window follows
-/// a change on this single line.
-pub const ACCENT: u32 = 0x00FF_C14D;
+/// Bright neutral ink for the cursor, title and active border.
+pub const ACCENT: u32 = palette::BRIGHT;
 
 /// Corner radius of the window, in pixels. The border follows the same arc, one
 /// ring further in, so its width stays `BORDER` all the way round the corner.
@@ -82,9 +80,9 @@ pub const fn with_alpha(color: u32, alpha: u8) -> u32 {
 /// active frame, which is what the window shows while the shell owns the grid.
 pub const FRAME_COLOR: u32 = with_alpha(ACCENT, FRAME_ALPHA);
 /// Body colour behind the terminal grid, mostly transparent.
-pub const BODY_COLOR: u32 = with_alpha(0x0010_1418, BODY_ALPHA);
+pub const BODY_COLOR: u32 = with_alpha(0x0010_1010, BODY_ALPHA);
 /// Title bar colour, more solid than the body.
-pub const TITLE_BAR_COLOR: u32 = with_alpha(0x003A_6EA5, TITLE_ALPHA);
+pub const TITLE_BAR_COLOR: u32 = with_alpha(0x0030_3030, TITLE_ALPHA);
 /// Title text colour: the same accent, fully opaque so small glyphs stay crisp.
 pub const TITLE_TEXT_COLOR: u32 = ACCENT | 0xFF00_0000;
 
@@ -357,6 +355,7 @@ pub fn console_byte(byte: u8) -> bool {
 fn apply(widget: &mut Terminal, final_byte: u8, first: u32, second: u32) {
     let single = if first == 0 { second } else { first };
     match final_byte {
+        b'm' => widget.apply_sgr(first, second),
         b'H' | b'f' => {
             let (row, column) = if first == 0 {
                 (second, 1)
@@ -409,6 +408,14 @@ pub fn show() -> bool {
 /// scrolling show up without waiting for the next line end.
 pub fn flush() -> bool {
     show()
+}
+
+/// Repaint the terminal frame after clearing the welcome screen.
+pub fn restore_layout() {
+    if let Some(compositor) = gfx::platform::compositor() {
+        compositor.invalidate_all();
+        let _ = compositor.frame();
+    }
 }
 
 /// Push one byte into the terminal window and present what it changed.

@@ -241,7 +241,7 @@ struct ShellConfirmer;
 impl pkg_net::Prompter for ShellConfirmer {
     fn confirm_unsigned_index(&mut self, mirror: &pkg_net::Mirror, key_id: &str) -> bool {
         crate::kprintln!(
-            "\x1b[38;5;214m[pkg] warning    the index at {} is not signed (no index.minisig on the mirror)\x1b[0m",
+            "[pkg] warning    the index at {} is not signed (no index.minisig on the mirror)",
             mirror.index_url().text()
         );
         crate::kprintln!(
@@ -255,7 +255,7 @@ impl pkg_net::Prompter for ShellConfirmer {
         let accepted = read_yes();
         if accepted {
             crate::kprintln!(
-                "\x1b[38;5;214m[pkg] warning    accepted an UNSIGNED index after confirmation; this is not a verified download\x1b[0m"
+                "[pkg] warning    accepted an UNSIGNED index after confirmation; this is not a verified download"
             );
         } else {
             crate::kprintln!(
@@ -320,14 +320,14 @@ fn print_install(outcome: &pkg_net::InstallOutcome) {
             );
         }
         if let Some(warning) = &outcome.warning {
-            crate::kprintln!("\x1b[38;5;214m[pkg] warning    {}\x1b[0m", warning);
+            crate::kprintln!("[pkg] warning    {}", warning);
         }
         crate::kprintln!("[pkg] transfer   {}", outcome.transfer.summary());
     }
 }
 
 fn print_error(error: &str) {
-    crate::kprintln!("\x1b[38;5;203m[pkg] error      {}\x1b[0m", error);
+    crate::kprintln!("[pkg] error      {}", error);
 }
 
 fn print_usage() {
@@ -439,7 +439,7 @@ pub fn command(args: &[&str]) {
                         );
                     }
                     if let Some(warning) = &outcome.warning {
-                        crate::kprintln!("\x1b[38;5;214m[pkg] warning    {}\x1b[0m", warning);
+                        crate::kprintln!("[pkg] warning    {}", warning);
                     }
                     crate::kprintln!("[pkg] transfer   {}", outcome.transfer.summary());
                 }

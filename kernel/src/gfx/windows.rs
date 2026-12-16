@@ -7,8 +7,8 @@
 //! pointer, and a click in the close box closes only that window; the program
 //! that opened it is not closed here.
 //!
-//! The title bar of the focused window is the accent colour `0x00FFC14D`, the
-//! others are grey. The title is drawn with the existing 13x15 font and the
+//! The focused title bar is dark grey with white text. The title is drawn with
+//! the existing 13x15 font and the
 //! close box is a few lines drawn from code. Every change goes through
 //! `Surface::invalidate` and the compositor's damage pass, so overlapping
 //! windows are repainted once and no stale pixels stay behind.
@@ -23,16 +23,16 @@ use super::{
     blend_over, OPAQUE, Compositor, Rect, Surface,
 };
 
-/// Accent colour of the focused title bar, as an RGB value (`0x00RRGGBB`).
-pub const ACCENT: u32 = 0x00FF_C14D;
-/// Opaque form of [`ACCENT`], used to paint the active title bar.
-pub const TITLE_BAR_ACTIVE: u32 = ACCENT | 0xFF00_0000;
+/// Bright neutral ink used for focused window details.
+pub const ACCENT: u32 = 0x00FF_FFFF;
+/// Active title bar stays dark enough for white text.
+pub const TITLE_BAR_ACTIVE: u32 = 0xFF24_2424;
 /// Grey title bar of an unfocused window.
-pub const TITLE_BAR_INACTIVE: u32 = 0xFF4A_505A;
+pub const TITLE_BAR_INACTIVE: u32 = 0xFF40_4040;
 /// Border colour around a window.
-pub const WINDOW_FRAME_COLOR: u32 = 0xFF20_242A;
+pub const WINDOW_FRAME_COLOR: u32 = 0xFF30_3030;
 /// Body colour of a window.
-pub const WINDOW_BODY_COLOR: u32 = 0xFF14_181D;
+pub const WINDOW_BODY_COLOR: u32 = 0xFF10_1010;
 /// Title text colour.
 pub const WINDOW_TEXT_COLOR: u32 = 0xFFFF_FFFF;
 /// Colour of the close box lines.

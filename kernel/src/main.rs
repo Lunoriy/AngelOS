@@ -129,7 +129,7 @@ pub fn boot_time_ms() -> u64 {
 
 #[panic_handler]
 fn panic_handler(info: &PanicInfo) -> ! {
-    serial::print_fmt(format_args!("\n\x1b[38;5;203m[kernel] panic\x1b[0m {}\n", info));
+    serial::print_fmt(format_args!("\n[kernel] panic {}\n", info));
     interrupts::halt()
 }
 
@@ -143,7 +143,7 @@ fn flag(value: bool) -> &'static str {
 
 fn print_banner() {
     kprintln!();
-    kprintln!("\x1b[38;5;51m\x1b[1mAngelOS!\x1b[0m");
+    kprintln!("\x1b[1mAngelOS!\x1b[0m");
     kprintln!("Built for Performance. Engineered for Control.");
     kprintln!("Version {} :: UEFI-native bring-up", VERSION);
     kprintln!();
@@ -890,6 +890,12 @@ fn kernel_main() -> usize {
     // refuses before authentication.
     if auth_gate::desktop_surface(|| files_ui::start()).is_err() {
         kprintln!("[login] gate closed: Files window not started");
+    }
+
+    // Create the shell surface after Files releases the screen, before the
+    // scheduler can print its first prompt. Serial remains the fallback.
+    if !terminal::platform::init() {
+        kprintln!("[term] window unavailable: {}", terminal::platform::last_error());
     }
 
     // Hand the BSP to the scheduler. The shell continues as a real kernel

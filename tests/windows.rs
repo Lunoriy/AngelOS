@@ -265,15 +265,15 @@ fn active_and_inactive_title_bars_have_exact_colours() {
     let w1 = open(&mut compositor, &mut manager, "One", Rect::new(10, 10, 180, 110));
     let w2 = open(&mut compositor, &mut manager, "Two", Rect::new(40, 80, 180, 110));
     compositor.compose();
-    assert_eq!(ACCENT & 0x00FF_FFFF, 0x00FF_C14D);
-    assert_eq!(TITLE_BAR_ACTIVE, 0xFFFF_C14D);
-    assert_eq!(probe(&compositor, &manager, w1), 0xFF4A_505A);
-    assert_eq!(probe(&compositor, &manager, w2), 0xFFFF_C14D);
+    assert_eq!(ACCENT & 0x00FF_FFFF, 0x00FF_FFFF);
+    assert_eq!(TITLE_BAR_ACTIVE, 0xFF24_2424);
+    assert_eq!(probe(&compositor, &manager, w1), 0xFF40_4040);
+    assert_eq!(probe(&compositor, &manager, w2), 0xFF24_2424);
 
     manager.focus(&mut compositor, w1);
     assert!(compositor.compose() > 0);
-    assert_eq!(probe(&compositor, &manager, w1), 0xFFFF_C14D);
-    assert_eq!(probe(&compositor, &manager, w2), 0xFF4A_505A);
+    assert_eq!(probe(&compositor, &manager, w1), 0xFF24_2424);
+    assert_eq!(probe(&compositor, &manager, w2), 0xFF40_4040);
 }
 
 /// The close box is drawn as lines in the title bar: outline and diagonals.

@@ -128,7 +128,7 @@ fn text_metrics_match_the_embedded_font() {
 
 #[test]
 fn palette_matches_the_terminal_widget() {
-    assert_eq!(palette::ACCENT, 0x00FF_C14D, "the terminal accent");
+    assert_eq!(palette::ACCENT, 0x00FF_FFFF, "the terminal accent");
     assert_eq!(palette::FLAT_BACKGROUND, gfx::BACKGROUND, "the flat background");
     // Nearly solid: the wallpaper blur is the picture around the card.
     assert_eq!(palette::CARD_ALPHA, 232);

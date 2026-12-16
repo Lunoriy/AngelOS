@@ -12,6 +12,29 @@ static int same(const char *a, const char *b) {
     return *a == 0 && *b == 0;
 }
 
+static void print_prompt(const char *prompt) {
+    const char *identity = prompt;
+    while (*identity != 0 && *identity != ']') {
+        identity++;
+    }
+    if (*identity == ']') {
+        identity += 2;
+    }
+    const char *path = identity;
+    while (*path != 0 && *path != ':') {
+        path++;
+    }
+    if (*path != ':') {
+        puts(prompt);
+        return;
+    }
+    user_write(1, prompt, (i64)(identity - prompt));
+    puts("\x1b[1m");
+    user_write(1, identity, (i64)(path - identity));
+    puts("\x1b[22m");
+    puts(path);
+}
+
 static void welcome(const char *version) {
     puts("AngelOS\nangel-ush: ");
     puts(version);
@@ -27,15 +50,16 @@ int main(int argc, char **argv, char **envp) {
     char line[64];
     for (;;) {
         if (argc >= 3) {
-            puts(argv[1]);
+            print_prompt(argv[1]);
         } else {
             i64 uid = user_getuid();
             puts("ush [US] ");
             if (uid == 0) {
-                puts("root@angelos:/# ");
+                puts("\x1b[1mroot@angelos\x1b[22m:/# ");
             } else {
+                puts("\x1b[1m");
                 put_i64(uid);
-                puts("@angelos:/$ ");
+                puts("@angelos\x1b[22m:/$ ");
             }
         }
         i64 count = 0;
