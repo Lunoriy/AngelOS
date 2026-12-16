@@ -1,36 +1,17 @@
-branch=init-real
-base=42872296a97c6bf1a1a1b2968deecdb189b7c6a4
+branch=k-prep-r21
+base=b02deadb3a3041e6ff9b3a27f8db6a8e1394d458
 reapply=false
-Switched to a new branch 'integrate/init-real'
+Switched to a new branch 'integrate/k-prep-r21'
 M	build/gates.txt
-branch 'integrate/init-real' set up to track 'origin/main'.
+branch 'integrate/k-prep-r21' set up to track 'origin/main'.
 checkout code=0
-Auto-merging CHANGELOG.md
-Auto-merging kernel/src/process.rs
-CONFLICT (content): Merge conflict in kernel/src/process.rs
-Auto-merging kernel/src/shell/part02.rs
-Auto-merging kernel/src/shell/part12.rs
-Auto-merging kernel/src/syscall.rs
-CONFLICT (content): Merge conflict in kernel/src/syscall.rs
-Auto-merging scripts/build-user.sh
-CONFLICT (content): Merge conflict in scripts/build-user.sh
-Auto-merging scripts/test.sh
-CONFLICT (content): Merge conflict in scripts/test.sh
-Automatic merge failed; fix conflicts and then commit the result.
-merge code=1
-unmerged: kernel/src/process.rs kernel/src/syscall.rs scripts/build-user.sh scripts/test.sh
+Automatic merge went well; stopped before committing as requested
+merge code=0
+unmerged: 
 main.rs: no conflict
-Updated 1 path from the index
-theirs kernel/src/process.rs code=0
-Updated 1 path from the index
-theirs kernel/src/syscall.rs code=0
-Updated 1 path from the index
-theirs scripts/build-user.sh code=0
-Updated 1 path from the index
-theirs scripts/test.sh code=0
 commit code=0
-head is now c74a251
-c74a251 init: supervise configured services from /etc/init.conf and stop them on shutdown
+head is now e4cf389
+e4cf389 ci: prep scripts for round 21 merges
 stage gates
 gate check=0 build=0 docs=0 smoke=0
 stage record
