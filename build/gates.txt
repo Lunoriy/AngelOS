@@ -35,3 +35,6 @@ theirs scripts/test.sh code=0
 commit code=0
 head is now 521b968
 521b968 keyboard: add US and German layouts, switching, persistence and UTF-8 input
+stage gates
+gate check=0 build=0 docs=0 smoke=0
+stage record
