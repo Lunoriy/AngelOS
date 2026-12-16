@@ -61,6 +61,7 @@ mod kimage;
 mod keymap;
 mod linux_syscall;
 mod input;
+mod ipc;
 mod installer;
 mod interrupts;
 mod irq;
