@@ -31,3 +31,6 @@ theirs scripts/test.sh code=0
 commit code=0
 head is now c74a251
 c74a251 init: supervise configured services from /etc/init.conf and stop them on shutdown
+stage gates
+gate check=0 build=0 docs=0 smoke=0
+stage record
