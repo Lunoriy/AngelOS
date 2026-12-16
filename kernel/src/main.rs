@@ -78,6 +78,7 @@ mod pkg_shell;
 mod pkg_sig;
 mod power;
 mod process;
+mod pty;
 mod profile;
 mod sched;
 mod serial;
