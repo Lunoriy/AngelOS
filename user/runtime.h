@@ -20,6 +20,13 @@ typedef unsigned int u32;
 #define SYS_GETUID 12
 #define SYS_GETGID 13
 #define SYS_PROC_LIST 14
+#define SYS_READ_FILE 15
+#define SYS_KILL 16
+#define SYS_INIT_CTL 17
+
+#define INIT_CTL_STATUS 0
+#define INIT_CTL_POLL 1
+#define INIT_CTL_DONE 2
 
 #define PROT_READ 1
 #define PROT_WRITE 2
@@ -107,6 +114,19 @@ static inline i64 user_spawn_args(const char *name, char *const argv[], i64 argc
 }
 static inline i64 user_wait(i64 pid) { return syscall2(SYS_WAIT, pid, 0); }
 static inline i64 user_close(int fd) { return syscall1(SYS_CLOSE, fd); }
+static inline i64 user_read_file(const char *path, void *buffer, u64 length) {
+    return syscall3(SYS_READ_FILE, (i64)path, (i64)buffer, (i64)length);
+}
+static inline i64 user_kill(i64 pid) { return syscall1(SYS_KILL, pid); }
+static inline i64 user_init_status(const char *text, u64 length) {
+    return syscall3(SYS_INIT_CTL, INIT_CTL_STATUS, (i64)text, (i64)length);
+}
+static inline i64 user_init_poll(void) {
+    return syscall3(SYS_INIT_CTL, INIT_CTL_POLL, 0, 0);
+}
+static inline i64 user_init_done(void) {
+    return syscall3(SYS_INIT_CTL, INIT_CTL_DONE, 0, 0);
+}
 
 #ifdef ANGEL_MAIN_ARGS
 int main(int argc, char **argv, char **envp);

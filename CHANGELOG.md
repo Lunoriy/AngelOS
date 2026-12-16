@@ -26,6 +26,7 @@ a new `## [<version>] - <date>` section.
 
 - DNS: a network-tick-driven resolver state machine with 1 s/3 s retries, a 32-entry oldest-replaced TTL cache, `dns cache` listing and browser/package lookups through the kernel resolver.
 - Boot splash: the loader and first kernel steps draw the AngelOS mark, wordmark, four-step progress line and `Starting ...` from code with the existing 13x15 font, and clear the surface before the normal console; see `docs/media/splash/`.
+- Real init: `/etc/init.conf` services with args, restart policy and `after` order, cycle errors, 100-1600 ms restart backoff, `init status`, ordered stop on `shutdown now` and host tests in `tests/init.c`.
 - Refreshed the angel and ush prompts, welcome banner and grouped help.
 
 - Package management: `pkg list`, `pkg available`, `pkg install <name>`,

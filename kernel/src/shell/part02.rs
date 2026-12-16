@@ -28,6 +28,7 @@ const COMMANDS: &[CommandHelp] = &[
     CommandHelp { name: "linux-run", argument: Some("<path> [--osabi-none-linux] [args...]"), description: "run a static Linux x86-64 ELF in Linux ABI mode" },
     CommandHelp { name: "users", argument: Some("[list|test]"), description: "persistent accounts, UIDs and real home directories" },
     CommandHelp { name: "ps", argument: None, description: "user-space process listing (M5 coreutil)" },
+    CommandHelp { name: "init", argument: Some("[status]"), description: "service supervisor state from /etc/init.conf" },
     CommandHelp { name: "pkg", argument: Some("[list|available|update|install|remove|info] [name] [version]"), description: "packages: list, install from disk or mirror, run, remove" },
     CommandHelp { name: "vfs", argument: Some("[info|test|mount|unmount|fsck]"), description: "real persistent directory tree, permissions and self-test" },
     CommandHelp { name: "angelfs", argument: Some("[info|format|mount|unmount|fsck|test]"), description: "AngelFS volume: mount, unmount, offline checker, RAM self-test" },
