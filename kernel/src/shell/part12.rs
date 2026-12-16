@@ -774,6 +774,8 @@ fn execute(text: &str) {
         "ip" => command_ip(args),
         "dns" => command_dns(args),
         "dhcp" => command_dhcp(),
+        #[cfg(feature = "desktop-pet")]
+        "mai" => crate::gfx::desktop_pet::command(args),
         "install" => installer::run(),
         other => {
             if crate::pkg_shell::run_if_installed(other, args) {

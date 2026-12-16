@@ -23,3 +23,7 @@ dist/
 # Archives
 *.zip
 *.tar.gz
+
+# Personal sprite artwork is kept local, not published with the kernel.
+assets/pets/mai.png
+assets/pets/mai-extra.png

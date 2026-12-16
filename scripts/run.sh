@@ -34,7 +34,7 @@ exec "$ANGEL_QEMU" \
     -m "$MEM" \
     -cpu "$CPU_MODEL" \
     -smp "$CPUS" \
-    -display none \
+    -display "${ANGEL_DISPLAY:-none}" \
     -serial stdio \
     -no-reboot \
     -drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE" \

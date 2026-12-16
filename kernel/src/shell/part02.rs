@@ -69,6 +69,8 @@ const COMMANDS: &[CommandHelp] = &[
     CommandHelp { name: "ip", argument: Some("[renew]"), description: "address, netmask, gateway, lease time; renew asks again" },
     CommandHelp { name: "dns", argument: Some("<name>|cache|set <ipv4>"), description: "list or set DNS servers, resolve a name, list the cache" },
     CommandHelp { name: "dhcp", argument: None, description: "request an address over DHCP now (alias for ip renew)" },
+    #[cfg(feature = "desktop-pet")]
+    CommandHelp { name: "mai", argument: Some("[on|off|status|gesture]"), description: "local desktop pet" },
     CommandHelp { name: "install", argument: None, description: "copy the running boot payload to another AHCI disk (root)" },
     CommandHelp { name: "settings", argument: None, description: "settings window: appearance, display, network, account, about" },
     CommandHelp { name: "uptime", argument: None, description: "time since boot" },

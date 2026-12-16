@@ -165,6 +165,9 @@ impl Shell {
         let mut len = 0usize;
         let mut utf8 = crate::keymap::text::Utf8Decoder::new();
         loop {
+            #[cfg(feature = "desktop-pet")]
+            let byte = input::read_byte_with_idle(crate::gfx::desktop_pet::tick);
+            #[cfg(not(feature = "desktop-pet"))]
             let byte = input::read_byte();
             if utf8.is_pending() || byte >= 0x80 {
                 if let Some(ch) = utf8.feed(byte) {
@@ -208,6 +211,9 @@ impl Shell {
         self.history_pos = self.history_count;
 
         loop {
+            #[cfg(feature = "desktop-pet")]
+            let byte = input::read_byte_with_idle(crate::gfx::desktop_pet::tick);
+            #[cfg(not(feature = "desktop-pet"))]
             let byte = input::read_byte();
             if utf8.is_pending() || byte >= 0x80 {
                 if let Some(ch) = utf8.feed(byte) {

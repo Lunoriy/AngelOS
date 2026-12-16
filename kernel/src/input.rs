@@ -324,9 +324,14 @@ pub fn try_read() -> Option<u8> {
 /// between keys. A mouse that moves on its own therefore needs no key press: the
 /// move is composed and presented before the machine goes back to sleep.
 pub fn read_byte() -> u8 {
+    read_byte_with_idle(|| {})
+}
+
+pub(crate) fn read_byte_with_idle(mut idle_work: impl FnMut()) -> u8 {
     loop {
         crate::wallpaper::runtime::poll();
         pump_pointer();
+        idle_work();
         if let Some(byte) = try_read() {
             if let Some(owner_byte) = crate::gfx::desktop::route_key(byte) {
                 return owner_byte;
