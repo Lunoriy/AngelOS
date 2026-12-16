@@ -22,6 +22,10 @@ use crate::store::{self, AccountRecord};
 use crate::sync::SpinLock;
 use crate::vfs;
 
+/// The account commands (`useradd`, `userdel`, `passwd`, `users`) live in their
+/// own file under this module, next to the table they manage.
+pub mod useradmin;
+
 pub const MAX_USERS: usize = 8;
 pub const NAME_MAX: usize = 16;
 pub const HOME_MAX: usize = 36;
@@ -123,12 +127,36 @@ fn same(left: &[u8], right: &str) -> bool {
     &left[..end] == bytes
 }
 
+/// The account name rule lives in `useradmin`, so `useradd` and the table
+/// cannot drift apart: a name the command accepts is a name the record holds.
 fn valid_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() < NAME_MAX
-        && name.bytes().all(|byte| {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_' || byte == b'-'
-        })
+    useradmin::valid_name(name)
+}
+
+/// True when the table has no free slot. `useradd` needs it to tell "full"
+/// from "the save failed".
+pub fn is_full() -> bool {
+    ACCOUNTS.lock().count >= MAX_USERS
+}
+
+const SKELETON_WELCOME: &str = "Welcome to AngelOS.\n\nThis file is a copy. The defaults for a new home come from /etc/skel,\nand an account can change or delete this copy freely.\n";
+
+/// Install the default skeleton once, so a fresh system has the default set of
+/// files that `docs/USERS.md` describes. An operator changes it by editing
+/// `/etc/skel`; nothing here overwrites an existing file.
+fn install_skeleton() {
+    if vfs::stat(vfs::SKEL).is_some() {
+        return;
+    }
+    if vfs::mkdir(vfs::SKEL, 0, 0).is_err() {
+        return;
+    }
+    let _ = vfs::write_file(
+        "/etc/skel/welcome.txt",
+        SKELETON_WELCOME.as_bytes(),
+        0,
+        0,
+    );
 }
 
 /// Salt for one account. The account counter is unique and never reused, and the
@@ -256,6 +284,7 @@ fn persist_accounts() -> bool {
 /// The installed root account has **no password**. The first boot asks for one
 /// through the setup screen in `login::run`; nothing here ships a default.
 pub fn init() {
+    install_skeleton();
     let loaded = store::load_accounts();
     let mut state = ACCOUNTS.lock();
     if state.count != 0 {
@@ -519,10 +548,12 @@ pub fn set_locked(name: &str, locked: bool) -> bool {
     changed
 }
 
-/// Add a locked account and create its real VFS home. The caller must set a
-/// password before the account can log in.
-pub fn add_user(name: &str) -> Option<Account> {
-    if !valid_name(name) {
+/// Add an account with its first password and create its real VFS home with the
+/// default files. The account can log in at once: `useradd` asks for the
+/// password before it calls this, and a locked account would make that prompt
+/// pointless.
+pub fn add_user(name: &str, password: &str) -> Option<Account> {
+    if !valid_name(name) || password.is_empty() {
         return None;
     }
     let mut state = ACCOUNTS.lock();
@@ -544,8 +575,8 @@ pub fn add_user(name: &str) -> Option<Account> {
         uid,
         home_text,
         "/bin/ush",
-        "",
-        true,
+        password,
+        false,
     ) {
         return None;
     }
@@ -557,6 +588,8 @@ pub fn add_user(name: &str) -> Option<Account> {
         let _ = delete_user(name);
         return None;
     }
+    // The default files of a new home come from the tree's own `/etc/skel`.
+    vfs::populate_home(name, account.uid, account.gid);
     let _ = persist_accounts();
     Some(account)
 }
@@ -581,6 +614,33 @@ pub fn delete_user(name: &str) -> Option<Account> {
     let _ = vfs::remove_home(removed.name());
     let _ = persist_accounts();
     Some(removed)
+}
+
+/// True when the account is logged in now or owns a running process. `userdel`
+/// asks this before it removes an account: a shell or a program that keeps
+/// running under a name that is gone from the table has no identity any more.
+/// Zombie slots are ignored, because a finished program is not a session.
+pub fn has_session(name: &str) -> bool {
+    let Some(account) = lookup(name) else {
+        return false;
+    };
+    if shell_account().uid == account.uid {
+        return true;
+    }
+    let empty = crate::process::Info {
+        pid: 0,
+        parent: 0,
+        state: 0,
+        uid: 0,
+        gid: 0,
+        name: [0; 16],
+    };
+    let mut live = Vec::new();
+    live.resize(crate::process::MAX_PROCESSES, empty);
+    let count = crate::process::snapshot(&mut live);
+    (0..count).any(|index| {
+        live[index].uid == account.uid && live[index].state == u32::from(crate::process::RUNNING)
+    })
 }
 
 /// The shell's current account. If a deleted account was active, fall back to
