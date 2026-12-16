@@ -19,7 +19,7 @@ mod keymap;
 mod xhci_core;
 
 use keymap::byte_for_make;
-use xhci_core::{Deadline, Decoder, Ring, SpinBudget, REPORT_BYTES};
+use xhci_core::{Deadline, Decoder, Ring, Shortcut, SpinBudget, REPORT_BYTES};
 
 /// Build the eight-byte boot report the decoder expects.
 fn report(modifiers: u8, keys: [u8; 6]) -> [u8; REPORT_BYTES] {
@@ -130,6 +130,66 @@ fn rollover_report_drops_the_whole_report() {
     assert_eq!(decoder.pending(), 0);
     // A keyboard that recovers must still deliver keys afterwards.
     assert_eq!(press(&mut decoder, 0, 0x16), Some(b's'));
+}
+
+#[test]
+fn rollover_keeps_held_modifiers_and_does_not_repress_a_key() {
+    let mut decoder = Decoder::new();
+    assert_eq!(press(&mut decoder, 0x04, 0x04), Some(b'a'));
+    decoder.feed(&report(0, [1; 6]));
+    assert_eq!(decoder.modifiers(), 0x04);
+    assert_eq!(decoder.pop_shortcut(), None);
+    decoder.feed(&report(0x04, [0x04, 0, 0, 0, 0, 0]));
+    assert_eq!(decoder.pop(), None);
+    decoder.feed(&empty());
+    assert_eq!(press(&mut decoder, 0, 0x04), Some(b'a'));
+}
+
+#[test]
+fn usb_alt_tab_and_shift_alt_tab_are_edges() {
+    let mut decoder = Decoder::new();
+    decoder.feed(&report(0x04, [0x2B, 0, 0, 0, 0, 0]));
+    assert_eq!(decoder.pop_shortcut(), Some(Shortcut::AltTab(false)));
+    assert_eq!(decoder.pop(), None);
+    decoder.feed(&report(0x04, [0x2B, 0, 0, 0, 0, 0]));
+    assert_eq!(decoder.pop_shortcut(), None);
+    decoder.feed(&empty());
+    decoder.feed(&report(0x26, [0x2B, 0, 0, 0, 0, 0]));
+    assert_eq!(decoder.pop_shortcut(), Some(Shortcut::AltTab(true)));
+}
+
+#[test]
+fn two_keyboards_share_modifiers_and_disconnect_clears_only_one() {
+    let mut first = Decoder::new();
+    let mut second = Decoder::new();
+    first.feed(&report(0x04, [0; 6]));
+    second.feed_with_modifiers(&report(0, [0x2B, 0, 0, 0, 0, 0]), first.modifiers());
+    assert_eq!(second.pop_shortcut(), Some(Shortcut::AltTab(false)));
+    first = Decoder::new(); // disconnected mid-press
+    second.feed_with_modifiers(&empty(), first.modifiers());
+    second.feed_with_modifiers(&report(0, [0x04, 0, 0, 0, 0, 0]), first.modifiers());
+    assert_eq!(second.pop(), Some(b'a'));
+    assert_eq!(second.pop_shortcut(), None);
+    assert_eq!(first.modifiers(), 0);
+}
+
+#[test]
+fn control_shift_and_super_modifiers_survive_plain_reports() {
+    let mut decoder = Decoder::new();
+    decoder.feed(&report(0x8B, [0; 6]));
+    assert_eq!(decoder.modifiers(), 0x8B);
+    decoder.feed(&report(0x8B, [0x06, 0, 0, 0, 0, 0]));
+    assert_eq!(decoder.pop(), Some(0x03));
+    decoder.feed(&empty());
+    assert_eq!(decoder.modifiers(), 0);
+}
+
+#[test]
+fn ps2_alt_can_modify_a_usb_tab_press() {
+    let mut usb = Decoder::new();
+    usb.feed_with_modifiers(&report(0, [0x2B, 0, 0, 0, 0, 0]), 0x04);
+    assert_eq!(usb.pop_shortcut(), Some(Shortcut::AltTab(false)));
+    assert_eq!(usb.modifiers(), 0, "PS/2 state is not stored on the USB device");
 }
 
 #[test]

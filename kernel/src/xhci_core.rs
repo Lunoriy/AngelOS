@@ -195,6 +195,14 @@ pub const USAGE_LEFT: u8 = 0x50;
 pub const USAGE_DOWN: u8 = 0x51;
 pub const USAGE_UP: u8 = 0x52;
 
+/// Window shortcut produced by a new key press in a boot report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shortcut {
+    AltTab(bool),
+    AltF4,
+    OpenWindow(u32),
+}
+
 /// Translate a boot-keyboard usage ID into the set-1 make code that
 /// `keymap.rs` understands. Keys without a set-1 equivalent return `None` and
 /// produce no byte, exactly like an unmapped PS/2 scancode.
@@ -267,6 +275,7 @@ pub fn usage_to_make(usage: u8) -> Option<u8> {
 /// also suppresses the typematic repeats a held key would otherwise generate.
 #[derive(Clone, Copy)]
 pub struct Decoder {
+    modifiers: u8,
     shift: bool,
     control: bool,
     caps: bool,
@@ -276,11 +285,14 @@ pub struct Decoder {
     len: u8,
     rollovers: u32,
     events: u32,
+    shortcuts: [Option<Shortcut>; 6],
+    shortcut_len: u8,
 }
 
 impl Decoder {
     pub const fn new() -> Self {
         Decoder {
+            modifiers: 0,
             shift: false,
             control: false,
             caps: false,
@@ -290,11 +302,36 @@ impl Decoder {
             len: 0,
             rollovers: 0,
             events: 0,
+            shortcuts: [None; 6],
+            shortcut_len: 0,
         }
     }
 
     pub fn shift(&self) -> bool {
         self.shift
+    }
+
+    pub fn modifiers(&self) -> u8 {
+        self.modifiers
+    }
+
+    pub fn pop_shortcut(&mut self) -> Option<Shortcut> {
+        if self.shortcut_len == 0 {
+            return None;
+        }
+        let result = self.shortcuts[0].take();
+        for index in 1..self.shortcut_len as usize {
+            self.shortcuts[index - 1] = self.shortcuts[index].take();
+        }
+        self.shortcut_len -= 1;
+        result
+    }
+
+    fn shortcut(&mut self, action: Shortcut) {
+        if (self.shortcut_len as usize) < self.shortcuts.len() {
+            self.shortcuts[self.shortcut_len as usize] = Some(action);
+            self.shortcut_len += 1;
+        }
     }
 
     pub fn control(&self) -> bool {
@@ -342,10 +379,12 @@ impl Decoder {
     /// queues nothing: the host cannot tell which keys were hit, and inventing
     /// one is worse than dropping the report.
     pub fn feed(&mut self, report: &[u8; REPORT_BYTES]) -> usize {
-        let modifiers = report[0];
-        self.shift = modifiers & 0x22 != 0;
-        self.control = modifiers & 0x11 != 0;
+        self.feed_with_modifiers(report, 0)
+    }
 
+    /// `other_modifiers` is the held state on the other keyboards, including
+    /// PS/2. Only this device's report updates its own held state.
+    pub fn feed_with_modifiers(&mut self, report: &[u8; REPORT_BYTES], other_modifiers: u8) -> usize {
         let mut keys = [0u8; 6];
         keys.copy_from_slice(&report[2..8]);
 
@@ -357,9 +396,13 @@ impl Decoder {
         }
         if rollover {
             self.rollovers += 1;
-            self.previous = [0; 6];
             return 0;
         }
+
+        self.modifiers = report[0];
+        let modifiers = self.modifiers | other_modifiers;
+        self.shift = modifiers & 0x22 != 0;
+        self.control = modifiers & 0x11 != 0;
 
         let before = self.len;
         for key in keys.iter().copied() {
@@ -369,6 +412,18 @@ impl Decoder {
             if key == USAGE_CAPS_LOCK {
                 self.caps = !self.caps;
                 continue;
+            }
+            if modifiers & 0x44 != 0 {
+                let action = match key {
+                    0x2B => Some(Shortcut::AltTab(self.shift)),
+                    0x3D => Some(Shortcut::AltF4),
+                    0x1E..=0x20 => Some(Shortcut::OpenWindow((key - 0x1E + 1) as u32)),
+                    _ => None,
+                };
+                if let Some(action) = action {
+                    self.shortcut(action);
+                    continue;
+                }
             }
             match key {
                 USAGE_UP => {
