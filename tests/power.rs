@@ -1,4 +1,4 @@
-//! Host-side unit test for the firmware decoding in `kernel/src/power.rs`.
+//! Host-side unit tests for the firmware decoding in `kernel/src/power.rs`.
 //!
 //! The kernel is `no_std` and bare metal, so `cargo test` cannot run its
 //! modules. This test compiles the same source into a host binary:
@@ -15,13 +15,17 @@
 mod power;
 
 use power::{
-    control_word, decode_fadt, decode_rsdp, wait_for_off, DecodeError, WaitOutcome,
-    FADT_BASE_BYTES, FADT_RESET_BYTES, S5_SLEEP_TYPE, SLP_ENABLE, SLP_TYP_SHIFT,
+    control_word, decode_fadt, decode_rsdp, decode_s5_aml, select_s5, wait_for_off, DecodeError,
+    S5Error, WaitOutcome, FADT_BASE_BYTES, FADT_RESET_BYTES, FADT_X_DSDT_BYTES, SLP_ENABLE,
+    SLP_TYP_SHIFT,
 };
 
 const FADT_BYTES: usize = 244;
+const DSDT_ADDR: u32 = 0x7FFD_0000;
+const PM1A_EVENT: u32 = 0x0600;
 const PM1A_CONTROL: u32 = 0x0604;
 const PM1B_CONTROL: u32 = 0x0605;
+const PM_TIMER: u32 = 0x0608;
 const RESET_PORT: u64 = 0x0CF9;
 
 /// Recompute the checksum byte at offset 9 over the declared table length.
@@ -44,8 +48,13 @@ fn fadt() -> [u8; FADT_BYTES] {
     table[0..4].copy_from_slice(b"FACP");
     table[4..8].copy_from_slice(&(FADT_BYTES as u32).to_le_bytes());
     table[8] = 4;
+    table[40..44].copy_from_slice(&DSDT_ADDR.to_le_bytes());
+    table[46..48].copy_from_slice(&9u16.to_le_bytes());
+    table[56..60].copy_from_slice(&PM1A_EVENT.to_le_bytes());
     table[64..68].copy_from_slice(&PM1A_CONTROL.to_le_bytes());
+    table[76..80].copy_from_slice(&PM_TIMER.to_le_bytes());
     table[89] = 2;
+    table[91] = 4;
     table[116] = 1;
     table[117] = 8;
     table[118] = 0;
@@ -88,15 +97,27 @@ fn seal_rsdp(table: &mut [u8; 36]) {
     }
 }
 
+/// A minimal DSDT byte stream defining `Name (_S5, Package (4) { a, b, 0, 0 })`.
+fn s5_aml(a: u8, b: u8) -> Vec<u8> {
+    vec![
+        0x08, b'_', b'S', b'5', b'_', 0x12, 0x08, 0x04, 0x0A, a, 0x0A, b, 0x00, 0x00,
+    ]
+}
+
 #[test]
-fn fadt_decodes_pm1_control_blocks_and_s5() {
+fn fadt_decodes_pm1_control_blocks_timer_and_dsdt() {
     let table = fadt();
     let sleep = decode_fadt(&table).expect("a hand written FADT must decode");
+    assert_eq!(sleep.pm1a_event, PM1A_EVENT);
     assert_eq!(sleep.pm1a_control, PM1A_CONTROL);
     assert_eq!(sleep.pm1b_control, 0);
     assert_eq!(sleep.pm1_control_len, 2);
+    assert_eq!(sleep.pm_timer_port, PM_TIMER);
+    assert_eq!(sleep.pm_timer_len, 4);
+    assert!(!sleep.pm_timer_64bit);
+    assert_eq!(sleep.sci_irq, 9);
     assert!(!sleep.hardware_reduced);
-    assert_eq!(sleep.s5_sleep_type, Some(S5_SLEEP_TYPE));
+    assert_eq!(sleep.dsdt, Some(DSDT_ADDR as u64));
 }
 
 #[test]
@@ -110,38 +131,52 @@ fn fadt_decodes_a_second_control_block_when_present() {
 }
 
 #[test]
-fn fadt_without_pm1_block_has_no_s5_value() {
+fn fadt_timer_extension_flag_and_x_dsdt_are_read_when_present() {
+    let mut table = fadt();
+    table[112..116].copy_from_slice(&(1u32 << 8).to_le_bytes());
+    table[140..148].copy_from_slice(&0x1_0000_0000u64.to_le_bytes());
+    seal_fadt(&mut table);
+    let sleep = decode_fadt(&table).expect("extended FADT must decode");
+    assert!(sleep.pm_timer_64bit);
+    assert_eq!(sleep.dsdt, Some(0x1_0000_0000));
+}
+
+#[test]
+fn fadt_without_pm1_block_has_no_s5_selection() {
     let mut table = fadt();
     table[64..68].copy_from_slice(&0u32.to_le_bytes());
     seal_fadt(&mut table);
     let sleep = decode_fadt(&table).expect("FADT without PM1a must decode");
     assert_eq!(sleep.pm1a_control, 0);
-    assert_eq!(sleep.s5_sleep_type, None);
+    let s5 = decode_s5_aml(&s5_aml(5, 5)).expect("_S5 must decode");
+    assert_eq!(select_s5(&sleep, s5), None);
 }
 
 #[test]
-fn fadt_with_a_one_byte_control_block_has_no_s5_value() {
+fn fadt_with_a_one_byte_control_block_has_no_s5_selection() {
     let mut table = fadt();
     table[89] = 1;
     seal_fadt(&mut table);
     let sleep = decode_fadt(&table).expect("FADT with a short block must decode");
     assert_eq!(sleep.pm1_control_len, 1);
-    assert_eq!(sleep.s5_sleep_type, None);
+    let s5 = decode_s5_aml(&s5_aml(5, 5)).expect("_S5 must decode");
+    assert_eq!(select_s5(&sleep, s5), None);
 }
 
 #[test]
-fn hardware_reduced_fadt_has_no_s5_value() {
+fn hardware_reduced_fadt_has_no_s5_selection() {
     let mut table = fadt();
     // FLAGS bit 20: HW_REDUCED_ACPI.
     table[112..116].copy_from_slice(&(1u32 << 20).to_le_bytes());
     seal_fadt(&mut table);
     let sleep = decode_fadt(&table).expect("reduced-hardware FADT must decode");
     assert!(sleep.hardware_reduced);
-    assert_eq!(sleep.s5_sleep_type, None);
     assert_eq!(
         sleep.reset.map(|register| register.address),
         Some(RESET_PORT)
     );
+    let s5 = decode_s5_aml(&s5_aml(5, 5)).expect("_S5 must decode");
+    assert_eq!(select_s5(&sleep, s5), None);
 }
 
 #[test]
@@ -276,10 +311,84 @@ fn rsdp_revision_2_without_the_extension_is_refused() {
 }
 
 #[test]
+fn s5_object_selects_pm1a_only_when_pm1b_is_absent() {
+    let sleep = decode_fadt(&fadt()).expect("FADT must decode");
+    let s5 = decode_s5_aml(&s5_aml(5, 5)).expect("_S5 must decode");
+    let selection = select_s5(&sleep, s5).expect("S5 must select PM1a");
+    assert_eq!(selection.pm1a_sleep_type, 5);
+    assert_eq!(selection.pm1b_sleep_type, None);
+}
+
+#[test]
+fn s5_object_uses_decoded_values_for_both_control_blocks() {
+    let mut table = fadt();
+    table[68..72].copy_from_slice(&PM1B_CONTROL.to_le_bytes());
+    seal_fadt(&mut table);
+    let sleep = decode_fadt(&table).expect("FADT must decode");
+    let s5 = decode_s5_aml(&s5_aml(3, 4)).expect("_S5 must decode");
+    let selection = select_s5(&sleep, s5).expect("S5 must select both blocks");
+    assert_eq!(selection.pm1a_sleep_type, 3);
+    assert_eq!(selection.pm1b_sleep_type, Some(4));
+}
+
+#[test]
+fn s5_object_accepts_zero_and_one_constants() {
+    let aml = [
+        0x08, b'_', b'S', b'5', b'_', 0x12, 0x06, 0x04, 0x00, 0x01, 0x00, 0x00,
+    ];
+    let s5 = decode_s5_aml(&aml).expect("Zero and One constants must decode");
+    assert_eq!(s5.pm1a_sleep_type, 0);
+    assert_eq!(s5.pm1b_sleep_type, 1);
+}
+
+#[test]
+fn s5_object_accepts_the_root_prefix() {
+    let mut aml = Vec::new();
+    aml.extend_from_slice(&[0x08, b'\\', b'_', b'S', b'5', b'_']);
+    aml.extend_from_slice(&s5_aml(6, 7)[5..]);
+    let s5 = decode_s5_aml(&aml).expect("root-prefixed _S5 must decode");
+    assert_eq!(s5.pm1a_sleep_type, 6);
+    assert_eq!(s5.pm1b_sleep_type, 7);
+}
+
+#[test]
+fn s5_missing_is_reported() {
+    let aml = [0x08, b'_', b'S', b'4', b'_', 0x12, 0x08, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+    assert_eq!(decode_s5_aml(&aml), Err(S5Error::Missing));
+    assert_eq!(decode_s5_aml(&[]), Err(S5Error::Missing));
+}
+
+#[test]
+fn s5_truncated_package_is_refused() {
+    let mut aml = s5_aml(5, 5);
+    aml[6] = 0x20;
+    assert_eq!(decode_s5_aml(&aml), Err(S5Error::BadPackage));
+}
+
+#[test]
+fn s5_values_must_fit_three_bits_and_the_pm1_blocks() {
+    let sleep = decode_fadt(&fadt()).expect("FADT must decode");
+    let wide = decode_s5_aml(&s5_aml(8, 5)).expect("byte constants decode");
+    assert_eq!(select_s5(&sleep, wide), None);
+    let mut table = fadt();
+    table[68..72].copy_from_slice(&PM1B_CONTROL.to_le_bytes());
+    seal_fadt(&mut table);
+    let sleep_with_pm1b = decode_fadt(&table).expect("FADT must decode");
+    let wide_pm1b = decode_s5_aml(&s5_aml(5, 8)).expect("byte constants decode");
+    assert_eq!(select_s5(&sleep_with_pm1b, wide_pm1b), None);
+    let bad_block = power::Sleep {
+        pm1b_control: 0x1_0000,
+        ..sleep_with_pm1b
+    };
+    let normal = decode_s5_aml(&s5_aml(5, 5)).expect("_S5 must decode");
+    assert_eq!(select_s5(&bad_block, normal), None);
+}
+
+#[test]
 fn control_word_places_slp_typ_and_enable() {
-    let word = control_word(0x0000, S5_SLEEP_TYPE);
+    let word = control_word(0x0000, 5);
     assert_eq!(word & SLP_ENABLE, SLP_ENABLE);
-    assert_eq!((word >> SLP_TYP_SHIFT) & 0b111, S5_SLEEP_TYPE);
+    assert_eq!((word >> SLP_TYP_SHIFT) & 0b111, 5);
     assert_eq!(word, 0x3400);
 }
 
@@ -337,9 +446,10 @@ fn bounded_wait_with_no_budget_never_polls() {
 
 /// The constants the decoder and the writer share must not drift apart.
 #[test]
-fn reset_boundary_matches_the_acpi_field_layout() {
+fn field_boundaries_match_the_acpi_layout() {
     assert_eq!(FADT_BASE_BYTES, 116);
     assert_eq!(FADT_RESET_BYTES, 129);
+    assert_eq!(FADT_X_DSDT_BYTES, 148);
     assert_eq!(SLP_TYP_SHIFT, 10);
     assert_eq!(SLP_ENABLE, 1 << 13);
 }

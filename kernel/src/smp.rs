@@ -400,6 +400,46 @@ pub fn online_aps() -> usize {
     ONLINE_APS.load(Ordering::Relaxed)
 }
 
+pub struct StopReport {
+    pub aps: usize,
+    pub stopped: usize,
+    pub failed: usize,
+}
+
+/// Put every other CPU into the wait-for-SIPI state with an INIT IPI.
+///
+/// Shutdown calls this before it flushes storage and touches PM1 so no AP keeps
+/// running while the BSP leaves. Delivery is asynchronous; the short wait after
+/// the last INIT gives the APIC time to reach every target.
+pub fn stop_others() -> StopReport {
+    let bsp = apic::cpuid_apic_id();
+    let mut report = StopReport {
+        aps: 0,
+        stopped: 0,
+        failed: 0,
+    };
+    for index in 0..MAX_CPUS {
+        let state = PER_CPU[index].state.load(Ordering::Acquire);
+        if state == STATE_ABSENT || state == STATE_BSP {
+            continue;
+        }
+        let id = PER_CPU[index].apic_id.load(Ordering::Relaxed);
+        if id == bsp {
+            continue;
+        }
+        report.aps += 1;
+        if id > 0xFF || !apic::send_init(id) {
+            report.failed += 1;
+        } else {
+            report.stopped += 1;
+        }
+    }
+    if report.stopped != 0 {
+        delay_us(10_000);
+    }
+    report
+}
+
 /// Send a fixed-delivery IPI to one scheduler CPU. Only online APs have a
 /// remote destination; the BSP cannot IPI itself.
 pub fn send_ipi(index: usize, vector: u8) -> bool {

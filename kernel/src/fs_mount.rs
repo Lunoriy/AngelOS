@@ -188,6 +188,11 @@ pub fn mount() -> Result<VolumeInfo, &'static str> {
     }
 }
 
+/// Flush the mounted volume to its backing device without detaching it.
+pub fn flush() -> Result<(), &'static str> {
+    with_volume(&|volume| volume.sync())
+}
+
 /// Flush and drop the mounted volume.
 pub fn unmount() -> Result<(), &'static str> {
     let mut state = STATE.lock();
