@@ -1,26 +1,14 @@
-branch=git
-base=28e417ebe1d3c449773aa26a23e59de469ac1219
+branch=k-harden
+base=4297d2d269ecb0a1f5d80de86933d7864b94b334
 reapply=false
-Switched to a new branch 'integrate/git'
+Switched to a new branch 'integrate/k-harden'
 M	build/gates.txt
-branch 'integrate/git' set up to track 'origin/main'.
+branch 'integrate/k-harden' set up to track 'origin/main'.
 checkout code=0
-Auto-merging CHANGELOG.md
-CONFLICT (content): Merge conflict in CHANGELOG.md
-Auto-merging kernel/src/main.rs
-Auto-merging kernel/src/shell/part02.rs
-Auto-merging kernel/src/shell/part12.rs
-Auto-merging kernel/src/vfs.rs
-Auto-merging libs/angelfs/src/body_a.rs
-Auto-merging scripts/test.sh
-Automatic merge failed; fix conflicts and then commit the result.
-merge code=1
-unmerged: CHANGELOG.md
+Automatic merge went well; stopped before committing as requested
+merge code=0
+unmerged: 
 main.rs: no conflict
-md union CHANGELOG.md code=0
 commit code=0
-head is now 9137ee5
-9137ee5 git: add native Git objects, index and kernel shell command
-stage gates
-gate check=0 build=0 docs=0 smoke=0
-stage record
+head is now 6fade84
+6fade84 test: wait for the user-parallel peak with a bounded deadline
