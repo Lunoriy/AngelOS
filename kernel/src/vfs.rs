@@ -30,7 +30,7 @@ use crate::fs_mount;
 use crate::store::{self, FileRecord, Record};
 use crate::sync::SpinLock;
 
-pub const NAME_MAX: usize = 32;
+pub const NAME_MAX: usize = 56;
 pub const PATH_MAX: usize = 160;
 /// Node table size. One fully loaded AngelFS volume (620 inodes) plus the
 /// default directories fits, with room for dead nodes that are not compacted.

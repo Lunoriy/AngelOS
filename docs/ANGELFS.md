@@ -44,7 +44,7 @@ DIR_BLOCKS        32
 DIR_ENTRY_SIZE    64
 DIR_ENTRIES       63
 DIR_NAME_MAX      56
-NAME_MAX          32           (API limit, matches the VFS)
+NAME_MAX          56           (API limit, matches the VFS)
 DIRECT_BLOCKS     8
 INDIRECT_POINTERS 1023         ((4096 - 4) / 4)
 MAX_FILE_BLOCKS   64           (8 direct + up to 56 through the indirect block)
@@ -219,7 +219,8 @@ Entry format:
 
 Names are compared byte for byte. `.` and `..` are not stored; the parent of a
 directory is the inode's parent field, and `..` is resolved from it. The API
-limits a name to `NAME_MAX` = 32 bytes, so the 56-byte on-disk field has room
+limits a name to `NAME_MAX` = 56 bytes, equal to the on-disk field, so a
+38-character Git loose object name fits
 for future callers.
 
 ## 7. File block map and indirect block

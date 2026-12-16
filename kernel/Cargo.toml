@@ -30,4 +30,5 @@ angel-splash = { path = "../libs/angel-splash" }
 angeldhcp = { path = "../libs/angeldhcp" }
 angeldns = { path = "../libs/angeldns" }
 angelfs = { path = "../libs/angelfs" }
+angelgit = { path = "../git" }
 files-view = { path = "../libs/files-view" }

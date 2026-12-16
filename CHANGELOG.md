@@ -16,6 +16,7 @@ a new `## [<version>] - <date>` section.
   tests in `tests/auth_gate.rs`.
 - Files: AngelFS v3 stores created, modified and accessed times per inode, the VFS keeps and shows them, and the shell adds `stat <path>` and `ls -l` times.
 - Fault recovery: ring-3 #PF/#GP/#UD/#DE/#BR/#OF/#NM/#AC kill only the faulting process and release its memory, surfaces and handles; a second fault in the same slot becomes not responding, while ring-0 faults and double faults still panic.
+- Native Git: add the `no_std` `angelgit` crate (SHA-1 objects, v2 index, init/status/add/commit/log/diff/checkout/branch/rev-parse), wire the kernel shell `git` command to the VFS and clock, and raise the AngelFS/VFS name limit to 56 bytes for loose object names.
 - Design: specify the native monochrome glass desktop, tiling, browser, login, shell, ORBITAL and low-resource fallback; documentation only (docs/design/desktop-glass-spec.md).
 
 ### Added

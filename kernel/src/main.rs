@@ -51,6 +51,7 @@ mod dma;
 mod files_ui;
 mod fs_mount;
 mod gfx;
+mod git_cmd;
 mod elf;
 mod fault;
 mod gpt;

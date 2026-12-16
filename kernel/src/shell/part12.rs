@@ -390,6 +390,7 @@ fn execute(text: &str) {
         "pkg" => crate::pkg_shell::command(args),
         "vfs" => command_vfs(args),
         "angelfs" => command_angelfs(args),
+        "git" => crate::git_cmd::command(text),
         "ls" => command_ls(args),
         "stat" => command_stat(args),
         "mkdir" => command_mkdir(args),
