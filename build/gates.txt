@@ -14,3 +14,6 @@ main.rs: no conflict
 commit code=0
 head is now 1e69f24
 1e69f24 ci: prep scripts for the init-real merge
+stage gates
+gate check=0 build=0 docs=0 smoke=0
+stage record
