@@ -504,6 +504,8 @@ if "$RUSTC" --edition 2021 --test "$ROOT/tests/fault_recovery.rs" -o "$ROOT/buil
     fi
 else
     echo "  FAIL  fault recovery host test did not build or run, see build/fault-host.log"
+    FAILED_HOST=1
+fi
 # Host test for the Linux syscall layer: dispatch, argument and negative errno
 # conversion, user pointer validation, -ENOSYS for unsupported calls and the
 # per-process fd table. Nothing here boots the kernel.
