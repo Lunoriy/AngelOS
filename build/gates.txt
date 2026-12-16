@@ -23,3 +23,6 @@ theirs scripts/test.sh code=0
 commit code=0
 head is now 3d77912
 3d77912 linux: add execve, console ioctl and AF_INET stream sockets
+stage gates
+gate check=0 build=0 docs=0 smoke=0
+stage record
