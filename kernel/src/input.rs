@@ -269,6 +269,7 @@ pub fn try_read() -> Option<u8> {
     if let Some(byte) = serial::try_read() {
         return Some(byte);
     }
+    crate::net::background_tick();
     if crate::xhci::keyboard_live() {
         if let Some(byte) = crate::xhci::try_read() {
             return Some(byte);

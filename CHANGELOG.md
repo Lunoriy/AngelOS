@@ -10,6 +10,7 @@ a new `## [<version>] - <date>` section.
 
 ## [Unreleased]
 
+- DHCP client: boot starts DISCOVER/OFFER/REQUEST/ACK in the background with 1/2/4 s backoff and a 7 s timeout, applies address, netmask, gateway and option 6 DNS servers, renews unicast at half the lease time, falls back to a 169.254 link-local address with a log line; `ip`, `ip renew`, `dns` server list and `dns set`, expanded host tests in `libs/angeldhcp`, and a 30 s QEMU proof in `scripts/test-dhcp.sh`.
 - Linux syscall layer (part 4): execve(59) for static AngelFS ELFs with copied argv/envp, Linux stack layout and close-on-exec, ioctl(16) TCGETS/TCSETS console termios, AF_INET SOCK_STREAM socket/bind/listen/connect/accept/sendto/recvfrom with blocking scheduler waits and non-blocking `-EAGAIN`, probe `--exec`/`--net` modes and host tests in `tests/linux_syscall_part4.rs`.
 - Threads: shared-memory clone with per-thread stacks, gettid/tgkill/futex/sched_yield, process-wide fault/exit_group kill, grouped `ps` thread rows and `linux-probe --threads` tests.
 - File-backed Linux `mmap`: lazy page-in from the VFS/AngelFS inode, `MAP_PRIVATE` copy-on-write, `MAP_SHARED` writeback on `munmap`, mappings survive descriptor close, `mprotect` on anonymous and file mappings refuses writes on read-only shared mappings with `-EACCES`, `munmap` drops pages and reuses ranges, `msync` is a no-op returning success, probe `mmap` mode, host tests in `tests/linux_mmap.rs`; see `docs/MMAP.md`.

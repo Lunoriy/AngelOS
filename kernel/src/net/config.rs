@@ -2,8 +2,9 @@
 //!
 //! The kernel does not invent an address at build time. It reads
 //! `/etc/network.conf` from the VFS (the `AngelData` store, so it survives a
-//! reboot) and falls back to the documented QEMU user-mode default when the file
-//! is absent or unusable.
+//! reboot). Without a usable file the interface starts unconfigured
+//! (`0.0.0.0/0`, source `default`): the DHCP client in `dhcp.rs` asks for a
+//! lease and falls back to a 169.254 link-local address when no server answers.
 //!
 //! File format: `key=value` tokens separated by newlines or spaces; `#` starts
 //! a comment for the rest of its line:
@@ -14,40 +15,48 @@
 //! dns=10.0.2.3
 //! ```
 //!
-//! `dns` is optional: without it the resolver uses [`DEFAULT_DNS`], the QEMU
-//! user-mode resolver. A DHCP lease fills the same [`Config`], so the resolver
-//! asks the same field whichever one supplied it.
+//! `dns` is optional. A DHCP lease fills the same [`Config`] fields, including
+//! the server list from option 6, so the resolver asks `dns` (the active
+//! server) whichever source supplied it.
 
 use super::ipv4::{self, Ipv4};
 
-pub const DEFAULT_ADDRESS: Ipv4 = [10, 0, 2, 15];
-pub const DEFAULT_PREFIX: u8 = 24;
-pub const DEFAULT_GATEWAY: Ipv4 = [10, 0, 2, 2];
-/// QEMU's user-mode resolver, the only server a default image can reach.
+/// QEMU's user-mode resolver, used when a static file names no `dns=` line.
 pub const DEFAULT_DNS: Ipv4 = [10, 0, 2, 3];
 pub const PATH: &str = "/etc/network.conf";
+/// Most DNS servers kept from a lease or configuration.
+pub const MAX_DNS: usize = angeldhcp::MAX_DNS_SERVERS;
 
 #[derive(Clone, Copy)]
 pub struct Config {
     pub address: Ipv4,
     pub prefix: u8,
     pub gateway: Ipv4,
-    /// Recursive resolver the DNS client asks; `0.0.0.0` disables it.
+    /// Active resolver in use; `0.0.0.0` disables DNS.
     pub dns: Ipv4,
+    /// Servers from the lease or file, in order; the first is `dns` unless one
+    /// was set by hand.
+    pub dns_servers: [Ipv4; MAX_DNS],
+    pub dns_count: u8,
+    /// True after `dns set <ipv4>` replaced the active server by hand.
+    pub dns_manual: bool,
     /// Where the values came from, printed in the boot log.
     pub source: &'static str,
 }
 
 pub const DEFAULT: Config = Config {
-    address: DEFAULT_ADDRESS,
-    prefix: DEFAULT_PREFIX,
-    gateway: DEFAULT_GATEWAY,
-    dns: DEFAULT_DNS,
+    address: [0, 0, 0, 0],
+    prefix: 0,
+    gateway: [0, 0, 0, 0],
+    dns: [0, 0, 0, 0],
+    dns_servers: [[0, 0, 0, 0]; MAX_DNS],
+    dns_count: 0,
+    dns_manual: false,
     source: "default",
 };
 
-/// Read the store. Any failure returns the default; the boot log reports which
-/// one is active.
+/// Read the store. Any failure returns the unconfigured default; the boot log
+/// reports which one is active.
 pub fn load() -> Config {
     let bytes = match crate::vfs::read_file(PATH, 0, 0) {
         Ok(bytes) => bytes,
@@ -67,7 +76,7 @@ pub fn load() -> Config {
 /// a half-written file cannot replace the default with zeros.
 pub fn parse(text: &str) -> Option<Config> {
     let mut address = None;
-    let mut prefix = DEFAULT_PREFIX;
+    let mut prefix = 24u8;
     let mut gateway = None;
     let mut dns = None;
     for line in text.lines() {
@@ -111,13 +120,21 @@ pub fn parse(text: &str) -> Option<Config> {
         }
     }
     match (address, gateway) {
-        (Some(address), Some(gateway)) => Some(Config {
-            address,
-            prefix,
-            gateway,
-            dns: dns.unwrap_or(DEFAULT_DNS),
-            source: PATH,
-        }),
+        (Some(address), Some(gateway)) => {
+            let server = dns.unwrap_or(DEFAULT_DNS);
+            let mut dns_servers = [[0, 0, 0, 0]; MAX_DNS];
+            dns_servers[0] = server;
+            Some(Config {
+                address,
+                prefix,
+                gateway,
+                dns: server,
+                dns_servers,
+                dns_count: 1,
+                dns_manual: false,
+                source: PATH,
+            })
+        }
         _ => None,
     }
 }

@@ -838,6 +838,9 @@ fn kernel_main() -> usize {
     );
     if net.ready {
         kprintln!("[ net ] stack      ethernet + arp + ipv4 + icmp echo | ready");
+        // Kick the DHCP client off in the background right after the NIC is up.
+        // It returns at once; login and the desktop do not wait for a lease.
+        let _ = net::dhcp::start();
     } else {
         kprintln!("[ net ] stack      unavailable: {}", net.error);
     }
@@ -852,9 +855,10 @@ fn kernel_main() -> usize {
     );
     // Bounded live probe: resolve the gateway and send three echo requests. The
     // whole probe is capped at 1.2 s and a link without a peer only costs the
-    // 300 ms resolution wait. The line carries counts, not a verdict, so an
-    // isolated machine still boots cleanly.
-    if net.ready {
+    // 300 ms resolution wait. It runs only when a static /etc/network.conf gave
+    // an address before boot; with DHCP pending the address arrives in the
+    // background and boot does not block on a probe.
+    if net.ready && net.config.source != "default" {
         let probe = net::boot_probe();
         if probe.resolved {
             kprintln!(

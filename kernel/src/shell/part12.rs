@@ -239,60 +239,198 @@ fn print_dns_cache() {
     }
 }
 
+fn print_dns_servers() {
+    let config = net::configuration();
+    let source = if config.dns_manual {
+        "manual"
+    } else {
+        config.source
+    };
+    if config.dns_count == 0 || config.dns == [0, 0, 0, 0] {
+        crate::kprintln!("[dns] servers    none | source {}", source);
+    } else {
+        let mut text = alloc::string::String::new();
+        let count = config.dns_count.min(net::config::MAX_DNS as u8) as usize;
+        for slot in 0..count {
+            if slot > 0 {
+                text.push_str(", ");
+            }
+            text.push_str(&net::ip_text(config.dns_servers[slot]));
+        }
+        crate::kprintln!(
+            "[dns] servers    {} | active {} | source {}",
+            text,
+            net::ip_text(config.dns),
+            source
+        );
+    }
+    crate::kprintln!("[dns] usage      dns <name> | dns cache | dns set <ipv4>");
+}
+
 fn command_dns(args: &[&str]) {
     let Some(argument) = args.first() else {
-        crate::kprintln!("[dns] usage      dns <name> | dns cache   (e.g. dns example.com)");
+        print_dns_servers();
         return;
     };
-    if *argument == "cache" {
-        print_dns_cache();
-        return;
-    }
-    let name = *argument;
-    let started = net::now_ms();
-    match net::dns::resolve4(name) {
-        Ok(address) => {
-            let cache = net::dns::cache_status();
-            crate::kprintln!(
-                "[dns] {}    {} | {} ms | cache {}/{} | hits {} misses {}",
-                name,
-                net::ip_text(address),
-                net::now_ms().saturating_sub(started),
-                cache.entries,
-                cache.capacity,
-                cache.hits,
-                cache.misses
-            );
+    match *argument {
+        "cache" => {
+            print_dns_cache();
+            return;
         }
-        Err(error) => {
-            let cache = net::dns::cache_status();
-            crate::kprintln!(
-                "[dns] {}    {} | {} ms | cache {}/{}",
-                name,
-                error.as_str(),
-                net::now_ms().saturating_sub(started),
-                cache.entries,
-                cache.capacity
-            );
+        "set" => {
+            let Some(server) = args.get(1) else {
+                crate::kprintln!("[dns] usage      dns set <ipv4>");
+                return;
+            };
+            let Some(address) = net::parse_ip(server) else {
+                crate::kprintln!("[dns] error      '{}' is not an IPv4 address", server);
+                return;
+            };
+            let config = net::set_dns_server(address);
+            if config.dns == [0, 0, 0, 0] {
+                crate::kprintln!("[dns] server     disabled by hand (0.0.0.0)");
+            } else {
+                crate::kprintln!(
+                    "[dns] server     {} set by hand | active",
+                    net::ip_text(config.dns)
+                );
+            }
+            return;
+        }
+        name => {
+            let started = net::now_ms();
+            match net::dns::resolve4(name) {
+                Ok(address) => {
+                    let cache = net::dns::cache_status();
+                    crate::kprintln!(
+                        "[dns] {}    {} | {} ms | cache {}/{} | hits {} misses {}",
+                        name,
+                        net::ip_text(address),
+                        net::now_ms().saturating_sub(started),
+                        cache.entries,
+                        cache.capacity,
+                        cache.hits,
+                        cache.misses
+                    );
+                }
+                Err(error) => {
+                    let cache = net::dns::cache_status();
+                    crate::kprintln!(
+                        "[dns] {}    {} | {} ms | cache {}/{}",
+                        name,
+                        error.as_str(),
+                        net::now_ms().saturating_sub(started),
+                        cache.entries,
+                        cache.capacity
+                    );
+                }
+            }
         }
     }
 }
 
-fn command_dhcp() {
-    let report = net::dhcp::boot();
+fn seconds_from_ms(ms: u64) -> u64 {
+    ms.saturating_add(999) / 1000
+}
+
+fn mask_from_prefix(prefix: u8) -> [u8; 4] {
+    let bits = prefix.min(32) as u32;
+    let mask = if bits == 0 { 0 } else { u32::MAX << (32 - bits) };
+    mask.to_be_bytes()
+}
+
+fn command_ip(args: &[&str]) {
+    match args.first().copied() {
+        None => print_ip(),
+        Some("renew") => command_ip_renew(),
+        Some(other) => crate::kprintln!("[ip] usage      ip | ip renew (got '{}')", other),
+    }
+}
+
+fn print_ip() {
+    let config = net::configuration();
+    if config.source == "default" {
+        crate::kprintln!("[ip] address    pending | DHCP request running in the background");
+        return;
+    }
     crate::kprintln!(
-        "[dhcp] command    {} attempt(s) | {} sent, {} received, {} ignored | {} ms | {}",
-        report.attempts,
-        report.sent,
-        report.received,
-        report.ignored,
-        report.waited_ms,
-        if report.error.is_empty() {
-            "lease adopted"
-        } else {
-            report.error
-        }
+        "[ip] address    {}/{}",
+        net::ip_text(config.address),
+        config.prefix
     );
+    let mask = mask_from_prefix(config.prefix);
+    crate::kprintln!(
+        "[ip] netmask    {} (/{})",
+        net::ip_text(mask),
+        config.prefix
+    );
+    if config.gateway == [0, 0, 0, 0] {
+        crate::kprintln!("[ip] gateway    none");
+    } else {
+        crate::kprintln!("[ip] gateway    {}", net::ip_text(config.gateway));
+    }
+    if config.dns_count == 0 || config.dns == [0, 0, 0, 0] {
+        crate::kprintln!("[ip] dns        none");
+    } else {
+        crate::kprintln!("[ip] dns        {}", net::ip_text(config.dns));
+    }
+    match net::dhcp::lease_info() {
+        Some(info) => {
+            let remaining = if info.remaining_ms == u64::MAX {
+                alloc::string::String::from("infinite")
+            } else {
+                alloc::format!("{} s", seconds_from_ms(info.remaining_ms))
+            };
+            let renew = if info.renewal_in_ms == u64::MAX {
+                alloc::string::String::from("infinite")
+            } else {
+                alloc::format!("{} s", seconds_from_ms(info.renewal_in_ms))
+            };
+            crate::kprintln!(
+                "[ip] lease      {} s | remaining {} | renew in {} | server {} | age {} s | source dhcp",
+                info.lease_seconds,
+                remaining,
+                renew,
+                net::ip_text(info.server),
+                seconds_from_ms(info.age_ms)
+            );
+        }
+        None => crate::kprintln!("[ip] lease      none | source {}", config.source),
+    }
+}
+
+fn command_ip_renew() {
+    let report = net::dhcp::request_now();
+    if report.lease.is_some() {
+        let config = net::configuration();
+        crate::kprintln!(
+            "[ip] renew      lease adopted {}/{} gw {} | {} attempt(s) | {} sent, {} received | {} ms",
+            net::ip_text(config.address),
+            config.prefix,
+            net::ip_text(config.gateway),
+            report.attempts,
+            report.sent,
+            report.received,
+            report.waited_ms
+        );
+    } else {
+        crate::kprintln!(
+            "[ip] renew      failed: {} | {} attempt(s) | {} sent, {} received | {} ms",
+            if report.error.is_empty() {
+                "no lease"
+            } else {
+                report.error
+            },
+            report.attempts,
+            report.sent,
+            report.received,
+            report.waited_ms
+        );
+    }
+}
+
+fn command_dhcp() {
+    command_ip_renew();
 }
 
 /// `shutdown` needs the word `now`: a bare word at the prompt must not switch
@@ -530,6 +668,7 @@ fn execute(text: &str) {
         "shutdown" | "halt" | "poweroff" => command_shutdown(args),
         "date" => command_date(args),
         "time" => command_time(),
+        "ip" => command_ip(args),
         "dns" => command_dns(args),
         "dhcp" => command_dhcp(),
         "install" => installer::run(),
