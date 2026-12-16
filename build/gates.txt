@@ -83,3 +83,209 @@ theirs user/runtime.h code=0
 commit code=0
 head is now 4524709
 4524709 feat: implement kernel threads with shared memory
+stage gates
+gate check=101 build=101 docs=0 smoke=1
+--- check tail
+[1m[92m    Checking[0m angel-bootinfo v0.1.0 (/home/runner/work/AngelOS/AngelOS/libs/angel-bootinfo)
+[1m[92m    Checking[0m angeldhcp v0.1.0 (/home/runner/work/AngelOS/AngelOS/libs/angeldhcp)
+[1m[92m    Checking[0m angelfs v0.1.0 (/home/runner/work/AngelOS/AngelOS/libs/angelfs)
+[1m[92m    Checking[0m angeldns v0.1.0 (/home/runner/work/AngelOS/AngelOS/libs/angeldns)
+[1m[92m    Checking[0m angel-splash v0.1.0 (/home/runner/work/AngelOS/AngelOS/libs/angel-splash)
+[1m[92m    Checking[0m angelgit v0.1.0 (/home/runner/work/AngelOS/AngelOS/git)
+[1m[92m    Checking[0m files-view v0.1.0 (/home/runner/work/AngelOS/AngelOS/libs/files-view)
+[1m[92m    Checking[0m angel-boot v0.1.0 (/home/runner/work/AngelOS/AngelOS/boot/angel-boot)
+[1m[92m    Checking[0m angel-installer v0.1.0 (/home/runner/work/AngelOS/AngelOS/boot/angel-installer)
+[1m[91merror[0m[1m: couldn't read `boot/angel-installer/src/../../../build/esp/EFI/BOOT/BOOTX64.EFI`: No such file or directory (os error 2)[0m
+  [1m[94m--> [0mboot/angel-installer/src/main.rs:21:23
+   [1m[94m|[0m
+[1m[94m21[0m [1m[94m|[0m const LOADER: &[u8] = include_bytes!("../../../build/esp/EFI/BOOT/BOOTX64.EFI");
+   [1m[94m|[0m                       [1m[91m^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^[0m
+
+[1m[91merror[0m[1m: couldn't read `boot/angel-installer/src/../../../build/esp/EFI/BOOT/KERNEL.ELF`: No such file or directory (os error 2)[0m
+  [1m[94m--> [0mboot/angel-installer/src/main.rs:22:23
+   [1m[94m|[0m
+[1m[94m22[0m [1m[94m|[0m const KERNEL: &[u8] = include_bytes!("../../../build/esp/EFI/BOOT/KERNEL.ELF");
+   [1m[94m|[0m                       [1m[91m^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^[0m
+
+[1m[92m    Checking[0m angelos-kernel v0.1.0 (/home/runner/work/AngelOS/AngelOS/kernel)
+[1m[91merror[0m: could not compile `angel-installer` (bin "angel-installer") due to 2 previous errors
+[1m[33mwarning[0m: build failed, waiting for other jobs to finish...
+[1m[91merror[E0428][0m[1m: the name `realtime_timespec` is defined multiple times[0m
+   [1m[94m--> [0mkernel/src/rtc.rs:659:1
+    [1m[94m|[0m
+[1m[94m623[0m [1m[94m|[0m pub fn realtime_timespec() -> (i64, i64) {
+    [1m[94m|[0m [1m[94m----------------------------------------[0m [1m[94mprevious definition of the value `realtime_timespec` here[0m
+[1m[94m...[0m
+[1m[94m659[0m [1m[94m|[0m pub fn realtime_timespec() -> (i64, i64) {
+    [1m[94m|[0m [1m[91m^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^[0m [1m[91m`realtime_timespec` redefined here[0m
+    [1m[94m|[0m
+    [1m[94m= [0m[1mnote[0m: `realtime_timespec` must be defined only once in the value namespace of this module
+
+[1m[91merror[E0428][0m[1m: the name `monotonic_timespec` is defined multiple times[0m
+   [1m[94m--> [0mkernel/src/rtc.rs:675:1
+    [1m[94m|[0m
+[1m[94m639[0m [1m[94m|[0m pub fn monotonic_timespec() -> (i64, i64) {
+    [1m[94m|[0m [1m[94m-----------------------------------------[0m [1m[94mprevious definition of the value `monotonic_timespec` here[0m
+[1m[94m...[0m
+[1m[94m675[0m [1m[94m|[0m pub fn monotonic_timespec() -> (i64, i64) {
+    [1m[94m|[0m [1m[91m^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^[0m [1m[91m`monotonic_timespec` redefined here[0m
+    [1m[94m|[0m
+    [1m[94m= [0m[1mnote[0m: `monotonic_timespec` must be defined only once in the value namespace of this module
+
+[1m[33mwarning[0m[1m: unused imports: `EFFECTIVE_CAP`, `flush`, and `path`[0m
+   [1m[94m--> [0mkernel/src/log.rs:470:32
+    [1m[94m|[0m
+[1m[94m470[0m [1m[94m|[0m pub use kernel_side::{capture, flush, init, path, EFFECTIVE_CAP};
+    [1m[94m|[0m                                [1m[33m^^^^^[0m        [1m[33m^^^^[0m  [1m[33m^^^^^^^^^^^^^[0m
+    [1m[94m|[0m
+    [1m[94m= [0m[1mnote[0m: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+[1m[33mwarning[0m[1m: value assigned to `block` is never read[0m
+   [1m[94m--> [0mkernel/src/browser/crypto.rs:446:25
+    [1m[94m|[0m
+[1m[94m446[0m [1m[94m|[0m         let mut block = [0u8; 16];
+    [1m[94m|[0m                         [1m[33m^^^^^^^^^[0m [1m[33mthis value is reassigned later and never used[0m
+[1m[94m...[0m
+[1m[94m450[0m [1m[94m|[0m             block = counter;
+    [1m[94m|[0m             [1m[94m---------------[0m [1m[94m`block` is overwritten here before the previous value is read[0m
+    [1m[94m|[0m
+    [1m[94m= [0m[1mnote[0m: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+[1m[33mwarning[0m[1m: value assigned to `block` is never read[0m
+   [1m[94m--> [0mkernel/src/browser/crypto.rs:479:25
+    [1m[94m|[0m
+[1m[94m479[0m [1m[94m|[0m         let mut block = [0u8; 16];
+    [1m[94m|[0m                         [1m[33m^^^^^^^^^[0m [1m[33mthis value is reassigned later and never used[0m
+[1m[94m...[0m
+[1m[94m483[0m [1m[94m|[0m             block = counter;
+    [1m[94m|[0m             [1m[94m---------------[0m [1m[94m`block` is overwritten here before the previous value is read[0m
+
+[1mFor more information about this error, try `rustc --explain E0428`.[0m
+[1m[33mwarning[0m: `angelos-kernel` (bin "angelos") generated 3 warnings
+[1m[91merror[0m: could not compile `angelos-kernel` (bin "angelos") due to 2 previous errors; 3 warnings emitted
+--- build tail
+[splash] asset docs/images/banner-light.jpg -> build/splash/angelos.rgba (1672x595 RGBA8, inverted to white-on-black)
+[user] built 34 ELF images in /home/runner/work/AngelOS/AngelOS/build/user
+[packages] built hello, id and broken in /home/runner/work/AngelOS/AngelOS/build/packages
+-rw-r--r-- 1 runner runner 3584 Dec 16 03:08 /home/runner/work/AngelOS/AngelOS/build/packages/broken-1.0.0.tar
+-rw-r--r-- 1 runner runner 3584 Dec 16 03:08 /home/runner/work/AngelOS/AngelOS/build/packages/hello-1.0.0.tar
+-rw-r--r-- 1 runner runner 3584 Dec 16 03:08 /home/runner/work/AngelOS/AngelOS/build/packages/id-1.0.0.tar
+-rw-r--r-- 1 runner runner  295 Dec 16 03:08 /home/runner/work/AngelOS/AngelOS/build/packages/index
+[1m[92m   Compiling[0m angel-bootinfo v0.1.0 (/home/runner/work/AngelOS/AngelOS/libs/angel-bootinfo)
+[1m[92m   Compiling[0m angeldhcp v0.1.0 (/home/runner/work/AngelOS/AngelOS/libs/angeldhcp)
+[1m[92m   Compiling[0m angeldns v0.1.0 (/home/runner/work/AngelOS/AngelOS/libs/angeldns)
+[1m[92m   Compiling[0m files-view v0.1.0 (/home/runner/work/AngelOS/AngelOS/libs/files-view)
+[1m[92m   Compiling[0m angel-splash v0.1.0 (/home/runner/work/AngelOS/AngelOS/libs/angel-splash)
+[1m[92m   Compiling[0m angelfs v0.1.0 (/home/runner/work/AngelOS/AngelOS/libs/angelfs)
+[1m[92m   Compiling[0m angelgit v0.1.0 (/home/runner/work/AngelOS/AngelOS/git)
+[1m[92m   Compiling[0m angelos-kernel v0.1.0 (/home/runner/work/AngelOS/AngelOS/kernel)
+[1m[91merror[E0428][0m[1m: the name `realtime_timespec` is defined multiple times[0m
+   [1m[94m--> [0mkernel/src/rtc.rs:659:1
+    [1m[94m|[0m
+[1m[94m623[0m [1m[94m|[0m pub fn realtime_timespec() -> (i64, i64) {
+    [1m[94m|[0m [1m[94m----------------------------------------[0m [1m[94mprevious definition of the value `realtime_timespec` here[0m
+[1m[94m...[0m
+[1m[94m659[0m [1m[94m|[0m pub fn realtime_timespec() -> (i64, i64) {
+    [1m[94m|[0m [1m[91m^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^[0m [1m[91m`realtime_timespec` redefined here[0m
+    [1m[94m|[0m
+    [1m[94m= [0m[1mnote[0m: `realtime_timespec` must be defined only once in the value namespace of this module
+
+[1m[91merror[E0428][0m[1m: the name `monotonic_timespec` is defined multiple times[0m
+   [1m[94m--> [0mkernel/src/rtc.rs:675:1
+    [1m[94m|[0m
+[1m[94m639[0m [1m[94m|[0m pub fn monotonic_timespec() -> (i64, i64) {
+    [1m[94m|[0m [1m[94m-----------------------------------------[0m [1m[94mprevious definition of the value `monotonic_timespec` here[0m
+[1m[94m...[0m
+[1m[94m675[0m [1m[94m|[0m pub fn monotonic_timespec() -> (i64, i64) {
+    [1m[94m|[0m [1m[91m^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^[0m [1m[91m`monotonic_timespec` redefined here[0m
+    [1m[94m|[0m
+    [1m[94m= [0m[1mnote[0m: `monotonic_timespec` must be defined only once in the value namespace of this module
+
+[1m[33mwarning[0m[1m: unused imports: `EFFECTIVE_CAP`, `flush`, and `path`[0m
+   [1m[94m--> [0mkernel/src/log.rs:470:32
+    [1m[94m|[0m
+[1m[94m470[0m [1m[94m|[0m pub use kernel_side::{capture, flush, init, path, EFFECTIVE_CAP};
+    [1m[94m|[0m                                [1m[33m^^^^^[0m        [1m[33m^^^^[0m  [1m[33m^^^^^^^^^^^^^[0m
+    [1m[94m|[0m
+    [1m[94m= [0m[1mnote[0m: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+[1m[33mwarning[0m[1m: value assigned to `block` is never read[0m
+   [1m[94m--> [0mkernel/src/browser/crypto.rs:446:25
+    [1m[94m|[0m
+[1m[94m446[0m [1m[94m|[0m         let mut block = [0u8; 16];
+    [1m[94m|[0m                         [1m[33m^^^^^^^^^[0m [1m[33mthis value is reassigned later and never used[0m
+[1m[94m...[0m
+[1m[94m450[0m [1m[94m|[0m             block = counter;
+    [1m[94m|[0m             [1m[94m---------------[0m [1m[94m`block` is overwritten here before the previous value is read[0m
+    [1m[94m|[0m
+    [1m[94m= [0m[1mnote[0m: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+[1m[33mwarning[0m[1m: value assigned to `block` is never read[0m
+   [1m[94m--> [0mkernel/src/browser/crypto.rs:479:25
+    [1m[94m|[0m
+[1m[94m479[0m [1m[94m|[0m         let mut block = [0u8; 16];
+    [1m[94m|[0m                         [1m[33m^^^^^^^^^[0m [1m[33mthis value is reassigned later and never used[0m
+[1m[94m...[0m
+[1m[94m483[0m [1m[94m|[0m             block = counter;
+    [1m[94m|[0m             [1m[94m---------------[0m [1m[94m`block` is overwritten here before the previous value is read[0m
+
+[1mFor more information about this error, try `rustc --explain E0428`.[0m
+[1m[33mwarning[0m: `angelos-kernel` (bin "angelos") generated 3 warnings
+[1m[91merror[0m: could not compile `angelos-kernel` (bin "angelos") due to 2 previous errors; 3 warnings emitted
+--- smoke tail
+[1m[92m   Compiling[0m angelos-kernel v0.1.0 (/home/runner/work/AngelOS/AngelOS/kernel)
+[1m[91merror[E0428][0m[1m: the name `realtime_timespec` is defined multiple times[0m
+   [1m[94m--> [0mkernel/src/rtc.rs:659:1
+    [1m[94m|[0m
+[1m[94m623[0m [1m[94m|[0m pub fn realtime_timespec() -> (i64, i64) {
+    [1m[94m|[0m [1m[94m----------------------------------------[0m [1m[94mprevious definition of the value `realtime_timespec` here[0m
+[1m[94m...[0m
+[1m[94m659[0m [1m[94m|[0m pub fn realtime_timespec() -> (i64, i64) {
+    [1m[94m|[0m [1m[91m^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^[0m [1m[91m`realtime_timespec` redefined here[0m
+    [1m[94m|[0m
+    [1m[94m= [0m[1mnote[0m: `realtime_timespec` must be defined only once in the value namespace of this module
+
+[1m[91merror[E0428][0m[1m: the name `monotonic_timespec` is defined multiple times[0m
+   [1m[94m--> [0mkernel/src/rtc.rs:675:1
+    [1m[94m|[0m
+[1m[94m639[0m [1m[94m|[0m pub fn monotonic_timespec() -> (i64, i64) {
+    [1m[94m|[0m [1m[94m-----------------------------------------[0m [1m[94mprevious definition of the value `monotonic_timespec` here[0m
+[1m[94m...[0m
+[1m[94m675[0m [1m[94m|[0m pub fn monotonic_timespec() -> (i64, i64) {
+    [1m[94m|[0m [1m[91m^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^[0m [1m[91m`monotonic_timespec` redefined here[0m
+    [1m[94m|[0m
+    [1m[94m= [0m[1mnote[0m: `monotonic_timespec` must be defined only once in the value namespace of this module
+
+[1m[33mwarning[0m[1m: unused imports: `EFFECTIVE_CAP`, `flush`, and `path`[0m
+   [1m[94m--> [0mkernel/src/log.rs:470:32
+    [1m[94m|[0m
+[1m[94m470[0m [1m[94m|[0m pub use kernel_side::{capture, flush, init, path, EFFECTIVE_CAP};
+    [1m[94m|[0m                                [1m[33m^^^^^[0m        [1m[33m^^^^[0m  [1m[33m^^^^^^^^^^^^^[0m
+    [1m[94m|[0m
+    [1m[94m= [0m[1mnote[0m: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+[1m[33mwarning[0m[1m: value assigned to `block` is never read[0m
+   [1m[94m--> [0mkernel/src/browser/crypto.rs:446:25
+    [1m[94m|[0m
+[1m[94m446[0m [1m[94m|[0m         let mut block = [0u8; 16];
+    [1m[94m|[0m                         [1m[33m^^^^^^^^^[0m [1m[33mthis value is reassigned later and never used[0m
+[1m[94m...[0m
+[1m[94m450[0m [1m[94m|[0m             block = counter;
+    [1m[94m|[0m             [1m[94m---------------[0m [1m[94m`block` is overwritten here before the previous value is read[0m
+    [1m[94m|[0m
+    [1m[94m= [0m[1mnote[0m: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+[1m[33mwarning[0m[1m: value assigned to `block` is never read[0m
+   [1m[94m--> [0mkernel/src/browser/crypto.rs:479:25
+    [1m[94m|[0m
+[1m[94m479[0m [1m[94m|[0m         let mut block = [0u8; 16];
+    [1m[94m|[0m                         [1m[33m^^^^^^^^^[0m [1m[33mthis value is reassigned later and never used[0m
+[1m[94m...[0m
+[1m[94m483[0m [1m[94m|[0m             block = counter;
+    [1m[94m|[0m             [1m[94m---------------[0m [1m[94m`block` is overwritten here before the previous value is read[0m
+
+[1mFor more information about this error, try `rustc --explain E0428`.[0m
+[1m[33mwarning[0m: `angelos-kernel` (bin "angelos") generated 3 warnings
+[1m[91merror[0m: could not compile `angelos-kernel` (bin "angelos") due to 2 previous errors; 3 warnings emitted
+[smoke] build failed
+stage record
