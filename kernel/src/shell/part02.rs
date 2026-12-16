@@ -73,8 +73,8 @@ const COMMANDS: &[CommandHelp] = &[
     CommandHelp { name: "history", argument: None, description: "command history" },
     CommandHelp { name: "version", argument: None, description: "kernel identification" },
     CommandHelp { name: "clear", argument: None, description: "clear the terminal" },
-    CommandHelp { name: "reboot", argument: Some("now"), description: "reset the machine through ACPI (the word 'now' is required)" },
-    CommandHelp { name: "shutdown", argument: Some("now"), description: "power off through ACPI S5 (the word 'now' is required)" },
+    CommandHelp { name: "reboot", argument: Some("[-y]"), description: "reset the machine (confirms unless -y or now)" },
+    CommandHelp { name: "shutdown", argument: Some("[-y|now]"), description: "power off through ACPI S5; poweroff confirms unless -y" },
 ];
 
 fn print_help() {

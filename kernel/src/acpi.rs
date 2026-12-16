@@ -79,7 +79,10 @@ pub struct Info {
     pub reset_register: u64,
     pub reset_space: u8,
     pub reset_width: u8,
+    pub reset_offset: u8,
     pub reset_value: u8,
+    pub hardware_reduced: bool,
+    pub dsdt: u64,
     pub hpet: bool,
     pub hpet_base: u64,
     pub hpet_period_fs: u32,
@@ -129,6 +132,8 @@ static mut RESET_REG_SPACE: u8 = 0;
 static mut RESET_REG_WIDTH: u8 = 0;
 static mut RESET_REG_OFFSET: u8 = 0;
 static mut RESET_VALUE: u8 = 0;
+static mut HARDWARE_REDUCED: bool = false;
+static mut DSDT_ADDRESS: u64 = 0;
 static mut RSDP_SOURCE: &'static str = "not searched";
 static mut HPET_PRESENT: bool = false;
 static mut HPET_BASE: u64 = 0;
@@ -255,7 +260,10 @@ pub fn info() -> Info {
             reset_register: RESET_REG_ADDRESS,
             reset_space: RESET_REG_SPACE,
             reset_width: RESET_REG_WIDTH,
+            reset_offset: RESET_REG_OFFSET,
             reset_value: RESET_VALUE,
+            hardware_reduced: HARDWARE_REDUCED,
+            dsdt: DSDT_ADDRESS,
             hpet: HPET_PRESENT,
             hpet_base: HPET_BASE,
             hpet_period_fs: HPET_PERIOD_FS,
@@ -415,6 +423,8 @@ pub fn init() -> bool {
         RESET_REG_WIDTH = 0;
         RESET_REG_OFFSET = 0;
         RESET_VALUE = 0;
+        HARDWARE_REDUCED = false;
+        DSDT_ADDRESS = 0;
         HPET_PRESENT = false;
         HPET_BASE = 0;
         HPET_PERIOD_FS = 0;
@@ -602,137 +612,42 @@ unsafe fn parse_mcfg(addr: u64, length: usize) {
     }
 }
 
-/// FADT: PM timer, PM1 event/control blocks, SCI interrupt and the ACPI 2.0
-/// reset register. Every field is bounds checked against the table length
-/// before it is read; a short table yields fewer fields, never a wild read.
+/// FADT: PM timer, PM1 event/control blocks, SCI interrupt, DSDT pointer and
+/// the ACPI 2.0 reset register. The single decoder lives in `power`; both the
+/// kernel walk and the host tests use it, so field offsets cannot drift apart.
 unsafe fn parse_fadt(addr: u64, length: usize) {
-    if length < 116 {
+    let bytes = unsafe { core::slice::from_raw_parts(addr as *const u8, length) };
+    let Ok(fadt) = crate::power::decode_fadt(bytes) else {
         return;
-    }
-    // ACPI 6.x FADT: SCI_INT 46, PM1a_EVT_BLK 56, PM1a_CNT_BLK 64,
-    // PM1b_CNT_BLK 68, PM_TMR_BLK 76, PM1_CNT_LEN 89, PM_TMR_LEN 91,
-    // FLAGS 112.
-    let port = unsafe { read_u32(addr + 76) };
-    let timer_len = unsafe { read_u8(addr + 91) };
-    let flags = unsafe { read_u32(addr + 112) };
+    };
     unsafe {
         FADT_PRESENT = true;
-        PM_TIMER_PORT = port;
-        PM_TIMER_LEN = timer_len;
-        PM_TIMER_64BIT = flags & (1 << 8) != 0;
-        SCI_IRQ = read_u16(addr + 46);
-        PM1A_EVENT_PORT = read_u32(addr + 56);
-        PM1A_CONTROL_PORT = read_u32(addr + 64);
-        PM1B_CONTROL_PORT = read_u32(addr + 68);
-        PM1_CONTROL_LEN = read_u8(addr + 89);
-    }
-    // RESET_REG (12-byte GAS) sits at 116, RESET_VALUE at 128 (ACPI 2.0+).
-    if length >= 129 {
-        let space = unsafe { read_u8(addr + 116) };
-        let width = unsafe { read_u8(addr + 117) };
-        let bit_offset = unsafe { read_u8(addr + 118) };
-        let reset_address = unsafe { read_u64(addr + 120) };
-        let value = unsafe { read_u8(addr + 128) };
-        unsafe {
-            RESET_REG_SPACE = space;
-            RESET_REG_WIDTH = width;
-            RESET_REG_OFFSET = bit_offset;
-            RESET_REG_ADDRESS = reset_address;
-            RESET_VALUE = value;
-        }
-    }
-}
-
-/// Write the FADT reset value at the requested width.
-unsafe fn write_reset_value(port: u16, value: u8, width: u8) {
-    unsafe {
-        match width {
-            0..=8 => crate::serial::outb(port, value),
-            9..=16 => crate::serial::outw(port, value as u16),
-            _ => crate::serial::outl(port, value as u32),
-        }
-    }
-}
-
-/// Ask the platform to reset through the FADT reset register.
-///
-/// Returns a short status only when the request could not be issued or the
-/// machine did not reset. A working reset register never returns. The caller
-/// must have a fallback (chipset reset, keyboard controller) because firmware
-/// that advertises a reset register may still ignore it.
-pub fn reset() -> &'static str {
-    let address = unsafe { RESET_REG_ADDRESS };
-    if address == 0 {
-        return "no FADT reset register";
-    }
-    let value = unsafe { RESET_VALUE };
-    let width = unsafe { RESET_REG_WIDTH };
-    if unsafe { RESET_REG_OFFSET } != 0 {
-        return "reset register uses a bit offset other than 0";
-    }
-    match unsafe { RESET_REG_SPACE } {
-        // 0 = memory space, 1 = I/O space (ACPI 6.x, 5.2.3.1).
-        1 => {
-            if address > u16::MAX as u64 {
-                return "reset register I/O port out of range";
+        PM_TIMER_PORT = fadt.pm_timer_port;
+        PM_TIMER_LEN = fadt.pm_timer_len;
+        PM_TIMER_64BIT = fadt.pm_timer_64bit;
+        SCI_IRQ = fadt.sci_irq;
+        PM1A_EVENT_PORT = fadt.pm1a_event;
+        PM1A_CONTROL_PORT = fadt.pm1a_control;
+        PM1B_CONTROL_PORT = fadt.pm1b_control;
+        PM1_CONTROL_LEN = fadt.pm1_control_len;
+        HARDWARE_REDUCED = fadt.hardware_reduced;
+        DSDT_ADDRESS = fadt.dsdt.unwrap_or(0);
+        match fadt.reset {
+            Some(register) => {
+                RESET_REG_ADDRESS = register.address;
+                RESET_REG_SPACE = register.address_space;
+                RESET_REG_WIDTH = register.bit_width;
+                RESET_REG_OFFSET = register.bit_offset;
+                RESET_VALUE = register.value;
             }
-            unsafe { write_reset_value(address as u16, value, width) };
-            "ACPI reset register (I/O) did not reset the machine"
-        }
-        0 => {
-            if !paging::map_mmio(address & !0xFFF, 4096) {
-                return "reset register MMIO page could not be mapped";
+            None => {
+                RESET_REG_ADDRESS = 0;
+                RESET_REG_SPACE = 0;
+                RESET_REG_WIDTH = 0;
+                RESET_REG_OFFSET = 0;
+                RESET_VALUE = 0;
             }
-            unsafe { core::ptr::write_volatile(address as *mut u8, value) };
-            "ACPI reset register (MMIO) did not reset the machine"
         }
-        _ => "reset register uses an unsupported address space",
-    }
-}
-
-/// Request S5 (soft off) through the PM1 control registers.
-///
-/// The SLP_TYP value belongs in the DSDT `_S5` object, which this kernel does
-/// not parse yet, so two standard candidates are tried in order: 5 (ACPI's usual
-/// S5 encoding) and 0 (QEMU and some older chipsets). The request is a best
-/// effort: a platform that returns from here has ignored both, and a platform
-/// that maps an unknown SLP_TYP to suspend may suspend instead of powering off.
-pub fn power_off() -> &'static str {
-    let control = unsafe { PM1A_CONTROL_PORT };
-    if control == 0 || control > u16::MAX as u32 {
-        return "no FADT PM1a control register";
-    }
-    if unsafe { PM1_CONTROL_LEN } < 2 {
-        return "FADT PM1 control block is shorter than 2 bytes";
-    }
-    let backup = unsafe { PM1B_CONTROL_PORT };
-    let backup = if backup != 0 && backup <= u16::MAX as u32 {
-        Some(backup as u16)
-    } else {
-        None
-    };
-    // First the conventional ACPI S5 encoding. Every other bit of PM1_CNT is
-    // preserved, so SCI_EN and the other control bits keep their state.
-    write_sleep_type(control as u16, backup, 5);
-    // QEMU and several older chipsets encode soft off as type 0. This second
-    // write only runs when the first one did not take the machine down.
-    write_sleep_type(control as u16, backup, 0);
-    "S5 was not honoured by the platform"
-}
-
-/// Program SLP_TYP and SLP_EN in PM1a/PM1b control, then wait a bounded time.
-/// A machine that powers off never returns from the wait.
-fn write_sleep_type(control: u16, backup: Option<u16>, sleep_type: u16) {
-    unsafe {
-        let current = crate::serial::inw(control);
-        let value = (current & !(0b111 << 10)) | ((sleep_type & 0b111) << 10) | (1 << 13);
-        crate::serial::outw(control, value);
-        if let Some(port) = backup {
-            crate::serial::outw(port, value);
-        }
-    }
-    for _ in 0..500_000 {
-        core::hint::spin_loop();
     }
 }
 

@@ -433,11 +433,31 @@ fn command_dhcp() {
     command_ip_renew();
 }
 
-/// `shutdown` needs the word `now`: a bare word at the prompt must not switch
-/// the machine off by accident.
+/// Ask before a destructive session command. `-y` skips the question; the older
+/// `now` spelling stays accepted so existing scripts keep working.
+fn confirmed(args: &[&str], action: &str, usage: &str) -> bool {
+    match args.first().copied() {
+        Some("-y") | Some("now") => return true,
+        Some(_) => {
+            crate::kprintln!("[angel] usage      {}", usage);
+            return false;
+        }
+        None => {}
+    }
+    crate::kprint!("[angel] {}? [y/N] ", action);
+    let yes = match shell().read_line() {
+        Some(len) => matches!(line_text(len).trim(), "y" | "Y" | "yes" | "YES" | "Yes"),
+        None => false,
+    };
+    if !yes {
+        crate::kprintln!("[angel] cancelled");
+    }
+    yes
+}
+
+/// `shutdown` and its `poweroff`/`halt` aliases confirm unless given `-y`.
 fn command_shutdown(args: &[&str]) {
-    if args.first() != Some(&"now") {
-        crate::kprintln!("[angel] shutdown needs the word 'now': shutdown now");
+    if !confirmed(args, "power off", "poweroff [-y] | shutdown [-y | now]") {
         return;
     }
     crate::kprintln!("[angel] shutting down through ACPI S5");
@@ -473,10 +493,9 @@ fn command_init(args: &[&str]) {
     }
 }
 
-/// Same guard for `reboot`.
+/// `reboot` confirms unless given `-y`; `now` stays accepted for old scripts.
 fn command_reboot(args: &[&str]) {
-    if args.first() != Some(&"now") {
-        crate::kprintln!("[angel] reboot needs the word 'now': reboot now");
+    if !confirmed(args, "reboot", "reboot [-y | now]") {
         return;
     }
     crate::kprintln!("[angel] resetting the machine");

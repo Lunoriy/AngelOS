@@ -1,134 +1,75 @@
 # Power off and restart
 
-AngelOS halts a CPU when it is asked to stop. A halted CPU is not a machine that
-is off: the fans keep running, the power LED stays lit, and the user reaches for
-the power button. This page describes the path that leaves the machine properly
-and the limits of that path.
+AngelOS leaves the machine through firmware tables instead of spinning on a
+halted CPU. `kernel/src/acpi.rs` discovers the ACPI tables once; `kernel/src/power.rs`
+owns the FADT decoder, the DSDT `_S5` reader, and the shutdown and reset paths.
 
-Two requests exist. `power::shutdown()` asks firmware for S5, soft off.
-`power::reboot()` asks for a reset. Both are in `kernel/src/power.rs` and both
-end in the same place when firmware ignores them: one triple fault, documented
-below, never a silent spin.
+## Tables
 
-## Finding the tables
+The ACPI walk validates the RSDP, XSDT/RSDT and every table checksum. `decode_fadt`
+is the single FADT decoder, used by the kernel walk and by `tests/power.rs`. It
+reads the PM1a and optional PM1b control blocks, the PM timer block and width,
+the hardware-reduced flag, the DSDT address (X_DSDT first, then DSDT), and the
+ACPI 2.0 reset register GAS and value. A short table does not expose fields past
+its declared length; a broken checksum refuses the table.
 
-Firmware describes both requests in the FADT (`FACP`), and the FADT is reached
-from the RSDP.
+`decode_s5_aml` looks in the DSDT for `Name (_S5, Package (...))` and reads the
+first two integer constants. `select_s5` keeps PM1a, includes PM1b only when its
+control block exists and is a valid 16-bit port, and refuses values wider than
+the three-bit `SLP_TYP` field or a hardware-reduced FADT. Missing, broken or
+unusable tables leave `power` with no register to write.
 
-1. The UEFI loader captures the RSDP and seals its address into `BootInfo`
-   (`rsdp`). The handoff is described in [boot](boot.md).
-2. `power` reads the 36 bytes at that address and runs `decode_rsdp` over them.
-   The 20-byte checksum is always verified. When the revision is 2 or higher the
-   length field is checked against the buffer, the checksum over the whole table
-   is verified too, and only then is the XSDT pointer used.
-3. Without a handoff pointer the tables `acpi` already walked and verified are
-   used instead. That is the path the legacy UEFI build takes, because it has no
-   `BootInfo`.
-4. The root table (XSDT when present, otherwise RSDT) is read, its own checksum
-   is checked, and its entries are walked for the first `FACP` signature.
+The DSDT pages are narrowed to read-only with `paging::map_page`; when the map
+uses a 2 MiB leaf the log says `identity map (2 MiB leaf)` instead of claiming
+read-only.
 
-Nothing in the walk trusts a length before it checks it. A structure whose length
-field is smaller than its 36-byte header is refused; a length larger than the
-buffer is refused; a checksum that does not sum to zero is refused. The parser in
-`decode_fadt` and `decode_rsdp` is pure: it takes bytes and returns numbers, so
-`tests/power.rs` exercises it on the host with hand-written tables.
+## Shutdown
 
-The pages that hold the structures are narrowed to read-only with
-`paging::map_page` before a field is read. The identity map may use 2 MiB leaves
-that the walk does not split; a page inside such a leaf stays readable through
-the existing identity map, and the boot line says `read-only` or
-`identity map (2 MiB leaf)` so the difference is visible, not assumed.
+`power::shutdown()` logs each step:
 
-## What is written, and where
+1. Every other CPU is put into wait-for-SIPI with an INIT IPI (`smp::stop_others`).
+2. The mounted AngelFS volume is flushed (`fs_mount::flush`) when present.
+3. Interrupts are disabled.
+4. `SLP_TYP` for S5 and `SLP_EN` are written to PM1b when present, then PM1a,
+   preserving the other PM1_CNT bits.
+5. The PM timer (or the TSC when the timer is missing) gives S5 two seconds.
+   If the machine stays on, the log names the timeout and the kernel enters a
+   controlled `cli; hlt` loop with a message asking for the power button.
 
-The decoded FADT supplies the PM1a control block, the optional PM1b control
-block, the length of those blocks, the hardware-reduced flag (FLAGS bit 20) and
-the ACPI 2.0 reset register (a GAS plus the value to write).
+Without a usable FADT, DSDT `_S5` or PM1a block, shutdown performs the same
+best-effort CPU stop and filesystem flush, logs the reason, and halts instead of
+writing any register. It never falls back to a triple fault on shutdown.
 
-`shutdown()`, in order:
+## Reboot
 
-1. Hardware-reduced platform: there are no PM1 blocks, so the reset register is
-   the only control the FADT describes. It is written and the machine is given a
-   bounded wait.
-2. Otherwise the S5 control word goes to PM1a_CNT and, when PM1b_CNT exists, to
-   PM1b_CNT. Each block is read before it is written, so `SCI_EN` and every other
-   control bit keep their state. `SLP_TYP` sits in bits 10..13, `SLP_EN` in bit
-   13, which is `control_word()` and is checked on the host.
-3. The wait is `wait_for_off(WAIT_BUDGET, ..)`: a counted loop of pause
-   instructions, about a million iterations. Software cannot watch its own power
-   drop, so the wait is a fixed bound and not a poll of the machine.
+`power::reboot()` logs each step and tries, in order:
 
-`reboot()`, in order:
+1. The reset register decoded from the FADT: I/O or memory space, at the width
+   in the GAS, with the reset value from the table. An absent register is
+   skipped; a malformed one is refused and logged.
+2. The keyboard controller reset: bounded input-buffer wait, then `0xFE` to
+   port `0x64`.
+3. A triple fault as the last resort: load an empty IDT and raise `int3`.
 
-1. The FADT reset register, when the table has one. An I/O-space register is
-   written with `outb`/`outw`/`outl` at the width the GAS asks for; a memory-space
-   register is mapped with `paging::map_mmio` first. A bit offset other than zero
-   is refused rather than approximated.
-2. The keyboard controller reset: wait for the input buffer to clear with a
-   bounded number of polls, then write `0xFE` to port `0x64`. Every PC chipset
-   has kept this path since the AT.
-3. The same bounded wait after each attempt.
+Each of the first two steps gets a bounded wait before the next is tried.
 
-## What a machine that ignores it does
+## Shell
 
-Firmware may advertise a reset register and ignore it, and firmware may map an
-S5 `SLP_TYP` it does not know to suspend instead of off. Both are reported once
-on the serial log, for example:
+The existing `shutdown`, `poweroff` and `halt` commands share the power-off
+path; `reboot` is the reset path. `poweroff` and `reboot` ask `[y/N]` unless
+given `-y`. The older `now` spelling stays accepted for scripts. All commands
+remain root-only.
 
-```
-[ pm   ] power      S5 ignored after 1048576 polls; triple fault
-[ pm   ] power      no reset took effect after 1048576 polls; triple fault
-```
+## Tests and limits
 
-The fallback is a triple fault: `power` loads an IDTR with a zero limit and
-raises `int3`. No descriptor can be delivered, so the fault escalates to a double
-fault and then to a triple fault, which the CPU answers with a reset. The machine
-restarts or stops; the kernel does not spin forever, and the log line says why.
-This is the `no recovery` half of the fault policy in
-[fault policy](../adr/0010-fault-policy.md).
+Host tests in `tests/power.rs` cover FADT extraction (PM1a, absent PM1b, absent
+reset register, bad checksum), `_S5` decoding and selection, control-word bits
+and bounded waits. QEMU proofs cover `poweroff -y` exiting the emulator and
+`reboot -y` restarting through the reset register.
 
-## What a user sees
-
-At boot, one line:
-
-```
-[ pm   ] power      S5 SLP_TYP 5 via PM1a 0x604 (PM1b none) | reset 0xcf9 space 1 width 8 | read-only
-```
-
-or, when the FADT could not be used:
-
-```
-[ pm   ] power      unavailable: root table carries no FADT
-```
-
-On a request, one line before the write (`S5 -> PM1a 0x604 (SLP_TYP 5, SLP_EN)`,
-or `reset register ...` / `keyboard controller reset (0x64 <- 0xfe)`). A machine
-that powers off never prints anything after it. A machine that ignores the
-request prints the fallback line above and then resets.
-
-## Limits
-
-- The `SLP_TYP` value for S5 is a firmware value from the DSDT `_S5` object,
-  which this kernel does not parse. `S5_SLEEP_TYPE` is the conventional 5. A
-  board that uses another encoding (some older chipsets use 0) will ignore the
-  write and reach the triple-fault fallback. Parsing the DSDT is the fix, and it
-  is listed as deliberately left out in [HARDWARE](../HARDWARE.md).
-- The reset register value and width are taken from the FADT; a platform that
-  advertises a memory-space reset register has never been observed here.
-- No physical board has run either request. The status words in the
-  [support matrix](../hardware/support-matrix.md) say what has and has not been
-  seen.
-- Nothing calls these functions on its own. There is no automatic power-off and
-  no idle shutdown in this tree.
-
-## Where it is called
-
-`power::init()` runs once from `kernel_main`, after the ACPI block, and prints the
-one line above. `power::shutdown()` and `power::reboot()` are the public entry
-points.
-
-The shell still calls the older helpers: `reboot` reaches `interrupts::reboot()`
-and `shutdown`/`halt`/`poweroff` reaches `acpi::power_off()` then
-`interrupts::halt()`, both in `execute` in `kernel/src/shell.rs`. The two lines
-belong to this module now; swapping them is a one-line change per command and was
-kept out of this change on purpose.
+Limits: `_S5` is read from the DSDT only, with constant integer elements; SSDTs
+and arbitrary AML execution are not implemented. Only xAPIC INIT delivery is
+used to stop APs. The memory-space reset register has not been exercised on
+hardware. No physical machine has run these paths yet; a board whose firmware
+maps S5 differently or ignores the reset register has only the logged halt or
+keyboard/triple-fault fallback.

@@ -2,44 +2,51 @@
 //!
 //! A halted CPU is not a machine that is off: the fans keep running, the power
 //! LED stays lit and the user reaches for the power button. Firmware already
-//! says how to leave. The FADT carries the PM1 control blocks, which take an
-//! `SLP_TYP` value for S5 (soft off), and ACPI 2.0 adds a reset register.
+//! says how to leave. The FADT carries the PM1 control blocks, the PM timer and
+//! the ACPI 2.0 reset register; the DSDT `_S5` package carries the two `SLP_TYP`
+//! values that select soft off.
 //!
-//! Discovery starts at the RSDP the loader passed in `BootInfo`. Its checksums
-//! are verified here again — the first 20 bytes always, the whole table when the
-//! revision is 2 or higher — because this module does not act on a pointer it
-//! did not verify itself. From the root table the walk takes the first FADT,
-//! whose pages are narrowed to read-only before a field is read.
+//! `acpi` discovers and checksums the RSDP, XSDT/RSDT and FADT once at boot.
+//! `decode_fadt` below is the single FADT decoder: the kernel ACPI parser calls
+//! it, and `tests/power.rs` compiles the same pure functions on the host. The
+//! DSDT parser reads the constant `_S5` package and nothing else.
 //!
-//! The `machine` module at the bottom is the only part that touches ports or
-//! pointers. Everything above it is pure, so `tests/power.rs` compiles this
-//! file on the host and checks the decoding without a machine.
+//! The `machine` module at the bottom is the only part that touches ports,
+//! interrupts, CPUs or pointers. A missing or broken table never reaches a
+//! register write: shutdown falls back to a controlled halt and reboot skips to
+//! the keyboard controller.
 
-/// `SLP_TYP` for S5, the conventional soft-off encoding. The authoritative
-/// value lives in the DSDT `_S5` object, which this kernel does not parse.
-pub const S5_SLEEP_TYPE: u16 = 5;
-/// ACPI 6.x, 4.8.3.2.1: `SLP_TYP` sits in bits 10..13 of PM1_CNT, `SLP_EN` in
+/// ACPI 6.x, 4.8.3.2.1: `SLP_TYP` sits in bits 10..12 of PM1_CNT, `SLP_EN` in
 /// bit 13. Every other bit belongs to firmware and is preserved.
 pub const SLP_TYP_SHIFT: u16 = 10;
 pub const SLP_ENABLE: u16 = 1 << 13;
 /// ACPI 6.x, table 5.9: an SDT header is 36 bytes; nothing shorter is a table.
 pub const SDT_HEADER_BYTES: usize = 36;
 /// ACPI 6.x: the FADT fields this module needs end at byte 116, the reset
-/// register ends at 129 and a table that stops earlier carries neither.
+/// register ends at 129 and the extended DSDT pointer ends at 148.
 pub const FADT_BASE_BYTES: usize = 116;
 pub const FADT_RESET_BYTES: usize = 129;
+pub const FADT_X_DSDT_BYTES: usize = 148;
 pub const RSDP_V1_BYTES: usize = 20;
 pub const RSDP_V2_BYTES: usize = 36;
-/// Upper bound for one bounded wait, in pause loops. Roughly a few milliseconds
-/// on any CPU of the last decade; a machine that has not gone by then did not
-/// take the request.
+/// Upper bound for one bounded wait, in pause loops. Used only when neither the
+/// PM timer nor the TSC is available.
 pub const WAIT_BUDGET: u32 = 1 << 20;
 /// Hard cap on a table length, the same 1 MiB `acpi` uses.
 pub const MAX_TABLE_BYTES: usize = 1024 * 1024;
+/// ACPI 6.x, 4.8.3.3: the PM timer runs at 3,579,545 Hz.
+pub const PM_TIMER_HZ: u32 = 3_579_545;
+/// How long S5 gets before shutdown falls back to a controlled halt.
+pub const SHUTDOWN_WAIT_MS: u64 = 2_000;
+/// How long one reset attempt gets before the next method is tried.
+pub const RESET_WAIT_MS: u64 = 200;
 
 const RSDP_SIGNATURE: [u8; 8] = *b"RSD PTR ";
 const FADT_SIGNATURE: [u8; 4] = *b"FACP";
+const DSDT_SIGNATURE: [u8; 4] = *b"DSDT";
 const SLP_TYP_MASK: u16 = 0b111 << SLP_TYP_SHIFT;
+const AML_NAME_OP: u8 = 0x08;
+const AML_PACKAGE_OP: u8 = 0x12;
 
 /// Why a structure was refused. Every variant is reachable from bytes alone.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -61,6 +68,24 @@ impl DecodeError {
             DecodeError::BadSignature => "signature mismatch",
             DecodeError::BadLength => "length field outside the table",
             DecodeError::BadChecksum => "checksum mismatch",
+        }
+    }
+}
+
+/// Why the DSDT `_S5` object could not be used.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum S5Error {
+    /// No `Name (_S5, Package (...))` object was found in the AML.
+    Missing,
+    /// The object exists but its package is truncated or not two constants.
+    BadPackage,
+}
+
+impl S5Error {
+    pub fn text(self) -> &'static str {
+        match self {
+            S5Error::Missing => "DSDT has no _S5 package",
+            S5Error::BadPackage => "DSDT _S5 package is malformed",
         }
     }
 }
@@ -87,9 +112,11 @@ pub struct Rsdp {
     pub length: usize,
 }
 
-/// What `shutdown` and `reboot` need, decoded from FADT bytes.
+/// The FADT fields `shutdown` and `reboot` need, decoded from table bytes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Sleep {
+    /// PM1a event block, in I/O space. Zero when firmware declares none.
+    pub pm1a_event: u32,
     /// PM1a control block, in I/O space. Zero when firmware declares none.
     pub pm1a_control: u32,
     /// PM1b control block; zero when the platform has no second half.
@@ -97,12 +124,33 @@ pub struct Sleep {
     /// Width of the control block in bytes. Two bytes carry `SLP_TYP` and
     /// `SLP_EN`, so a shorter block cannot be used.
     pub pm1_control_len: u8,
+    /// PM timer block, in I/O space, and its width.
+    pub pm_timer_port: u32,
+    pub pm_timer_len: u8,
+    /// FADT FLAGS bit 8: the PM timer counter is 32 bits wide.
+    pub pm_timer_64bit: bool,
+    pub sci_irq: u16,
     /// FADT FLAGS bit 20: a platform with no PM1 blocks at all.
     pub hardware_reduced: bool,
-    /// `Some` only when a control block can carry it.
-    pub s5_sleep_type: Option<u16>,
     /// `None` when the FADT has no reset register, never a zero address.
     pub reset: Option<ResetRegister>,
+    /// DSDT physical address from X_DSDT or DSDT; `None` when both are zero.
+    pub dsdt: Option<u64>,
+}
+
+/// The two `SLP_TYP` values from the DSDT `_S5` package.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct S5 {
+    pub pm1a_sleep_type: u16,
+    pub pm1b_sleep_type: u16,
+}
+
+/// The selected S5 values that match the blocks the FADT actually declares.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct S5Selection {
+    pub pm1a_sleep_type: u16,
+    /// `None` when PM1b_CNT is absent.
+    pub pm1b_sleep_type: Option<u16>,
 }
 
 /// Result of a bounded wait. A machine that honoured the request never returns.
@@ -211,7 +259,7 @@ pub fn decode_rsdp(bytes: &[u8]) -> Result<Rsdp, DecodeError> {
     })
 }
 
-/// Decode the FADT at `bytes`: PM1 control blocks, S5 and the reset register.
+/// Decode the FADT at `bytes`: PM1 blocks, PM timer, reset register and DSDT.
 ///
 /// The FADT is `FACP`. A table whose length field is shorter than its own header
 /// is refused before any field is read. Fields past the declared length are not
@@ -225,11 +273,17 @@ pub fn decode_fadt(bytes: &[u8]) -> Result<Sleep, DecodeError> {
     if !checksum_ok(&bytes[0..length]) {
         return Err(DecodeError::BadChecksum);
     }
+    let dsdt32 = u32_at(bytes, 40) as u64;
+    let sci_irq = u16_at(bytes, 46);
+    let pm1a_event = u32_at(bytes, 56);
     let pm1a_control = u32_at(bytes, 64);
     let pm1b_control = u32_at(bytes, 68);
+    let pm_timer_port = u32_at(bytes, 76);
     let pm1_control_len = bytes[89];
+    let pm_timer_len = bytes[91];
     let flags = u32_at(bytes, 112);
     let hardware_reduced = flags & (1 << 20) != 0;
+    let pm_timer_64bit = flags & (1 << 8) != 0;
     let reset = if length >= FADT_RESET_BYTES {
         let register = ResetRegister {
             address_space: bytes[116],
@@ -246,20 +300,162 @@ pub fn decode_fadt(bytes: &[u8]) -> Result<Sleep, DecodeError> {
     } else {
         None
     };
-    // S5 needs a PM1 control block of at least two bytes and a platform that has
-    // not switched to reduced hardware, where the block does not exist.
-    let s5_sleep_type = if !hardware_reduced && pm1a_control != 0 && pm1_control_len >= 2 {
-        Some(S5_SLEEP_TYPE)
+    let x_dsdt = if length >= FADT_X_DSDT_BYTES {
+        u64_at(bytes, 140)
+    } else {
+        0
+    };
+    let dsdt = if x_dsdt != 0 {
+        Some(x_dsdt)
+    } else if dsdt32 != 0 {
+        Some(dsdt32)
     } else {
         None
     };
     Ok(Sleep {
+        pm1a_event,
         pm1a_control,
         pm1b_control,
         pm1_control_len,
+        pm_timer_port,
+        pm_timer_len,
+        pm_timer_64bit,
+        sci_irq,
         hardware_reduced,
-        s5_sleep_type,
         reset,
+        dsdt,
+    })
+}
+
+/// Decode an AML PkgLength starting at `*pos`; advances past its bytes.
+fn pkg_length(aml: &[u8], pos: &mut usize) -> Option<usize> {
+    let first = *aml.get(*pos)?;
+    let extra = (first >> 6) as usize;
+    if *pos + 1 + extra > aml.len() {
+        return None;
+    }
+    let mut length = if extra == 0 {
+        (first & 0x3F) as usize
+    } else {
+        (first & 0x0F) as usize
+    };
+    let mut index = 0;
+    while index < extra {
+        length |= (*aml.get(*pos + 1 + index)? as usize) << (4 + 8 * index);
+        index += 1;
+    }
+    *pos += 1 + extra;
+    Some(length)
+}
+
+/// Read one AML integer constant from a package, bounded by `end`.
+fn package_integer(aml: &[u8], pos: &mut usize, end: usize) -> Option<u64> {
+    if *pos >= end {
+        return None;
+    }
+    let opcode = aml[*pos];
+    *pos += 1;
+    let read = |pos: &mut usize, count: usize| -> Option<u64> {
+        let next = pos.checked_add(count)?;
+        if next > end || next > aml.len() {
+            return None;
+        }
+        let mut value = 0u64;
+        let mut index = 0;
+        while index < count {
+            value |= (*aml.get(*pos + index)? as u64) << (8 * index);
+            index += 1;
+        }
+        *pos = next;
+        Some(value)
+    };
+    match opcode {
+        0x00 => Some(0),
+        0x01 => Some(1),
+        0xFF => Some(u32::MAX as u64),
+        0x0A => read(pos, 1),
+        0x0B => read(pos, 2),
+        0x0C => read(pos, 4),
+        0x0E => read(pos, 8),
+        _ => None,
+    }
+}
+
+/// Parse `Package (N) { <integer>, <integer>, ... }` after the PackageOp byte.
+fn parse_s5_package(aml: &[u8], package_start: usize) -> Option<S5> {
+    let mut pos = package_start;
+    let length = pkg_length(aml, &mut pos)?;
+    let end = package_start.checked_add(length)?;
+    if end > aml.len() || pos >= end {
+        return None;
+    }
+    let count = aml[pos];
+    pos += 1;
+    if count < 2 {
+        return None;
+    }
+    let pm1a = package_integer(aml, &mut pos, end)?;
+    let pm1b = package_integer(aml, &mut pos, end)?;
+    if pm1a > u16::MAX as u64 || pm1b > u16::MAX as u64 {
+        return None;
+    }
+    Some(S5 {
+        pm1a_sleep_type: pm1a as u16,
+        pm1b_sleep_type: pm1b as u16,
+    })
+}
+
+/// Read the two `SLP_TYP` values from the DSDT `_S5` object in `aml`.
+///
+/// The scanner accepts `Name (_S5, Package (...))` and `Name (\_S5, ...)`, which
+/// is how firmware defines the object. It does not execute AML.
+pub fn decode_s5_aml(aml: &[u8]) -> Result<S5, S5Error> {
+    let mut index = 0usize;
+    while index + 5 <= aml.len() {
+        if aml[index] == AML_NAME_OP {
+            let mut pos = index + 1;
+            if aml.get(pos) == Some(&b'\\') {
+                pos += 1;
+            }
+            if pos + 4 <= aml.len() && &aml[pos..pos + 4] == b"_S5_" {
+                pos += 4;
+                if aml.get(pos) == Some(&AML_PACKAGE_OP) {
+                    return parse_s5_package(aml, pos + 1).ok_or(S5Error::BadPackage);
+                }
+                return Err(S5Error::BadPackage);
+            }
+        }
+        index += 1;
+    }
+    Err(S5Error::Missing)
+}
+
+/// Select the S5 sleep types that fit the PM1 blocks the FADT declares.
+///
+/// Returns `None` when there is no usable PM1a control block, on hardware
+/// reduced ACPI, or when a value does not fit the three-bit `SLP_TYP` field.
+/// PM1b is optional; its value is ignored when its control block is absent.
+pub fn select_s5(fadt: &Sleep, s5: S5) -> Option<S5Selection> {
+    if fadt.hardware_reduced || fadt.pm1_control_len < 2 {
+        return None;
+    }
+    if fadt.pm1a_control == 0 || fadt.pm1a_control > u16::MAX as u32 {
+        return None;
+    }
+    if s5.pm1a_sleep_type > 0b111 {
+        return None;
+    }
+    let pm1b_sleep_type = if fadt.pm1b_control == 0 {
+        None
+    } else {
+        if fadt.pm1b_control > u16::MAX as u32 || s5.pm1b_sleep_type > 0b111 {
+            return None;
+        }
+        Some(s5.pm1b_sleep_type)
+    };
+    Some(S5Selection {
+        pm1a_sleep_type: s5.pm1a_sleep_type,
+        pm1b_sleep_type,
     })
 }
 
@@ -292,11 +488,11 @@ pub fn wait_for_off(budget: u32, mut gone: impl FnMut() -> bool) -> WaitOutcome 
 #[cfg(not(test))]
 mod machine {
     use super::{
-        checksum_ok, control_word, decode_fadt, decode_rsdp, wait_for_off, DecodeError,
-        ResetRegister, Sleep, WaitOutcome, FADT_SIGNATURE, MAX_TABLE_BYTES, RSDP_V2_BYTES,
-        SDT_HEADER_BYTES, WAIT_BUDGET,
+        checksum_ok, control_word, decode_s5_aml, select_s5, sdt_length, DecodeError, ResetRegister,
+        S5Error, S5Selection, Sleep, DSDT_SIGNATURE, MAX_TABLE_BYTES, PM_TIMER_HZ, RESET_WAIT_MS,
+        SDT_HEADER_BYTES, SHUTDOWN_WAIT_MS, WAIT_BUDGET,
     };
-    use crate::{acpi, bootinfo, paging, serial};
+    use crate::{acpi, cpu, fs_mount, interrupts, paging, serial, smp};
 
     const PAGE_BYTES: u64 = 4096;
     const KBD_COMMAND: u16 = 0x64;
@@ -304,7 +500,8 @@ mod machine {
     const KBD_STATUS_INPUT_FULL: u8 = 0x02;
     const KBD_WAIT_POLLS: u32 = 100;
 
-    static mut SLEEP: Option<Sleep> = None;
+    static mut FADT: Option<Sleep> = None;
+    static mut S5: Option<S5Selection> = None;
     static mut STATUS: &'static str = "not initialised";
     static mut MAPPING: &'static str = "not mapped";
 
@@ -325,13 +522,10 @@ mod machine {
         let last = (address + length as u64 - 1) & !(PAGE_BYTES - 1);
         let mut page = first;
         while page <= last {
-            // `map_page` narrows the existing entry to read-only and NX. A page
-            // inside a 2 MiB leaf is not split by that helper; it stays
-            // readable through the identity map and the log says so.
             if paging::map_page(page, page, false) {
-                unsafe { MAPPING = "read-only" };
+                unsafe { MAPPING = "read-only" }
             } else {
-                unsafe { MAPPING = "identity map (2 MiB leaf)" };
+                unsafe { MAPPING = "identity map (2 MiB leaf)" }
             }
             page = page.saturating_add(PAGE_BYTES);
         }
@@ -342,9 +536,6 @@ mod machine {
     /// that the length fits the cap. The full table is not read here.
     unsafe fn header_length(address: u64) -> Result<usize, &'static str> {
         let header = unsafe { mapped(address, SDT_HEADER_BYTES)? };
-        if header[4..8].iter().all(|byte| *byte == 0) {
-            return Err("table length is zero");
-        }
         let length = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
         if length < SDT_HEADER_BYTES {
             return Err("table shorter than its header");
@@ -355,77 +546,50 @@ mod machine {
         Ok(length)
     }
 
-    /// First FADT reachable from the RSDP.
-    ///
-    /// The handoff pointer wins. Without one, the tables `acpi` already walked
-    /// and checksum-verified are used, which is the path the legacy UEFI build
-    /// takes because it has no `BootInfo`.
-    unsafe fn fadt_address() -> Result<u64, &'static str> {
-        let handoff = bootinfo::info().rsdp;
-        if handoff == 0 {
-            for (signature, address) in acpi::table_signatures() {
-                if signature == u32::from_le_bytes(FADT_SIGNATURE) && address != 0 {
-                    return Ok(address);
-                }
-            }
-            return Err("no RSDP in the boot handoff and no FADT from the ACPI scan");
+    /// Build the FADT view from what `acpi::init` already validated and decoded.
+    fn fadt_from_acpi() -> Option<Sleep> {
+        let info = acpi::info();
+        if !info.valid || !info.fadt {
+            return None;
         }
-        let bytes = unsafe { mapped(handoff, RSDP_V2_BYTES)? };
-        let rsdp = decode_rsdp(bytes).map_err(DecodeError::text)?;
-        let (root, entry_bytes) = if rsdp.xsdt != 0 {
-            (rsdp.xsdt, 8)
+        let reset = if info.reset_register != 0 {
+            Some(ResetRegister {
+                address_space: info.reset_space,
+                address: info.reset_register,
+                bit_width: info.reset_width,
+                bit_offset: info.reset_offset,
+                value: info.reset_value,
+            })
         } else {
-            (rsdp.rsdt as u64, 4)
+            None
         };
-        if root == 0 {
-            return Err("RSDP names no root table");
-        }
-        let length = unsafe { header_length(root)? };
-        let table = unsafe { mapped(root, length)? };
-        if !checksum_ok(&table[0..length]) {
-            return Err("root table checksum mismatch");
-        }
-        let entries = (length - SDT_HEADER_BYTES) / entry_bytes;
-        for index in 0..entries {
-            let offset = SDT_HEADER_BYTES + index * entry_bytes;
-            let address = if entry_bytes == 8 {
-                u64::from_le_bytes([
-                    table[offset],
-                    table[offset + 1],
-                    table[offset + 2],
-                    table[offset + 3],
-                    table[offset + 4],
-                    table[offset + 5],
-                    table[offset + 6],
-                    table[offset + 7],
-                ])
-            } else {
-                u32::from_le_bytes([
-                    table[offset],
-                    table[offset + 1],
-                    table[offset + 2],
-                    table[offset + 3],
-                ]) as u64
-            };
-            if address == 0 {
-                continue;
-            }
-            let Ok(header) = (unsafe { mapped(address, SDT_HEADER_BYTES) }) else {
-                continue;
-            };
-            if header[0..4] == FADT_SIGNATURE {
-                return Ok(address);
-            }
-        }
-        Err("root table carries no FADT")
+        Some(Sleep {
+            pm1a_event: info.pm1a_event_port,
+            pm1a_control: info.pm1a_control_port,
+            pm1b_control: info.pm1b_control_port,
+            pm1_control_len: info.pm1_control_len,
+            pm_timer_port: info.pm_timer_port,
+            pm_timer_len: info.pm_timer_len,
+            pm_timer_64bit: info.pm_timer_64bit,
+            sci_irq: info.sci_irq,
+            hardware_reduced: info.hardware_reduced,
+            reset,
+            dsdt: if info.dsdt != 0 { Some(info.dsdt) } else { None },
+        })
     }
 
-    /// Locate the FADT and decode it. Every step validates before it reads.
-    unsafe fn load() -> Result<Sleep, &'static str> {
-        let address = unsafe { fadt_address()? };
+    /// Locate and decode the DSDT `_S5` object. Every step validates before it
+    /// reads, and the selected values must fit the FADT's PM1 blocks.
+    unsafe fn load_s5(fadt: &Sleep) -> Result<S5Selection, &'static str> {
+        let address = fadt.dsdt.ok_or("FADT carries no DSDT address")?;
         let length = unsafe { header_length(address)? };
         let bytes = unsafe { mapped(address, length)? };
-        decode_fadt(bytes).map_err(DecodeError::text)
+        let length = sdt_length(bytes, DSDT_SIGNATURE).map_err(DecodeError::text)?;
+        if !checksum_ok(&bytes[..length]) {
+            return Err("DSDT checksum mismatch");
+        }
+        let s5 = decode_s5_aml(&bytes[SDT_HEADER_BYTES..length]).map_err(S5Error::text)?;
+        select_s5(fadt, s5).ok_or("FADT has no usable PM1 control block for S5")
     }
 
     /// Write the FADT reset value at the width the GAS asks for.
@@ -444,7 +608,8 @@ mod machine {
                     match register.bit_width {
                         0..=8 => serial::outb(port, register.value),
                         9..=16 => serial::outw(port, register.value as u16),
-                        _ => serial::outl(port, register.value as u32),
+                        17..=32 => serial::outl(port, register.value as u32),
+                        _ => return Err("reset register is wider than 32 bits"),
                     }
                 }
                 Ok(())
@@ -463,10 +628,11 @@ mod machine {
                             register.address as *mut u16,
                             register.value as u16,
                         ),
-                        _ => core::ptr::write_volatile(
+                        17..=32 => core::ptr::write_volatile(
                             register.address as *mut u32,
                             register.value as u32,
                         ),
+                        _ => return Err("reset register is wider than 32 bits"),
                     }
                 }
                 Ok(())
@@ -475,20 +641,21 @@ mod machine {
         }
     }
 
-    /// Program `SLP_TYP` and `SLP_EN` in PM1a and, when present, PM1b.
+    /// Program `SLP_TYP` and `SLP_EN` in PM1b, when present, then PM1a.
     ///
     /// Each block is read before it is written so its other control bits keep
-    /// their state; PM1b is not assumed to mirror PM1a.
-    unsafe fn write_sleep(sleep: Sleep, sleep_type: u16) {
-        let control = sleep.pm1a_control as u16;
+    /// their state; PM1b is not assumed to mirror PM1a. PM1b goes first so the
+    /// PM1a write is the last step that enables the transition.
+    unsafe fn write_sleep(fadt: Sleep, selection: S5Selection) {
         unsafe {
-            let current = serial::inw(control);
-            serial::outw(control, control_word(current, sleep_type));
-            if sleep.pm1b_control != 0 && sleep.pm1b_control <= u16::MAX as u32 {
-                let backup = sleep.pm1b_control as u16;
-                let current = serial::inw(backup);
-                serial::outw(backup, control_word(current, sleep_type));
+            if let Some(sleep_type) = selection.pm1b_sleep_type {
+                let port = fadt.pm1b_control as u16;
+                let current = serial::inw(port);
+                serial::outw(port, control_word(current, sleep_type));
             }
+            let port = fadt.pm1a_control as u16;
+            let current = serial::inw(port);
+            serial::outw(port, control_word(current, selection.pm1a_sleep_type));
         }
     }
 
@@ -506,7 +673,49 @@ mod machine {
         unsafe { serial::outb(KBD_COMMAND, KBD_RESET) };
     }
 
-    /// The last resort the task allows: an empty IDT, then one fault.
+    /// Wait for a PM timer delta, falling back to the TSC when the block is
+    /// missing or too narrow.
+    fn wait_ms(fadt: Option<&Sleep>, ms: u64) -> &'static str {
+        if let Some(fadt) = fadt {
+            if fadt.pm_timer_port != 0
+                && fadt.pm_timer_port <= u16::MAX as u32
+                && fadt.pm_timer_len >= 4
+            {
+                let port = fadt.pm_timer_port as u16;
+                let mask = if fadt.pm_timer_64bit {
+                    u32::MAX
+                } else {
+                    0x00FF_FFFF
+                };
+                let target = ((PM_TIMER_HZ as u64 * ms) / 1000) as u32;
+                let start = unsafe { serial::inl(port) } & mask;
+                loop {
+                    let now = unsafe { serial::inl(port) } & mask;
+                    if (now.wrapping_sub(start) & mask) >= target {
+                        return "PM timer";
+                    }
+                    core::hint::spin_loop();
+                }
+            }
+        }
+        let hz = cpu::info().tsc_hz;
+        if hz >= 1_000_000 {
+            let start = unsafe { core::arch::x86_64::_rdtsc() };
+            let deadline = start.saturating_add(hz.saturating_mul(ms) / 1000);
+            while unsafe { core::arch::x86_64::_rdtsc() } < deadline {
+                core::hint::spin_loop();
+            }
+            return "TSC";
+        }
+        let mut left = WAIT_BUDGET.saturating_mul(8);
+        while left > 0 {
+            left -= 1;
+            core::hint::spin_loop();
+        }
+        "pause loop"
+    }
+
+    /// The last resort for a reset: an empty IDT, then one fault.
     ///
     /// With an IDTR limit of zero no descriptor can be delivered, so the fault
     /// escalates to a double fault and then to a triple fault, which resets the
@@ -523,139 +732,207 @@ mod machine {
         }
     }
 
-    /// Read the tables once, after `acpi::init`. One log line states what was
-    /// found and whether the pages could be narrowed.
+    fn stop_other_cpus() {
+        let report = smp::stop_others();
+        if report.failed == 0 {
+            if report.stopped == 0 {
+                crate::kprintln!("[ pm   ] power      CPUs stopped: no other CPU to stop");
+            } else {
+                crate::kprintln!(
+                    "[ pm   ] power      CPUs stopped: {} AP(s) in INIT state",
+                    report.stopped
+                );
+            }
+        } else {
+            crate::kprintln!(
+                "[ pm   ] power      CPUs stopped: {} AP(s), {} failed INIT",
+                report.stopped,
+                report.failed
+            );
+        }
+    }
+
+    fn flush_filesystem() {
+        if !fs_mount::mounted() {
+            crate::kprintln!(
+                "[ pm   ] power      filesystem flush skipped: no AngelFS volume mounted"
+            );
+            return;
+        }
+        match fs_mount::flush() {
+            Ok(()) => crate::kprintln!("[ pm   ] power      filesystem flushed"),
+            Err(why) => crate::kprintln!("[ pm   ] power      filesystem flush failed: {}", why),
+        }
+    }
+
+    /// Read the tables once, after `acpi::init`. Each step is logged so a
+    /// failure on hardware names the table or object that refused.
     pub fn init() {
-        match unsafe { load() } {
-            Ok(sleep) => {
+        unsafe { MAPPING = "not mapped" };
+        let Some(fadt) = fadt_from_acpi() else {
+            unsafe {
+                FADT = None;
+                S5 = None;
+                STATUS = "no valid ACPI FADT";
+            }
+            crate::kprintln!("[ pm   ] power      unavailable: no valid ACPI FADT");
+            return;
+        };
+        unsafe { FADT = Some(fadt) };
+        if fadt.pm1b_control == 0 {
+            crate::kprintln!(
+                "[ pm   ] power      FADT PM1a {:#x} PM1b none | PM timer {:#x} len {} ({} bit)",
+                fadt.pm1a_control,
+                fadt.pm_timer_port,
+                fadt.pm_timer_len,
+                if fadt.pm_timer_64bit { 32 } else { 24 }
+            );
+        } else {
+            crate::kprintln!(
+                "[ pm   ] power      FADT PM1a {:#x} PM1b {:#x} | PM timer {:#x} len {} ({} bit)",
+                fadt.pm1a_control,
+                fadt.pm1b_control,
+                fadt.pm_timer_port,
+                fadt.pm_timer_len,
+                if fadt.pm_timer_64bit { 32 } else { 24 }
+            );
+        }
+        match fadt.reset {
+            Some(register) => crate::kprintln!(
+                "[ pm   ] power      reset {:#x} space {} width {} value {:#x}",
+                register.address,
+                register.address_space,
+                register.bit_width,
+                register.value
+            ),
+            None => crate::kprintln!("[ pm   ] power      reset none"),
+        }
+        match unsafe { load_s5(&fadt) } {
+            Ok(selection) => {
                 unsafe {
-                    SLEEP = Some(sleep);
+                    S5 = Some(selection);
                     STATUS = "ok";
                 }
-                let pm1b = if sleep.pm1b_control != 0 {
-                    "yes"
+                if let Some(pm1b_sleep_type) = selection.pm1b_sleep_type {
+                    crate::kprintln!(
+                        "[ pm   ] power      S5 PM1a SLP_TYP {} PM1b SLP_TYP {} | {}",
+                        selection.pm1a_sleep_type,
+                        pm1b_sleep_type,
+                        unsafe { MAPPING }
+                    );
                 } else {
-                    "none"
-                };
-                match sleep.reset {
-                    Some(register) => crate::kprintln!(
-                        "[ pm   ] power      S5 SLP_TYP {} via PM1a {:#x} (PM1b {}) | reset {:#x} space {} width {} | {}",
-                        sleep.s5_sleep_type.unwrap_or(0),
-                        sleep.pm1a_control,
-                        pm1b,
-                        register.address,
-                        register.address_space,
-                        register.bit_width,
+                    crate::kprintln!(
+                        "[ pm   ] power      S5 PM1a SLP_TYP {} PM1b none | {}",
+                        selection.pm1a_sleep_type,
                         unsafe { MAPPING }
-                    ),
-                    None => crate::kprintln!(
-                        "[ pm   ] power      S5 SLP_TYP {} via PM1a {:#x} (PM1b {}) | no reset register | hw-reduced={} | {}",
-                        sleep.s5_sleep_type.unwrap_or(0),
-                        sleep.pm1a_control,
-                        pm1b,
-                        if sleep.hardware_reduced { "yes" } else { "no" },
-                        unsafe { MAPPING }
-                    ),
+                    );
                 }
             }
             Err(why) => {
                 unsafe {
-                    SLEEP = None;
+                    S5 = None;
                     STATUS = why;
                 }
-                crate::kprintln!("[ pm   ] power      unavailable: {}", why);
+                crate::kprintln!("[ pm   ] power      S5 unavailable: {}", why);
             }
         }
     }
 
-    /// Switch the machine off through S5, the FADT reset register on a
-    /// hardware-reduced platform, or a triple fault when firmware ignores both.
-    ///
-    /// Nothing in software can watch its own power drop, so the wait after the
-    /// write is a fixed bound. Reaching the code below it means the platform did
-    /// not take the request, and that is reported once, not hidden.
+    /// Switch the machine off through S5. The step order is deliberate:
+    /// stop the other CPUs, flush AngelFS, disable interrupts, then program the
+    /// PM1 blocks. A platform that ignores S5 after two seconds gets a
+    /// controlled halt with the reason on the serial log, never a triple fault.
     pub fn shutdown() -> ! {
-        let Some(sleep) = (unsafe { SLEEP }) else {
-            crate::kprintln!("[ pm   ] power      cannot power off: {}", unsafe {
-                STATUS
-            });
-            triple_fault();
-        };
-        if sleep.hardware_reduced {
-            // A reduced-hardware platform has no PM1 blocks; the reset register
-            // is the only control it describes.
-            match sleep.reset {
-                Some(register) => {
-                    crate::kprintln!(
-                        "[ pm   ] power      hardware-reduced: reset register {:#x} space {}",
-                        register.address,
-                        register.address_space
-                    );
-                    match unsafe { write_reset(register) } {
-                        Ok(()) => {
-                            let _ = wait_for_off(WAIT_BUDGET, || false);
-                        }
-                        Err(why) => crate::kprintln!("[ pm   ] power      {}", why),
-                    }
-                }
-                None => crate::kprintln!(
-                    "[ pm   ] power      hardware-reduced FADT describes no reset register"
-                ),
-            }
-            crate::kprintln!("[ pm   ] power      machine did not go; triple fault");
-            triple_fault();
-        }
-        let Some(sleep_type) = sleep.s5_sleep_type else {
+        crate::kprintln!("[ pm   ] power      shutdown requested");
+        stop_other_cpus();
+        flush_filesystem();
+        interrupts::disable();
+        crate::kprintln!("[ pm   ] power      interrupts disabled");
+        let fadt = unsafe { FADT };
+        let selection = unsafe { S5 };
+        let (Some(fadt), Some(selection)) = (fadt, selection) else {
             crate::kprintln!(
-                "[ pm   ] power      FADT carries no usable S5 control word; triple fault"
+                "[ pm   ] power      cannot power off: {}; controlled halt (press power button to turn off)",
+                unsafe { STATUS }
             );
-            triple_fault();
+            interrupts::halt();
         };
+        if let Some(sleep_type) = selection.pm1b_sleep_type {
+            crate::kprintln!(
+                "[ pm   ] power      S5 -> PM1b {:#x} (SLP_TYP {}, SLP_EN)",
+                fadt.pm1b_control,
+                sleep_type
+            );
+        }
         crate::kprintln!(
             "[ pm   ] power      S5 -> PM1a {:#x} (SLP_TYP {}, SLP_EN)",
-            sleep.pm1a_control,
-            sleep_type
+            fadt.pm1a_control,
+            selection.pm1a_sleep_type
         );
-        unsafe { write_sleep(sleep, sleep_type) };
-        let outcome = wait_for_off(WAIT_BUDGET, || false);
-        if outcome == WaitOutcome::Off {
-            // Unreachable by construction; kept so the wait result stays honest.
-            core::hint::spin_loop();
-        }
+        unsafe { write_sleep(fadt, selection) };
         crate::kprintln!(
-            "[ pm   ] power      S5 ignored after {} polls; triple fault",
-            WAIT_BUDGET
+            "[ pm   ] power      waiting up to {} ms for S5",
+            SHUTDOWN_WAIT_MS
         );
-        triple_fault();
+        let source = wait_ms(Some(&fadt), SHUTDOWN_WAIT_MS);
+        crate::kprintln!(
+            "[ pm   ] power      S5 ignored after {} ms ({}); controlled halt (press power button to turn off)",
+            SHUTDOWN_WAIT_MS,
+            source
+        );
+        interrupts::halt();
     }
 
     /// Restart the machine: the FADT reset register first, then the keyboard
     /// controller, then a triple fault.
     pub fn reboot() -> ! {
-        let sleep = unsafe { SLEEP };
-        if let Some(sleep) = sleep {
-            if let Some(register) = sleep.reset {
+        crate::kprintln!("[ pm   ] power      reboot requested");
+        interrupts::disable();
+        crate::kprintln!("[ pm   ] power      interrupts disabled");
+        let fadt = unsafe { FADT };
+        if let Some(fadt) = fadt {
+            if let Some(register) = fadt.reset {
                 crate::kprintln!(
-                    "[ pm   ] power      reset register {:#x} space {} width {}",
+                    "[ pm   ] power      reset register {:#x} space {} width {} value {:#x}",
                     register.address,
                     register.address_space,
-                    register.bit_width
+                    register.bit_width,
+                    register.value
                 );
                 match unsafe { write_reset(register) } {
                     Ok(()) => {
-                        let _ = wait_for_off(WAIT_BUDGET, || false);
+                        let source = wait_ms(Some(&fadt), RESET_WAIT_MS);
+                        crate::kprintln!(
+                            "[ pm   ] power      reset register ignored after {} ms ({})",
+                            RESET_WAIT_MS,
+                            source
+                        );
                     }
-                    Err(why) => crate::kprintln!("[ pm   ] power      {}", why),
+                    Err(why) => crate::kprintln!("[ pm   ] power      reset register refused: {}", why),
                 }
+            } else {
+                crate::kprintln!("[ pm   ] power      FADT has no reset register");
             }
+        } else {
+            crate::kprintln!("[ pm   ] power      no valid FADT; skipping reset register");
         }
         crate::kprintln!("[ pm   ] power      keyboard controller reset (0x64 <- 0xfe)");
         unsafe { keyboard_reset() };
-        let _ = wait_for_off(WAIT_BUDGET, || false);
-        crate::kprintln!(
-            "[ pm   ] power      no reset took effect after {} polls; triple fault",
-            WAIT_BUDGET
-        );
+        if let Some(fadt) = fadt {
+            let source = wait_ms(Some(&fadt), RESET_WAIT_MS);
+            crate::kprintln!(
+                "[ pm   ] power      keyboard reset ignored after {} ms ({}); triple fault",
+                RESET_WAIT_MS,
+                source
+            );
+        } else {
+            let source = wait_ms(None, RESET_WAIT_MS);
+            crate::kprintln!(
+                "[ pm   ] power      keyboard reset ignored after {} ms ({}); triple fault",
+                RESET_WAIT_MS,
+                source
+            );
+        }
         triple_fault();
     }
 }
