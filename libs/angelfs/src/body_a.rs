@@ -43,8 +43,8 @@ pub const DIRECT_BLOCKS: usize = 8;
 /// Block pointers an indirect block can hold (its last four bytes are the CRC).
 pub const INDIRECT_POINTERS: usize = (BLOCK_SIZE - 4) / 4;
 /// Largest file in blocks that version 2 accepts.
-pub const MAX_FILE_BLOCKS: usize = 64;
-/// Largest file the version 2 format can hold: 64 blocks = 256 KiB.
+pub const MAX_FILE_BLOCKS: usize = MAX_BLOCKS as usize;
+/// Largest file addressable by the version 2 bitmap.
 pub const MAX_FILE_BYTES: usize = MAX_FILE_BLOCKS * BLOCK_SIZE;
 /// Blocks per version 2 metadata snapshot: header, inodes, directories, bitmap.
 pub const META_BLOCKS: u32 = 1 + INODE_BLOCKS + DIR_BLOCKS as u32 + 1;
@@ -508,6 +508,7 @@ fn encode_inode(inode: &Inode, out: &mut [u8], version: u32) {
             put64(out, 80, inode.accessed);
         }
         put32(out, 96, inode.indirect);
+        put32(out, 100, inode.pointers[8]);
     }
     let crc = crc32(&out[..INODE_SIZE - 4]);
     put32(out, INODE_SIZE - 4, crc);
@@ -552,6 +553,10 @@ fn decode_inode(bytes: &[u8], version: u32) -> Result<Inode, Error> {
             accessed = 0;
         }
         indirect = le32(bytes, 96);
+        // Version 2 images predating double indirection left this reserved
+        // word zero. Zero is therefore the on-disk absence marker here.
+        let double = le32(bytes, 100);
+        pointers[8] = if double == 0 { NONE } else { double };
     }
     Ok(Inode {
         mode: le16(bytes, 0),
@@ -1096,7 +1101,7 @@ fn analyze<D: BlockDevice>(
                 index += 1;
             }
             if geo.version >= VERSION_2 {
-                let indirect_expected = expected.saturating_sub(geo.direct_blocks);
+                let indirect_expected = expected.saturating_sub(geo.direct_blocks).min(INDIRECT_POINTERS);
                 if expected > geo.direct_blocks {
                     let indirect = node.indirect;
                     if indirect == NONE
@@ -1202,6 +1207,64 @@ fn analyze<D: BlockDevice>(
                         ino as u32,
                         format!("inode {} has an indirect block beyond the file size", ino),
                     );
+                }
+                let double_expected = expected.saturating_sub(geo.direct_blocks + INDIRECT_POINTERS);
+                if double_expected > 0 {
+                    let root = node.pointers[8];
+                    if root < geo.data_first_block || root >= total_blocks || used[root as usize] {
+                        issue(&mut issues, "double-indirect root invalid", root, ino as u32,
+                            format!("inode {} double-indirect root is invalid", ino));
+                    } else {
+                        used[root as usize] = true;
+                        match read_block(dev, root) {
+                            Ok(table) if block_crc_ok(&table) => {
+                                let children = double_expected.div_ceil(INDIRECT_POINTERS);
+                                for group in 0..INDIRECT_POINTERS {
+                                    let child = le32(&table, group * 4);
+                                    if group >= children {
+                                        if child != NONE {
+                                            issue(&mut issues, "stray indirect pointer", child, ino as u32,
+                                                format!("inode {} has an extra double-indirect child", ino));
+                                        }
+                                        continue;
+                                    }
+                                    if child < geo.data_first_block || child >= total_blocks || used[child as usize] {
+                                        issue(&mut issues, "double-indirect child invalid", child, ino as u32,
+                                            format!("inode {} double-indirect child {} is invalid", ino, group));
+                                        continue;
+                                    }
+                                    used[child as usize] = true;
+                                    match read_block(dev, child) {
+                                        Ok(leaf) if block_crc_ok(&leaf) => {
+                                            let count = (double_expected - group * INDIRECT_POINTERS).min(INDIRECT_POINTERS);
+                                            for entry in 0..INDIRECT_POINTERS {
+                                                let pointer = le32(&leaf, entry * 4);
+                                                if entry >= count {
+                                                    if pointer != NONE {
+                                                        issue(&mut issues, "stray indirect pointer", pointer, ino as u32,
+                                                            format!("inode {} has an extra data pointer", ino));
+                                                    }
+                                                } else if pointer < geo.data_first_block || pointer >= total_blocks || used[pointer as usize] {
+                                                    issue(&mut issues, "block pointer out of range or claimed twice", pointer, ino as u32,
+                                                        format!("inode {} double-indirect data pointer is invalid", ino));
+                                                } else {
+                                                    used[pointer as usize] = true;
+                                                    held += 1;
+                                                }
+                                            }
+                                        }
+                                        _ => issue(&mut issues, "indirect block unreadable or damaged", child, ino as u32,
+                                            format!("inode {} double-indirect child {} is damaged", ino, group)),
+                                    }
+                                }
+                            }
+                            _ => issue(&mut issues, "indirect block unreadable or damaged", root, ino as u32,
+                                format!("inode {} double-indirect root is damaged", ino)),
+                        }
+                    }
+                } else if node.pointers[8] != NONE {
+                    issue(&mut issues, "stray double-indirect pointer", node.pointers[8], ino as u32,
+                        format!("inode {} has a double-indirect root beyond the file size", ino));
                 }
             }
             if node.blocks != held {

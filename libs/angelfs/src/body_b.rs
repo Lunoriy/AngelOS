@@ -33,7 +33,7 @@ impl<D: BlockDevice> Volume<D> {
         self.geo().max_file_bytes
     }
 
-    /// Format a volume with the current on-disk version (version 2). Both
+    /// Format a volume with the current on-disk version (version 3). Both
     /// superblock slots are erased and slot 0 is written with generation 1.
     /// Formatting is deliberately destructive and is not a crash-safe
     /// operation; it is the only operation that touches both slots.
@@ -402,6 +402,64 @@ impl<D: BlockDevice> Volume<D> {
         }
     }
 
+    fn file_metadata_blocks(&mut self, node: Inode) -> Result<Vec<u32>, Error> {
+        let mut blocks = Vec::new();
+        if node.indirect != NONE {
+            blocks.push(node.indirect);
+        }
+        if self.geo().version >= VERSION_2 && node.pointers[8] != NONE {
+            let root = self.read_indirect_block(node.pointers[8])?;
+            blocks.push(node.pointers[8]);
+            let extra = blocks_for(node.size as usize)
+                .saturating_sub(DIRECT_BLOCKS + INDIRECT_POINTERS);
+            let children = extra.div_ceil(INDIRECT_POINTERS);
+            for index in 0..children {
+                let child = le32(&root, index * 4);
+                if child == NONE {
+                    return Err(Error::Damaged("file is missing an indirect block"));
+                }
+                blocks.push(child);
+            }
+        }
+        Ok(blocks)
+    }
+
+    fn write_pointer_table(&mut self, pointers: &[u32], fresh: &mut Vec<u32>) -> Result<u32, Error> {
+        let mut table = [0u8; BLOCK_SIZE];
+        for entry in 0..INDIRECT_POINTERS {
+            put32(&mut table, entry * 4, NONE);
+        }
+        for (entry, pointer) in pointers.iter().enumerate() {
+            put32(&mut table, entry * 4, *pointer);
+        }
+        set_block_crc(&mut table);
+        let block = self.allocate_block()?;
+        fresh.push(block);
+        if let Err(error) = write_block(&mut self.dev, block, &table) {
+            self.poisoned = true;
+            return Err(error);
+        }
+        Ok(block)
+    }
+
+    fn write_file_map(&mut self, map: &[u32], fresh: &mut Vec<u32>) -> Result<(u32, u32), Error> {
+        let direct = self.geo().direct_blocks;
+        if map.len() <= direct {
+            return Ok((NONE, NONE));
+        }
+        let single_end = map.len().min(direct + INDIRECT_POINTERS);
+        let single = self.write_pointer_table(&map[direct..single_end], fresh)?;
+        if map.len() == single_end {
+            return Ok((single, NONE));
+        }
+        let mut children = Vec::new();
+        for chunk in map[single_end..].chunks(INDIRECT_POINTERS) {
+            children.push(self.write_pointer_table(chunk, fresh)?);
+        }
+        let double = self.write_pointer_table(&children, fresh)?;
+        Ok((single, double))
+    }
+
     fn allocate_inode(&mut self, kind: u16, parent: u32) -> Result<u32, Error> {
         let count = self.inodes.len();
         let mut ino = 0usize;
@@ -697,10 +755,7 @@ impl<D: BlockDevice> Volume<D> {
                 return Err(Error::Damaged("file is missing an indirect block"));
             }
             let block = self.read_indirect_block(node.indirect)?;
-            let extra = expected - geo.direct_blocks;
-            if extra > INDIRECT_POINTERS {
-                return Err(Error::Damaged("file block count exceeds the indirect block"));
-            }
+            let extra = (expected - geo.direct_blocks).min(INDIRECT_POINTERS);
             let mut entry = 0usize;
             while entry < extra {
                 let pointer = le32(&block, entry * 4);
@@ -709,6 +764,32 @@ impl<D: BlockDevice> Volume<D> {
                 }
                 pointers.push(pointer);
                 entry += 1;
+            }
+        }
+        if expected > geo.direct_blocks + INDIRECT_POINTERS {
+            let root = node.pointers[8];
+            if root == NONE {
+                return Err(Error::Damaged("file is missing a double-indirect block"));
+            }
+            let root_block = self.read_indirect_block(root)?;
+            let mut remaining = expected - geo.direct_blocks - INDIRECT_POINTERS;
+            let mut group = 0usize;
+            while remaining > 0 {
+                let child = le32(&root_block, group * 4);
+                if child == NONE {
+                    return Err(Error::Damaged("file is missing an indirect block"));
+                }
+                let table = self.read_indirect_block(child)?;
+                let count = remaining.min(INDIRECT_POINTERS);
+                for entry in 0..count {
+                    let pointer = le32(&table, entry * 4);
+                    if pointer == NONE {
+                        return Err(Error::Damaged("file is missing a block pointer"));
+                    }
+                    pointers.push(pointer);
+                }
+                remaining -= count;
+                group += 1;
             }
         }
         Ok(pointers)
@@ -845,7 +926,7 @@ impl<D: BlockDevice> Volume<D> {
         }
         let node = self.inodes[ino as usize];
         let old_map = self.file_block_pointers(ino)?;
-        let old_indirect = node.indirect;
+        let old_metadata = self.file_metadata_blocks(node)?;
         let new_blocks = blocks_for(data.len());
         if new_blocks > geo.max_file_blocks {
             return Err(Error::TooLarge);
@@ -894,39 +975,12 @@ impl<D: BlockDevice> Volume<D> {
             index += 1;
         }
 
-        let new_indirect = if new_blocks > geo.direct_blocks {
-            let mut indirect_block = [0u8; BLOCK_SIZE];
-            let mut entry = 0usize;
-            while entry < INDIRECT_POINTERS {
-                put32(&mut indirect_block, entry * 4, NONE);
-                entry += 1;
-            }
-            let mut block_index = geo.direct_blocks;
-            while block_index < new_blocks {
-                put32(
-                    &mut indirect_block,
-                    (block_index - geo.direct_blocks) * 4,
-                    new_map[block_index],
-                );
-                block_index += 1;
-            }
-            set_block_crc(&mut indirect_block);
-            let block = match self.allocate_block() {
-                Ok(block) => block,
-                Err(error) => {
-                    self.release_allocated(&fresh);
-                    return Err(error);
-                }
-            };
-            fresh.push(block);
-            if let Err(error) = write_block(&mut self.dev, block, &indirect_block) {
+        let (new_indirect, new_double) = match self.write_file_map(&new_map, &mut fresh) {
+            Ok(map) => map,
+            Err(error) => {
                 self.release_allocated(&fresh);
-                self.poisoned = true;
                 return Err(error);
             }
-            block
-        } else {
-            NONE
         };
 
         if let Err(error) = self.dev.flush() {
@@ -947,6 +1001,9 @@ impl<D: BlockDevice> Volume<D> {
                 index += 1;
             }
             stored.indirect = new_indirect;
+            if geo.version >= VERSION_2 {
+                stored.pointers[8] = new_double;
+            }
             stored.size = data.len() as u32;
             stored.blocks = new_blocks as u32;
             stored.modified = (self.clock)();
@@ -960,9 +1017,7 @@ impl<D: BlockDevice> Volume<D> {
             }
             old_index += 1;
         }
-        if old_indirect != NONE && old_indirect != new_indirect {
-            self.release_block(old_indirect);
-        }
+        self.release_allocated(&old_metadata);
         self.commit()
     }
 
@@ -1003,7 +1058,7 @@ impl<D: BlockDevice> Volume<D> {
         let old_size = node.size as usize;
         let old_map = self.file_block_pointers(ino)?;
         let old_blocks = old_map.len();
-        let old_indirect = node.indirect;
+        let old_metadata = self.file_metadata_blocks(node)?;
         let new_size = old_size.max(end);
         let new_blocks = blocks_for(new_size);
         if new_blocks > geo.max_file_blocks {
@@ -1081,39 +1136,12 @@ impl<D: BlockDevice> Volume<D> {
             logical += 1;
         }
 
-        let new_indirect = if new_blocks > geo.direct_blocks {
-            let mut indirect_block = [0u8; BLOCK_SIZE];
-            let mut entry = 0usize;
-            while entry < INDIRECT_POINTERS {
-                put32(&mut indirect_block, entry * 4, NONE);
-                entry += 1;
-            }
-            let mut block_index = geo.direct_blocks;
-            while block_index < new_blocks {
-                put32(
-                    &mut indirect_block,
-                    (block_index - geo.direct_blocks) * 4,
-                    new_map[block_index],
-                );
-                block_index += 1;
-            }
-            set_block_crc(&mut indirect_block);
-            let block = match self.allocate_block() {
-                Ok(block) => block,
-                Err(error) => {
-                    self.release_allocated(&fresh);
-                    return Err(error);
-                }
-            };
-            fresh.push(block);
-            if let Err(error) = write_block(&mut self.dev, block, &indirect_block) {
+        let (new_indirect, new_double) = match self.write_file_map(&new_map, &mut fresh) {
+            Ok(map) => map,
+            Err(error) => {
                 self.release_allocated(&fresh);
-                self.poisoned = true;
                 return Err(error);
             }
-            block
-        } else {
-            NONE
         };
 
         if let Err(error) = self.dev.flush() {
@@ -1134,6 +1162,9 @@ impl<D: BlockDevice> Volume<D> {
                 index += 1;
             }
             stored.indirect = new_indirect;
+            if geo.version >= VERSION_2 {
+                stored.pointers[8] = new_double;
+            }
             stored.size = new_size as u32;
             stored.blocks = new_blocks as u32;
             stored.modified = (self.clock)();
@@ -1147,9 +1178,7 @@ impl<D: BlockDevice> Volume<D> {
             }
             old_index += 1;
         }
-        if old_indirect != NONE && old_indirect != new_indirect {
-            self.release_block(old_indirect);
-        }
+        self.release_allocated(&old_metadata);
         self.commit()
     }
 
@@ -1262,8 +1291,8 @@ impl<D: BlockDevice> Volume<D> {
             return Err(Error::IsADirectory);
         }
         let node = self.inodes[ino as usize];
-        let geo = self.geo();
         let old_map = self.file_block_pointers(ino)?;
+        let old_metadata = self.file_metadata_blocks(node)?;
         self.remove_entry(slot, name)?;
         let mut index = 0usize;
         while index < old_map.len() {
@@ -1272,9 +1301,7 @@ impl<D: BlockDevice> Volume<D> {
             }
             index += 1;
         }
-        if geo.version >= VERSION_2 && node.indirect != NONE {
-            self.release_block(node.indirect);
-        }
+        self.release_allocated(&old_metadata);
         self.inodes[ino as usize] = Inode::EMPTY;
         self.commit()
     }

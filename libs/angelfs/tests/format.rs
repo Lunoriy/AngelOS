@@ -3,7 +3,7 @@
 mod common;
 
 use angelfs::{
-    check, crc32, Volume, BLOCK_SIZE, DATA_FIRST_BLOCK, DIR_BLOCKS, DIR_ENTRIES, INODE_COUNT,
+    check, crc32, Error, Volume, BLOCK_SIZE, DATA_FIRST_BLOCK, DIR_BLOCKS, DIR_ENTRIES, INODE_COUNT,
     MAGIC, MAX_FILE_BYTES, MAX_FILE_BLOCKS, MAX_BLOCKS, MIN_BLOCKS, META_BLOCKS, NAME_MAX,
     SECTOR_SIZE, VERSION, snapshot_base,
 };
@@ -182,12 +182,11 @@ fn limits_are_enforced_and_reported() {
     let mut volume = Volume::mount(disk).expect("mount");
     volume.mkdir("/big", 0, 0, 0o755).expect("mkdir");
     volume.create_file("/big/data", 0, 0, 0o644).expect("create");
-    let too_large = vec![0u8; MAX_FILE_BYTES + 1];
-    assert!(volume.write_file("/big/data", &too_large).is_err());
-    let largest = vec![0x42u8; MAX_FILE_BYTES];
+    assert_eq!(volume.write_at("/big/data", MAX_FILE_BYTES, b"x"), Err(Error::TooLarge));
+    let largest = vec![0x42u8; 64 * BLOCK_SIZE];
     volume.write_file("/big/data", &largest).expect("64 blocks fit");
     assert_eq!(volume.read_file("/big/data").unwrap(), largest);
-    assert_eq!(volume.stat("/big/data").unwrap().size as usize, MAX_FILE_BYTES);
+    assert_eq!(volume.stat("/big/data").unwrap().size as usize, largest.len());
     assert_eq!(MAX_FILE_BYTES, MAX_FILE_BLOCKS * BLOCK_SIZE);
 
     // The first directory block holds 63 entries; version 2 chains another

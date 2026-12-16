@@ -2,7 +2,7 @@
 //!
 //! AngelFS is a small, self-describing filesystem with a versioned superblock
 //! in two slots, a fixed inode table, directory-entry blocks, a block-pointer
-//! file map (direct pointers plus one single-indirect block), a free-space
+//! file map (direct pointers plus single- and double-indirect blocks), a free-space
 //! bitmap, and a CRC-32 checksum on every metadata block. Metadata is never
 //! updated in place: a commit writes a complete new metadata snapshot into the
 //! region that the live superblock does not reference, flushes, and then writes
@@ -11,8 +11,8 @@
 //! argument are in `docs/ANGELFS.md`.
 //!
 //! Format version 2 extends the geometry: 620 inodes, 32 directory blocks that
-//! a directory can chain, and files up to 64 blocks (256 KiB) through 8 direct
-//! pointers and one single-indirect block. Version 1 images (124 inodes, 16
+//! a directory can chain, and files bounded by available volume blocks through
+//! 8 direct pointers and single- and double-indirect maps. Version 1 images (124 inodes, 16
 //! directory blocks, 16 direct pointers, 64 KiB files) still mount and keep
 //! their old layout on writes.
 //!

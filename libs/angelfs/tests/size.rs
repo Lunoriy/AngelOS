@@ -8,7 +8,8 @@ use angelfs::{
     snapshot_base, Volume, BLOCK_SIZE, DATA_FIRST_BLOCK, DIR_BLOCKS, DIR_ENTRIES, Error,
     INODE_COUNT, MAX_FILE_BLOCKS, MAX_FILE_BYTES, NONE, V1_MAX_FILE_BYTES, VERSION_1,
 };
-use common::{read_block_bytes, read_inode, TEST_BLOCKS};
+use common::{read_block_bytes, read_inode, FileDisk, TEST_BLOCKS};
+use std::path::PathBuf;
 
 fn disk_with_blocks(blocks: u32) -> RamDisk {
     let mut disk = RamDisk::new(blocks as u64 * 8);
@@ -73,6 +74,46 @@ fn block_map_uses_direct_and_indirect_entries() {
 }
 
 #[test]
+fn double_indirect_read_back_and_release() {
+    let blocks = 1200;
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/angelfs-double-indirect.img");
+    let mut disk = FileDisk::create(&path, blocks as u64 * 8);
+    Volume::format(&mut disk, blocks).expect("format sparse image");
+    let mut volume = Volume::mount(disk).expect("mount");
+    let free = volume.info().free_blocks;
+    volume.create_file("/large", 0, 0, 0o644).expect("create");
+    let count = angelfs::DIRECT_BLOCKS + angelfs::INDIRECT_POINTERS + 2;
+    let payload: Vec<u8> = (0..count * BLOCK_SIZE).map(|i| (i % 251) as u8).collect();
+    volume.write_file("/large", &payload).expect("write through double indirect");
+    assert_eq!(volume.info().free_blocks, free - count as u32 - 3);
+    assert!(volume.check().clean());
+    let mut volume = Volume::mount(volume.into_device()).expect("remount");
+    assert_eq!(volume.read_file("/large").unwrap(), payload);
+    volume.unlink("/large").expect("unlink");
+    assert_eq!(volume.info().free_blocks, free);
+    assert!(volume.check().clean());
+    std::fs::remove_file(path).expect("remove sparse image");
+}
+
+#[test]
+fn full_disk_during_double_indirect_map_leaves_no_leak() {
+    let count = angelfs::DIRECT_BLOCKS + angelfs::INDIRECT_POINTERS + 2;
+    let disk = disk_with_blocks(DATA_FIRST_BLOCK + count as u32 + 2);
+    let mut volume = Volume::mount(disk).expect("mount");
+    volume.create_file("/large", 0, 0, 0o644).expect("create");
+    let free = volume.info().free_blocks;
+    let payload = vec![0x53; count * BLOCK_SIZE];
+    assert_eq!(volume.write_file("/large", &payload), Err(Error::NoSpace));
+    assert_eq!(volume.info().free_blocks, free);
+    assert_eq!(volume.stat("/large").unwrap().size, 0);
+    assert!(volume.check().clean());
+    let mut volume = Volume::mount(volume.into_device()).expect("remount");
+    assert!(volume.read_file("/large").unwrap().is_empty());
+    assert!(volume.check().clean());
+}
+
+#[test]
 fn large_file_read_back_in_pieces() {
     let disk = disk_with_blocks(TEST_BLOCKS);
     let mut volume = Volume::mount(disk).expect("mount");
@@ -109,33 +150,25 @@ fn large_file_read_back_in_pieces() {
 }
 
 #[test]
-fn exact_limit_and_one_byte_over() {
+fn format_limit_and_available_space() {
     let disk = disk_with_blocks(TEST_BLOCKS);
     let mut volume = Volume::mount(disk).expect("mount");
     assert_eq!(volume.max_file_bytes(), MAX_FILE_BYTES);
     assert_eq!(MAX_FILE_BYTES, MAX_FILE_BLOCKS * BLOCK_SIZE);
     volume.create_file("/limit", 0, 0, 0o644).expect("create");
 
-    let exact: Vec<u8> = (0..MAX_FILE_BYTES).map(|index| (index % 239) as u8).collect();
-    volume.write_file("/limit", &exact).expect("exact limit fits");
+    let exact: Vec<u8> = (0..64 * BLOCK_SIZE).map(|index| (index % 239) as u8).collect();
+    volume.write_file("/limit", &exact).expect("file fits");
     assert_eq!(
         volume.stat("/limit").unwrap().size as usize,
-        MAX_FILE_BYTES
+        exact.len()
     );
     assert_eq!(volume.read_file("/limit").unwrap(), exact);
     assert!(volume.check().clean());
 
-    let too_large = vec![0x55u8; MAX_FILE_BYTES + 1];
-    assert_eq!(
-        volume.write_file("/limit", &too_large),
-        Err(Error::TooLarge)
-    );
+    assert_eq!(volume.write_at("/limit", MAX_FILE_BYTES, b"x"), Err(Error::TooLarge));
     assert_eq!(volume.read_file("/limit").unwrap(), exact);
-    assert_eq!(volume.append_file("/limit", b"x"), Err(Error::TooLarge));
-    assert_eq!(
-        volume.write_at("/limit", MAX_FILE_BYTES, b"x"),
-        Err(Error::TooLarge)
-    );
+    assert_eq!(volume.write_at("/limit", (TEST_BLOCKS as usize) * BLOCK_SIZE, b"x"), Err(Error::NoSpace));
     assert_eq!(volume.read_file("/limit").unwrap(), exact);
     assert!(volume.check().clean());
 }
