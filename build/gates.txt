@@ -1,57 +1,14 @@
-branch=k-iso-persist
-base=36b8a7465e321fecd0fc75648b471eb5d0759f2d
+branch=k-ipc-signals
+base=1628bf59791b699c5e3cbf5783d608f649ce7380
 reapply=false
-Switched to a new branch 'integrate/k-iso-persist'
+Switched to a new branch 'integrate/k-ipc-signals'
 M	build/gates.txt
-branch 'integrate/k-iso-persist' set up to track 'origin/main'.
+branch 'integrate/k-ipc-signals' set up to track 'origin/main'.
 checkout code=0
-Auto-merging .github/workflows/iso.yml
-CONFLICT (add/add): Merge conflict in .github/workflows/iso.yml
-Auto-merging CHANGELOG.md
-CONFLICT (content): Merge conflict in CHANGELOG.md
-Auto-merging README.md
-CONFLICT (content): Merge conflict in README.md
-Auto-merging docs/ISO.md
-CONFLICT (add/add): Merge conflict in docs/ISO.md
-Auto-merging kernel/src/block.rs
-CONFLICT (content): Merge conflict in kernel/src/block.rs
-Auto-merging kernel/src/fs_mount.rs
-Auto-merging kernel/src/main.rs
-Auto-merging kernel/src/shell/part05.rs
-CONFLICT (content): Merge conflict in kernel/src/shell/part05.rs
-Auto-merging kernel/src/shell/part09.rs
-CONFLICT (content): Merge conflict in kernel/src/shell/part09.rs
-Auto-merging kernel/src/usb_msc.rs
-CONFLICT (add/add): Merge conflict in kernel/src/usb_msc.rs
-Auto-merging kernel/src/wallpaper/boot.rs
-Auto-merging scripts/iso-boot-proof.sh
-CONFLICT (add/add): Merge conflict in scripts/iso-boot-proof.sh
-Auto-merging scripts/make-iso.sh
-CONFLICT (add/add): Merge conflict in scripts/make-iso.sh
-Automatic merge failed; fix conflicts and then commit the result.
-merge code=1
-unmerged: .github/workflows/iso.yml CHANGELOG.md README.md docs/ISO.md kernel/src/block.rs kernel/src/shell/part05.rs kernel/src/shell/part09.rs kernel/src/usb_msc.rs scripts/iso-boot-proof.sh scripts/make-iso.sh
+Automatic merge went well; stopped before committing as requested
+merge code=0
+unmerged: 
 main.rs: no conflict
-Updated 1 path from the index
-theirs .github/workflows/iso.yml code=0
-md union CHANGELOG.md code=0
-md union README.md code=0
-md union docs/ISO.md code=0
-Updated 1 path from the index
-theirs kernel/src/block.rs code=0
-Updated 1 path from the index
-theirs kernel/src/shell/part05.rs code=0
-Updated 1 path from the index
-theirs kernel/src/shell/part09.rs code=0
-Updated 1 path from the index
-theirs kernel/src/usb_msc.rs code=0
-Updated 1 path from the index
-theirs scripts/iso-boot-proof.sh code=0
-Updated 1 path from the index
-theirs scripts/make-iso.sh code=0
 commit code=0
-head is now 77d00f5
-77d00f5 ci: add ISO build and boot proof workflow
-stage gates
-gate check=0 build=0 docs=0 smoke=0
-stage record
+head is now f8eac6d
+f8eac6d test(ipc): follow stopped state and process info layout

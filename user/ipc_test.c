@@ -14,6 +14,7 @@ typedef struct {
     u32 uid;
     u32 gid;
     char name[16];
+    u32 threads;
 } proc_info;
 
 static unsigned char payload[16384];
@@ -549,7 +550,8 @@ static int test_signals_default(void) {
         return 0;
     }
     user_sleep(150);
-    if (process_state(child) != 3) {
+    /* Process state 4 is stopped; state 3 is not-responding. */
+    if (process_state(child) != 4) {
         user_kill(child, SIGKILL);
         wait_pid_retry(child, &status, 2000);
         return 0;
