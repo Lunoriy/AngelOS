@@ -12,3 +12,6 @@ main.rs: no conflict
 commit code=1
 nothing to merge: origin/k-testfix is already in main
 9a8fea7 ci: record the gate result
+stage gates
+gate check=0 build=0 docs=0 smoke=0
+stage record
