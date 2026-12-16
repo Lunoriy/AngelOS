@@ -551,6 +551,14 @@ pub fn set_thread(index: usize, thread_id: u64) {
     }
 }
 
+/// Stable identity for a process instance, even if its numeric PID slot is
+/// later reused. Capability checks must compare both values.
+pub fn thread_identity(pid: u32) -> Option<u64> {
+    let index = index_for_pid(pid)?;
+    let id = PROCESSES[index].thread_id.load(Ordering::Acquire);
+    (id != 0).then_some(id)
+}
+
 /// Count a ring-3 fault for this process slot and return the new total.
 pub fn record_fault(index: usize) -> u32 {
     if index >= MAX_PROCESSES {

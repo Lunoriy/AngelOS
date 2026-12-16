@@ -27,10 +27,16 @@ LDFLAGS=(
 )
 
 gcc "${CFLAGS[@]}" -c "$ROOT/user/runtime.c" -o "$OUT/runtime.o"
-for app in hello info id memtest syscall_test spawn_test multi ush ps fault stackoverflow isolation_child isolation sysbench ring kernelaccess codewrite sleepyield exitcode exitstatus args argspawn python permtest; do
+for app in hello info id memtest syscall_test spawn_test multi ush ps fault stackoverflow isolation_child isolation sysbench ring kernelaccess codewrite sleepyield exitcode exitstatus args argspawn python permtest video_attacker; do
     gcc "${CFLAGS[@]}" -c "$ROOT/user/$app.c" -o "$OUT/$app.o"
     gcc "${LDFLAGS[@]}" "$OUT/runtime.o" "$OUT/$app.o" -o "$OUT/$app.elf"
 done
+
+# The wallpaper test decoder runs in its own ring-3 address space. Keep its
+# bounded media parser out of the privileged kernel image.
+gcc "${CFLAGS[@]}" -DANGEL_MAIN_ARGS -c "$ROOT/user/video_decoder.c" -o "$OUT/video_decoder.o"
+gcc "${CFLAGS[@]}" -c "$ROOT/user/video_codec.c" -o "$OUT/video_codec.o"
+gcc "${LDFLAGS[@]}" "$OUT/runtime.o" "$OUT/video_codec.o" "$OUT/video_decoder.o" -o "$OUT/video_decoder.elf"
 
 # Freestanding Linux x86-64 probe: its own _start, no AngelOS runtime and no
 # libc. The linker emits ELFOSABI_NONE, so set EI_OSABI to ELFOSABI_LINUX (3)

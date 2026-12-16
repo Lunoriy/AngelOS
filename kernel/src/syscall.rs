@@ -38,6 +38,8 @@ pub const SYS_KILL: u64 = 16;
 pub const SYS_INIT_CTL: u64 = 17;
 pub const SYS_YIELD: u64 = 18;
 pub const SYS_MMAP: u64 = 19;
+pub const SYS_VIDEO_FRAME: u64 = 20;
+pub const SYS_VIDEO_FAIL: u64 = 21;
 pub const SYS_CHMOD: u64 = 90;
 pub const SYS_CHOWN: u64 = 92;
 pub const SYS_UMASK: u64 = 95;
@@ -1284,6 +1286,42 @@ pub extern "C" fn angel_syscall_dispatch(frame: *mut SyscallFrame) -> u64 {
             destination.copy_from_slice(&data);
             paging::user_access_end();
             data.len() as u64
+        }
+        SYS_VIDEO_FRAME => {
+            let pid = process::current_pid();
+            if !crate::wallpaper::runtime::authorized(pid) { return ERROR; }
+            let (width, height) = (rsi as u32, rdx as u32);
+            let count = match width.checked_mul(height) {
+                Some(value) if width > 0 && height > 0
+                    && width <= crate::wallpaper::video::MAX_WIDTH
+                    && height <= crate::wallpaper::video::MAX_HEIGHT => value as usize,
+                _ => return ERROR,
+            };
+            let bytes = count * 4;
+            if r8 != bytes as u64 || rdi & 3 != 0 { return ERROR; }
+            let Some(root) = current_root() else { return ERROR; };
+            if !paging::user_range_ok(root, rdi, bytes as u64, false, false) { return ERROR; }
+            let mut copy = alloc::vec::Vec::<u32>::new();
+            if copy.try_reserve_exact(count).is_err() { return ERROR; }
+            copy.resize(count, 0);
+            paging::user_access_begin();
+            // SAFETY: the full user range was validated above, and the private
+            // address space remains mapped for this process's syscall.
+            unsafe { core::ptr::copy_nonoverlapping(rdi as *const u32, copy.as_mut_ptr(), count); }
+            paging::user_access_end();
+            match crate::wallpaper::runtime::submit(pid, width, height, r10, &copy) {
+                Ok(()) => 0,
+                Err(_) => ERROR,
+            }
+        }
+        SYS_VIDEO_FAIL => {
+            let reason = match rdi {
+                1 => "unsupported codec",
+                2 => "malformed video file",
+                3 => "low video memory",
+                _ => return ERROR,
+            };
+            if crate::wallpaper::runtime::fail(process::current_pid(), reason) { 0 } else { ERROR }
         }
         SYS_KILL => {
             if process::current_credentials().0 != 0 {

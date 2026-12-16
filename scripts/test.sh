@@ -448,6 +448,15 @@ FAILED_HOST=0
 RUSTC="$(command -v rustc)"
 [ -n "$RUSTC" ] || RUSTC="$HOME/.cargo/bin/rustc"
 echo "[test] wallpaper video policy host test"
+if gcc -std=c11 -fno-builtin -Wall -Wextra -Werror \
+    "$ROOT/tests/wallpaper_codec.c" "$ROOT/user/video_codec.c" \
+    -o "$ROOT/build/wallpaper_codec_test" \
+    && "$ROOT/build/wallpaper_codec_test"; then
+    echo "  ok    wallpaper decoder host test"
+else
+    echo "  FAIL  wallpaper decoder host test"
+    FAILED_HOST=1
+fi
 VIDEO_HOST_LOG="$ROOT/build/wallpaper-video-host.log"
 if "$RUSTC" --edition 2021 --test "$ROOT/tests/wallpaper_video.rs" -o "$ROOT/build/wallpaper_video_test" \
     >"$VIDEO_HOST_LOG" 2>&1 && "$ROOT/build/wallpaper_video_test" >>"$VIDEO_HOST_LOG" 2>&1; then

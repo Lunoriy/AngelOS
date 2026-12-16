@@ -72,6 +72,8 @@ fn image(name: &str) -> Option<&'static [u8]> {
         "args" => Some(elf::ARGS),
         "argspawn" => Some(elf::ARGSPAWN),
         "permtest" => Some(elf::PERMTEST),
+        "video_decoder" => Some(elf::VIDEO_DECODER),
+        "video_attacker" => Some(elf::VIDEO_ATTACKER),
         _ => None,
     }
 }
@@ -861,6 +863,7 @@ pub fn run_bad_elf() -> bool {
 pub fn handle_user_fault(vector: u64, error: u64, rip: u64, cr2: u64) -> ! {
     let index = process::current_index();
     let pid = index.map(process::pid).unwrap_or(0);
+    crate::wallpaper::runtime::fault(pid);
     let faults = index.map(process::record_fault).unwrap_or(1);
     let report = fault::FaultReport {
         cpu: smp::current_index(),

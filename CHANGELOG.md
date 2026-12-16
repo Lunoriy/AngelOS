@@ -10,7 +10,7 @@ a new `## [<version>] - <date>` section.
 
 ## [Unreleased]
 
-- Desktop graphics: validate GOP bitmask scanout and add a bounded, monochrome video frame handoff with drop, memory and pause/resume policies; decoder process integration remains pending.
+- Desktop graphics: validate GOP bitmask scanout and add a bounded, monochrome video frame handoff with drop, memory and pause/resume policies; a ring-3 fixture decoder exercises the transport while MP4/H.264 support remains pending.
 - Linux syscall layer (part 4): execve(59) for static AngelFS ELFs with copied argv/envp, Linux stack layout and close-on-exec, ioctl(16) TCGETS/TCSETS console termios, AF_INET SOCK_STREAM socket/bind/listen/connect/accept/sendto/recvfrom with blocking scheduler waits and non-blocking `-EAGAIN`, probe `--exec`/`--net` modes and host tests in `tests/linux_syscall_part4.rs`.
 - Login gate: the Files window and browser autostart now start only after a
   successful login, pre-auth user file access and desktop surface creation are

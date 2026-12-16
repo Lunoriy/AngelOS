@@ -3,6 +3,8 @@
 use alloc::vec::Vec;
 
 pub mod video;
+#[cfg(any(target_os = "none", target_os = "uefi"))]
+pub mod runtime;
 
 /// The desktop image on the boot volume.
 ///

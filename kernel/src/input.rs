@@ -286,6 +286,7 @@ pub fn try_read() -> Option<u8> {
 /// move is composed and presented before the machine goes back to sleep.
 pub fn read_byte() -> u8 {
     loop {
+        crate::wallpaper::runtime::poll();
         pump_pointer();
         if let Some(byte) = try_read() {
             if let Some(owner_byte) = crate::gfx::desktop::route_key(byte) {

@@ -456,6 +456,39 @@ fn execute(text: &str) {
         "smp" => command_smp(args),
         "sched" => command_sched(args),
         "user" => command_user(args),
+        "video" => match args {
+            ["demo"] | ["bad"] | ["malformed"] | ["drop"] | ["lowmem"] | ["crash"] => {
+                let mode = if args[0] == "demo" { "good" } else { args[0] };
+                let budget = if mode == "lowmem" { 0 } else {
+                    crate::wallpaper::video::VIDEO_BUDGET_BYTES
+                };
+                if crate::wallpaper::runtime::start(mode, budget) {
+                    crate::kprintln!("[video] decoder     ring 3 started | mode {}", mode);
+                } else {
+                    crate::kprintln!("[video] decoder     unavailable");
+                }
+            }
+            ["pause"] => {
+                crate::wallpaper::runtime::pause();
+                crate::kprintln!("[video] playback    paused");
+            }
+            ["attack"] => {
+                if crate::user::spawn("video_attacker", crate::process::current_pid()).is_none() {
+                    crate::kprintln!("[video] attacker    spawn failed");
+                }
+            }
+            ["resume"] => {
+                crate::wallpaper::runtime::resume();
+                crate::kprintln!("[video] playback    resumed");
+            }
+            ["stat"] => {
+                let (stats, paused, failure) = crate::wallpaper::runtime::stats();
+                crate::kprintln!("[video] stats       accepted {} | presented {} | dropped {} | rejected {} | buffered {} B | paused {} | error {}",
+                    stats.accepted, stats.presented, stats.dropped, stats.rejected,
+                    stats.buffered_bytes, paused, failure.unwrap_or("none"));
+            }
+            _ => crate::kprintln!("[video] usage       video [demo|bad|malformed|drop|lowmem|crash|attack|pause|resume|stat]"),
+        },
         "linux-run" => command_linux_run(args),
         "users" => command_users(args),
         "ps" => command_ps(),
