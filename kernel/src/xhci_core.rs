@@ -76,6 +76,58 @@ impl SpinBudget {
     }
 }
 
+/// Run one wait against a deadline. `ready` is polled first, then `now` is
+/// compared with the bound, so a controller that answers immediately still
+/// succeeds and one that never answers stops at the deadline. Kept pure so the
+/// host test can cover the timeout result without a machine.
+pub fn wait_until<F, N>(deadline: Deadline, mut ready: F, mut now: N) -> bool
+where
+    F: FnMut() -> bool,
+    N: FnMut() -> u64,
+{
+    loop {
+        if ready() {
+            return true;
+        }
+        if deadline.reached(now()) {
+            return false;
+        }
+        core::hint::spin_loop();
+    }
+}
+
+/// Root-port register block, relative to the operational register block.
+pub const PORT_BASE: u64 = 0x400;
+pub const PORT_STRIDE: u64 = 0x10;
+/// Upper bound for the BAR0 register window this driver maps. The capability
+/// block gives offsets relative to BAR0, never absolute physical addresses; a
+/// broken controller must not make the page-table walker map a huge range.
+pub const MAX_REGISTER_BYTES: u64 = 1 << 20;
+
+/// Size in bytes of the BAR0 register window, rounded up to a 4 KiB page.
+/// `rtsoff` and `dboff` are the offsets reported by the capability registers,
+/// and the operational port block starts at `caplength + PORT_BASE`. Returns
+/// `None` when an offset falls outside the bounded window.
+pub fn register_window_bytes(
+    caplength: u8,
+    rtsoff: u32,
+    dboff: u32,
+    max_slots: u8,
+    ports: u8,
+) -> Option<u64> {
+    let rt_end = (rtsoff as u64).checked_add(0x40)?;
+    let db_end = (dboff as u64).checked_add((max_slots as u64 + 1) * 4)?;
+    let port_end = (caplength as u64)
+        .checked_add(PORT_BASE)?
+        .checked_add(ports as u64 * PORT_STRIDE)?
+        .checked_add(0x10)?;
+    let needed = rt_end.max(db_end).max(port_end);
+    if needed == 0 || needed > MAX_REGISTER_BYTES {
+        return None;
+    }
+    Some((needed + 0xFFF) & !0xFFF)
+}
+
 // ---------------------------------------------------------------------------
 // Ring pointers
 // ---------------------------------------------------------------------------
