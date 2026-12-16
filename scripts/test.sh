@@ -196,6 +196,18 @@ echo "[test] booting AngelOS! (headless, scripted shell input, $CPUS vCPUs)"
     sleep 10
     printf 'ps\r'
     sleep 3
+    printf 'kill 2 19\r'
+    sleep 1
+    printf 'ps\r'
+    sleep 3
+    printf 'kill 2 18\r'
+    sleep 1
+    printf 'ps\r'
+    sleep 3
+    printf 'kill 9999 15\r'
+    sleep 1
+    printf 'user run ipc_test\r'
+    sleep 22
     printf 'user run argspawn\r'
     sleep 3
     printf 'user smp\r'
@@ -832,6 +844,21 @@ expect "[ps] pid ppid state uid gid name"
 expect "[ps] pid=1 ppid=0 state=run uid=0 gid=0 name=init"
 expect "[ps] pid=2 ppid=1 state=run uid=0 gid=0 name=service"
 expect "[ps] done"
+expect "[kill] pid=2 sig=19: sent"
+expect "[ps] pid=2 ppid=1 state=stopped uid=0 gid=0 name=service"
+expect "[kill] pid=2 sig=18: sent"
+expect "[kill] pid=9999 sig=15: no such process"
+expect "[ipc] blocking and EOF: PASS"
+expect "[ipc] ring buffer wraparound: PASS"
+expect "[ipc] blocking write full: PASS"
+expect "[ipc] EPIPE on closed reader: PASS"
+expect "[ipc] dup/dup2 numbers: PASS"
+expect "[ipc] wait4 status: PASS"
+expect "[ipc] signals default actions: PASS"
+expect "[ipc] pending: survived blocked return"
+expect "[ipc] pending return to ring 3: PASS"
+expect "[ipc] both sides block no deadlock: PASS"
+expect "[ipc] summary 9 checks, 0 failures: PASS"
 expect "ANGEL USER MANAGER"
 expect "[users] account   root uid=0 gid=0 home=/root"
 expect "[users] account   angel uid=1000 gid=1000 home=/home/angel"

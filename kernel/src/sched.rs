@@ -102,6 +102,48 @@ pub struct Thread {
     wake_at: AtomicU64,
 }
 
+const MAX_TRACKED_THREADS: usize = 64;
+
+struct Registry {
+    threads: [u64; MAX_TRACKED_THREADS],
+}
+
+/// Lock around thread state transitions that involve blocking and waking, and
+/// around the live-thread registry used to wake a process by thread id. It is
+/// held only for short non-blocking sections; `switch_to` updates `current`
+/// before the lock is released so a concurrent wake can never miss a switch.
+static SCHED_WAKE_LOCK: SpinLock<Registry> = SpinLock::new(Registry {
+    threads: [0; MAX_TRACKED_THREADS],
+});
+
+fn register_thread(thread: *mut Thread) {
+    let flags = interrupts::irq_save();
+    {
+        let mut registry = SCHED_WAKE_LOCK.lock();
+        for slot in registry.threads.iter_mut() {
+            if *slot == 0 {
+                *slot = thread as u64;
+                break;
+            }
+        }
+    }
+    interrupts::irq_restore(flags);
+}
+
+fn unregister_thread(thread: *mut Thread) {
+    let flags = interrupts::irq_save();
+    {
+        let mut registry = SCHED_WAKE_LOCK.lock();
+        for slot in registry.threads.iter_mut() {
+            if *slot == thread as u64 {
+                *slot = 0;
+                break;
+            }
+        }
+    }
+    interrupts::irq_restore(flags);
+}
+
 impl Thread {
     fn new(cpu: usize, priority: u8, entry: extern "C" fn(u64) -> !, arg: u64, name: &'static str) -> *mut Thread {
         let mut stack = Vec::with_capacity(STACK_BYTES / 16);
@@ -121,7 +163,7 @@ impl Thread {
             frame.add(18).write(top); // used only if iretq takes a 5-word frame
             frame.add(19).write(arch::KERNEL_DATA as u64);
         }
-        Box::into_raw(Box::new(Thread {
+        let thread = Box::into_raw(Box::new(Thread {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             state: AtomicU8::new(STATE_READY),
             rsp: AtomicU64::new(sp),
@@ -141,7 +183,9 @@ impl Thread {
             process: usize::MAX,
             exit_code: AtomicI32::new(0),
             wake_at: AtomicU64::new(0),
-        }))
+        }));
+        register_thread(thread);
+        thread
     }
 
     /// Build a ring-3 thread. The 20-word context frame lives on the thread's
@@ -173,7 +217,7 @@ impl Thread {
             frame.add(18).write(user_rsp);
             frame.add(19).write(arch::USER_DATA as u64);
         }
-        Box::into_raw(Box::new(Thread {
+        let thread = Box::into_raw(Box::new(Thread {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             state: AtomicU8::new(STATE_READY),
             rsp: AtomicU64::new(sp),
@@ -193,7 +237,9 @@ impl Thread {
             process,
             exit_code: AtomicI32::new(0),
             wake_at: AtomicU64::new(0),
-        }))
+        }));
+        register_thread(thread);
+        thread
     }
 }
 
@@ -545,6 +591,84 @@ pub fn sleep_ms(milliseconds: u64) {
     unsafe { (*current).wake_at.store(0, Ordering::Release) };
 }
 
+/// Block the current thread in the scheduler. The caller normally holds a
+/// condition lock so a waker cannot observe a missing waiter; the thread stays
+/// on its stack and is switched out by the next timer tick.
+pub fn block_current() {
+    let current = current_ptr();
+    if current.is_null() {
+        return;
+    }
+    let flags = interrupts::irq_save();
+    {
+        let _guard = SCHED_WAKE_LOCK.lock();
+        // SAFETY: current is the live thread executing on this CPU.
+        unsafe { (*current).state.store(STATE_BLOCKED, Ordering::Release) };
+    }
+    interrupts::irq_restore(flags);
+}
+
+/// Wait until the scheduler marks the current thread runnable again. `idle`
+/// enables interrupts and halts; the timer gate switches to another thread.
+pub fn wait_blocked() {
+    let current = current_ptr();
+    if current.is_null() {
+        return;
+    }
+    loop {
+        // SAFETY: current is the live thread on this CPU.
+        if unsafe { (*current).state.load(Ordering::Acquire) } != STATE_BLOCKED {
+            return;
+        }
+        interrupts::idle();
+    }
+}
+
+/// Wake a blocked thread by its scheduler id. Used by pipes, signals and
+/// wait4. A wake that races with the timer switch is ordered by the scheduler
+/// wake lock: either the thread is still current and resumes its wait loop,
+/// or it is already switched out and is enqueued for its CPU.
+pub fn wake_by_id(id: u64) {
+    if id == 0 {
+        return;
+    }
+    let flags = interrupts::irq_save();
+    {
+        let registry = SCHED_WAKE_LOCK.lock();
+        for slot in registry.threads.iter() {
+            if *slot == 0 {
+                continue;
+            }
+            let thread = *slot as *mut Thread;
+            // SAFETY: registered threads are live until the reaper unregisters
+            // them under this same lock.
+            if unsafe { (*thread).id } != id {
+                continue;
+            }
+            if unsafe { (*thread).state.load(Ordering::Acquire) } == STATE_BLOCKED {
+                let cpu = unsafe { (*thread).cpu };
+                unsafe { (*thread).state.store(STATE_READY, Ordering::Release) };
+                let current = smp::cpu_state(cpu).current.load(Ordering::Acquire);
+                if current != *slot && !enqueue(cpu, thread) {
+                    unsafe { (*thread).state.store(STATE_BLOCKED, Ordering::Release) };
+                }
+            }
+            break;
+        }
+    }
+    interrupts::irq_restore(flags);
+}
+
+pub fn current_thread_id() -> u64 {
+    let thread = current_ptr();
+    if thread.is_null() {
+        0
+    } else {
+        // SAFETY: current is the live thread on this CPU.
+        unsafe { (*thread).id }
+    }
+}
+
 fn wake_sleepers() {
     let now = unsafe { core::arch::x86_64::_rdtsc() };
     loop {
@@ -762,15 +886,37 @@ fn sched_tick(frame: *mut Context) -> *mut Context {
 
     wake_sleepers();
 
+    // A pending signal is handled at the next return to ring 3, which includes
+    // the timer return to an interrupted user frame.
+    if unsafe { (*current).user } && unsafe { (*frame).cs & 3 == 3 } {
+        match crate::signals::poll_tick() {
+            crate::signals::TickAction::Exit(signal) => exit_signal(signal),
+            crate::signals::TickAction::Stopped => {}
+            crate::signals::TickAction::None => {}
+        }
+    }
+
     // A blocked thread is not runnable; never put it back on the run queue.
     if unsafe { (*current).state.load(Ordering::Acquire) } == STATE_BLOCKED {
-        if let Some(next) = pop_best(cpu) {
-            return switch_to(cpu, next);
+        let guard = SCHED_WAKE_LOCK.lock();
+        if unsafe { (*current).state.load(Ordering::Acquire) } == STATE_BLOCKED {
+            let next = if let Some(next) = pop_best(cpu) {
+                next
+            } else if current != idle {
+                idle
+            } else {
+                current
+            };
+            if next != current {
+                let context = switch_to(cpu, next);
+                drop(guard);
+                return context;
+            }
         }
-        if current != idle {
-            return switch_to(cpu, idle);
+        drop(guard);
+        if current == idle {
+            return frame;
         }
-        return frame;
     }
 
     if smp::take_resched() {
@@ -829,6 +975,7 @@ fn reap_zombies() {
         };
         // SAFETY: a thread is put on this list only after it has switched away
         // from its own stack; it is no longer current or queued.
+        unregister_thread(pointer as *mut Thread);
         unsafe {
             let thread = Box::from_raw(pointer as *mut Thread);
             if thread.user && thread.address_space != 0 {
@@ -943,17 +1090,36 @@ pub fn yield_now() {
 }
 
 pub fn exit_code(code: i32) -> ! {
+    exit_inner(code, 0)
+}
+
+/// Terminate the current process through the default action of a signal. The
+/// exit status carries the signal and `wait4` reports WIFSIGNALED with that
+/// signal number.
+pub fn exit_signal(signal: u32) -> ! {
+    exit_inner(128 + signal as i32, signal)
+}
+
+fn exit_inner(code: i32, term_signal: u32) -> ! {
+    interrupts::disable();
     let current = current_ptr();
+    let mut parent_pid = 0u32;
     if !current.is_null() {
         unsafe {
             (*current).exit_code.store(code, Ordering::Release);
         }
         if unsafe { (*current).user } {
             note_user_active(smp::current_index(), false);
-            crate::process::mark_exit(unsafe { (*current).process }, code);
+            let index = unsafe { (*current).process };
+            parent_pid = crate::process::parent(index);
+            // Release pipe ends before the parent observes the child as done.
+            crate::pipes::close_all(index);
+            crate::process::mark_exit_with_signal(index, code, term_signal);
         }
     }
-    interrupts::disable();
+    if parent_pid != 0 {
+        crate::signals::notify_child_exit(parent_pid);
+    }
     let pcpu = smp::current();
     let current = pcpu.current.load(Ordering::Acquire) as *mut Thread;
     let idle = pcpu.idle.load(Ordering::Acquire) as *mut Thread;
@@ -1041,6 +1207,7 @@ pub fn spawn_user_affinity(
         Some(id)
     } else {
         // SAFETY: the thread was never published.
+        unregister_thread(thread);
         unsafe {
             crate::paging::destroy_user_root(address_space);
             drop(Box::from_raw(thread));
@@ -1061,6 +1228,7 @@ pub fn spawn(cpu: usize, priority: u8, entry: extern "C" fn(u64) -> !, argument:
         Some(id)
     } else {
         // SAFETY: the thread was never published.
+        unregister_thread(thread);
         unsafe { drop(Box::from_raw(thread)) };
         None
     }

@@ -42,7 +42,13 @@ int main(void) {
         puts("[ps] ");
         field("pid=", info->pid);
         field(" ppid=", info->parent);
-        puts(info->state == 2 ? " state=zombie" : (info->state == 3 ? " state=not-responding" : " state=run"));
+        if (info->state == 2) {
+            puts(" state=zombie");
+        } else if (info->state == 3) {
+            puts(" state=stopped");
+        } else {
+            puts(" state=run");
+        }
         field(" uid=", info->uid);
         field(" gid=", info->gid);
         puts(" name=");

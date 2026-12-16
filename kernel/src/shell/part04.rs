@@ -238,6 +238,32 @@ fn command_ps() {
     }
 }
 
+fn command_kill(args: &[&str]) {
+    let (Some(pid_text), Some(sig_text)) = (args.first().copied(), args.get(1).copied()) else {
+        crate::kprintln!("[kill] usage       kill <pid> <sig>");
+        return;
+    };
+    let pid = parse_usize(pid_text, usize::MAX);
+    let signal = parse_usize(sig_text, usize::MAX);
+    if pid == usize::MAX || signal == usize::MAX || pid == 0 || pid > u32::MAX as usize {
+        crate::kprintln!("[kill] error       invalid pid or signal (got '{}' '{}')", pid_text, sig_text);
+        return;
+    }
+    let uid = users::shell_uid();
+    let result = crate::signals::send_signal(uid, pid as u32, signal as i64);
+    if result == 0 {
+        crate::kprintln!("[kill] pid={} sig={}: sent", pid, signal);
+    } else {
+        let reason = match result {
+            -1 => "permission denied",
+            -3 => "no such process",
+            -22 => "invalid signal",
+            _ => "send failed",
+        };
+        crate::kprintln!("[kill] pid={} sig={}: {}", pid, signal, reason);
+    }
+}
+
 fn command_whoami() {
     crate::kprintln!("[users] whoami    {}", users::shell_account().name());
 }
