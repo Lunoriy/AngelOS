@@ -302,15 +302,15 @@ fn a_half_transparent_background_blends_over_a_known_colour() {
     assert!(ink.is_some(), "the glyph must be written opaque over the blend");
 }
 
-/// The default look: 88 % background, 12 px corners, amber accent.
+/// The default look: 88 % background, 12 px corners, white cursor.
 #[test]
 fn the_default_style_is_the_documented_one() {
     assert_eq!(Style::DEFAULT.opacity, 224);
     assert_eq!(DEFAULT_OPACITY, 224);
     assert_eq!(Style::DEFAULT.radius, 12);
     assert_eq!(DEFAULT_RADIUS, 12);
-    assert_eq!(Style::DEFAULT.accent, 0x00FF_C14D);
-    assert_eq!(DEFAULT_ACCENT, 0x00FF_C14D);
+    assert_eq!(Style::DEFAULT.accent, 0x00FF_FFFF);
+    assert_eq!(DEFAULT_ACCENT, 0x00FF_FFFF);
     assert_eq!(Style::DEFAULT.cursor, Cursor::Block);
 }
 
@@ -376,7 +376,7 @@ fn the_selection_uses_the_accent_colour() {
     terminal.write_str("hello");
     terminal.select(Some(Selection { row: 1, start: 1, end: 4 }));
     let expected_surface = blend_over(
-        0xE010_1418,
+        0xE010_1010,
         (DEFAULT_ACCENT & 0x00FF_FFFF) | ((SELECTION_ALPHA as u32) << 24),
     );
     let compositor = compose_widget(&terminal);
@@ -385,7 +385,7 @@ fn the_selection_uses_the_accent_colour() {
     assert_eq!(pixel, blend(DESKTOP, expected_surface));
     // The same column one row down is plain background.
     let plain = compositor.back_pixel(8 + 8 + 4, 8 + 32 + 4).expect("pixel");
-    assert_eq!(plain, blend(DESKTOP, 0xE010_1418));
+    assert_eq!(plain, blend(DESKTOP, 0xE010_1010));
 }
 
 /// A keystroke damages the old and the new cursor cell and nothing else, and a
@@ -420,7 +420,7 @@ fn the_cursor_is_drawn_in_the_accent_colour() {
     let mut hidden = widget(4, 1);
     hidden.set_cursor_visible(false);
     let compositor = compose_widget(&hidden);
-    assert_eq!(compositor.back_pixel(10, 10), Some(blend(DESKTOP, 0xE010_1418)));
+    assert_eq!(compositor.back_pixel(10, 10), Some(blend(DESKTOP, 0xE010_1010)));
 }
 
 #[test]
@@ -500,7 +500,7 @@ fn render_a_preview_image() {
          $ ls\r\n\
          docs  kernel  scripts  tests\r\n\
          $ cat notes.txt\r\n\
-         background 88 % | corners 12 px | accent #FFC14D\r\n\
+         background 88 % | corners 12 px | cursor #FFFFFF\r\n\
          font 8x16, ASCII 32..126 | scrollback 512 lines\r\n\
          $ _",
     );
@@ -542,12 +542,12 @@ fn shell_palette_survives_cell_storage() {
         term.feed(b'A');
         assert_eq!(term.cell(0, column as u16).attr, ink);
     }
-    let colour = |ink| rgb(ink, TEXT, GOLD);
-    assert_eq!(colour(ACCENT), 0x00ff_c14d);
+    let colour = |ink| rgb(ink, TEXT, BRIGHT);
+    assert_eq!(colour(ACCENT), 0x00ff_ffff);
     assert_eq!(colour(NORMAL), terminal::DEFAULT_TEXT);
     assert!(colour(DIM) < colour(NORMAL));
-    assert!(colour(ERROR) >> 16 > (colour(ERROR) >> 8 & 255));
-    assert!(colour(OK) >> 16 < (colour(OK) >> 8 & 255));
+    assert_eq!(colour(ERROR), 0x00FF_FFFF);
+    assert_eq!(colour(OK), 0x00F2_F2F2);
     assert_eq!(shell_ui::status(true).0, OK);
     assert_eq!(shell_ui::status(false).0, ERROR);
 }
@@ -577,4 +577,26 @@ fn shell_banner_fits_eighty_columns() {
         assert!(lines[6].contains("AngelOS 0.1.0") && lines[6].ends_with(shell));
         assert!(lines[7].contains("help") && lines[7].contains("banner off"));
     }
+}
+
+#[test]
+fn terminal_frame_is_grayscale_with_opaque_glyphs() {
+    let mut terminal = widget(12, 3);
+    terminal.write_str("AngelOS!");
+    let mut compositor = Compositor::new(terminal.width(), terminal.height(), gfx::BACKGROUND).unwrap();
+    let id = compositor.add_surface(terminal.width(), terminal.height()).unwrap();
+    terminal.redraw(compositor.surface_mut(id).unwrap());
+    assert!(compositor.compose() > 0);
+    let mut opaque_glyphs = 0;
+    for y in 0..terminal.height() {
+        for x in 0..terminal.width() {
+            let pixel = compositor.back_pixel(x, y).unwrap();
+            assert_eq!((pixel >> 16) & 255, (pixel >> 8) & 255);
+            assert_eq!((pixel >> 8) & 255, pixel & 255);
+            if compositor.surface(id).unwrap().pixel(x, y) == (terminal.style().text | 0xFF00_0000) {
+                opaque_glyphs += 1;
+            }
+        }
+    }
+    assert!(opaque_glyphs > 0);
 }

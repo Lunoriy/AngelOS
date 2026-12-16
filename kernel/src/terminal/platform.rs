@@ -31,10 +31,10 @@ use crate::gfx::{Rect, Surface};
 pub const MARGIN: i32 = 24;
 
 /// Width of the window border, in pixels.
-pub const BORDER: i32 = 2;
+pub const BORDER: i32 = gfx::tokens::FOCUS_WIDTH;
 
 /// Height of the title bar, in pixels.
-pub const TITLE_HEIGHT: i32 = 26;
+pub const TITLE_HEIGHT: i32 = gfx::tokens::FLOAT_TITLE_HEIGHT;
 
 /// Title drawn centred in the title bar.
 pub const TITLE: &str = "AngelOS terminal";
@@ -48,14 +48,14 @@ pub const WIDGET_Z: i32 = 20;
 /// The one accent colour of the window, `0xRRGGBB`: the cursor, the title bar
 /// text and the active border all read it from here, so the whole window follows
 /// a change on this single line.
-pub const ACCENT: u32 = 0x00FF_C14D;
+pub const ACCENT: u32 = 0x00FF_FFFF;
 
 /// Corner radius of the window, in pixels. The border follows the same arc, one
 /// ring further in, so its width stays `BORDER` all the way round the corner.
 /// The inner radius is `WINDOW_RADIUS - BORDER`, which is 12: the same radius
 /// the grid uses, and no taller than half the title bar, so the title bar's top
 /// corners sit exactly on the body's arc.
-pub const WINDOW_RADIUS: i32 = 14;
+pub const WINDOW_RADIUS: i32 = gfx::tokens::FLOAT_RADIUS;
 
 /// Radius of the box blur behind the window, in pixels. The blurred rectangle is
 /// the part of the window the frame recomposes, so a keystroke pays for a cell
@@ -63,15 +63,15 @@ pub const WINDOW_RADIUS: i32 = 14;
 /// (Ryzen 7 3800X, 1280x800 screen): 6.7 ms for the whole 1232x752 window and
 /// 1.5 us for one 8x16 cell. The sliding window makes the price independent of
 /// the radius, so 8 px costs what 2 px would.
-pub const BLUR_RADIUS: i32 = 8;
+pub const BLUR_RADIUS: i32 = gfx::tokens::BLUR_RADIUS;
 
 /// Alpha of the border, the title bar and the body, in that order: the frame is
 /// the most solid, the body the most transparent. The grid paints its own
 /// background at the widget opacity on top of the body, so the body is kept
 /// light and the see-through look comes from the widget, not from this layer.
-pub const FRAME_ALPHA: u8 = 232;
-pub const TITLE_ALPHA: u8 = 208;
-pub const BODY_ALPHA: u8 = 40;
+pub const FRAME_ALPHA: u8 = 255;
+pub const TITLE_ALPHA: u8 = 224;
+pub const BODY_ALPHA: u8 = 224;
 
 /// Add an alpha byte to an `0xRRGGBB` colour.
 pub const fn with_alpha(color: u32, alpha: u8) -> u32 {
@@ -82,9 +82,9 @@ pub const fn with_alpha(color: u32, alpha: u8) -> u32 {
 /// active frame, which is what the window shows while the shell owns the grid.
 pub const FRAME_COLOR: u32 = with_alpha(ACCENT, FRAME_ALPHA);
 /// Body colour behind the terminal grid, mostly transparent.
-pub const BODY_COLOR: u32 = with_alpha(0x0010_1418, BODY_ALPHA);
+pub const BODY_COLOR: u32 = with_alpha(0x0010_1010, BODY_ALPHA);
 /// Title bar colour, more solid than the body.
-pub const TITLE_BAR_COLOR: u32 = with_alpha(0x003A_6EA5, TITLE_ALPHA);
+pub const TITLE_BAR_COLOR: u32 = with_alpha(0x0008_0808, TITLE_ALPHA);
 /// Title text colour: the same accent, fully opaque so small glyphs stay crisp.
 pub const TITLE_TEXT_COLOR: u32 = ACCENT | 0xFF00_0000;
 
@@ -177,7 +177,7 @@ pub fn init() -> bool {
     let content_height = window.height - TITLE_HEIGHT - 2 * BORDER;
     // The accent from this module drives the cursor and the selection, so the
     // widget and the chrome cannot drift apart.
-    let style = Style { accent: ACCENT, ..Style::DEFAULT };
+    let style = Style { accent: ACCENT, opacity: 0, radius: 0, ..Style::DEFAULT };
     let Some(mut widget) = Terminal::for_surface(
         content_width,
         content_height,
@@ -203,7 +203,7 @@ pub fn init() -> bool {
         surface.opacity = gfx::OPAQUE;
         // A blur the compositor cannot afford is dropped, not the window: the
         // radius stays and the backdrop is simply sharp.
-        surface.set_blur_radius(BLUR_RADIUS);
+        surface.set_glass_material();
         paint_chrome(surface);
     }
     let Some(id) = compositor.add_surface(widget.width(), widget.height()) else {
@@ -246,11 +246,13 @@ fn paint_chrome(surface: &mut Surface) {
     let radius = WINDOW_RADIUS.max(0).min(width / 2).min(height / 2);
     let inner_radius = (radius - BORDER).max(0);
     surface.fill_round_rect(Rect::new(0, 0, width, height), radius, FRAME_COLOR);
+    surface.clear_rect(Rect::new(BORDER, BORDER, width - 2 * BORDER, height - 2 * BORDER));
     surface.fill_round_rect(
         Rect::new(BORDER, BORDER, width - 2 * BORDER, height - 2 * BORDER),
         inner_radius,
         BODY_COLOR,
     );
+    surface.clear_rect(Rect::new(BORDER, BORDER, width - 2 * BORDER, TITLE_HEIGHT));
     surface.fill_round_rect_corners(
         Rect::new(BORDER, BORDER, width - 2 * BORDER, TITLE_HEIGHT),
         inner_radius,

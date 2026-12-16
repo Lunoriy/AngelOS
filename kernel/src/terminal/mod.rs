@@ -46,14 +46,14 @@ pub const DEFAULT_RADIUS: i32 = 12;
 /// Background colour of the widget, `0xRRGGBB`. The alpha that makes it
 /// see-through comes from [`DEFAULT_OPACITY`], and is applied while painting,
 /// so one value controls the transparency of the whole widget.
-pub const DEFAULT_BACKGROUND: u32 = 0x0010_1418;
+pub const DEFAULT_BACKGROUND: u32 = 0x0010_1010;
 
 /// Text colour, `0xRRGGBB`. Glyphs are always written opaque, whatever the
 /// background alpha is.
 pub const DEFAULT_TEXT: u32 = palette::TEXT;
 
 /// Accent colour, `0xRRGGBB`: the cursor, the selection fill and nothing else.
-pub const DEFAULT_ACCENT: u32 = palette::GOLD;
+pub const DEFAULT_ACCENT: u32 = palette::BRIGHT;
 
 /// Alpha of the selection fill, applied over the background.
 pub const SELECTION_ALPHA: u8 = 192;
@@ -62,7 +62,7 @@ pub const SELECTION_ALPHA: u8 = 192;
 pub const CURSOR_BAR_WIDTH: i32 = 2;
 
 /// Margin between the widget edge and the first cell, in pixels.
-pub const PADDING: i32 = 8;
+pub const PADDING: i32 = gfx::tokens::TERMINAL_PADDING;
 
 /// Tab stops are every four cells, the same grid the boot console uses.
 pub const TAB_CELLS: u16 = 4;
@@ -142,7 +142,7 @@ pub struct Style {
 }
 
 impl Style {
-    /// The shipped look: dark slate at 88 %, amber accent, 12 px corners,
+    /// The shipped look: dark glass at 88 %, white cursor, 12 px corners,
     /// block cursor.
     pub const DEFAULT: Style = Style {
         background: DEFAULT_BACKGROUND,

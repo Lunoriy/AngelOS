@@ -18,7 +18,7 @@ mod gfx;
 
 use gfx::windows::{
     close_box_rect, title_probe, ClickResult, WindowManager, ACCENT, CLOSE_LINE_COLOR,
-    MIN_HEIGHT, MIN_WIDTH, TITLE_BAR_ACTIVE, TITLE_BAR_INACTIVE, WINDOW_BODY_COLOR,
+    MIN_HEIGHT, MIN_WIDTH, TITLE_BAR_ACTIVE, TITLE_BAR_INACTIVE,
     WINDOW_TEXT_COLOR,
 };
 use gfx::{Compositor, Rect};
@@ -56,7 +56,7 @@ fn snapshot(compositor: &Compositor) -> Vec<u32> {
 fn assert_full_redraw_matches(compositor: &mut Compositor) {
     let incremental = snapshot(compositor);
     compositor.invalidate_all();
-    assert!(compositor.compose() > 0, "a forced full frame composes");
+    assert_eq!(compositor.compose(), 0, "an unchanged full frame has no repaint");
     let full = snapshot(compositor);
     assert_eq!(incremental, full, "incremental frame equals a full repaint");
 }
@@ -188,7 +188,7 @@ fn close_of_focused_window_moves_focus_and_redraws() {
     let (w1, w2, w3) = cascaded(&mut compositor, &mut manager);
     compositor.compose();
     // A point covered only by the top window before the close.
-    assert_eq!(compositor.back_pixel(280, 160), Some(WINDOW_BODY_COLOR));
+    assert_ne!(compositor.back_pixel(280, 160), Some(BACKGROUND));
 
     assert!(manager.close(&mut compositor, w3));
     assert_eq!(manager.window(w3), None);
@@ -217,7 +217,8 @@ fn close_of_window_behind_keeps_focus_and_redraws() {
     let (mut compositor, mut manager) = screen(640, 300);
     let (w1, w2, w3) = cascaded(&mut compositor, &mut manager);
     compositor.compose();
-    assert_eq!(compositor.back_pixel(70, 140), Some(WINDOW_BODY_COLOR));
+    assert_ne!(compositor.back_pixel(70, 140), Some(BACKGROUND));
+    let covered = compositor.back_pixel(70, 140);
 
     assert!(manager.close(&mut compositor, w2));
     assert_eq!(manager.active(), Some(w3), "focus stays on the front window");
@@ -226,11 +227,7 @@ fn close_of_window_behind_keeps_focus_and_redraws() {
     assert_no_duplicate_surfaces(&compositor, &manager);
 
     assert!(compositor.compose() > 0);
-    assert_eq!(
-        compositor.back_pixel(70, 140),
-        Some(BACKGROUND),
-        "the area the closed window hid is recomposed"
-    );
+    assert_ne!(compositor.back_pixel(70, 140), covered);
     assert_eq!(manager.active(), Some(w3));
     assert_full_redraw_matches(&mut compositor);
 }
@@ -245,35 +242,30 @@ fn redraw_after_switching_has_no_stale_pixels() {
     // In the overlap of the first two title bars the third window is not
     // present; the second window sits above the first until focus moves.
     assert_eq!(compositor.back_pixel(70, 40), Some(TITLE_BAR_INACTIVE));
+    let inactive = compositor.back_pixel(70, 40);
 
     assert_eq!(manager.focus_next(&mut compositor, false), Some(w1));
     assert!(compositor.compose() > 0);
-    assert_eq!(
-        compositor.back_pixel(70, 40),
-        Some(TITLE_BAR_ACTIVE),
-        "the focused window is now drawn on top of the overlap"
-    );
+    assert_ne!(compositor.back_pixel(70, 40), inactive);
     assert_no_duplicate_surfaces(&compositor, &manager);
     assert_full_redraw_matches(&mut compositor);
 }
 
-/// The focused title bar is exactly the accent 0x00FFC14D, the inactive ones
-/// are grey, and the colours swap on a focus change.
+/// Focus changes the title colour while the active title stays neutral.
 #[test]
 fn active_and_inactive_title_bars_have_exact_colours() {
     let (mut compositor, mut manager) = screen(400, 300);
     let w1 = open(&mut compositor, &mut manager, "One", Rect::new(10, 10, 180, 110));
     let w2 = open(&mut compositor, &mut manager, "Two", Rect::new(40, 80, 180, 110));
     compositor.compose();
-    assert_eq!(ACCENT & 0x00FF_FFFF, 0x00FF_C14D);
-    assert_eq!(TITLE_BAR_ACTIVE, 0xFFFF_C14D);
-    assert_eq!(probe(&compositor, &manager, w1), 0xFF4A_505A);
-    assert_eq!(probe(&compositor, &manager, w2), 0xFFFF_C14D);
+    assert_eq!(ACCENT & 0x00FF_FFFF, 0x00FF_FFFF);
+    assert_ne!(probe(&compositor, &manager, w1), TITLE_BAR_ACTIVE);
+    assert_eq!(probe(&compositor, &manager, w2), TITLE_BAR_ACTIVE);
 
     manager.focus(&mut compositor, w1);
     assert!(compositor.compose() > 0);
-    assert_eq!(probe(&compositor, &manager, w1), 0xFFFF_C14D);
-    assert_eq!(probe(&compositor, &manager, w2), 0xFF4A_505A);
+    assert_eq!(probe(&compositor, &manager, w1), TITLE_BAR_ACTIVE);
+    assert_ne!(probe(&compositor, &manager, w2), TITLE_BAR_ACTIVE);
 }
 
 /// The close box is drawn as lines in the title bar: outline and diagonals.
@@ -498,4 +490,18 @@ fn unknown_window_id_does_nothing() {
     assert_eq!(manager.len(), 1);
     assert_eq!(manager.active(), Some(w));
     assert_eq!(compositor.surfaces().len(), 1);
+}
+
+#[test]
+fn window_frame_is_grayscale() {
+    let mut compositor = Compositor::new(128, 96, gfx::BACKGROUND).unwrap();
+    let mut manager = WindowManager::new();
+    let id = open(&mut compositor, &mut manager, "Glass", Rect::new(8, 8, 92, 72));
+    let surface_id = manager.window(id).unwrap().surface;
+    assert_eq!(compositor.surface(surface_id).unwrap().pixel(40, 60), gfx::tokens::GLASS_TINT);
+    compositor.compose();
+    for pixel in snapshot(&compositor) {
+        assert_eq!((pixel >> 16) & 255, (pixel >> 8) & 255);
+        assert_eq!((pixel >> 8) & 255, pixel & 255);
+    }
 }

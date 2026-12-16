@@ -7,8 +7,7 @@
 //! pointer, and a click in the close box closes only that window; the program
 //! that opened it is not closed here.
 //!
-//! The title bar of the focused window is the accent colour `0x00FFC14D`, the
-//! others are grey. The title is drawn with the existing 13x15 font and the
+//! The focused window uses a white edge; the others use grey. The title uses the
 //! close box is a few lines drawn from code. Every change goes through
 //! `Surface::invalidate` and the compositor's damage pass, so overlapping
 //! windows are repainted once and no stale pixels stay behind.
@@ -24,24 +23,24 @@ use super::{
 };
 
 /// Accent colour of the focused title bar, as an RGB value (`0x00RRGGBB`).
-pub const ACCENT: u32 = 0x00FF_C14D;
+pub const ACCENT: u32 = 0x00FF_FFFF;
 /// Opaque form of [`ACCENT`], used to paint the active title bar.
-pub const TITLE_BAR_ACTIVE: u32 = ACCENT | 0xFF00_0000;
+pub const TITLE_BAR_ACTIVE: u32 = 0xFF30_3030;
 /// Grey title bar of an unfocused window.
-pub const TITLE_BAR_INACTIVE: u32 = 0xFF4A_505A;
+pub const TITLE_BAR_INACTIVE: u32 = 0xFF20_2020;
 /// Border colour around a window.
-pub const WINDOW_FRAME_COLOR: u32 = 0xFF20_242A;
+pub const WINDOW_FRAME_COLOR: u32 = 0xFF40_4040;
 /// Body colour of a window.
-pub const WINDOW_BODY_COLOR: u32 = 0xFF14_181D;
+pub const WINDOW_BODY_COLOR: u32 = 0xE010_1010;
 /// Title text colour.
 pub const WINDOW_TEXT_COLOR: u32 = 0xFFFF_FFFF;
 /// Colour of the close box lines.
 pub const CLOSE_LINE_COLOR: u32 = 0xFFFF_FFFF;
 
 /// Height of the title bar, in pixels.
-pub const TITLE_HEIGHT: i32 = 26;
+pub const TITLE_HEIGHT: i32 = super::tokens::FLOAT_TITLE_HEIGHT;
 /// Width of the window border, in pixels.
-pub const BORDER: i32 = 2;
+pub const BORDER: i32 = super::tokens::FOCUS_WIDTH;
 /// Size of the square close box, in pixels.
 pub const CLOSE_SIZE: i32 = 16;
 /// Gap between the close box and the inner right edge of the window.
@@ -170,6 +169,7 @@ impl WindowManager {
             surface.y = rect.y;
             surface.z = WINDOW_Z_BASE;
             surface.opacity = OPAQUE;
+            surface.set_glass_material();
             paint_frame(surface, title, false);
         }
         self.windows.push(Window {
@@ -331,7 +331,7 @@ impl WindowManager {
 
         for (surface_id, title, focused) in repaint {
             if let Some(surface) = compositor.surface_mut(surface_id) {
-                paint_title_bar(surface, &title, focused);
+                paint_frame(surface, &title, focused);
             }
         }
     }
@@ -393,14 +393,17 @@ fn glyph(ch: char) -> Option<&'static [u8]> {
 /// Paint the border, body and title bar of a fresh window.
 fn paint_frame(surface: &mut Surface, title: &str, active: bool) {
     let full = Rect::new(0, 0, surface.width, surface.height);
-    surface.fill_rect(full, WINDOW_FRAME_COLOR);
+    surface.pixels.fill(0);
+    let edge = if active { super::tokens::FOCUS } else { WINDOW_FRAME_COLOR };
+    surface.fill_round_rect(full, super::tokens::FLOAT_RADIUS, edge);
     let inner = Rect::new(
         BORDER,
         BORDER,
         surface.width - 2 * BORDER,
         surface.height - 2 * BORDER,
     );
-    surface.fill_rect(inner, WINDOW_BODY_COLOR);
+    surface.clear_rect(inner);
+    surface.fill_round_rect(inner, super::tokens::FLOAT_RADIUS - BORDER, WINDOW_BODY_COLOR);
     paint_title_bar(surface, title, active);
 }
 

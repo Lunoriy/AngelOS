@@ -27,21 +27,21 @@ pub mod paint;
 /// The brief lists these values; do not scatter them into the drawing code.
 pub mod palette {
     /// The accent the terminal widget uses for the cursor and the selection.
-    pub const ACCENT: u32 = 0x00FF_C14D;
+    pub const ACCENT: u32 = 0x00FF_FFFF;
     /// Card body, drawn at [`CARD_ALPHA`] over the blurred wallpaper.
-    pub const CARD_BODY: u32 = 0x0010_1418;
-    /// Alpha of the card body, 232 of 255. A login has to be read, so the body
+    pub const CARD_BODY: u32 = 0x0010_1010;
+    /// Alpha of the card body, 224 of 255. A login has to be read, so the body
     /// is nearly solid: the blurred wallpaper is the picture around the card,
     /// not a texture under the text.
-    pub const CARD_ALPHA: u8 = 232;
+    pub const CARD_ALPHA: u8 = 224;
     /// Normal text on the card.
-    pub const TEXT: u32 = 0x00F2_F4F7;
+    pub const TEXT: u32 = 0x00F2_F2F2;
     /// Labels, subtitle, footer and the console hint.
-    pub const MUTED: u32 = 0x008A_929C;
+    pub const MUTED: u32 = 0x00B0_B0B0;
     /// The error line.
-    pub const ERROR: u32 = 0x00FF_6B6B;
+    pub const ERROR: u32 = 0x00FF_FFFF;
     /// The flat background used when no wallpaper can be sampled.
-    pub const FLAT_BACKGROUND: u32 = 0xFF10_1418;
+    pub const FLAT_BACKGROUND: u32 = 0xFF08_0808;
     /// Behind the card the wallpaper is darkened by this many percent.
     pub const DARKEN_PERCENT: u8 = 40;
     /// Alpha that darkens the wallpaper by [`DARKEN_PERCENT`]: black at this
@@ -61,8 +61,8 @@ pub mod palette {
     pub const BASE_HEIGHT: i32 = 768;
     pub const CARD_WIDTH: i32 = 420;
     pub const CARD_MIN_HEIGHT: i32 = 260;
-    pub const CARD_RADIUS: i32 = 14;
-    pub const CARD_BORDER: i32 = 2;
+    pub const CARD_RADIUS: i32 = 16;
+    pub const CARD_BORDER: i32 = 1;
     pub const LOGO: i32 = 96;
     pub const LOGO_TOP: i32 = 24;
     pub const CONTENT_MARGIN: i32 = 28;

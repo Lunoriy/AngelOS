@@ -96,6 +96,8 @@ def main() -> int:
             rgba = rgb.convert("RGBA")
         else:
             rgba = image.convert("RGBA")
+        grey = rgba.convert("L")
+        rgba = Image.merge("RGBA", (grey, grey, grey, rgba.getchannel("A")))
     except Exception as error:  # Pillow raises several decoder-specific types.
         print(f"[splash] ERROR: cannot decode {source}: {error}", file=sys.stderr)
         return 1

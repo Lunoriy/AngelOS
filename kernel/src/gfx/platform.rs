@@ -11,22 +11,22 @@ use crate::splash;
 /// Panel geometry, in screen pixels.
 pub const PANEL_RECT: Rect = Rect::new(32, 32, 320, 200);
 /// Corner radius of the panel.
-pub const PANEL_RADIUS: i32 = 24;
+pub const PANEL_RADIUS: i32 = tokens::FLOAT_RADIUS;
 
 /// The window the boot frame presents: a border, a title bar and a body.
 pub const WINDOW_RECT: Rect = Rect::new(96, 96, 360, 224);
 /// Width of the window border, in pixels.
-pub const WINDOW_BORDER: i32 = 2;
+pub const WINDOW_BORDER: i32 = tokens::FOCUS_WIDTH;
 /// Height of the title bar, in pixels.
-pub const TITLE_HEIGHT: i32 = 26;
+pub const TITLE_HEIGHT: i32 = tokens::FLOAT_TITLE_HEIGHT;
 /// Title drawn centred in the title bar.
 pub const WINDOW_TITLE: &str = "AngelOS!";
 /// Border colour of the boot window.
-pub const WINDOW_FRAME_COLOR: u32 = 0xFF2F_3A46;
+pub const WINDOW_FRAME_COLOR: u32 = tokens::FOCUS;
 /// Body colour of the boot window.
-pub const WINDOW_BODY_COLOR: u32 = 0xFF16_1B21;
+pub const WINDOW_BODY_COLOR: u32 = tokens::GLASS_TINT;
 /// Title bar colour of the boot window.
-pub const TITLE_BAR_COLOR: u32 = 0xFF3A_6EA5;
+pub const TITLE_BAR_COLOR: u32 = 0xFF30_3030;
 /// Title text colour.
 pub const TITLE_TEXT_COLOR: u32 = 0xFFFF_FFFF;
 
@@ -136,6 +136,7 @@ fn ensure_panel(compositor: &mut Compositor) -> bool {
     if let Some(surface) = compositor.surface_mut(id) {
         surface.z = 10;
         surface.opacity = OPAQUE;
+        surface.set_glass_material();
         surface.x = PANEL_RECT.x;
         surface.y = PANEL_RECT.y;
         surface.fill_round_rect(
@@ -271,29 +272,27 @@ fn ensure_window(compositor: &mut Compositor) -> bool {
         surface.y = WINDOW_RECT.y;
         surface.z = 20;
         surface.opacity = OPAQUE;
-        // The outer fill is the border; the two insets leave it visible.
-        surface.fill_rect(
+        surface.fill_round_rect(
             Rect::new(0, 0, WINDOW_RECT.width, WINDOW_RECT.height),
+            tokens::FLOAT_RADIUS,
             WINDOW_FRAME_COLOR,
         );
-        surface.fill_rect(
-            Rect::new(
-                WINDOW_BORDER,
-                WINDOW_BORDER,
-                WINDOW_RECT.width - 2 * WINDOW_BORDER,
-                WINDOW_RECT.height - 2 * WINDOW_BORDER,
-            ),
+        let body = Rect::new(
+            WINDOW_BORDER,
+            WINDOW_BORDER,
+            WINDOW_RECT.width - 2 * WINDOW_BORDER,
+            WINDOW_RECT.height - 2 * WINDOW_BORDER,
+        );
+        surface.clear_rect(body);
+        surface.fill_round_rect(
+            body,
+            tokens::FLOAT_RADIUS - WINDOW_BORDER,
             WINDOW_BODY_COLOR,
         );
-        surface.fill_rect(
-            Rect::new(
-                WINDOW_BORDER,
-                WINDOW_BORDER,
-                WINDOW_RECT.width - 2 * WINDOW_BORDER,
-                TITLE_HEIGHT,
-            ),
-            TITLE_BAR_COLOR,
-        );
+        let title = Rect::new(WINDOW_BORDER, WINDOW_BORDER, body.width, TITLE_HEIGHT);
+        surface.clear_rect(title);
+        surface.fill_round_rect_corners(title, tokens::FLOAT_RADIUS - WINDOW_BORDER,
+            CORNER_TOP_LEFT | CORNER_TOP_RIGHT, TITLE_BAR_COLOR);
         draw_title(surface);
     }
     set_window(id);

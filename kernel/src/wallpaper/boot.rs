@@ -1,132 +1,29 @@
-//! ANGEL WALLPAPER boot — the desktop image, read from the boot volume.
-//!
-//! The compositor paints one opaque full-screen surface before it blends any
-//! window on top. This module fills that surface: it reads `WALL.BMP` from the
-//! ESP, decodes it, fits it to the screen and installs it as the desktop layer.
-//!
-//! Every failure is one log line and the desktop stays the flat background
-//! colour: no disk, no ESP, no file, a format the reader does not take, or a
-//! refused allocation. Nothing here can stop the boot, and nothing is retried.
-//!
-//! The ESP read is the installer's own GPT and FAT32 path, so the kernel has one
-//! way to open a file on the boot volume, not two.
+//! Static monochrome desktop layer.
 
-use alloc::vec::Vec;
-
-use super::{decode_bmp, fit_to_screen, WALLPAPER_FILE};
-use crate::block;
+use super::static_pixel;
 use crate::gfx::{self, OPAQUE};
-use crate::installer::plan::{self, SectorReader};
 
-/// Bytes the desktop image may take on the boot volume. A 4096x2304 24-bit BMP
-/// is 28 MiB, so this covers every image the reader accepts.
-pub const MAX_WALLPAPER_BYTES: usize = 32 * 1024 * 1024;
-
-/// Z-order of the desktop layer. Every window is above it, so no surface has to
-/// know that a picture is behind it.
 pub const DESKTOP_Z: i32 = i32::MIN;
 
-/// What boot did with the desktop image. One line of this goes to the log.
 pub struct Report {
-    /// True when the image is the desktop layer now.
     pub loaded: bool,
-    /// Source image size in pixels; zero when nothing was decoded.
     pub width: i32,
     pub height: i32,
-    /// Bytes read from the boot volume.
-    pub bytes: usize,
-    /// `ok`, or why the flat background colour is still on screen.
     pub note: &'static str,
 }
 
-/// Sector reader over the AHCI disk, the same read-only path the GPT parser
-/// uses. It never writes.
-struct DiskReader;
-
-impl SectorReader for DiskReader {
-    fn read(&mut self, lba: u64, out: &mut [u8; plan::SECTOR_BYTES]) -> bool {
-        block::read_sector(block::Device::Ahci, lba, out)
-    }
-}
-
-/// Read one file from the ESP: GPT, then the FAT32 volume, then the short name.
-/// `None` at the first field that is missing or out of bounds.
-fn boot_volume_file(path: &str) -> Option<Vec<u8>> {
-    let mut reader = DiskReader;
-    let mut header = [0u8; plan::SECTOR_BYTES];
-    if !reader.read(1, &mut header) {
-        return None;
-    }
-    let mut table = Vec::new();
-    if table.try_reserve_exact(plan::GPT_TABLE_BYTES).is_err() {
-        return None;
-    }
-    table.resize(plan::GPT_TABLE_BYTES, 0u8);
-    for sector in 0..plan::GPT_TABLE_SECTORS {
-        let mut data = [0u8; plan::SECTOR_BYTES];
-        if !reader.read(2 + sector as u64, &mut data) {
-            return None;
-        }
-        let offset = sector * plan::SECTOR_BYTES;
-        table[offset..offset + plan::SECTOR_BYTES].copy_from_slice(&data);
-    }
-    let esp = plan::esp_partition(&header, &table).ok()?;
-    let mut bpb = [0u8; plan::SECTOR_BYTES];
-    if !reader.read(esp.first_lba, &mut bpb) {
-        return None;
-    }
-    let volume = plan::parse_fat(&bpb, esp.first_lba)?;
-    let entry = plan::open_path(&volume, &mut reader, path)?;
-    if entry.size == 0 || entry.size as usize > MAX_WALLPAPER_BYTES {
-        return None;
-    }
-    let mut data = Vec::new();
-    if data.try_reserve_exact(entry.size as usize).is_err() {
-        return None;
-    }
-    data.resize(entry.size as usize, 0u8);
-    plan::read_file(&volume, &mut reader, &entry, &mut data).ok()?;
-    Some(data)
-}
-
-/// Install the desktop layer: read `WALL.BMP`, decode it, fit it to the screen,
-/// put it on one opaque full-screen surface and present one complete frame.
-///
-/// Call it once the disk and the GPT are readable. That frame is the only
-/// full-screen paint: afterwards the layer is rewritten only where a window
-/// damages the screen, which is what the blur behind the window reads.
 pub fn load() -> Report {
     let mut report = Report {
         loaded: false,
         width: 0,
         height: 0,
-        bytes: 0,
-        note: "not started",
+        note: "no compositor",
     };
     let Some(compositor) = gfx::platform::compositor() else {
-        report.note = "no compositor";
         return report;
     };
-    let Some(bytes) = boot_volume_file(WALLPAPER_FILE) else {
-        report.note = "not on the boot volume";
-        return report;
-    };
-    report.bytes = bytes.len();
-    let bitmap = match decode_bmp(&bytes) {
-        Ok(bitmap) => bitmap,
-        Err(error) => {
-            report.note = error.message();
-            return report;
-        }
-    };
-    report.width = bitmap.width;
-    report.height = bitmap.height;
-    let (screen_width, screen_height) = (compositor.width(), compositor.height());
-    let Some(screen) = fit_to_screen(&bitmap, screen_width, screen_height, gfx::BACKGROUND) else {
-        report.note = "image could not be fitted to the screen";
-        return report;
-    };
-    let Some(id) = compositor.add_surface(screen_width, screen_height) else {
+    let (width, height) = (compositor.width(), compositor.height());
+    let Some(id) = compositor.add_surface(width, height) else {
         report.note = "desktop surface refused";
         return report;
     };
@@ -134,19 +31,19 @@ pub fn load() -> Report {
         report.note = "desktop surface missing";
         return report;
     };
-    if surface.pixels.len() != screen.len() {
-        report.note = "desktop surface has the wrong size";
-        return report;
+    for y in 0..height {
+        for x in 0..width {
+            surface.pixels[y as usize * width as usize + x as usize] =
+                static_pixel(x, y, width, height);
+        }
     }
-    surface.pixels.copy_from_slice(&screen);
-    surface.x = 0;
-    surface.y = 0;
     surface.z = DESKTOP_Z;
     surface.opacity = OPAQUE;
     surface.invalidate_all();
-    compositor.invalidate_all();
     compositor.frame();
     report.loaded = true;
-    report.note = "ok";
+    report.width = width;
+    report.height = height;
+    report.note = "static monochrome";
     report
 }

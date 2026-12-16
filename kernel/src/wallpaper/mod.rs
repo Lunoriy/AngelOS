@@ -1,16 +1,4 @@
-//! ANGEL WALLPAPER — the desktop image behind every window.
-//!
-//! The compositor paints one opaque full-screen surface before it blends any
-//! window on top of it. This module turns a file into that surface: it decodes
-//! a 24-bit uncompressed BMP and scales it to the screen while it keeps the
-//! aspect ratio. `boot.rs` does the rest, reading the file from the boot volume.
-//!
-//! BMP is the one raster format the tree decodes without a crate: no Huffman
-//! code, no colour transform, no palette. Anything the reader does not support
-//! is refused with a reason, and the caller keeps the flat background colour.
-//!
-//! Nothing here depends on the kernel, so `tests/gfx.rs` compiles this file as
-//! it is.
+//! Static monochrome desktop pixels and the legacy BMP decoder.
 
 use alloc::vec::Vec;
 
@@ -23,6 +11,13 @@ pub const WALLPAPER_FILE: &str = "WALL.BMP";
 /// Largest source bitmap accepted, in pixels. Equal to the compositor's own
 /// limit, so an image that fits here fits the screen surface too.
 pub const MAX_SOURCE_PIXELS: i64 = 4096 * 2304;
+
+pub fn static_pixel(x: i32, y: i32, width: i32, height: i32) -> u32 {
+    let distance = (x - width / 2).abs() + (y - height / 2).abs();
+    let band = ((x + y) / 64) & 1;
+    let shade = (22 - distance / 96 + band * 3).clamp(8, 30) as u32;
+    0xFF00_0000 | (shade << 16) | (shade << 8) | shade
+}
 
 #[cfg(any(target_os = "none", target_os = "uefi"))]
 pub mod boot;
