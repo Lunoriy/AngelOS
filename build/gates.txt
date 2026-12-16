@@ -39,3 +39,6 @@ theirs scripts/test.sh code=0
 commit code=0
 head is now c480320
 c480320 kernel: add the Linux syscall layer, ELF OSABI 3 handling and the linux-run command
+stage gates
+gate check=0 build=0 docs=0 smoke=0
+stage record
