@@ -14,6 +14,7 @@ use crate::sync::SpinLock;
 use crate::{memmap, paging};
 
 pub const MAX_PROCESSES: usize = 16;
+pub const USER_MEMORY_QUOTA: u64 = 16 * 1024 * 1024;
 
 pub const FREE: u8 = 0;
 pub const RUNNING: u8 = 1;
@@ -494,6 +495,7 @@ pub fn linux_munmap(index: usize, address: u64, length: u64) -> Result<(), i64> 
 
 pub fn release(index: usize) {
     if index < MAX_PROCESSES {
+        crate::ipc::release_owner(pid(index));
         clear_linux_state(index);
         PROCESSES[index].state.store(FREE, Ordering::Release);
     }
@@ -579,6 +581,7 @@ pub fn mark_exit(index: usize, code: i32) {
         // Release open handles and surfaces before the slot can be observed.
         process.fds.store(0, Ordering::Release);
         release_surfaces(process.pid);
+        crate::ipc::release_owner(process.pid);
         let faulted = process.faulted.swap(false, Ordering::AcqRel);
         if faulted {
             let faults = process.faults.load(Ordering::Acquire);
@@ -888,6 +891,8 @@ pub fn mmap(index: usize, length: u64, protection: u64) -> Option<u64> {
         return None;
     }
     let size = (length + memmap::PAGE_SIZE - 1) & !(memmap::PAGE_SIZE - 1);
+    let used = PROCESSES[index].next_mmap.load(Ordering::Acquire).saturating_sub(MMAP_BASE);
+    if size > USER_MEMORY_QUOTA.saturating_sub(used) { return None; }
     let start = {
         let cursor = PROCESSES[index].next_mmap.load(Ordering::Acquire);
         (cursor + memmap::PAGE_SIZE - 1) & !(memmap::PAGE_SIZE - 1)
