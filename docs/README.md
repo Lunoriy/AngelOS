@@ -19,6 +19,7 @@ guide that builds or boots it. Decisions that look arbitrary are recorded in
 | know what works on real hardware | [Hardware support matrix](hardware/support-matrix.md) |
 | change one subsystem | the chapter below, its `Limits`, then [Contribute](guides/contribute.md) |
 | diagnose a failed boot | [Debug](guides/debug.md) |
+| change a system setting without editing a file | [Settings](SETTINGS.md) |
 
 ## Architecture
 

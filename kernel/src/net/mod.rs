@@ -231,6 +231,12 @@ pub fn ready() -> bool {
     e1000::is_ready()
 }
 
+/// Physical link state from the NIC driver, as the last bring-up found it.
+/// False when no controller is ready.
+pub fn link() -> bool {
+    e1000::stats().link
+}
+
 fn our_mac() -> Mac {
     e1000::mac()
 }

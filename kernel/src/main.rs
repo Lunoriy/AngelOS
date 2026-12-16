@@ -76,6 +76,7 @@ mod process;
 mod profile;
 mod sched;
 mod serial;
+mod settings;
 mod shell;
 mod smp;
 mod splash;
@@ -104,6 +105,15 @@ static ANGEL_ALLOCATOR: heap::AngelAlloc = heap::AngelAlloc;
 
 pub const VERSION: &str = "0.1.0";
 pub const CODENAME: &str = "AngelOS!";
+/// Date this kernel was built, in `YYYY-MM-DD`.
+///
+/// `scripts/build.sh` sets `ANGEL_BUILD_DATE` from the date of the build. A
+/// plain `cargo build` and the host tests do not set it, and the About page
+/// then says so rather than inventing a date.
+pub const BUILD_DATE: &str = match option_env!("ANGEL_BUILD_DATE") {
+    Some(date) => date,
+    None => "not recorded (build without ANGEL_BUILD_DATE)",
+};
 pub const TARGET: &str = if cfg!(target_os = "uefi") {
     "x86_64-unknown-uefi"
 } else {
