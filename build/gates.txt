@@ -1,27 +1,22 @@
-branch=net-dns
-base=23fde826383e1c71baf24e0207fd5e184289b5ec
+branch=fault-recovery
+base=7d718f0ad07919b7e468793530c08dea2f4227a7
 reapply=false
-Switched to a new branch 'integrate/net-dns'
+Switched to a new branch 'integrate/fault-recovery'
 M	build/gates.txt
-branch 'integrate/net-dns' set up to track 'origin/main'.
+branch 'integrate/fault-recovery' set up to track 'origin/main'.
 checkout code=0
 Auto-merging CHANGELOG.md
-Auto-merging kernel/src/shell/part02.rs
-CONFLICT (content): Merge conflict in kernel/src/shell/part02.rs
-Auto-merging kernel/src/shell/part12.rs
+CONFLICT (content): Merge conflict in CHANGELOG.md
+Auto-merging kernel/src/main.rs
 Auto-merging scripts/test.sh
-CONFLICT (content): Merge conflict in scripts/test.sh
 Automatic merge failed; fix conflicts and then commit the result.
 merge code=1
-unmerged: kernel/src/shell/part02.rs scripts/test.sh
+unmerged: CHANGELOG.md
 main.rs: no conflict
-Updated 1 path from the index
-theirs kernel/src/shell/part02.rs code=0
-Updated 1 path from the index
-theirs scripts/test.sh code=0
+md union CHANGELOG.md code=0
 commit code=0
-head is now c3283cd
-c3283cd net: add DNS resolver state machine and cache listing
+head is now d0e2c01
+d0e2c01 fault: recover ring-3 exceptions without killing the kernel
 stage gates
 gate check=0 build=0 docs=0 smoke=0
 stage record
