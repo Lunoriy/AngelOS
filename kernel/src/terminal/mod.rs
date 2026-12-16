@@ -142,7 +142,7 @@ pub struct Style {
 }
 
 impl Style {
-    /// The shipped look: dark slate at 88 %, amber accent, 12 px corners,
+    /// The shipped look: neutral grey at 88 %, white accent, 12 px corners,
     /// block cursor.
     pub const DEFAULT: Style = Style {
         background: DEFAULT_BACKGROUND,
