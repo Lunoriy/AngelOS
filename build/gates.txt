@@ -1,4 +1,5 @@
 host-ipc=0
+host-pty=0
 build=0
 check=0
 docs=0
