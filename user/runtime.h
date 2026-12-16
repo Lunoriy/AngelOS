@@ -29,6 +29,7 @@ typedef unsigned int u32;
 #define INIT_CTL_DONE 2
 #define SYS_YIELD 18
 #define SYS_MMAP 19
+#define SYS_IPC 28
 #define SYS_CHMOD 90
 #define SYS_CHOWN 92
 #define SYS_UMASK 95
@@ -99,13 +100,12 @@ static inline i64 syscall3(i64 number, i64 a, i64 b, i64 c) {
 }
 
 static inline i64 syscall5(i64 number, i64 a, i64 b, i64 c, i64 d, i64 e) {
-    register i64 r10 __asm__("r10") = c;
-    register i64 r8 __asm__("r8") = d;
-    register i64 r9 __asm__("r9") = e;
+    register i64 r10 __asm__("r10") = d;
+    register i64 r8 __asm__("r8") = e;
     i64 result;
     __asm__ volatile("syscall"
                      : "=a"(result)
-                     : "a"(number), "D"(a), "S"(b), "r"(r10), "r"(r8), "r"(r9)
+                     : "a"(number), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8)
                      : "rcx", "r11", "memory");
     return result;
 }
@@ -161,7 +161,15 @@ static inline i64 user_munmap(void *address, u64 length) {
 static inline i64 user_spawn(const char *name) { return syscall1(SYS_SPAWN, (i64)name); }
 static inline i64 user_spawn_args(const char *name, char *const argv[], i64 argc,
                                   char *const envp[], i64 envc) {
-    return syscall5(SYS_SPAWN_ARGS, (i64)name, (i64)argv, argc, (i64)envp, envc);
+    register i64 r10 __asm__("r10") = argc;
+    register i64 r8 __asm__("r8") = (i64)envp;
+    register i64 r9 __asm__("r9") = envc;
+    i64 result;
+    __asm__ volatile("syscall" : "=a"(result)
+                     : "a"((i64)SYS_SPAWN_ARGS), "D"((i64)name), "S"((i64)argv),
+                       "r"(r10), "r"(r8), "r"(r9)
+                     : "rcx", "r11", "memory");
+    return result;
 }
 static inline i64 user_wait(i64 pid) { return syscall2(SYS_WAIT, pid, 0); }
 static inline i64 user_close(int fd) { return syscall1(SYS_CLOSE, fd); }

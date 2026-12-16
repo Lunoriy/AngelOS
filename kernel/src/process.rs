@@ -44,6 +44,7 @@ impl ProcessCwd {
         core::str::from_utf8(&self.bytes[..end]).unwrap_or("/")
     }
 }
+pub const USER_MEMORY_QUOTA: u64 = 16 * 1024 * 1024;
 
 pub const FREE: u8 = 0;
 pub const RUNNING: u8 = 1;
@@ -806,6 +807,7 @@ pub fn release(index: usize) {
     }
     let flags = interrupts::irq_save();
     let guard = WAIT_LOCK.lock();
+    crate::ipc::release_owner(pid(index));
     clear_linux_state(index);
     PROCESSES[index].threads.store(0, Ordering::Release);
     PROCESSES[index].kill.store(false, Ordering::Release);
@@ -914,6 +916,7 @@ pub fn mark_exit_with_signal(index: usize, code: i32, signal: u32) {
         // Release open handles and surfaces before the slot can be observed.
         process.fds.store(0, Ordering::Release);
         release_surfaces(process.pid);
+        crate::ipc::release_owner(process.pid);
         let faulted = process.faulted.swap(false, Ordering::AcqRel);
         if faulted {
             let faults = process.faults.load(Ordering::Acquire);
@@ -1570,6 +1573,8 @@ pub fn mmap(index: usize, length: u64, protection: u64) -> Option<u64> {
         return None;
     }
     let size = (length + memmap::PAGE_SIZE - 1) & !(memmap::PAGE_SIZE - 1);
+    let used = PROCESSES[index].next_mmap.load(Ordering::Acquire).saturating_sub(MMAP_BASE);
+    if size > USER_MEMORY_QUOTA.saturating_sub(used) { return None; }
     let start = {
         let cursor = PROCESSES[index].next_mmap.load(Ordering::Acquire);
         (cursor + memmap::PAGE_SIZE - 1) & !(memmap::PAGE_SIZE - 1)

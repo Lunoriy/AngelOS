@@ -48,6 +48,7 @@ pub const SYS_WAIT4: u64 = 24;
 pub const SYS_SIGMASK: u64 = 25;
 pub const SYS_SIGNAL: u64 = 26;
 pub const SYS_THREAD_LIST: u64 = 27;
+pub const SYS_IPC: u64 = 28;
 pub const SYS_CHMOD: u64 = 90;
 pub const SYS_CHOWN: u64 = 92;
 pub const SYS_UMASK: u64 = 95;
@@ -1323,6 +1324,30 @@ fn dispatch_inner(frame: *mut SyscallFrame) -> u64 {
                 Some(address) => address,
                 None => ERROR,
             }
+        }
+        SYS_IPC => {
+            let Some(root) = current_root() else { return ERROR; };
+            let Some(index) = process::current_index() else { return ERROR; };
+            if rsi < crate::ipc::HEADER as u64 || rsi > crate::ipc::MAX_MESSAGE as u64
+                || r10 < crate::ipc::HEADER as u64 || r10 > crate::ipc::MAX_MESSAGE as u64 {
+                return ERROR;
+            }
+            let mut request = [0u8; crate::ipc::MAX_MESSAGE];
+            let mut response = [0u8; crate::ipc::MAX_MESSAGE];
+            let Some(source) = copy_user_bytes(root, rdi, rsi, false) else { return ERROR; };
+            if !paging::user_range_ok(root, rdx, r10, true, false) { return ERROR; }
+            paging::user_access_begin();
+            request[..rsi as usize].copy_from_slice(source);
+            paging::user_access_end();
+            let result = crate::ipc::TABLE.lock().transact(
+                process::pid(index), &request[..rsi as usize], &mut response[..r10 as usize], &crate::ipc::KernelServices
+            );
+            let Ok(length) = result else { return ERROR; };
+            let Some(destination) = copy_user_bytes_mut(root, rdx, length as u64) else { return ERROR; };
+            paging::user_access_begin();
+            destination.copy_from_slice(&response[..length]);
+            paging::user_access_end();
+            length as u64
         }
         SYS_MUNMAP => {
             let Some(index) = process::current_index() else {
