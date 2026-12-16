@@ -22,3 +22,6 @@ theirs kernel/src/shell.rs code=0
 commit code=0
 head is now 3b93126
 3b93126 feat: add, remove and password accounts from the shell
+stage gates
+gate check=0 build=0 docs=0 smoke=0
+stage record
