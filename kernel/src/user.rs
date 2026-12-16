@@ -78,6 +78,8 @@ fn image(name: &str) -> Option<&'static [u8]> {
         "ipc_peer" => Some(elf::IPC_PEER),
         "ipc_exchange" => Some(elf::IPC_EXCHANGE),
         "ipc_net_probe" => Some(elf::IPC_NET_PROBE),
+        "video_decoder" => Some(elf::VIDEO_DECODER),
+        "video_attacker" => Some(elf::VIDEO_ATTACKER),
         _ => None,
     }
 }
@@ -946,6 +948,7 @@ pub fn clone_thread(
 pub fn handle_user_fault(vector: u64, error: u64, rip: u64, cr2: u64) -> ! {
     let index = process::current_index();
     let pid = index.map(process::pid).unwrap_or(0);
+    crate::wallpaper::runtime::fault(pid);
     let faults = index.map(process::record_fault).unwrap_or(1);
     let report = fault::FaultReport {
         cpu: smp::current_index(),

@@ -30,6 +30,8 @@ typedef unsigned int u32;
 #define SYS_YIELD 18
 #define SYS_MMAP 19
 #define SYS_IPC 28
+#define SYS_VIDEO_FRAME 29
+#define SYS_VIDEO_FAIL 30
 #define SYS_CHMOD 90
 #define SYS_CHOWN 92
 #define SYS_UMASK 95
@@ -138,6 +140,18 @@ static inline i64 user_getpid(void) { return syscall0(SYS_GETPID); }
 static inline i64 user_getuid(void) { return syscall0(SYS_GETUID); }
 static inline i64 user_getgid(void) { return syscall0(SYS_GETGID); }
 static inline i64 user_yield(void) { return syscall0(SYS_YIELD); }
+static inline i64 user_video_frame(const u32 *pixels, u32 width, u32 height,
+                                   u64 pts_ms) {
+    register i64 arg4 __asm__("r10") = (i64)pts_ms;
+    register i64 arg5 __asm__("r8") = (i64)width * height * 4;
+    i64 result;
+    __asm__ volatile("syscall" : "=a"(result)
+                     : "a"((i64)SYS_VIDEO_FRAME), "D"((i64)pixels),
+                       "S"((i64)width), "d"((i64)height), "r"(arg4), "r"(arg5)
+                     : "rcx", "r11", "memory");
+    return result;
+}
+static inline i64 user_video_fail(i64 reason) { return syscall1(SYS_VIDEO_FAIL, reason); }
 static inline i64 user_stat(const char *path, struct angel_stat *buffer) {
     return syscall2(SYS_STAT, (i64)path, (i64)buffer);
 }

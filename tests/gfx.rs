@@ -337,6 +337,23 @@ fn gop_pixel_layouts_round_trip() {
     assert_eq!(decode_pixel(0, encoded), red);
 }
 
+#[test]
+fn bitmask_backend_validates_and_scales_channels() {
+    let rgb565 = gfx::Framebuffer { base: 0, stride: 1, format: 2,
+        mask: [0xF800, 0x07E0, 0x001F] };
+    assert!(gfx::valid_pixel_mask(rgb565.mask));
+    assert!(!gfx::valid_pixel_mask([0xF000, 0x0F00, 0x0F00]));
+    assert!(!gfx::valid_pixel_mask([0xF500, 0x00F0, 0x000F]));
+    assert_eq!(gfx::encode_scanout(rgb565, 0x00FF_0000), 0xF800);
+    assert_eq!(gfx::decode_scanout(rgb565, 0xF800), 0x00FF_0000);
+    let encoded = gfx::encode_scanout(rgb565, 0x0080_8080);
+    let decoded = gfx::decode_scanout(rgb565, encoded);
+    for shift in [0, 8, 16] {
+        let channel = (decoded >> shift) & 255;
+        assert!((channel as i32 - 128).abs() <= 4);
+    }
+}
+
 /// The self-test the kernel runs (`gfx selftest`) must pass here first. Both
 /// are the same function, so a failure in QEMU is a real compositor fault and
 /// not a check that could never succeed.

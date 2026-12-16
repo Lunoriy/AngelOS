@@ -90,8 +90,8 @@ pub fn init() -> bool {
         set_error("no framebuffer geometry");
         return false;
     }
-    if screen.format > 1 {
-        set_error("GOP bitmask pixel format is not supported by the compositor");
+    if screen.format > 2 || (screen.format == 2 && !valid_pixel_mask(screen.mask)) {
+        set_error("GOP pixel format is not supported by the compositor");
         return false;
     }
     let Some(mut compositor) = Compositor::new(
@@ -106,6 +106,7 @@ pub fn init() -> bool {
         base: screen.base,
         stride: screen.stride as i32,
         format: screen.format,
+        mask: screen.mask,
     });
     set_tsc_hz(crate::cpu::info().tsc_hz);
     let cursor_x = (screen.width as i32 / 2 - 6).max(0);
@@ -362,7 +363,7 @@ pub fn pixel(x: i32, y: i32) -> Option<u32> {
     let address = target.base + (y as u64 * target.stride as u64 + x as u64) * 4;
     // SAFETY: the coordinates are inside the validated GOP surface.
     let raw = unsafe { core::ptr::read_volatile(address as *const u32) };
-    Some(decode_pixel(target.format, raw))
+    Some(decode_scanout(target, raw))
 }
 
 // ---------------------------------------------------------------------------
