@@ -26,7 +26,11 @@ cd "$ROOT"
 python3 "$ROOT/scripts/build-splash.py"
 bash "$ROOT/scripts/build-user.sh"
 bash "$ROOT/scripts/build-packages.sh"
-cargo build --target x86_64-unknown-none --profile "$PROFILE" -p angelos-kernel
+KERNEL_FEATURES=()
+if [[ "${ANGEL_DESKTOP_PET:-0}" == 1 ]]; then
+    KERNEL_FEATURES+=(--features desktop-pet)
+fi
+cargo build --target x86_64-unknown-none --profile "$PROFILE" -p angelos-kernel "${KERNEL_FEATURES[@]}"
 cp "$ROOT/target/x86_64-unknown-none/$PROFILE/angelos" "$ROOT/build/kernel.elf"
 cargo build --target x86_64-unknown-uefi --profile "$PROFILE" -p angel-boot
 

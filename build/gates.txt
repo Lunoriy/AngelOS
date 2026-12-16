@@ -24,3 +24,7 @@ round22=p1-glass
 base=6fbc92760695435e126066357bdeaf10b70edb8c
 result=merged
 gate build=0 check=0 docs=0 smoke=0
+round=mai-pet
+base=dd8b58c4c1d70c9dc862e47ce37d68eb5264490a
+result=implementation
+gate build=0 check=0 docs=0 smoke=0 hosttests=5/5 pet-build=blocked-assets

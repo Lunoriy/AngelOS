@@ -23,6 +23,7 @@ legacy-pic = []
 # a compositor to share it. Run it with
 # `cargo build -p angelos-kernel --features browser-autostart`.
 browser-autostart = []
+desktop-pet = []
 
 [dependencies]
 angel-bootinfo = { path = "../libs/angel-bootinfo" }
