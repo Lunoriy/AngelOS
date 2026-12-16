@@ -9,6 +9,7 @@
 
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::vec;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
@@ -20,6 +21,11 @@ pub const INSTALL_ROOT: &str = "/usr/pkgs";
 pub const INDEX_PATH: &str = "/system/packages/index";
 /// The manifest file at the root of every package archive.
 pub const MANIFEST_NAME: &str = "manifest";
+/// Stream chunk size in bytes. Downloads hand at most this many bytes to the
+/// volume per write, and hashing, extraction and signature checks use a
+/// buffer of this size. Files larger than this limit move through it in
+/// chunks.
+pub const STREAM_BUFFER_BYTES: usize = 4096;
 /// Directories searched for installed programs, in order.
 pub const SEARCH_PATH: &[&str] = &[INSTALL_ROOT];
 
@@ -85,6 +91,23 @@ pub struct TarEntry {
 pub trait Volume {
     fn read(&mut self, path: &str) -> Result<Vec<u8>, String>;
     fn write(&mut self, path: &str, data: &[u8]) -> Result<(), String>;
+    fn size(&mut self, path: &str) -> Result<usize, String> {
+        Ok(self.read(path)?.len())
+    }
+    fn read_at(&mut self, path: &str, offset: usize, out: &mut [u8]) -> Result<usize, String> {
+        let data = self.read(path)?;
+        if offset >= data.len() { return Ok(0); }
+        let count = out.len().min(data.len() - offset);
+        out[..count].copy_from_slice(&data[offset..offset + count]);
+        Ok(count)
+    }
+    fn write_at(&mut self, path: &str, offset: usize, data: &[u8]) -> Result<(), String> {
+        let mut original = self.read(path)?;
+        let end = offset.checked_add(data.len()).ok_or_else(|| String::from("file size overflow"))?;
+        original.resize(end.max(original.len()), 0);
+        original[offset..end].copy_from_slice(data);
+        self.write(path, &original)
+    }
     fn remove(&mut self, path: &str) -> Result<(), String>;
     fn mkdir(&mut self, path: &str) -> Result<(), String>;
     fn rmdir(&mut self, path: &str) -> Result<(), String>;
@@ -93,8 +116,7 @@ pub trait Volume {
     fn is_dir(&mut self, path: &str) -> bool;
     fn rename(&mut self, from: &str, to: &str) -> Result<(), String>;
 
-    /// Largest file the backing volume can hold. The VFS store caps a file at
-    /// 4096 bytes, so the package core refuses oversized files before writing.
+    /// Largest addressable file. Actual capacity also depends on free blocks.
     fn max_file_bytes(&self) -> usize {
         usize::MAX
     }
@@ -412,8 +434,55 @@ fn hex_digit(value: u8) -> char {
     }
 }
 
-/// SHA-256 over a byte slice, FIPS 180-4, no external crate.
-pub fn sha256(data: &[u8]) -> [u8; 32] {
+/// Incremental SHA-256 state. The package downloader can hash fixed-size
+/// chunks without retaining the complete archive in RAM.
+pub struct Sha256 {
+    hash: [u32; 8],
+    block: [u8; 64],
+    used: usize,
+    bytes: u64,
+}
+
+impl Sha256 {
+    pub const fn new() -> Self {
+        Self {
+            hash: [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19],
+            block: [0; 64], used: 0, bytes: 0,
+        }
+    }
+
+    pub fn update(&mut self, mut data: &[u8]) {
+        self.bytes = self.bytes.wrapping_add(data.len() as u64);
+        while !data.is_empty() {
+            let count = (64 - self.used).min(data.len());
+            self.block[self.used..self.used + count].copy_from_slice(&data[..count]);
+            self.used += count;
+            data = &data[count..];
+            if self.used == 64 {
+                let block = self.block;
+                self.compress(&block);
+                self.used = 0;
+            }
+        }
+    }
+
+    pub fn finish(mut self) -> [u8; 32] {
+        let bit_len = self.bytes.wrapping_mul(8);
+        self.update(&[0x80]);
+        if self.used > 56 {
+            self.update(&[0u8; 64][..64 - self.used]);
+        }
+        self.update(&[0u8; 64][..56 - self.used]);
+        self.update(&bit_len.to_be_bytes());
+        let mut output = [0u8; 32];
+        for index in 0..8 {
+            output[index * 4..index * 4 + 4].copy_from_slice(&self.hash[index].to_be_bytes());
+        }
+        output
+    }
+
+    fn compress(&mut self, chunk: &[u8; 64]) {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
         0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
@@ -426,21 +495,8 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
         0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
         0xc67178f2,
     ];
-    let mut hash: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut message = Vec::with_capacity(data.len() + 72);
-    message.extend_from_slice(data);
-    message.push(0x80);
-    while message.len() % 64 != 56 {
-        message.push(0);
-    }
-    message.extend_from_slice(&bit_len.to_be_bytes());
-
     let mut schedule = [0u32; 64];
-    for chunk in message.chunks_exact(64) {
+    {
         for index in 0..16 {
             let offset = index * 4;
             schedule[index] = u32::from_be_bytes([
@@ -462,14 +518,14 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
                 .wrapping_add(schedule[index - 7])
                 .wrapping_add(s1);
         }
-        let mut a = hash[0];
-        let mut b = hash[1];
-        let mut c = hash[2];
-        let mut d = hash[3];
-        let mut e = hash[4];
-        let mut f = hash[5];
-        let mut g = hash[6];
-        let mut h = hash[7];
+        let mut a = self.hash[0];
+        let mut b = self.hash[1];
+        let mut c = self.hash[2];
+        let mut d = self.hash[3];
+        let mut e = self.hash[4];
+        let mut f = self.hash[5];
+        let mut g = self.hash[6];
+        let mut h = self.hash[7];
         for index in 0..64 {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
@@ -490,27 +546,33 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
             b = a;
             a = temp1.wrapping_add(temp2);
         }
-        hash[0] = hash[0].wrapping_add(a);
-        hash[1] = hash[1].wrapping_add(b);
-        hash[2] = hash[2].wrapping_add(c);
-        hash[3] = hash[3].wrapping_add(d);
-        hash[4] = hash[4].wrapping_add(e);
-        hash[5] = hash[5].wrapping_add(f);
-        hash[6] = hash[6].wrapping_add(g);
-        hash[7] = hash[7].wrapping_add(h);
+        self.hash[0] = self.hash[0].wrapping_add(a);
+        self.hash[1] = self.hash[1].wrapping_add(b);
+        self.hash[2] = self.hash[2].wrapping_add(c);
+        self.hash[3] = self.hash[3].wrapping_add(d);
+        self.hash[4] = self.hash[4].wrapping_add(e);
+        self.hash[5] = self.hash[5].wrapping_add(f);
+        self.hash[6] = self.hash[6].wrapping_add(g);
+        self.hash[7] = self.hash[7].wrapping_add(h);
     }
-    let mut output = [0u8; 32];
-    for index in 0..8 {
-        output[index * 4..index * 4 + 4].copy_from_slice(&hash[index].to_be_bytes());
     }
-    output
+}
+
+/// SHA-256 over a byte slice, FIPS 180-4, no external crate.
+pub fn sha256(data: &[u8]) -> [u8; 32] {
+    let mut state = Sha256::new();
+    state.update(data);
+    state.finish()
 }
 
 /// Lowercase hex SHA-256 digest of `data`.
 pub fn sha256_hex(data: &[u8]) -> String {
-    let digest = sha256(data);
+    digest_hex(&sha256(data))
+}
+
+fn digest_hex(digest: &[u8; 32]) -> String {
     let mut text = String::with_capacity(64);
-    for byte in digest {
+    for &byte in digest {
         text.push(hex_digit(byte >> 4));
         text.push(hex_digit(byte & 0x0f));
     }
@@ -663,6 +725,121 @@ pub fn parse_tar(archive: &[u8]) -> Result<Vec<TarEntry>, String> {
         ));
     }
     Ok(entries)
+}
+
+struct TarLocation {
+    path: String,
+    offset: usize,
+    size: usize,
+}
+
+fn read_exact_at(volume: &mut dyn Volume, path: &str, mut offset: usize, out: &mut [u8]) -> Result<(), String> {
+    let mut copied = 0usize;
+    while copied < out.len() {
+        let count = volume.read_at(path, offset, &mut out[copied..])?;
+        if count == 0 { return Err(format!("file {} is truncated", path)); }
+        copied += count;
+        offset = offset.checked_add(count).ok_or_else(|| String::from("file offset overflow"))?;
+    }
+    Ok(())
+}
+
+fn scan_tar(volume: &mut dyn Volume, path: &str, length: usize) -> Result<Vec<TarLocation>, String> {
+    let mut entries = Vec::new();
+    let mut offset = 0usize;
+    let mut terminated = false;
+    while length.saturating_sub(offset) >= 512 {
+        let mut header = [0u8; 512];
+        read_exact_at(volume, path, offset, &mut header)?;
+        if header.iter().all(|byte| *byte == 0) {
+            terminated = true;
+            break;
+        }
+        let stored = parse_octal(&header[148..156])
+            .map_err(|_| format!("tar header at offset {} has no valid checksum", offset))?;
+        let mut sum = 0u32;
+        for (index, byte) in header.iter().enumerate() {
+            sum = sum.wrapping_add(if (148..156).contains(&index) { b' ' as u32 } else { *byte as u32 });
+        }
+        if sum as u64 != stored {
+            return Err(format!("tar header at offset {} has a bad checksum", offset));
+        }
+        if &header[257..262] != b"ustar" {
+            return Err(format!("tar header at offset {} is not a ustar archive", offset));
+        }
+        let name = field_text(&header[..100]);
+        let prefix = field_text(&header[345..500]);
+        let mut raw = Vec::with_capacity(prefix.len() + name.len() + 1);
+        if !prefix.is_empty() { raw.extend_from_slice(prefix); raw.push(b'/'); }
+        raw.extend_from_slice(name);
+        let raw_text = core::str::from_utf8(&raw)
+            .map_err(|_| format!("tar entry at offset {} has a non-UTF-8 name", offset))?;
+        let mut entry_path = raw_text;
+        while let Some(rest) = entry_path.strip_prefix("./") { entry_path = rest; }
+        let kind = header[156];
+        let is_dir = kind == b'5';
+        if !is_dir && kind != b'0' && kind != 0 {
+            return Err(format!("tar entry '{}' has unsupported type '{}' (only regular files and directories are allowed)", entry_path, kind as char));
+        }
+        let size_u64 = parse_octal(&header[124..136])
+            .map_err(|_| format!("tar entry '{}' has an invalid size", entry_path))?;
+        let size = usize::try_from(size_u64).map_err(|_| format!("tar entry '{}' size overflows", entry_path))?;
+        let data_start = offset.checked_add(512).ok_or_else(|| String::from("tar archive offset overflows"))?;
+        let data_end = data_start.checked_add(size).ok_or_else(|| format!("tar entry '{}' size overflows", entry_path))?;
+        if data_end > length { return Err(format!("tar archive is truncated inside entry '{}'", entry_path)); }
+        let padded = size.checked_add(511).ok_or_else(|| String::from("tar archive offset overflows"))? / 512 * 512;
+        let next = data_start.checked_add(padded).ok_or_else(|| String::from("tar archive offset overflows"))?;
+        if next > length { return Err(format!("tar archive is truncated after entry '{}'", entry_path)); }
+        if is_dir {
+            if size != 0 { return Err(format!("tar directory entry '{}' carries data", entry_path)); }
+        } else {
+            let trimmed = entry_path.trim_end_matches('/');
+            if trimmed.is_empty() || trimmed.starts_with('/') ||
+                !trimmed.split('/').all(|part| !part.is_empty() && part != "." && part != ".." && !part.contains('\\')) {
+                return Err(format!("tar entry '{}' has an unsafe path (absolute paths and '..' are refused)", raw_text));
+            }
+            if entries.iter().any(|entry: &TarLocation| entry.path == trimmed) {
+                return Err(format!("tar archive lists '{}' twice", trimmed));
+            }
+            entries.push(TarLocation { path: trimmed.to_string(), offset: data_start, size });
+        }
+        offset = next;
+    }
+    if !terminated {
+        return Err(String::from("tar archive is missing its end-of-archive marker (it is truncated)"));
+    }
+    Ok(entries)
+}
+
+fn hash_file(volume: &mut dyn Volume, path: &str, size: usize) -> Result<[u8; 32], String> {
+    let mut hash = Sha256::new();
+    let mut buffer = [0u8; STREAM_BUFFER_BYTES];
+    let mut offset = 0usize;
+    while offset < size {
+        let count = (size - offset).min(buffer.len());
+        read_exact_at(volume, path, offset, &mut buffer[..count])?;
+        hash.update(&buffer[..count]);
+        offset += count;
+    }
+    Ok(hash.finish())
+}
+
+fn copy_tar_entry(volume: &mut dyn Volume, archive: &str, item: &TarLocation,
+    destination: &str, created: &mut Vec<String>) -> Result<[u8; 32], String> {
+    if let Some(parent) = parent_path(destination) { ensure_dir_chain(volume, parent, created)?; }
+    volume.write(destination, &[]).map_err(|error| format!("write '{}': {}", destination, error))?;
+    let mut hash = Sha256::new();
+    let mut buffer = [0u8; STREAM_BUFFER_BYTES];
+    let mut offset = 0usize;
+    while offset < item.size {
+        let count = (item.size - offset).min(buffer.len());
+        read_exact_at(volume, archive, item.offset + offset, &mut buffer[..count])?;
+        volume.write_at(destination, offset, &buffer[..count])
+            .map_err(|error| format!("write '{}': {}", destination, error))?;
+        hash.update(&buffer[..count]);
+        offset += count;
+    }
+    Ok(hash.finish())
 }
 
 /// Refuse an administrative action before anything is touched when the
@@ -911,8 +1088,8 @@ pub fn install(
 
     let archive_path = format!("{}/{}-{}.tar", PACKAGE_ROOT, entry.name, entry.version);
     let sidecar_path = format!("{}.sha256", archive_path);
-    let archive = volume
-        .read(&archive_path)
+    let archive_size = volume
+        .size(&archive_path)
         .map_err(|error| format!("cannot read package archive {}: {}", archive_path, error))?;
     let sidecar_bytes = volume.read(&sidecar_path).map_err(|error| {
         format!(
@@ -930,17 +1107,17 @@ pub fn install(
             sidecar_path, entry.name, entry.version, entry.sha256, sidecar_hash
         ));
     }
-    if archive.len() as u64 != entry.size {
+    if archive_size as u64 != entry.size {
         return Err(format!(
             "size mismatch for {}: the index says {} bytes but the archive has {} bytes; refusing to install '{}' {}",
             archive_path,
             entry.size,
-            archive.len(),
+            archive_size,
             entry.name,
             entry.version
         ));
     }
-    let actual_hash = sha256_hex(&archive);
+    let actual_hash = digest_hex(&hash_file(volume, &archive_path, archive_size)?);
     if actual_hash != entry.sha256 {
         return Err(format!(
             "sha256 mismatch for {}: the index expects {} but the archive has {}; the archive is corrupt or was changed, refusing to install '{}' {}",
@@ -958,16 +1135,16 @@ pub fn install(
             entry.name, entry.version
         ));
     }
-    if archive.len() > volume.max_file_bytes() {
+    if archive_size > volume.max_file_bytes() {
         return Err(format!(
             "package archive {} is {} bytes and does not fit the volume limit of {} bytes",
             archive_path,
-            archive.len(),
+            archive_size,
             volume.max_file_bytes()
         ));
     }
 
-    let tar_entries = parse_tar(&archive).map_err(|error| {
+    let tar_entries = scan_tar(volume, &archive_path, archive_size).map_err(|error| {
         format!(
             "package archive {} is not a valid package: {}",
             archive_path, error
@@ -977,7 +1154,9 @@ pub fn install(
         .iter()
         .find(|item| item.path == MANIFEST_NAME)
         .ok_or_else(|| format!("package archive {} has no {} file", archive_path, MANIFEST_NAME))?;
-    let manifest_text = core::str::from_utf8(&manifest_entry.data)
+    let mut manifest_bytes = vec![0u8; manifest_entry.size];
+    read_exact_at(volume, &archive_path, manifest_entry.offset, &mut manifest_bytes)?;
+    let manifest_text = core::str::from_utf8(&manifest_bytes)
         .map_err(|_| format!("manifest in {} is not valid UTF-8", archive_path))?;
     let manifest = parse_manifest(manifest_text)
         .map_err(|error| format!("manifest in {} is invalid: {}", archive_path, error))?;
@@ -996,7 +1175,7 @@ pub fn install(
         }
     }
 
-    let mut packed: Vec<(&TarEntry, Vec<u8>)> = Vec::new();
+    let mut packed: Vec<&TarLocation> = Vec::new();
     for file in &manifest.files {
         let item = tar_entries
             .iter()
@@ -1007,15 +1186,15 @@ pub fn install(
                     archive_path, file
                 )
             })?;
-        if item.data.len() > volume.max_file_bytes() {
+        if item.size > volume.max_file_bytes() {
             return Err(format!(
                 "file '{}' is {} bytes and does not fit the volume limit of {} bytes",
                 file,
-                item.data.len(),
+                item.size,
                 volume.max_file_bytes()
             ));
         }
-        packed.push((item, sha256(&item.data).to_vec()));
+        packed.push(item);
     }
     for item in &tar_entries {
         if item.path == MANIFEST_NAME {
@@ -1028,7 +1207,7 @@ pub fn install(
             ));
         }
     }
-    if manifest_entry.data.len() > volume.max_file_bytes() {
+    if manifest_entry.size > volume.max_file_bytes() {
         return Err(format!(
             "manifest in {} does not fit the volume limit of {} bytes",
             archive_path,
@@ -1045,19 +1224,11 @@ pub fn install(
     let unpack_result = (|| -> Result<(), String> {
         ensure_dir_chain(volume, INSTALL_ROOT, &mut created)?;
         ensure_dir_tracked(volume, &staging, &mut created)?;
-        write_file_checked(
-            volume,
-            &format!("{}/{}", staging, MANIFEST_NAME),
-            &manifest_entry.data,
-            &mut created,
-        )?;
-        for (item, _) in &packed {
-            write_file_checked(
-                volume,
-                &format!("{}/{}", staging, item.path),
-                &item.data,
-                &mut created,
-            )?;
+        write_file_checked(volume, &format!("{}/{}", staging, MANIFEST_NAME),
+            &manifest_bytes, &mut created)?;
+        for item in &packed {
+            copy_tar_entry(volume, &archive_path, item,
+                &format!("{}/{}", staging, item.path), &mut created)?;
         }
         Ok(())
     })();
@@ -1074,23 +1245,26 @@ pub fn install(
         let manifest_back = volume
             .read(&manifest_path)
             .map_err(|error| format!("re-read {}: {}", manifest_path, error))?;
-        if manifest_back != manifest_entry.data {
+        if manifest_back != manifest_bytes {
             return Err(format!(
                 "file '{}' does not match its checksum after unpacking",
                 manifest_path
             ));
         }
-        for (item, expected_digest) in &packed {
+        for item in &packed {
             let path = format!("{}/{}", staging, item.path);
-            let back = volume
-                .read(&path)
-                .map_err(|error| format!("re-read {}: {}", path, error))?;
-            let digest = sha256(&back);
-            if back.len() != item.data.len() || digest.as_slice() != expected_digest.as_slice() {
-                return Err(format!(
-                    "file '{}' does not match its checksum after unpacking",
-                    path
-                ));
+            let actual = hash_file(volume, &path, item.size)?;
+            let mut expected = Sha256::new();
+            let mut buffer = [0u8; STREAM_BUFFER_BYTES];
+            let mut offset = 0usize;
+            while offset < item.size {
+                let count = (item.size - offset).min(buffer.len());
+                read_exact_at(volume, &archive_path, item.offset + offset, &mut buffer[..count])?;
+                expected.update(&buffer[..count]);
+                offset += count;
+            }
+            if volume.size(&path)? != item.size || actual != expected.finish() {
+                return Err(format!("file '{}' does not match its checksum after unpacking", path));
             }
         }
         Ok(())
@@ -1112,7 +1286,7 @@ pub fn install(
         let meta_dir = meta_dir_path(&entry.name, &entry.version);
         ensure_dir_chain(volume, &meta_dir, &mut created)?;
         let meta_manifest = meta_manifest_path(&entry.name, &entry.version);
-        write_file_checked(volume, &meta_manifest, &manifest_entry.data, &mut created)?;
+        write_file_checked(volume, &meta_manifest, &manifest_bytes, &mut created)?;
         Ok(())
     })();
     if let Err(error) = commit_result {

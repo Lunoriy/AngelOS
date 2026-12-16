@@ -24,7 +24,7 @@ use std::path::Path;
 
 use pkg::{
     authorize, available, compare_versions, find_program, info, install, installed_packages,
-    parse_index, parse_manifest, parse_sha256_file, parse_tar, remove, sha256_hex, Volume,
+    parse_index, parse_manifest, parse_sha256_file, parse_tar, remove, sha256_hex, Sha256, Volume,
     VolumeEntry, INDEX_PATH, INSTALL_ROOT, MANIFEST_NAME, PACKAGE_ROOT, SEARCH_PATH,
 };
 
@@ -36,6 +36,7 @@ struct FakeVolume {
     max_file_bytes: usize,
     write_count: usize,
     fail_write_at: Option<usize>,
+    deny_archive_read: bool,
 }
 
 impl FakeVolume {
@@ -57,6 +58,7 @@ impl FakeVolume {
             max_file_bytes: 4096,
             write_count: 0,
             fail_write_at: None,
+            deny_archive_read: false,
         }
     }
 
@@ -91,10 +93,38 @@ fn fake_parent(path: &str) -> Option<&str> {
 
 impl Volume for FakeVolume {
     fn read(&mut self, path: &str) -> Result<Vec<u8>, String> {
+        if self.deny_archive_read && path.ends_with(".tar") {
+            panic!("installer read the complete archive");
+        }
         self.files
             .get(path)
             .cloned()
             .ok_or_else(|| format!("file does not exist: {path}"))
+    }
+
+    fn size(&mut self, path: &str) -> Result<usize, String> {
+        self.files.get(path).map(Vec::len).ok_or_else(|| format!("file does not exist: {path}"))
+    }
+
+    fn read_at(&mut self, path: &str, offset: usize, out: &mut [u8]) -> Result<usize, String> {
+        let data = self.files.get(path).ok_or_else(|| format!("file does not exist: {path}"))?;
+        if offset >= data.len() { return Ok(0); }
+        let count = out.len().min(data.len() - offset);
+        out[..count].copy_from_slice(&data[offset..offset + count]);
+        Ok(count)
+    }
+
+    fn write_at(&mut self, path: &str, offset: usize, data: &[u8]) -> Result<(), String> {
+        self.write_count += 1;
+        if self.fail_write_at == Some(self.write_count) {
+            return Err(String::from("simulated disk write failure"));
+        }
+        let file = self.files.get_mut(path).ok_or_else(|| format!("file does not exist: {path}"))?;
+        let end = offset.checked_add(data.len()).ok_or_else(|| String::from("file size overflow"))?;
+        if end > self.max_file_bytes { return Err(String::from("no space")); }
+        file.resize(end.max(file.len()), 0);
+        file[offset..end].copy_from_slice(data);
+        Ok(())
     }
 
     fn write(&mut self, path: &str, data: &[u8]) -> Result<(), String> {
@@ -437,6 +467,30 @@ fn sha256_matches_standard_vectors_and_a_real_archive() {
 }
 
 #[test]
+fn sha256_streaming_matches_standard_vectors() {
+    let vectors: &[(&[u8], &str)] = &[
+        (b"", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
+        (b"abc", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),
+    ];
+    for (data, expected) in vectors {
+        let mut state = Sha256::new();
+        for byte in *data {
+            state.update(&[*byte]);
+        }
+        let digest = state.finish();
+        let actual: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(&actual, expected);
+    }
+    let payload = vec![0x5au8; 8193];
+    let mut state = Sha256::new();
+    for chunk in payload.chunks(4096) {
+        state.update(chunk);
+    }
+    let actual: String = state.finish().iter().map(|byte| format!("{byte:02x}")).collect();
+    assert_eq!(actual, sha256_hex(&payload));
+}
+
+#[test]
 fn tar_parser_accepts_files_and_rejects_unsafe_or_corrupt_input() {
     let archive = build_tar(&[
         (MANIFEST_NAME, b"name=hello\nversion=1.0.0\nfiles=hello\n", 0o644),
@@ -493,6 +547,19 @@ fn versions_compare_numerically_and_newest_is_selected() {
         volume.read("/usr/pkgs/hello/1.10.0/hello").unwrap(),
         b"new"
     );
+}
+
+#[test]
+fn large_archive_is_installed_without_whole_archive_reads() {
+    let mut volume = FakeVolume::new();
+    volume.max_file_bytes = 2 * 1024 * 1024;
+    let program = vec![0x5au8; 1024 * 1024 + 17];
+    let entry = publish(&mut volume, "large", "1.0.0", &[], &[("large", &program)]);
+    write_index(&mut volume, &[entry]);
+    volume.deny_archive_read = true;
+    let installed = install(&mut volume, "large", None, true).expect("install large archive");
+    assert_eq!(installed.files, vec!["large"]);
+    assert_eq!(volume.read("/usr/pkgs/large/1.0.0/large").unwrap(), program);
 }
 
 #[test]
