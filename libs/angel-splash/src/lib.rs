@@ -18,16 +18,16 @@ use angel_bootinfo::Screen;
 pub const ENABLED: bool = true;
 
 /// The accent colour shared with the login screen and the terminal.
-pub const ACCENT: u32 = 0x00FF_C14D;
+pub const ACCENT: u32 = 0x00F2_F2F2;
 
 /// Dark background the splash paints over firmware output.
-pub const BACKGROUND: u32 = 0x0008_0B10;
+pub const BACKGROUND: u32 = 0x0008_0808;
 
-const TITLE_COLOR: u32 = 0x00F2_F5F8;
-const START_TEXT: u32 = 0x0093_9EAB;
-const TRACK_COLOR: u32 = 0x0026_2E38;
+const TITLE_COLOR: u32 = 0x00F2_F2F2;
+const START_TEXT: u32 = 0x00B0_B0B0;
+const TRACK_COLOR: u32 = 0x0030_3030;
 
-const TITLE: &[u8] = b"AngelOS";
+const TITLE: &[u8] = b"AngelOS!";
 const STATUS: &[u8] = b"Starting ...";
 
 static FONT: &[u8] = include_bytes!("../../../assets/font/angel-13x15.fnt");

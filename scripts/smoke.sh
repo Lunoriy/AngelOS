@@ -126,4 +126,6 @@ if [ "$FAILED" -ne 0 ]; then
     exit 1
 fi
 
+python3 "$ROOT/scripts/test-orbital-boot.py" || exit 1
+
 echo "[smoke] PASS - the kernel booted, answered the shell and passed its self-tests"

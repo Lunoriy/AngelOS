@@ -107,6 +107,7 @@ mod editor;
 mod crypto;
 mod login;
 mod login_screen;
+mod orbital;
 
 /// Kernel heap: slab allocator in front of the buddy frame allocator.
 #[global_allocator]
@@ -145,6 +146,7 @@ pub fn boot_time_ms() -> u64 {
 
 #[panic_handler]
 fn panic_handler(info: &PanicInfo) -> ! {
+    splash::panic_takeover();
     serial::print_fmt(format_args!("\n[kernel] panic {}\n", info));
     interrupts::halt()
 }
@@ -962,6 +964,7 @@ fn kernel_main() -> usize {
     }
     // Only a successful login opens user files and desktop surfaces.
     auth_gate::unlock_after_login();
+    if let Some(compositor) = gfx::platform::compositor() { compositor.frame(); }
 
     #[cfg(feature = "browser-autostart")]
     if net.ready {

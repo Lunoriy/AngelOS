@@ -55,6 +55,9 @@ rustc --edition 2021 --test "$ROOT/tests/browser.rs" -o "$ROOT/build/browser-tes
 rustc --edition 2021 --test "$ROOT/tests/tls13.rs" -o "$ROOT/build/tls13-test" || exit 1
 "$ROOT/build/tls13-test" || exit 1
 
+rustc --edition 2021 --test "$ROOT/tests/orbital.rs" -o "$ROOT/build/orbital-test" || exit 1
+"$ROOT/build/orbital-test" || exit 1
+
 "$ROOT/scripts/build.sh" >/dev/null || exit 1
 
 # Audio probe: host tests for the HDA driver, then one QEMU run with a WAV

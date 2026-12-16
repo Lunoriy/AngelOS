@@ -92,7 +92,7 @@ fn static_fallback(mut report: Report, compositor: &mut gfx::Compositor) -> Repo
     surface.opacity = OPAQUE;
     surface.invalidate_all();
     compositor.invalidate_all();
-    compositor.frame();
+    // Keep the native boot owner visible until the login handoff.
     report.loaded = true;
     report.width = width;
     report.height = height;

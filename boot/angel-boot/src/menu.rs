@@ -7,15 +7,15 @@
 
 use angel_bootinfo::Screen;
 
-pub const BACKGROUND: u32 = 0x0008_0B10;
-pub const ACCENT: u32 = 0x00FF_C14D;
-const TITLE_COLOR: u32 = 0x00F2_F5F8;
-const ROW_TEXT: u32 = 0x00C9_D1D9;
-const MUTED: u32 = 0x0093_9EAB;
-const ROW_SELECTED: u32 = 0x001A_242D;
-const TRACK: u32 = 0x0026_2E38;
+pub const BACKGROUND: u32 = 0x0008_0808;
+pub const ACCENT: u32 = 0x00F2_F2F2;
+const TITLE_COLOR: u32 = 0x00F2_F2F2;
+const ROW_TEXT: u32 = 0x00B0_B0B0;
+const MUTED: u32 = 0x0073_7373;
+const ROW_SELECTED: u32 = 0x0038_3838;
+const TRACK: u32 = 0x0030_3030;
 
-const TITLE: &[u8] = b"AngelOS";
+const TITLE: &[u8] = b"AngelOS!";
 const HINT: &[u8] = b"Arrow keys and Enter, or number keys 1-3";
 const FONT: &[u8] = include_bytes!("../../../assets/font/angel-13x15.fnt");
 const FONT_MAGIC: &[u8; 8] = b"ANGLFONT";
@@ -50,8 +50,8 @@ impl BootMode {
 
     pub fn title(self) -> &'static str {
         match self {
-            BootMode::Normal => "AngelOS",
-            BootMode::NoSplash => "AngelOS, no splash",
+            BootMode::Normal => "AngelOS!",
+            BootMode::NoSplash => "AngelOS!, no splash",
             BootMode::Serial => "Serial console",
         }
     }

@@ -80,6 +80,12 @@ pub use angel_bootinfo::Screen;
 static mut SCREEN: Screen = Screen::EMPTY;
 static mut BOOT_SPLASH_ACTIVE: bool = false;
 static mut BOOT_SPLASH_STEP: u8 = 0;
+static mut ORBITAL_ACTIVE: bool = false;
+static mut ORBITAL_START_TSC: u64 = 0;
+static mut ORBITAL_LAST_FRAME: u64 = u64::MAX;
+static mut ORBITAL_BASIC: bool = false;
+static mut ORBITAL_SLOW_FRAMES: u8 = 0;
+static mut ORBITAL_CAN_ANIMATE: bool = false;
 
 /// Framebuffer geometry captured before `ExitBootServices`. Valid only if the
 /// GOP was available and the current mode has a directly addressable surface.
@@ -278,33 +284,93 @@ pub fn map_framebuffer() -> bool {
 /// earliest safe write to the surface.
 pub fn paint_after_handoff() -> bool {
     let screen = info();
-    if !screen.valid || screen.base == 0 {
-        return false;
-    }
-    if boot_splash_active() {
-        let _ = boot_splash_step(&screen, SplashStep::Framebuffer);
+    if !screen.valid || screen.base == 0 { return false; }
+    if screen.width < 640 || screen.height < 480 || !crate::orbital::valid_mask() {
+        if boot_splash_active() { return true; }
+        clear(&screen);
+        console_init(&screen, 0);
         return true;
     }
+    // The kernel takes scanout from the loader's static splash at the first
+    // mapped framebuffer. Serial remains independent of this display owner.
+    unsafe {
+        BOOT_SPLASH_ACTIVE = false;
+        BOOT_SPLASH_STEP = 0;
+        ORBITAL_ACTIVE = true;
+        ORBITAL_START_TSC = core::arch::x86_64::_rdtsc();
+        ORBITAL_LAST_FRAME = u64::MAX;
+        ORBITAL_BASIC = true; // no calibrated clock is available yet
+        ORBITAL_CAN_ANIMATE = crate::memmap::stats().frame_free >= 64 * 1024;
+        ORBITAL_SLOW_FRAMES = 0;
+    }
     clear(&screen);
-    let mut banner_bottom = 0u32;
-    if let Ok(image) = load_logo() {
-        if let Ok(bottom) = paint_banner(&screen, image) {
-            banner_bottom = bottom;
+    console_init(&screen, 0);
+    orbital_draw(&screen, 0, true);
+    true
+}
+
+/// Emergency display handoff. No compositor lock or allocation is involved.
+pub fn panic_takeover() {
+    if unsafe { !ORBITAL_ACTIVE } { return; }
+    unsafe { ORBITAL_ACTIVE = false; }
+    let screen = info();
+    clear(&screen);
+    console_init(&screen, 0);
+}
+
+/// Advance opportunistically at most 30 times a second. There is no wait and
+/// no frame allocation; a late call samples elapsed time directly.
+pub fn orbital_tick() {
+    if unsafe { !ORBITAL_ACTIVE || !ORBITAL_CAN_ANIMATE } { return; }
+    let hz = crate::cpu::info().tsc_hz;
+    if hz == 0 { return; }
+    let now = unsafe { core::arch::x86_64::_rdtsc() };
+    if unsafe { ORBITAL_BASIC } {
+        unsafe {
+            ORBITAL_START_TSC = crate::orbital::handoff_start(now, hz);
+            ORBITAL_LAST_FRAME = u64::MAX;
+            ORBITAL_BASIC = false;
         }
     }
-    console_init(&screen, banner_bottom);
-    true
+    let elapsed = now.saturating_sub(unsafe { ORBITAL_START_TSC });
+    let ms = ((elapsed as u128 * 1_000) / hz as u128) as u64;
+    let frame = ms / 33;
+    if frame == unsafe { ORBITAL_LAST_FRAME } { return; }
+    unsafe { ORBITAL_LAST_FRAME = frame; }
+    let screen = info();
+    orbital_draw(&screen, ms, false);
+    let cost = unsafe { core::arch::x86_64::_rdtsc() }.saturating_sub(now);
+    if cost > hz / 30 {
+        unsafe { ORBITAL_SLOW_FRAMES = ORBITAL_SLOW_FRAMES.saturating_add(1); }
+    } else {
+        unsafe { ORBITAL_SLOW_FRAMES = 0; }
+    }
+    if unsafe { ORBITAL_SLOW_FRAMES >= 3 } {
+        unsafe { ORBITAL_BASIC = true; ORBITAL_CAN_ANIMATE = false; }
+        orbital_draw(&screen, 0, true);
+    }
+}
+
+fn orbital_draw(screen: &Screen, ms: u64, reduced_motion: bool) {
+    let left = crate::orbital::log_boundary(screen.width);
+    for y in 0..screen.height {
+        for x in left..screen.width {
+            let value = crate::orbital::pixel(screen.width, screen.height, x, y, ms, reduced_motion);
+            write_gray_pixel(&screen, x, y, value);
+        }
+    }
 }
 
 /// Light the last milestone, clear the complete surface and hand the display
 /// to the normal boot console. Called when the shell gate starts; a no-op when
 /// the splash never took the screen.
 pub fn finish_boot_splash() -> bool {
-    if !boot_splash_active() {
+    if !boot_splash_active() && unsafe { !ORBITAL_ACTIVE } {
         return false;
     }
     let screen = info();
-    let _ = boot_splash_step(&screen, SplashStep::StartingShell);
+    if boot_splash_active() { let _ = boot_splash_step(&screen, SplashStep::StartingShell); }
+    unsafe { ORBITAL_ACTIVE = false; }
     clear(&screen);
     unsafe {
         BOOT_SPLASH_ACTIVE = false;
@@ -633,15 +699,39 @@ fn load_font() -> Option<Font> {
     })
 }
 
+fn console_margin() -> u32 {
+    if unsafe { ORBITAL_ACTIVE } { 12 } else { CONSOLE_MARGIN }
+}
+
+fn scroll_console(console: &Console) {
+    let screen = info();
+    let left = 0u32;
+    let right = if unsafe { ORBITAL_ACTIVE } { crate::orbital::log_boundary(screen.width) } else { screen.width };
+    let top = console.text_top;
+    let bottom = (top + console.rows * console.cell_height).min(screen.height);
+    if bottom <= top + console.cell_height { return; }
+    for y in top..bottom - console.cell_height {
+        for x in left..right {
+            let from = screen.base + ((y + console.cell_height) as u64 * screen.stride as u64 + x as u64) * 4;
+            let value = unsafe { ptr::read_volatile(from as *const u32) };
+            write_pixel(&screen, x, y, value);
+        }
+    }
+    for y in bottom - console.cell_height..bottom {
+        for x in left..right { write_pixel(&screen, x, y, 0); }
+    }
+}
+
 fn clear_console_area(text_top: u32) {
     let screen = info();
     if !screen.valid || text_top >= screen.height {
         return;
     }
+    let limit = if unsafe { ORBITAL_ACTIVE } { crate::orbital::log_boundary(screen.width) } else { screen.stride };
     let mut y = text_top;
     while y < screen.height {
         let mut x = 0u32;
-        while x < screen.stride {
+        while x < limit {
             write_pixel(&screen, x, y, 0);
             x += 1;
         }
@@ -650,7 +740,7 @@ fn clear_console_area(text_top: u32) {
     // A one-pixel divider separates the artwork from the live console.
     let divider = text_top.saturating_sub(4);
     let mut x = 0u32;
-    while x < screen.width {
+    while x < limit.min(screen.width) {
         write_gray_pixel(&screen, x, divider, 40);
         x += 1;
     }
@@ -697,7 +787,7 @@ fn draw_cell(
         return;
     }
     let glyph = (code - font.first) as usize * font.width as usize * font.height as usize;
-    let origin_x = CONSOLE_MARGIN + column * cell_width;
+    let origin_x = console_margin() + column * cell_width;
     let origin_y = text_top + row * cell_height;
     if origin_x + cell_width > screen.width || origin_y + cell_height > screen.height {
         return;
@@ -722,7 +812,7 @@ fn clear_console_cell(console: &Console, column: u32, row: u32) {
     if !screen.valid {
         return;
     }
-    let left = CONSOLE_MARGIN + column * console.cell_width;
+    let left = console_margin() + column * console.cell_width;
     let top = console.text_top + row * console.cell_height;
     let mut y = 0u32;
     while y < console.cell_height && top + y < screen.height {
@@ -744,7 +834,8 @@ fn clear_console_row(console: &Console, row: u32) {
     let mut y = 0u32;
     while y < console.cell_height && top + y < screen.height {
         let mut x = 0u32;
-        while x < screen.stride {
+        let limit = if unsafe { ORBITAL_ACTIVE } { crate::orbital::log_boundary(screen.width) } else { screen.stride };
+        while x < limit {
             write_pixel(&screen, x, top + y, 0);
             x += 1;
         }
@@ -772,7 +863,8 @@ fn console_init(screen: &Screen, banner_bottom: u32) {
         return;
     }
     let rows = ((screen.height - text_top).saturating_sub(8) / font.height).min(32);
-    let cols = ((screen.width.saturating_sub(CONSOLE_MARGIN * 2)) / font.width).min(160);
+    let console_width = if unsafe { ORBITAL_ACTIVE } { crate::orbital::log_boundary(screen.width) } else { screen.width };
+    let cols = ((console_width.saturating_sub(console_margin() * 2)) / font.width).min(160);
     if rows < 2 || cols < 20 {
         return;
     }
@@ -863,8 +955,7 @@ pub fn console_byte(byte: u8) {
         b'\n' => {
             console.x = 0;
             if console.row + 1 >= console.rows {
-                console.row = 0;
-                clear_console_area(console.text_top);
+                scroll_console(console);
             } else {
                 console.row += 1;
             }
@@ -891,8 +982,7 @@ pub fn console_byte(byte: u8) {
             if console.x >= console.cols {
                 console.x = 0;
                 if console.row + 1 >= console.rows {
-                    console.row = 0;
-                    clear_console_area(console.text_top);
+                    scroll_console(console);
                 } else {
                     console.row += 1;
                 }
