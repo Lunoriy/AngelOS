@@ -10,6 +10,7 @@ a new `## [<version>] - <date>` section.
 
 ## [Unreleased]
 
+- Intel HD Audio output: PCI class 04/03 controller with BAR0 MMIO, reset and codec probing through CORB/RIRB, speaker/headphone/line-out path selection with unmuted amplifier gain, a 48 kHz 16-bit stereo BDL/DMA ring stream refilled from the LPIB timer poll, `audio::play_tone(hz, ms)`, shell `tone <hz> <ms>`, a boot beep, host tests in `tests/audio.rs`, and a WAV capture probe in `scripts/test-audio.sh` wired into `scripts/test.sh`; see `docs/audio.md`.
 - Linux syscall layer (part 4): execve(59) for static AngelFS ELFs with copied argv/envp, Linux stack layout and close-on-exec, ioctl(16) TCGETS/TCSETS console termios, AF_INET SOCK_STREAM socket/bind/listen/connect/accept/sendto/recvfrom with blocking scheduler waits and non-blocking `-EAGAIN`, probe `--exec`/`--net` modes and host tests in `tests/linux_syscall_part4.rs`.
 - Threads: shared-memory clone with per-thread stacks, gettid/tgkill/futex/sched_yield, process-wide fault/exit_group kill, grouped `ps` thread rows and `linux-probe --threads` tests.
 
