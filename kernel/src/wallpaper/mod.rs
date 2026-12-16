@@ -1,16 +1,4 @@
-//! ANGEL WALLPAPER — the desktop image behind every window.
-//!
-//! The compositor paints one opaque full-screen surface before it blends any
-//! window on top of it. This module turns a file into that surface: it decodes
-//! a 24-bit uncompressed BMP and scales it to the screen while it keeps the
-//! aspect ratio. `boot.rs` does the rest, reading the file from the boot volume.
-//!
-//! BMP is the one raster format the tree decodes without a crate: no Huffman
-//! code, no colour transform, no palette. Anything the reader does not support
-//! is refused with a reason, and the caller keeps the flat background colour.
-//!
-//! Nothing here depends on the kernel, so `tests/gfx.rs` compiles this file as
-//! it is.
+//! Static monochrome desktop pixels and the legacy BMP decoder.
 
 use alloc::vec::Vec;
 
@@ -31,6 +19,14 @@ pub fn grayscale(pixel: u32) -> u32 {
     let blue = pixel & 255;
     let value = (77 * red + 150 * green + 29 * blue + 128) >> 8;
     (pixel & 0xFF00_0000) | (value << 16) | (value << 8) | value
+}
+
+/// Static monochrome pixel used for the glass desktop backdrop.
+pub fn static_pixel(x: i32, y: i32, width: i32, height: i32) -> u32 {
+    let distance = (x - width / 2).abs() + (y - height / 2).abs();
+    let band = ((x + y) / 64) & 1;
+    let shade = (22 - distance / 96 + band * 3).clamp(8, 30) as u32;
+    0xFF00_0000 | (shade << 16) | (shade << 8) | shade
 }
 
 #[cfg(any(target_os = "none", target_os = "uefi"))]

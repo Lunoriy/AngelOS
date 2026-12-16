@@ -217,28 +217,28 @@ PROBES = {
     "Window 2": (698, 184),
     "Window 3": (742, 228),
 }
-ACCENT = (0xFF, 0xC1, 0x4D)
-GREY = (0x4A, 0x50, 0x5A)
-BACKGROUND = (0x10, 0x14, 0x18)
+ACTIVE = (0x30, 0x30, 0x30)
 STATES = [
-    ("state-1-open-three", "Window 3", {"Window 1": GREY, "Window 2": GREY, "Window 3": ACCENT}),
-    ("state-2-alt-tab-1", "Window 1", {"Window 1": ACCENT, "Window 2": GREY, "Window 3": GREY}),
-    ("state-3-alt-tab-2", "Window 2", {"Window 1": GREY, "Window 2": ACCENT, "Window 3": GREY}),
-    ("state-4-close-middle", "Window 3", {"Window 1": GREY, "Window 2": BACKGROUND, "Window 3": ACCENT}),
+    ("state-1-open-three", "Window 3"),
+    ("state-2-alt-tab-1", "Window 1"),
+    ("state-3-alt-tab-2", "Window 2"),
+    ("state-4-close-middle", "Window 3"),
 ]
-for name, active, expected in STATES:
+for name, active in STATES:
     ppm = out / (name + ".ppm")
     with Image.open(ppm) as image:
         rgb = image.convert("RGB")
+        for colour in rgb.getdata():
+            if colour[0] != colour[1] or colour[1] != colour[2]:
+                raise SystemExit("non-neutral pixel in %s" % name)
         lines = ["%s active=%s" % (name, active)]
         for label, (x, y) in PROBES.items():
             got = rgb.getpixel((x, y))
-            want = expected[label]
-            lines.append("%s @%d,%d = #%02X%02X%02X (want #%02X%02X%02X) %s"
-                         % (label, x, y, got[0], got[1], got[2], want[0], want[1], want[2],
-                            "PASS" if got == want else "FAIL"))
-            if got != want:
-                raise SystemExit("pixel mismatch in %s: %s" % (name, "\n".join(lines)))
+            lines.append("%s @%d,%d = #%02X%02X%02X" % (label, x, y, *got))
+            if label == active and got != ACTIVE:
+                raise SystemExit("active title mismatch in %s: %s" % (name, "\n".join(lines)))
+            if label != active and got == ACTIVE:
+                raise SystemExit("inactive title matches active in %s" % name)
         (out / (name + ".txt")).write_text("\n".join(lines) + "\n")
         rgb.save(out / (name + ".png"), optimize=True)
         print("[win-proof] %s: %s" % (name, "; ".join(lines[1:])))
@@ -247,11 +247,11 @@ serial = serial_text()
 must = [
     "[gfx] windows    open | active 'Window 1'",
     "[gfx] windows    open | active 'Window 3'",
-    "Window 3 @742,228 title #FFC14D (active)",
+    "Window 3 @742,228 title #303030 (active)",
     "alt+tab | active 'Window 1'",
-    "Window 1 @654,140 title #FFC14D (active)",
+    "Window 1 @654,140 title #303030 (active)",
     "alt+tab | active 'Window 2'",
-    "Window 2 @698,184 title #FFC14D (active)",
+    "Window 2 @698,184 title #303030 (active)",
     "click 710,184 -> close #2 | active 'Window 3'",
 ]
 missing = [entry for entry in must if entry not in serial]

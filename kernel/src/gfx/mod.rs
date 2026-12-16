@@ -55,10 +55,11 @@ pub const CORNER_BOTTOM_LEFT: u8 = 0b1000;
 pub const CORNER_ALL: u8 = 0b1111;
 
 /// Desktop background colour behind every surface.
-pub const BACKGROUND: u32 = 0xFF10_1418;
+pub mod tokens;
+pub const BACKGROUND: u32 = tokens::WALLPAPER;
 
-/// Colour of the test panel: half-transparent steel blue.
-pub const PANEL_COLOR: u32 = 0x803A_6EA5;
+/// Colour of the test panel.
+pub const PANEL_COLOR: u32 = tokens::GLASS_TINT;
 
 /// TSC frequency in Hz, set from the calibrated value at boot. Zero means the
 /// clock is unknown and every reported time is zero rather than a guess.
@@ -94,302 +95,8 @@ pub fn cycles_to_us(cycles: u64) -> u64 {
     ((cycles as u128 * 1_000_000) / hz as u128) as u64
 }
 
-// ---------------------------------------------------------------------------
-// Rectangles
-// ---------------------------------------------------------------------------
-
-/// An axis-aligned rectangle in screen space, in pixels.
-///
-/// Coordinates are signed so a surface may sit partly off-screen; an
-/// intersection that leaves nothing produces a rectangle with a zero or
-/// negative size, which [`Rect::is_empty`] reports.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Rect {
-    pub x: i32,
-    pub y: i32,
-    pub width: i32,
-    pub height: i32,
-}
-
-impl Rect {
-    pub const EMPTY: Rect = Rect { x: 0, y: 0, width: 0, height: 0 };
-
-    pub const fn new(x: i32, y: i32, width: i32, height: i32) -> Rect {
-        Rect { x, y, width, height }
-    }
-
-    pub const fn right(&self) -> i32 {
-        self.x.saturating_add(self.width)
-    }
-
-    pub const fn bottom(&self) -> i32 {
-        self.y.saturating_add(self.height)
-    }
-
-    pub const fn is_empty(&self) -> bool {
-        self.width <= 0 || self.height <= 0
-    }
-
-    pub const fn area(&self) -> i64 {
-        if self.is_empty() {
-            0
-        } else {
-            self.width as i64 * self.height as i64
-        }
-    }
-
-    pub const fn contains(&self, x: i32, y: i32) -> bool {
-        !self.is_empty() && x >= self.x && x < self.right() && y >= self.y && y < self.bottom()
-    }
-
-    /// True when `other` covers no pixel outside `self`.
-    pub fn contains_rect(&self, other: &Rect) -> bool {
-        if other.is_empty() {
-            return true;
-        }
-        !self.is_empty()
-            && other.x >= self.x
-            && other.y >= self.y
-            && other.right() <= self.right()
-            && other.bottom() <= self.bottom()
-    }
-
-    /// Smallest rectangle that covers both. An empty operand is ignored, so the
-    /// union never grows because of a rectangle nobody drew.
-    pub fn union(&self, other: &Rect) -> Rect {
-        if self.is_empty() {
-            return *other;
-        }
-        if other.is_empty() {
-            return *self;
-        }
-        let x = self.x.min(other.x);
-        let y = self.y.min(other.y);
-        let right = self.right().max(other.right());
-        let bottom = self.bottom().max(other.bottom());
-        Rect::new(x, y, right - x, bottom - y)
-    }
-
-    /// Overlap of two rectangles. An empty result is possible and legal.
-    pub fn intersect(&self, other: &Rect) -> Rect {
-        if self.is_empty() || other.is_empty() {
-            return Rect::EMPTY;
-        }
-        let x = self.x.max(other.x);
-        let y = self.y.max(other.y);
-        let right = self.right().min(other.right());
-        let bottom = self.bottom().min(other.bottom());
-        if right <= x || bottom <= y {
-            return Rect::EMPTY;
-        }
-        Rect::new(x, y, right - x, bottom - y)
-    }
-
-    pub fn translate(&self, dx: i32, dy: i32) -> Rect {
-        Rect::new(self.x.saturating_add(dx), self.y.saturating_add(dy), self.width, self.height)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Damage tracking
-// ---------------------------------------------------------------------------
-
-/// The rectangles a frame has to repaint.
-///
-/// Two rectangles become one when their union costs no more pixels than keeping
-/// them apart. Overlapping and touching rectangles always satisfy that, so a
-/// merge never hides work: it only trades a cheaper second rectangle for a
-/// slightly larger one.
-#[derive(Clone, Copy)]
-pub struct Damage {
-    rects: [Rect; MAX_DAMAGE],
-    len: usize,
-    merges: u64,
-}
-
-impl Damage {
-    pub const fn new() -> Damage {
-        Damage { rects: [Rect::EMPTY; MAX_DAMAGE], len: 0, merges: 0 }
-    }
-
-    pub fn clear(&mut self) {
-        self.len = 0;
-    }
-
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    pub fn rects(&self) -> &[Rect] {
-        &self.rects[..self.len]
-    }
-
-    /// Number of rectangles folded into a neighbour since the last clear.
-    pub fn merges(&self) -> u64 {
-        self.merges
-    }
-
-    pub fn add(&mut self, rect: Rect) {
-        if rect.is_empty() {
-            return;
-        }
-        for index in 0..self.len {
-            let existing = self.rects[index];
-            if existing.contains_rect(&rect) {
-                return;
-            }
-            if rect.contains_rect(&existing) {
-                self.rects[index] = rect;
-                return;
-            }
-        }
-        for index in 0..self.len {
-            let existing = self.rects[index];
-            let union = existing.union(&rect);
-            if union.area() <= existing.area() + rect.area() {
-                self.rects[index] = union;
-                self.merges += 1;
-                return;
-            }
-        }
-        if self.len < MAX_DAMAGE {
-            self.rects[self.len] = rect;
-            self.len += 1;
-            return;
-        }
-        // Full list: fold the new rectangle into the neighbour that grows the
-        // least. Losing damage would leave stale pixels, so it is never dropped.
-        let mut best = 0;
-        let mut best_extra = i64::MAX;
-        for index in 0..self.len {
-            let extra = self.rects[index].union(&rect).area() - self.rects[index].area();
-            if extra < best_extra {
-                best_extra = extra;
-                best = index;
-            }
-        }
-        self.rects[best] = self.rects[best].union(&rect);
-        self.merges += 1;
-    }
-
-    /// Bounding box of the whole list; used for reporting, never for presenting.
-    pub fn bounds(&self) -> Rect {
-        let mut bounds = Rect::EMPTY;
-        for index in 0..self.len {
-            bounds = bounds.union(&self.rects[index]);
-        }
-        bounds
-    }
-
-    pub fn area(&self) -> i64 {
-        let mut total = 0;
-        for index in 0..self.len {
-            total += self.rects[index].area();
-        }
-        total
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Blending
-// ---------------------------------------------------------------------------
-
-/// `value / 255` rounded to nearest for `value <= 65025`.
-///
-/// The shift form is exact for that range, which is every channel product a
-/// blend can produce, and it is a few integer instructions. `tests/gfx.rs`
-/// compares it against the long division for every possible input.
-#[inline]
-pub fn div255(value: u32) -> u32 {
-    let shifted = value + 128;
-    (shifted + (shifted >> 8)) >> 8
-}
-
-/// Scale two 8-bit factors: `a * b / 255`.
-#[inline]
-pub fn mul255(a: u8, b: u8) -> u8 {
-    div255(a as u32 * b as u32) as u8
-}
-
-/// Blend `src` with an explicit alpha over an opaque `dst`.
-///
-/// Straight alpha: `out = src * a + dst * (1 - a)`, integer only. The result is
-/// opaque because the back buffer is. `alpha == 0` keeps the destination and
-/// `alpha >= 255` replaces it, which is the opaque fast path: an opaque surface
-/// is a copy, not a multiply.
-#[inline]
-pub fn blend_with(dst: u32, src: u32, alpha: u8) -> u32 {
-    if alpha == 0 {
-        return dst;
-    }
-    if alpha >= OPAQUE {
-        return src;
-    }
-    let a = alpha as u32;
-    let inverse = 255 - a;
-    let red = div255(((src >> 16) & 0xFF) * a + ((dst >> 16) & 0xFF) * inverse);
-    let green = div255(((src >> 8) & 0xFF) * a + ((dst >> 8) & 0xFF) * inverse);
-    let blue = div255((src & 0xFF) * a + (dst & 0xFF) * inverse);
-    0xFF00_0000 | (red << 16) | (green << 8) | blue
-}
-
-/// Blend one source pixel over an opaque destination pixel.
-#[inline]
-pub fn blend(dst: u32, src: u32) -> u32 {
-    blend_with(dst, src, (src >> 24) as u8)
-}
-
-/// Blend a source pixel with the surface opacity folded into its alpha.
-#[inline]
-pub fn blend_opacity(dst: u32, src: u32, opacity: u8) -> u32 {
-    if opacity >= OPAQUE {
-        return blend(dst, src);
-    }
-    let alpha = mul255((src >> 24) as u8, opacity);
-    blend_with(dst, src, alpha)
-}
-
-/// Integer division rounded to nearest. Used only on the rare path where two
-/// partly transparent pixels meet, never inside the per-frame blend.
-#[inline]
-fn div_round(value: u32, divisor: u32) -> u32 {
-    if divisor == 0 {
-        return 0;
-    }
-    (value + divisor / 2) / divisor
-}
-
-/// Compose `src` over `dst` when both carry straight alpha.
-///
-/// This is the operator a surface uses while it is being painted, because a
-/// surface keeps its own transparency: painting `0x803A6EA5` onto an empty
-/// surface leaves `0x803A6EA5`, not an opaque pixel. The frame path never needs
-/// it, because the back buffer is opaque and [`blend_with`] can drop the alpha
-/// arithmetic there.
-#[inline]
-pub fn blend_over(dst: u32, src: u32) -> u32 {
-    let sa = (src >> 24) as u32;
-    if sa == 0 {
-        return dst;
-    }
-    let da = (dst >> 24) as u32;
-    if sa >= 255 || da == 0 {
-        return src;
-    }
-    let rest = 255 - sa;
-    // Weight of the destination in the result: `da * (1 - sa)` scaled back to
-    // 0..=255, so each channel product stays an ordinary 8x8 multiply.
-    let keep = div255(da * rest);
-    let out_alpha = sa + keep;
-    let red = div_round((((src >> 16) & 0xFF) * sa) + ((dst >> 16) & 0xFF) * keep, out_alpha);
-    let green = div_round((((src >> 8) & 0xFF) * sa) + ((dst >> 8) & 0xFF) * keep, out_alpha);
-    let blue = div_round((src & 0xFF) * sa + (dst & 0xFF) * keep, out_alpha);
-    (out_alpha.min(255) << 24) | (red.min(255) << 16) | (green.min(255) << 8) | blue.min(255)
-}
+mod geometry;
+pub use geometry::*;
 
 // ---------------------------------------------------------------------------
 // Surfaces
@@ -413,6 +120,7 @@ pub struct Surface {
     pub pixels: Vec<u32>,
     /// Backdrop blur radius in pixels, zero for a sharp backdrop.
     pub blur_radius: i32,
+    pub shadow: bool,
     /// Rectangle used by the last composed frame, in screen space.
     last_rect: Rect,
     /// Rectangle changed since the last frame, in surface space.
@@ -442,6 +150,7 @@ impl Surface {
             height,
             pixels,
             blur_radius: 0,
+            shadow: false,
             last_rect: Rect::EMPTY,
             pending: Rect::EMPTY,
         })
@@ -525,6 +234,15 @@ impl Surface {
         target
     }
 
+    pub fn clear_rect(&mut self, rect: Rect) {
+        let target = Rect::new(0, 0, self.width, self.height).intersect(&rect);
+        for y in target.y..target.bottom() {
+            let row = y as usize * self.width as usize;
+            self.pixels[row + target.x as usize..row + target.right() as usize].fill(0);
+        }
+        self.invalidate(target);
+    }
+
     /// Ask for a blurred backdrop under this surface, in pixels; zero turns it
     /// off. The compositor blurs the rectangle behind the surface before it
     /// blends the surface on top, so the window reads as frosted glass.
@@ -538,6 +256,12 @@ impl Surface {
             return;
         }
         self.blur_radius = radius;
+        self.invalidate_all();
+    }
+
+    pub fn set_glass_material(&mut self) {
+        self.set_blur_radius(tokens::BLUR_RADIUS);
+        self.shadow = true;
         self.invalidate_all();
     }
 
@@ -690,6 +414,9 @@ pub struct Compositor {
     stride: i32,
     background: u32,
     back: Vec<u32>,
+    work: Vec<u32>,
+    blur_base: Vec<u32>,
+    repaint: Vec<Rect>,
     /// One row/column buffer for the backdrop blur, grown once and reused. It is
     /// not allocated in `new` so a machine with a tight heap still gets a
     /// compositor: a blur that cannot allocate is skipped, not fatal.
@@ -763,13 +490,26 @@ impl Compositor {
         if back.try_reserve_exact(pixels as usize).is_err() {
             return None;
         }
-        back.resize(pixels as usize, background);
+        back.resize(pixels as usize, 0);
+        let mut work = Vec::new();
+        if work.try_reserve_exact(pixels as usize).is_err() {
+            return None;
+        }
+        work.resize(pixels as usize, background);
+        let mut blur_base = Vec::new();
+        if blur_base.try_reserve_exact(pixels as usize).is_err() {
+            return None;
+        }
+        blur_base.resize(pixels as usize, background);
         Some(Compositor {
             width,
             height,
             stride: width,
             background,
             back,
+            work,
+            blur_base,
+            repaint: Vec::new(),
             blur_scratch: Vec::new(),
             surfaces: Vec::new(),
             damage: Damage::new(),
@@ -932,7 +672,7 @@ impl Compositor {
         }
         let bounds = self.bounds();
         if !self.removed_damage.is_empty() {
-            self.damage.add(self.removed_damage.intersect(&bounds));
+            self.damage.add(self.removed_damage.expand(tokens::SHADOW_RADIUS + tokens::SHADOW_OFFSET_Y).intersect(&bounds));
             self.removed_damage = Rect::EMPTY;
         }
         for index in 0..self.surfaces.len() {
@@ -940,14 +680,17 @@ impl Compositor {
             let current = surface.visible_rect();
             if !surface.visible {
                 if !surface.last_rect.is_empty() {
-                    self.damage.add(surface.last_rect);
+                    self.damage.add(surface.last_rect.expand(tokens::SHADOW_RADIUS + tokens::SHADOW_OFFSET_Y).intersect(&bounds));
                     surface.last_rect = Rect::EMPTY;
                 }
                 surface.pending = Rect::EMPTY;
                 continue;
             }
             if current != surface.last_rect {
-                self.damage.add(current.union(&surface.last_rect).intersect(&bounds));
+                let reach = if surface.shadow {
+                    tokens::SHADOW_RADIUS + tokens::SHADOW_OFFSET_Y
+                } else { 0 };
+                self.damage.add(current.union(&surface.last_rect).expand(reach).intersect(&bounds));
                 surface.last_rect = current;
             }
             let pending = surface.pending_rect();
@@ -965,6 +708,7 @@ impl Compositor {
     pub fn compose(&mut self) -> i64 {
         let start = now_cycles();
         self.damage.clear();
+        self.repaint.clear();
         self.collect_damage();
         if self.damage.is_empty() {
             self.stats.idle_frames += 1;
@@ -973,6 +717,20 @@ impl Compositor {
             return 0;
         }
         self.sort_surfaces();
+
+        let bounds = self.bounds();
+        for surface in self.surfaces.iter() {
+            if !surface.visible || surface.blur_radius == 0 {
+                continue;
+            }
+            let previous = self.damage;
+            for rect in previous.rects() {
+                let affected = rect.expand(surface.blur_radius).intersect(&surface.visible_rect());
+                if !affected.is_empty() {
+                    self.damage.add(affected.intersect(&bounds));
+                }
+            }
+        }
 
         let mut rects = [Rect::EMPTY; MAX_DAMAGE];
         let count = self.damage.len();
@@ -984,31 +742,41 @@ impl Compositor {
         let mut blur_cycles = 0u64;
         let mut blur_pixels = 0i64;
         let stride = self.stride;
+        let halo: i32 = self.surfaces.iter().filter(|surface| surface.visible)
+            .map(|surface| surface.blur_radius + if surface.shadow { tokens::SHADOW_RADIUS + tokens::SHADOW_OFFSET_Y } else { 0 }).sum();
         for rect in rects.iter().take(count) {
             if rect.is_empty() {
                 continue;
             }
-            for y in rect.y..rect.bottom() {
+            let tile = rect.expand(halo).intersect(&bounds);
+            for y in tile.y..tile.bottom() {
                 let row = y as usize * stride as usize;
-                for pixel in &mut self.back[row + rect.x as usize..row + rect.right() as usize] {
+                for pixel in &mut self.work[row + tile.x as usize..row + tile.right() as usize] {
                     *pixel = self.background;
                 }
             }
-            composed += rect.area();
             for surface in self.surfaces.iter() {
                 if !surface.visible {
                     continue;
+                }
+                if surface.shadow {
+                    draw_shadow(&mut self.work, stride, tile, surface.visible_rect());
                 }
                 // The blur runs over the rectangle behind this surface, which
                 // was just repainted with the background and every surface
                 // below it, and before the surface itself is blended on top.
                 if surface.blur_radius > 0 {
                     let behind = surface.visible_rect().intersect(&self.bounds());
-                    let region = behind.intersect(rect);
+                    let region = behind.expand(surface.blur_radius).intersect(&tile);
                     if !region.is_empty() {
+                        for y in region.y..region.bottom() {
+                            let row = y as usize * stride as usize;
+                            let range = row + region.x as usize..row + region.right() as usize;
+                            self.blur_base[range.clone()].copy_from_slice(&self.work[range]);
+                        }
                         let start = now_cycles();
                         let pixels = blur_region(
-                            &mut self.back,
+                            &mut self.work,
                             stride,
                             region,
                             surface.blur_radius,
@@ -1016,9 +784,42 @@ impl Compositor {
                         );
                         blur_cycles += now_cycles().saturating_sub(start);
                         blur_pixels += pixels;
+                        for y in region.y..region.bottom() {
+                            let row = y as usize * stride as usize;
+                            for x in region.x..region.right() {
+                                if !behind.contains(x, y)
+                                    || (surface.shadow
+                                        && surface.pixel(x - surface.x, y - surface.y) >> 24 == 0) {
+                                    let index = row + x as usize;
+                                    self.work[index] = self.blur_base[index];
+                                }
+                            }
+                        }
                     }
                 }
-                compose_surface(&mut self.back, stride, *rect, surface);
+                compose_surface(&mut self.work, stride, tile, surface);
+            }
+            for y in rect.y..rect.bottom() {
+                let row = y as usize * stride as usize;
+                let mut x = rect.x;
+                while x < rect.right() {
+                    let index = row + x as usize;
+                    if self.back[index] == self.work[index] {
+                        x += 1;
+                        continue;
+                    }
+                    let start_x = x;
+                    while x < rect.right() {
+                        let index = row + x as usize;
+                        if self.back[index] == self.work[index] {
+                            break;
+                        }
+                        self.back[index] = self.work[index];
+                        x += 1;
+                    }
+                    self.repaint.push(Rect::new(start_x, y, x - start_x, 1));
+                    composed += (x - start_x) as i64;
+                }
             }
         }
 
@@ -1046,9 +847,7 @@ impl Compositor {
         let mut written = 0i64;
         let mut rects = 0u64;
         let stride = self.stride;
-        let count = self.damage.len();
-        for index in 0..count {
-            let rect = self.damage.rects()[index].intersect(&self.bounds());
+        for rect in self.repaint.iter().copied() {
             if rect.is_empty() {
                 continue;
             }
@@ -1077,6 +876,10 @@ impl Compositor {
         written
     }
 
+    pub fn repaint_rects(&self) -> &[Rect] {
+        &self.repaint
+    }
+
     /// Compose and present one frame. This is the only path to the display.
     pub fn frame(&mut self) -> i64 {
         let composed = self.compose();
@@ -1101,146 +904,29 @@ impl Compositor {
     }
 }
 
-/// Columns the vertical blur pass handles at a time: sixteen 32-bit pixels make
-/// one 64-byte cache line.
-const BLUR_STRIP: usize = 16;
+mod blur;
+use blur::blur_region;
 
-/// Index of a blurred sample, clamped to the rectangle.
-///
-/// Clamping instead of reading a neighbouring pixel keeps the blur inside the
-/// rectangle it was asked for, so a damage-limited blur never reads memory the
-/// caller does not own, and the edge keeps the colour it already has.
-#[inline]
-fn clamp_index(index: i32, length: i32) -> usize {
-    index.clamp(0, length - 1) as usize
-}
-
-/// Smallest multiplier that turns `sum * reciprocal >> 32` into `sum / taps`.
-#[inline]
-fn box_reciprocal(taps: u32) -> u64 {
-    (1u64 << 32) / taps as u64 + 1
-}
-
-/// One channel of a box average, rounded down, without a division.
-#[inline]
-fn box_average(sum: i32, reciprocal: u64) -> u32 {
-    ((sum.max(0) as u64 * reciprocal) >> 32) as u32
-}
-
-/// Box-blur the back buffer inside `rect`, in place.
-///
-/// Separable and integer only: one horizontal pass into the scratch row buffer
-/// and one vertical pass back into the back buffer. Both passes slide a window
-/// of `2 * radius + 1` samples with one add and one subtract per pixel, so the
-/// cost per pixel is two reads, one write and three multiplies whatever the
-/// radius is: a 2 px blur costs what a 20 px blur costs. The only lever that
-/// changes the price is the area, and the caller keeps that small by blurring
-/// the damage rectangle, not the screen. Edge pixels are clamped, never
-/// wrapped, so the blur has no bright seams at the border.
-///
-/// Returns the number of pixels blurred. Zero means the scratch buffer could
-/// not be allocated, and the caller keeps a sharp backdrop instead.
-fn blur_region(
-    back: &mut [u32],
-    stride: i32,
-    rect: Rect,
-    radius: i32,
-    scratch: &mut Vec<u32>,
-) -> i64 {
-    if rect.is_empty() {
-        return 0;
-    }
-    let radius = radius.clamp(1, MAX_BLUR_RADIUS);
-    let width = rect.width as usize;
-    let height = rect.height as usize;
-    let taps = (2 * radius + 1) as u32;
-    let reciprocal = box_reciprocal(taps);
-    // One row for the horizontal pass, or one strip of columns for the vertical
-    // pass, whichever is larger.
-    let strip_max = BLUR_STRIP.min(width);
-    let needed = width.max(strip_max * height);
-    if scratch.len() < needed {
-        if scratch.try_reserve_exact(needed - scratch.len()).is_err() {
-            return 0;
-        }
-        scratch.resize(needed, 0);
-    }
-
-    // The back buffer is opaque, so every blurred pixel is opaque too.
-    const BLUR_ALPHA: u32 = 0xFF00_0000;
-    let reach = radius as usize;
-    let stride = stride as usize;
-    let base_row = rect.y as usize;
-    let base_column = rect.x as usize;
-
-    // Horizontal pass: read the original row, write the blend into the scratch.
-    for y in 0..height {
-        let start = (base_row + y) * stride + base_column;
-        let line = &back[start..start + width];
-        let mut red = 0i32;
-        let mut green = 0i32;
-        let mut blue = 0i32;
-        for offset in -radius..=radius {
-            let pixel = line[clamp_index(offset, rect.width)];
-            red += ((pixel >> 16) & 0xFF) as i32;
-            green += ((pixel >> 8) & 0xFF) as i32;
-            blue += (pixel & 0xFF) as i32;
-        }
-        for x in 0..width {
-            scratch[x] = BLUR_ALPHA
-                | (box_average(red, reciprocal) << 16)
-                | (box_average(green, reciprocal) << 8)
-                | box_average(blue, reciprocal);
-            let leaving = line[if x >= reach { x - reach } else { 0 }];
-            let entering = line[if x + reach + 1 < width { x + reach + 1 } else { width - 1 }];
-            red += ((entering >> 16) & 0xFF) as i32 - ((leaving >> 16) & 0xFF) as i32;
-            green += ((entering >> 8) & 0xFF) as i32 - ((leaving >> 8) & 0xFF) as i32;
-            blue += (entering & 0xFF) as i32 - (leaving & 0xFF) as i32;
-        }
-        back[start..start + width].copy_from_slice(&scratch[..width]);
-    }
-
-    // Vertical pass, in strips of `BLUR_STRIP` columns. Sixteen pixels are one
-    // 64-byte cache line, so a strip reads every line of the rectangle once and
-    // keeps it; walking a single column instead would take a cache miss per
-    // pixel and cost four times as much on a real screen.
-    let mut x0 = 0usize;
-    while x0 < width {
-        let strip = strip_max.min(width - x0);
-        for y in 0..height {
-            let source = (base_row + y) * stride + base_column + x0;
-            let destination = y * strip;
-            scratch[destination..destination + strip]
-                .copy_from_slice(&back[source..source + strip]);
-        }
-        for column in 0..strip {
-            let mut red = 0i32;
-            let mut green = 0i32;
-            let mut blue = 0i32;
-            for offset in -radius..=radius {
-                let pixel = scratch[clamp_index(offset, rect.height) * strip + column];
-                red += ((pixel >> 16) & 0xFF) as i32;
-                green += ((pixel >> 8) & 0xFF) as i32;
-                blue += (pixel & 0xFF) as i32;
+fn draw_shadow(back: &mut [u32], stride: i32, tile: Rect, window: Rect) {
+    let shifted = window.translate(0, tokens::SHADOW_OFFSET_Y);
+    let region = shifted.expand(tokens::SHADOW_RADIUS).intersect(&tile);
+    for y in region.y..region.bottom() {
+        for x in region.x..region.right() {
+            if window.contains(x, y) {
+                continue;
             }
-            for y in 0..height {
-                let index = (base_row + y) * stride + base_column + x0 + column;
-                back[index] = BLUR_ALPHA
-                    | (box_average(red, reciprocal) << 16)
-                    | (box_average(green, reciprocal) << 8)
-                    | box_average(blue, reciprocal);
-                let leaving = scratch[if y >= reach { y - reach } else { 0 } * strip + column];
-                let entering = scratch
-                    [if y + reach + 1 < height { y + reach + 1 } else { height - 1 } * strip + column];
-                red += ((entering >> 16) & 0xFF) as i32 - ((leaving >> 16) & 0xFF) as i32;
-                green += ((entering >> 8) & 0xFF) as i32 - ((leaving >> 8) & 0xFF) as i32;
-                blue += (entering & 0xFF) as i32 - (leaving & 0xFF) as i32;
+            let dx = (shifted.x - x).max(0).max(x - shifted.right() + 1);
+            let dy = (shifted.y - y).max(0).max(y - shifted.bottom() + 1);
+            let distance = dx.max(dy);
+            if distance >= tokens::SHADOW_RADIUS {
+                continue;
             }
+            let alpha = (tokens::SHADOW_ALPHA as i32
+                * (tokens::SHADOW_RADIUS - distance) / tokens::SHADOW_RADIUS) as u32;
+            let index = y as usize * stride as usize + x as usize;
+            back[index] = blend(back[index], alpha << 24);
         }
-        x0 += strip;
     }
-
-    rect.area()
 }
 
 fn compose_surface(back: &mut [u32], stride: i32, damage: Rect, surface: &Surface) {
@@ -1331,7 +1017,8 @@ pub fn self_test() -> (usize, usize) {
         let damage = compositor.cursor_damage();
         check(!damage.is_empty());
         check(damage.area() < (compositor.width() * compositor.height()) as i64 / 20);
-        check(compositor.compose() == damage.area());
+        let repainted = compositor.compose();
+        check(repainted > 0 && repainted <= damage.area());
     }
     (checks, failures)
 }

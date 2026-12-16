@@ -301,7 +301,7 @@ fn a_cursor_move_damages_a_small_rectangle_only() {
     assert_eq!(damage, Rect::new(100, 100, 16, 23));
     assert_eq!(damage.area(), 368);
     let composed = compositor.compose();
-    assert_eq!(composed, damage.area(), "only the damaged rectangle is composed");
+    assert!(composed > 0 && composed <= damage.area(), "only changed pixels are repainted");
     assert!(
         composed < screen_area as i64 / 100,
         "a cursor move must stay far below one percent of the frame"
@@ -622,4 +622,85 @@ fn a_blur_behind_a_window_shows_the_wallpaper() {
     assert_ne!(seam, 0xFFF0_F0F0, "the seam is not the light side");
     assert_eq!(split.back_pixel(1, 16), Some(0xFF00_0000));
     assert_eq!(split.back_pixel(30, 16), Some(0xFFF0_F0F0));
+}
+
+fn frame_pixels(compositor: &Compositor) -> Vec<u32> {
+    let mut pixels = Vec::new();
+    for y in 0..compositor.height() {
+        for x in 0..compositor.width() {
+            pixels.push(compositor.back_pixel(x, y).unwrap());
+        }
+    }
+    pixels
+}
+
+fn assert_frame_oracles(compositor: &mut Compositor, before: &[u32]) {
+    let changed = compositor.compose();
+    let after = frame_pixels(compositor);
+    let mut count = 0;
+    for y in 0..compositor.height() {
+        for x in 0..compositor.width() {
+            let index = (y * compositor.width() + x) as usize;
+            let written = compositor.repaint_rects().iter().any(|rect| rect.contains(x, y));
+            assert_eq!(written, before[index] != after[index], "repaint at ({x},{y})");
+            let pixel = after[index];
+            assert_eq!((pixel >> 16) & 255, (pixel >> 8) & 255, "red/green at ({x},{y})");
+            assert_eq!((pixel >> 8) & 255, pixel & 255, "green/blue at ({x},{y})");
+            count += u32::from(written);
+        }
+    }
+    assert_eq!(changed, count as i64);
+    compositor.invalidate_all();
+    assert_eq!(compositor.compose(), 0, "full recomposition must match the partial frame");
+    assert_eq!(frame_pixels(compositor), after);
+}
+
+#[test]
+fn damage_and_grayscale_oracles_cover_overlapping_glass() {
+    let mut compositor = Compositor::new(96, 72, gfx::BACKGROUND).unwrap();
+    let wallpaper = compositor.add_surface(96, 72).unwrap();
+    {
+        let surface = compositor.surface_mut(wallpaper).unwrap();
+        for y in 0..72 {
+            for x in 0..96 {
+                surface.pixels[(y * 96 + x) as usize] = wallpaper::static_pixel(x, y, 96, 72);
+            }
+        }
+        surface.invalidate_all();
+    }
+    let lower = compositor.add_surface(48, 40).unwrap();
+    {
+        let surface = compositor.surface_mut(lower).unwrap();
+        surface.move_to(10, 10);
+        surface.set_glass_material();
+        surface.fill_round_rect(Rect::new(0, 0, 48, 40), gfx::tokens::FLOAT_RADIUS,
+            gfx::tokens::GLASS_TINT);
+        surface.put(15, 15, gfx::tokens::PRIMARY);
+    }
+    let upper = compositor.add_surface(36, 32).unwrap();
+    {
+        let surface = compositor.surface_mut(upper).unwrap();
+        surface.move_to(32, 24);
+        surface.set_glass_material();
+        surface.fill_round_rect(Rect::new(0, 0, 36, 32), gfx::tokens::FLOAT_RADIUS,
+            gfx::tokens::GLASS_TINT);
+    }
+    compositor.compose();
+    let mut before = frame_pixels(&compositor);
+    compositor.surface_mut(wallpaper).unwrap().put(28, 26, 0xFF80_8080);
+    assert_frame_oracles(&mut compositor, &before);
+    before = frame_pixels(&compositor);
+    compositor.surface_mut(upper).unwrap().move_to(44, 30);
+    assert_frame_oracles(&mut compositor, &before);
+    before = frame_pixels(&compositor);
+    compositor.surface_mut(upper).unwrap().move_to(80, 60);
+    assert_frame_oracles(&mut compositor, &before);
+    compositor.add_cursor(90, 64).unwrap();
+    compositor.compose();
+    before = frame_pixels(&compositor);
+    compositor.move_cursor(3, 2);
+    assert_frame_oracles(&mut compositor, &before);
+    before = frame_pixels(&compositor);
+    compositor.surface_mut(lower).unwrap().put(15, 15, gfx::tokens::PRIMARY);
+    assert_frame_oracles(&mut compositor, &before);
 }

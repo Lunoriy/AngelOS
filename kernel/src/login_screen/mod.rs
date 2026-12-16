@@ -30,10 +30,10 @@ pub mod palette {
     pub const ACCENT: u32 = 0x00FF_FFFF;
     /// Card body, drawn at [`CARD_ALPHA`] over the blurred wallpaper.
     pub const CARD_BODY: u32 = 0x0010_1010;
-    /// Alpha of the card body, 232 of 255. A login has to be read, so the body
+    /// Alpha of the card body, 224 of 255. A login has to be read, so the body
     /// is nearly solid: the blurred wallpaper is the picture around the card,
     /// not a texture under the text.
-    pub const CARD_ALPHA: u8 = 232;
+    pub const CARD_ALPHA: u8 = 224;
     /// Normal text on the card.
     pub const TEXT: u32 = 0x00F2_F2F2;
     /// Labels, subtitle, footer and the console hint.
@@ -61,8 +61,8 @@ pub mod palette {
     pub const BASE_HEIGHT: i32 = 768;
     pub const CARD_WIDTH: i32 = 420;
     pub const CARD_MIN_HEIGHT: i32 = 260;
-    pub const CARD_RADIUS: i32 = 14;
-    pub const CARD_BORDER: i32 = 2;
+    pub const CARD_RADIUS: i32 = 16;
+    pub const CARD_BORDER: i32 = 1;
     pub const LOGO: i32 = 96;
     pub const LOGO_TOP: i32 = 24;
     pub const CONTENT_MARGIN: i32 = 28;

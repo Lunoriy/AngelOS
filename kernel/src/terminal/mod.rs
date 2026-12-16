@@ -56,7 +56,8 @@ pub const DEFAULT_BACKGROUND: u32 = 0x0010_1010;
 /// background alpha is.
 pub const DEFAULT_TEXT: u32 = palette::TEXT;
 
-/// Bright neutral ink for the cursor, selection and shell emphasis.
+/// Accent colour, `0xRRGGBB`: the cursor and selection fill share this ink.
+/// The shell uses the same bright neutral accent for emphasis.
 pub const DEFAULT_ACCENT: u32 = palette::BRIGHT;
 
 /// Alpha of the selection fill, applied over the background.
@@ -66,7 +67,7 @@ pub const SELECTION_ALPHA: u8 = 192;
 pub const CURSOR_BAR_WIDTH: i32 = 2;
 
 /// Margin between the widget edge and the first cell, in pixels.
-pub const PADDING: i32 = 8;
+pub const PADDING: i32 = gfx::tokens::TERMINAL_PADDING;
 
 /// Tab stops are every four cells, the same grid the boot console uses.
 pub const TAB_CELLS: u16 = 4;
@@ -146,7 +147,7 @@ pub struct Style {
 }
 
 impl Style {
-    /// The shipped look: neutral grey at 88 %, white accent, 12 px corners,
+    /// The shipped look: dark glass at 88 %, white cursor and selection, 12 px corners,
     /// block cursor.
     pub const DEFAULT: Style = Style {
         background: DEFAULT_BACKGROUND,

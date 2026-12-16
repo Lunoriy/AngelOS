@@ -57,6 +57,49 @@ fn set_desktop(id: u32) {
     }
 }
 
+/// Install the static monochrome backdrop when the boot image is unavailable.
+/// The boot-image path remains available for user-selected wallpapers.
+fn static_fallback(mut report: Report, compositor: &mut gfx::Compositor) -> Report {
+    let (width, height) = (compositor.width(), compositor.height());
+    let id = match desktop_id() {
+        Some(id) => id,
+        None => {
+            let Some(id) = compositor.add_surface(width, height) else {
+                report.note = "desktop surface refused";
+                return report;
+            };
+            set_desktop(id);
+            id
+        }
+    };
+    let Some(surface) = compositor.surface_mut(id) else {
+        report.note = "desktop surface missing";
+        return report;
+    };
+    if surface.pixels.len() != (width as usize).saturating_mul(height as usize) {
+        report.note = "desktop surface has the wrong size";
+        return report;
+    }
+    for y in 0..height {
+        for x in 0..width {
+            surface.pixels[y as usize * width as usize + x as usize] =
+                super::static_pixel(x, y, width, height);
+        }
+    }
+    surface.x = 0;
+    surface.y = 0;
+    surface.z = DESKTOP_Z;
+    surface.opacity = OPAQUE;
+    surface.invalidate_all();
+    compositor.invalidate_all();
+    compositor.frame();
+    report.loaded = true;
+    report.width = width;
+    report.height = height;
+    report.note = "static monochrome";
+    report
+}
+
 /// Sector reader over the AHCI disk, the same read-only path the GPT parser
 /// uses. It never writes.
 struct DiskReader;
@@ -127,14 +170,14 @@ pub fn load() -> Report {
     };
     let Some(bytes) = boot_volume_file(WALLPAPER_FILE) else {
         report.note = "not on the boot volume";
-        return report;
+        return static_fallback(report, compositor);
     };
     report.bytes = bytes.len();
     let bitmap = match decode_bmp(&bytes) {
         Ok(bitmap) => bitmap,
         Err(error) => {
             report.note = error.message();
-            return report;
+            return static_fallback(report, compositor);
         }
     };
     report.width = bitmap.width;
@@ -142,7 +185,7 @@ pub fn load() -> Report {
     let (screen_width, screen_height) = (compositor.width(), compositor.height());
     let Some(screen) = fit_to_screen(&bitmap, screen_width, screen_height, gfx::platform::SHELL_BACKGROUND) else {
         report.note = "image could not be fitted to the screen";
-        return report;
+        return static_fallback(report, compositor);
     };
     let id = match desktop_id() {
         Some(id) => id,
@@ -187,7 +230,7 @@ pub fn apply(choice: Wallpaper) -> &'static str {
     match choice {
         Wallpaper::BootImage => {
             let report = load();
-            if report.loaded {
+            if report.note == "ok" {
                 "wallpaper: WALL.BMP"
             } else {
                 report.note

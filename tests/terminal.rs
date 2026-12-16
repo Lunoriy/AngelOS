@@ -302,7 +302,7 @@ fn a_half_transparent_background_blends_over_a_known_colour() {
     assert!(ink.is_some(), "the glyph must be written opaque over the blend");
 }
 
-/// The default look: 88 % background, 12 px corners, white accent.
+/// The default look: 88 % background, 12 px corners, white cursor and accent.
 #[test]
 fn the_default_style_is_the_documented_one() {
     assert_eq!(Style::DEFAULT.opacity, 224);
@@ -500,7 +500,7 @@ fn render_a_preview_image() {
          $ ls\r\n\
          docs  kernel  scripts  tests\r\n\
          $ cat notes.txt\r\n\
-         background 88 % | corners 12 px | accent #FFC14D\r\n\
+         background 88 % | corners 12 px | cursor #FFFFFF\r\n\
          font 8x16, ASCII 32..126 | scrollback 512 lines\r\n\
          $ _",
     );
@@ -657,4 +657,26 @@ fn banner_off_restores_an_empty_terminal_frame() {
             assert_eq!(cleared.back_pixel(x, y), fresh.back_pixel(x, y));
         }
     }
+}
+
+#[test]
+fn terminal_frame_is_grayscale_with_opaque_glyphs() {
+    let mut terminal = widget(12, 3);
+    terminal.write_str("AngelOS!");
+    let mut compositor = Compositor::new(terminal.width(), terminal.height(), gfx::BACKGROUND).unwrap();
+    let id = compositor.add_surface(terminal.width(), terminal.height()).unwrap();
+    terminal.redraw(compositor.surface_mut(id).unwrap());
+    assert!(compositor.compose() > 0);
+    let mut opaque_glyphs = 0;
+    for y in 0..terminal.height() {
+        for x in 0..terminal.width() {
+            let pixel = compositor.back_pixel(x, y).unwrap();
+            assert_eq!((pixel >> 16) & 255, (pixel >> 8) & 255);
+            assert_eq!((pixel >> 8) & 255, pixel & 255);
+            if compositor.surface(id).unwrap().pixel(x, y) == (terminal.style().text | 0xFF00_0000) {
+                opaque_glyphs += 1;
+            }
+        }
+    }
+    assert!(opaque_glyphs > 0);
 }

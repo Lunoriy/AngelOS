@@ -19,3 +19,8 @@ round22=ipc-watchdog
 base=778301d19246c41fc5ce940c5d12b2dd811e1d56
 result=fix
 gate build=0 check=0 docs=0 smoke=0 ipc-proof=0
+
+round22=p1-glass
+base=6fbc92760695435e126066357bdeaf10b70edb8c
+result=merged
+gate build=0 check=0 docs=0 smoke=0

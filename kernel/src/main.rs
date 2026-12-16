@@ -603,18 +603,13 @@ fn kernel_main() -> usize {
         kprintln!("[ gpt ] unavailable  {}", gpt.error);
     }
 
-    // The desktop image. The disk and its GPT are readable now, so the opaque
-    // full-screen surface behind every window can be filled with the picture the
-    // blur behind the terminal reads. One log line either way: a missing or
-    // broken image leaves the flat background colour and never stops the boot.
+    // Install the static monochrome desktop layer.
     let desktop = wallpaper::boot::load();
     if desktop.loaded {
         kprintln!(
-            "[ gfx ] wallpaper    {} {}x{} | {} KiB from the boot volume | fitted to the screen, one surface behind every window",
-            wallpaper::WALLPAPER_FILE,
+            "[ gfx ] wallpaper    static monochrome {}x{} | one surface behind every window",
             desktop.width,
             desktop.height,
-            desktop.bytes / 1024
         );
     } else {
         kprintln!(

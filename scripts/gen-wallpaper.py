@@ -25,12 +25,11 @@ OUT = ROOT / "build" / "esp" / "WALL.BMP"
 WIDTH = 320
 HEIGHT = 200
 
-# The desktop palette: the flat background colour, the title blue and the accent
-# the window uses. The picture stays in that range so window text keeps contrast.
-TOP = (0x0C, 0x10, 0x14)
-BOTTOM = (0x16, 0x2C, 0x42)
-ACCENT = (0xE8, 0x9A, 0x38)
-BLUE = (0x3A, 0x6E, 0xA5)
+# The wallpaper uses only neutral shades.
+TOP = (0x0C, 0x0C, 0x0C)
+BOTTOM = (0x16, 0x16, 0x16)
+LIGHT = (0x26, 0x26, 0x26)
+MID = (0x1D, 0x1D, 0x1D)
 
 
 def clamp(value: float) -> int:
@@ -54,16 +53,16 @@ def pixel(x: int, y: int) -> tuple[int, int, int]:
         TOP[1] + (BOTTOM[1] - TOP[1]) * v,
         TOP[2] + (BOTTOM[2] - TOP[2]) * v,
     )
-    # A wide, soft horizon glow: warm on the left, blue on the right.
+    # A soft horizon.
     band = 1.0 - min(1.0, abs(v - 0.72) / 0.22)
     if band > 0.0:
         strength = band * band * 0.55
-        colour = mix(colour, ACCENT, strength * (1.0 - u))
-        colour = mix(colour, BLUE, strength * u)
+        colour = mix(colour, LIGHT, strength * (1.0 - u))
+        colour = mix(colour, MID, strength * u)
     # A faint diagonal light so the blur behind a window has something to spread.
     diagonal = 1.0 - min(1.0, abs((u + v) - 1.05) / 0.35)
     if diagonal > 0.0:
-        colour = mix(colour, BLUE, diagonal * diagonal * 0.35)
+        colour = mix(colour, MID, diagonal * diagonal * 0.35)
     # Vignette: the corners fall off, the middle stays readable.
     dx = u - 0.5
     dy = v - 0.5
