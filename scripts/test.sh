@@ -459,6 +459,18 @@ else
     FAILED_HOST=1
 fi
 
+WM_HOST_LOG="$ROOT/build/wm-host.log"
+echo "[test] window manager host test"
+if "$RUSTC" --edition 2021 --test "$ROOT/tests/wm.rs" -o "$ROOT/build/wm_test" \
+    >"$WM_HOST_LOG" 2>&1 && "$ROOT/build/wm_test" >>"$WM_HOST_LOG" 2>&1; then
+    if ! host_result "window manager host test" "$WM_HOST_LOG" "$ROOT/tests/wm.rs"; then
+        FAILED_HOST=1
+    fi
+else
+    echo "  FAIL  window manager host test did not build or run, see build/wm-host.log"
+    FAILED_HOST=1
+fi
+
 # Host test for the terminal widget: the text grid, wrapping at the right edge,
 # the scroll at the last row, the scrollback ring, the rounded-corner coverage,
 # the background blend over a known colour, the opaque text rule, the cursor
