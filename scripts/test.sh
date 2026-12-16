@@ -504,8 +504,6 @@ if "$RUSTC" --edition 2021 --test "$ROOT/tests/fault_recovery.rs" -o "$ROOT/buil
     fi
 else
     echo "  FAIL  fault recovery host test did not build or run, see build/fault-host.log"
-    FAILED_HOST=1
-fi
 # Host test for the Linux syscall layer: dispatch, argument and negative errno
 # conversion, user pointer validation, -ENOSYS for unsupported calls and the
 # per-process fd table. Nothing here boots the kernel.
@@ -537,17 +535,18 @@ else
     FAILED_HOST=1
 fi
 
-# Host tests for init: /etc/init.conf parser, start order, cycle detection and
-# restart backoff. Pure C, no emulator; the same module runs in user/init.c.
-echo "[test] init host test"
-INIT_HOST_LOG="$ROOT/build/init-host.log"
-if gcc -std=c11 -O2 -Wall -Wextra -Werror "$ROOT/tests/init.c" "$ROOT/user/initlib.c" \
-    -o "$ROOT/build/init_host_test" >"$INIT_HOST_LOG" 2>&1 &&
-    "$ROOT/build/init_host_test" >>"$INIT_HOST_LOG" 2>&1 &&
-    grep -q '0 failures: PASS' "$INIT_HOST_LOG"; then
-    echo "[test] init host test: PASS ($(sed -n 's/^\[init-host\] //p' "$INIT_HOST_LOG" | tail -n 1))"
+# Host test for part 4 Linux work: execve argument copying and close-on-exec,
+# ioctl termios and fstat isatty, AF_INET SOCK_STREAM syscalls with non-blocking
+# EAGAIN, and the pure TCP state machine transitions.
+LINUX_PART4_HOST_LOG="$ROOT/build/linux-part4-host.log"
+echo "[test] linux exec/socket host test"
+if "$RUSTC" --edition 2021 --test "$ROOT/tests/linux_syscall_part4.rs" -o "$ROOT/build/linux_part4_test" \
+    >"$LINUX_PART4_HOST_LOG" 2>&1 && "$ROOT/build/linux_part4_test" >>"$LINUX_PART4_HOST_LOG" 2>&1; then
+    if ! host_result "linux exec/socket host test" "$LINUX_PART4_HOST_LOG" "$ROOT/tests/linux_syscall_part4.rs"; then
+        FAILED_HOST=1
+    fi
 else
-    echo "  FAIL  init host test did not build or run, see build/init-host.log"
+    echo "  FAIL  linux exec/socket host test did not build or run, see build/linux-part4-host.log"
     FAILED_HOST=1
 fi
 

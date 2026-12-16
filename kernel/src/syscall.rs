@@ -426,10 +426,16 @@ impl linux_syscall::Services for LinuxServices {
         let Some(bytes) = copy_user_bytes(self.root, address, length, false) else {
             return Err(linux_syscall::EFAULT);
         };
+        let onlcr = process::linux_onlcr(self.index);
         paging::user_access_begin();
-        let written = write_serial(bytes);
+        for byte in bytes {
+            if *byte == b'\n' && onlcr {
+                serial::write_byte(b'\r');
+            }
+            serial::write_byte(*byte);
+        }
         paging::user_access_end();
-        Ok(written)
+        Ok(length)
     }
 
     fn console_read(&mut self, address: u64, length: u64) -> Result<u64, i64> {
@@ -583,6 +589,18 @@ impl linux_syscall::Services for LinuxServices {
                 let entry = crate::vfs::stat(&path).ok_or(linux_syscall::ENOENT)?;
                 Ok(Self::stat_entry(&entry))
             }
+            linux_syscall::FdKind::Socket => {
+                let now = crate::clock::now().unix();
+                Ok(linux_syscall::Stat {
+                    nlink: 1,
+                    mode: 0o140000 | 0o600,
+                    blksize: 4096,
+                    atime_sec: now,
+                    mtime_sec: now,
+                    ctime_sec: now,
+                    ..linux_syscall::Stat::default()
+                })
+            }
         }
     }
 
@@ -727,9 +745,130 @@ impl linux_syscall::Services for LinuxServices {
     fn brk(&mut self, requested: u64) -> u64 {
         process::brk(self.index, requested)
     }
+
+    fn termios(&mut self) -> Result<linux_syscall::Termios, i64> {
+        process::linux_termios(self.index).ok_or(linux_syscall::ENOTTY)
+    }
+
+    fn set_termios(&mut self, termios: linux_syscall::Termios) -> Result<(), i64> {
+        if process::linux_set_termios(self.index, termios) {
+            Ok(())
+        } else {
+            Err(linux_syscall::ENOTTY)
+        }
+    }
+
+    fn close_cloexec_fds(&mut self) -> usize {
+        process::linux_close_cloexec(self.index)
+    }
+
+    fn execve(
+        &mut self,
+        path: &str,
+        argv: &[&[u8]],
+        envp: &[&[u8]],
+    ) -> Result<linux_syscall::ExecImage, i64> {
+        crate::user::exec_linux_path(self.index, path, argv, envp)
+    }
+
+    fn socket(&mut self, nonblocking: bool, cloexec: bool) -> Result<u64, i64> {
+        let id = crate::net::socket::create(self.index, nonblocking)?;
+        let flags = (if nonblocking { linux_syscall::O_NONBLOCK } else { 0 })
+            | (if cloexec { linux_syscall::O_CLOEXEC } else { 0 });
+        match process::linux_fd_alloc_socket(self.index, flags, id) {
+            Some(fd) => Ok(fd),
+            None => {
+                crate::net::socket::release(id);
+                Err(linux_syscall::EMFILE)
+            }
+        }
+    }
+
+    fn socket_bind(&mut self, fd: u64, address: [u8; 4], port: u16) -> Result<(), i64> {
+        let id = self.socket_id(fd)?;
+        crate::net::socket::bind(id, address, port)
+    }
+
+    fn socket_listen(&mut self, fd: u64, backlog: u32) -> Result<(), i64> {
+        let id = self.socket_id(fd)?;
+        crate::net::socket::listen(id, backlog)
+    }
+
+    fn socket_connect(&mut self, fd: u64, address: [u8; 4], port: u16) -> Result<(), i64> {
+        let id = self.socket_id(fd)?;
+        crate::net::socket::connect(id, address, port)
+    }
+
+    fn socket_accept(&mut self, fd: u64) -> Result<(u64, Option<linux_syscall::SockAddrIn>), i64> {
+        let id = self.socket_id(fd)?;
+        let (child, peer) = crate::net::socket::accept(id)?;
+        match process::linux_fd_alloc_socket(self.index, 0, child) {
+            Some(new_fd) => Ok((new_fd, peer)),
+            None => {
+                crate::net::socket::release(child);
+                Err(linux_syscall::EMFILE)
+            }
+        }
+    }
+
+    fn socket_sendto(
+        &mut self,
+        fd: u64,
+        address: u64,
+        count: u64,
+        _flags: u32,
+        _destination: Option<linux_syscall::SockAddrIn>,
+    ) -> Result<u64, i64> {
+        let id = self.socket_id(fd)?;
+        if count == 0 {
+            return Ok(0);
+        }
+        let Some(source) = copy_user_bytes(self.root, address, count, false) else {
+            return Err(linux_syscall::EFAULT);
+        };
+        let mut data = alloc::vec![0u8; count as usize];
+        paging::user_access_begin();
+        data.copy_from_slice(source);
+        paging::user_access_end();
+        match crate::net::socket::send(id, &data) {
+            Ok(bytes) => Ok(bytes as u64),
+            Err(errno) => Err(errno),
+        }
+    }
+
+    fn socket_recvfrom(
+        &mut self,
+        fd: u64,
+        address: u64,
+        count: u64,
+        _flags: u32,
+    ) -> Result<(u64, Option<linux_syscall::SockAddrIn>), i64> {
+        let id = self.socket_id(fd)?;
+        if count == 0 {
+            return Ok((0, crate::net::socket::peer(id)));
+        }
+        let mut buffer = alloc::vec![0u8; count as usize];
+        let amount = crate::net::socket::recv(id, &mut buffer)?;
+        if amount > 0 && !self.write_user_bytes(address, &buffer[..amount]) {
+            return Err(linux_syscall::EFAULT);
+        }
+        Ok((amount as u64, crate::net::socket::peer(id)))
+    }
 }
 
-fn dispatch_linux(number: u64, args: [u64; 6]) -> u64 {
+impl LinuxServices {
+    fn socket_id(&self, fd: u64) -> Result<usize, i64> {
+        match process::linux_fd(self.index, fd) {
+            linux_syscall::FdKind::Closed => Err(linux_syscall::EBADF),
+            linux_syscall::FdKind::Socket => {
+                process::linux_fd_socket(self.index, fd).ok_or(linux_syscall::EBADF)
+            }
+            _ => Err(linux_syscall::ENOTSOCK),
+        }
+    }
+}
+
+fn dispatch_linux(number: u64, args: [u64; 6], frame: *mut SyscallFrame) -> u64 {
     let Some(index) = process::current_index() else {
         return (-linux_syscall::ENOSYS) as u64;
     };
@@ -744,6 +883,30 @@ fn dispatch_linux(number: u64, args: [u64; 6]) -> u64 {
     match linux_syscall::dispatch(number, args, bounds, &mut services) {
         linux_syscall::Outcome::Return(value) => value as u64,
         linux_syscall::Outcome::Exit(code) => sched::exit_code(code),
+        linux_syscall::Outcome::Exec(image) => {
+            if !frame.is_null() {
+                // SAFETY: the assembly stub owns this live frame on the current
+                // kernel stack and reads it back before sysretq.
+                unsafe {
+                    let frame = &mut *frame;
+                    frame.rip = image.entry;
+                    frame.user_rsp = image.stack;
+                    frame.rbx = 0;
+                    frame.rdx = 0;
+                    frame.rsi = 0;
+                    frame.rdi = 0;
+                    frame.rbp = 0;
+                    frame.r8 = 0;
+                    frame.r9 = 0;
+                    frame.r10 = 0;
+                    frame.r12 = 0;
+                    frame.r13 = 0;
+                    frame.r14 = 0;
+                    frame.r15 = 0;
+                }
+            }
+            0
+        }
     }
 }
 
@@ -1059,6 +1222,6 @@ pub extern "C" fn angel_syscall_dispatch(frame: *mut SyscallFrame) -> u64 {
         }
         _ => ERROR,
     },
-        || dispatch_linux(number, [rdi, rsi, rdx, r10, r8, r9]),
+        || dispatch_linux(number, [rdi, rsi, rdx, r10, r8, r9], frame),
     )
 }

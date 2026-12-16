@@ -87,6 +87,10 @@ struct OpenFile {
 static LINUX_OPEN: SpinLock<[Option<OpenFile>; MAX_PROCESSES * MAX_FDS]> =
     SpinLock::new([const { None }; MAX_PROCESSES * MAX_FDS]);
 
+/// Per-process console termios flags changed through ioctl(TCSETS).
+static LINUX_TERMIOS: SpinLock<[linux_syscall::Termios; MAX_PROCESSES]> =
+    SpinLock::new([const { linux_syscall::Termios::console() }; MAX_PROCESSES]);
+
 /// Anonymous private mappings created through Linux mmap. munmap accepts only
 /// a range that matches one complete entry.
 const MAX_LINUX_MAPS: usize = 32;
@@ -120,6 +124,10 @@ fn clear_linux_maps(index: usize) {
 fn clear_linux_state(index: usize) {
     clear_linux_open(index);
     clear_linux_maps(index);
+    if index < MAX_PROCESSES {
+        LINUX_TERMIOS.lock()[index] = linux_syscall::Termios::console();
+    }
+    crate::net::socket::release_owner(index);
 }
 
 pub fn allocate(parent: u32, root: u64, name: &str, uid: u32, gid: u32) -> Option<usize> {
@@ -232,18 +240,130 @@ pub fn linux_fd_alloc(index: usize, flags: u32) -> Option<u64> {
     }
 }
 
-/// Close a Linux descriptor and drop its open file, if any.
+/// Allocate the lowest closed Linux descriptor to a socket.
+pub fn linux_fd_alloc_socket(index: usize, flags: u32, socket_id: usize) -> Option<u64> {
+    if index >= MAX_PROCESSES {
+        None
+    } else {
+        PROCESSES[index]
+            .linux_fds
+            .allocate_socket(flags, socket_id)
+    }
+}
+
+/// Kernel socket id behind a Linux socket descriptor.
+pub fn linux_fd_socket(index: usize, fd: u64) -> Option<usize> {
+    if index >= MAX_PROCESSES {
+        None
+    } else {
+        PROCESSES[index].linux_fds.socket_id(fd)
+    }
+}
+
+/// Close a Linux descriptor and drop its open file or socket, if any.
 pub fn linux_fd_close(index: usize, fd: u64) -> bool {
     if index >= MAX_PROCESSES {
         return false;
     }
+    let was_socket = PROCESSES[index].linux_fds.kind(fd) == FdKind::Socket;
+    let socket_id = PROCESSES[index].linux_fds.socket_id(fd);
     let closed = PROCESSES[index].linux_fds.close(fd);
     if closed {
         if let Some(slot) = linux_slot(index, fd) {
             LINUX_OPEN.lock()[slot] = None;
         }
+        if was_socket {
+            if let Some(id) = socket_id {
+                crate::net::socket::release(id);
+            }
+        }
     }
     closed
+}
+
+/// Close every descriptor marked close-on-exec after a successful execve and
+/// release the resources behind it. Returns the number of closed slots.
+pub fn linux_close_cloexec(index: usize) -> usize {
+    if index >= MAX_PROCESSES {
+        return 0;
+    }
+    let mut candidates = [0u64; MAX_FDS];
+    let mut count = 0usize;
+    for fd in 0..MAX_FDS {
+        let fd = fd as u64;
+        if PROCESSES[index].linux_fds.kind(fd) == FdKind::Closed {
+            continue;
+        }
+        if PROCESSES[index].linux_fds.flags(fd) & linux_syscall::O_CLOEXEC != 0 {
+            candidates[count] = fd;
+            count += 1;
+        }
+    }
+    let mut closed = 0usize;
+    for fd in &candidates[..count] {
+        if linux_fd_close(index, *fd) {
+            closed += 1;
+        }
+    }
+    closed
+}
+
+/// Console termios flags of one Linux process.
+pub fn linux_termios(index: usize) -> Option<linux_syscall::Termios> {
+    if index >= MAX_PROCESSES {
+        None
+    } else {
+        Some(LINUX_TERMIOS.lock()[index])
+    }
+}
+
+pub fn linux_set_termios(index: usize, termios: linux_syscall::Termios) -> bool {
+    if index >= MAX_PROCESSES {
+        false
+    } else {
+        LINUX_TERMIOS.lock()[index] = termios;
+        true
+    }
+}
+
+/// True when the process console translates `\n` to `\r\n` on output.
+pub fn linux_onlcr(index: usize) -> bool {
+    if index >= MAX_PROCESSES {
+        true
+    } else {
+        LINUX_TERMIOS.lock()[index].onlcr()
+    }
+}
+
+/// Swap in a new address space after execve and reset the Linux per-process
+/// image state (brk and mmap records). Credentials, descriptors, sockets and
+/// termios stay as they are. Returns the old root so the caller can free it.
+pub fn linux_replace_root(index: usize, new_root: u64, name: &str) -> Option<u64> {
+    if index >= MAX_PROCESSES || new_root == 0 {
+        return None;
+    }
+    let old = PROCESSES[index].root.swap(new_root, Ordering::AcqRel);
+    PROCESSES[index].next_mmap.store(MMAP_BASE, Ordering::Release);
+    PROCESSES[index].brk.store(BRK_BASE, Ordering::Release);
+    let base = index * MAX_LINUX_MAPS;
+    let mut maps = LINUX_MAPS.lock();
+    for slot in &mut maps[base..base + MAX_LINUX_MAPS] {
+        *slot = None;
+    }
+    drop(maps);
+    // SAFETY: only this process's own thread is running execve; the name bytes
+    // are written before the syscall returns to ring 3.
+    unsafe {
+        let slot = &PROCESSES[index] as *const Process as *mut Process;
+        (*slot).name = [0; 16];
+        let bytes = name.as_bytes();
+        let count = bytes.len().min(15);
+        for offset in 0..count {
+            (*slot).name[offset] = bytes[offset];
+        }
+    }
+    fence(Ordering::SeqCst);
+    Some(old)
 }
 
 /// Bind a path to an allocated descriptor slot.

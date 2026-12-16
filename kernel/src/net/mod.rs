@@ -21,6 +21,9 @@ pub mod ethernet;
 pub mod icmp;
 pub mod ipv4;
 pub mod packet;
+pub mod socket;
+pub mod tcp;
+pub mod tcp_core;
 pub mod udp;
 mod tests;
 
@@ -361,10 +364,17 @@ fn handle_ipv4(source_mac: Mac, payload: &[u8]) {
         IPV4_NOT_OURS.fetch_add(1, Ordering::Relaxed);
         return;
     }
+    // Learn the sender's MAC for every IPv4 frame we accept; TCP replies to a
+    // just-arrived SYN must find the peer in the cache.
+    CACHE.lock().insert(header.source, source_mac, now_ms());
     match header.protocol {
         ipv4::PROTOC_ICMP => {}
         ipv4::PROTOC_UDP => {
             handle_udp(header.source, body);
+            return;
+        }
+        ipv4::PROTOC_TCP => {
+            socket::handle_segment(header.source, body);
             return;
         }
         _ => {
@@ -523,6 +533,50 @@ fn next_hop(destination: Ipv4, config: &Config) -> Ipv4 {
     } else {
         config.gateway
     }
+}
+
+/// Send one already-built TCP segment over the Ethernet/IPv4 path. The next
+/// hop must already be cached; a missing entry sends an ARP request and returns
+/// false so the socket layer can retry without blocking inside `poll`.
+pub(crate) fn tcp_send_frame(local_ip: Ipv4, remote_ip: Ipv4, segment: &[u8]) -> bool {
+    if !e1000::is_ready() {
+        return false;
+    }
+    let config = *CONFIG.lock();
+    let source_ip = if local_ip == [0, 0, 0, 0] {
+        config.address
+    } else {
+        local_ip
+    };
+    let target_ip = next_hop(remote_ip, &config);
+    let now = now_ms();
+    let target_mac = match CACHE.lock().lookup(target_ip, now) {
+        Some(mac) => mac,
+        None => {
+            let _ = request_arp(target_ip, &config);
+            return false;
+        }
+    };
+    let mut frame = Packet::new();
+    let built = ethernet::write(
+        &mut frame,
+        target_mac,
+        our_mac(),
+        ethernet::ETHERTYPE_IPV4,
+    ) && ipv4::write(
+        &mut frame,
+        source_ip,
+        remote_ip,
+        ipv4::PROTOC_TCP,
+        IP_TTL,
+        next_identification(),
+        segment.len(),
+    ) && frame.push(segment)
+        && frame.pad_to_min();
+    if !built {
+        return false;
+    }
+    send(frame.as_slice())
 }
 
 fn transmit_udp(
