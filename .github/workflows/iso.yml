@@ -1,8 +1,9 @@
 name: iso
 
-# Build one hybrid UEFI ISO on a clean runner, prove that it reaches the shell
-# prompt in QEMU + OVMF with no disk, and upload the ISO, its checksum, the
-# serial logs, the shell screenshot and proof.txt as one artifact.
+# Build one hybrid UEFI ISO on a clean runner, prove in QEMU + OVMF with no disk
+# that the CD boot refuses writes as read-only and that a USB image written with
+# dd keeps a file across a reboot, and upload the ISO, its checksum, the serial
+# logs, the shell screenshots, iso-layout.txt and proof.txt as one artifact.
 #
 # The ISO is not signed: no release signing key is available to this workflow.
 #
@@ -16,6 +17,7 @@ on:
     branches:
       - main
       - ci/iso
+      - ci/iso-persist
     paths:
       - '.github/workflows/iso.yml'
       - 'scripts/make-iso.sh'
@@ -97,9 +99,21 @@ jobs:
           set -euo pipefail
           timeout 1800s bash scripts/make-iso.sh
 
-      - name: prove the ISO boots with OVMF and no disk
+      - name: check the ISO layout
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          test -s dist/iso-layout.txt
+          grep -q "GPT partname local :.*AngelData" dist/iso-layout.txt
+          grep -q "^label      AngelData$" dist/iso-layout.txt
+          grep -q "^size       17.0 MiB" dist/iso-layout.txt
+          grep -q "El Torito boot img :   1  UEFI" dist/iso-layout.txt
+          echo "[iso] layout check PASS: AngelData 17.0 MiB and UEFI El Torito entry present"
+          sed -n '/== AngelData partition ==/,$p' dist/iso-layout.txt
+
+      - name: prove CD read-only and USB persistence with OVMF and no disk
         id: proof
-        timeout-minutes: 8
+        timeout-minutes: 10
         run: |
           set -euo pipefail
           iso="${{ steps.build.outputs.iso }}"
@@ -107,7 +121,7 @@ jobs:
             echo "the build step did not report an ISO" >&2
             exit 1
           fi
-          timeout 180s bash scripts/iso-boot-proof.sh "$iso"
+          timeout 300s bash scripts/iso-boot-proof.sh "$iso"
 
       - name: summary
         if: always()
@@ -135,6 +149,12 @@ jobs:
               echo "ISO: \`$iso\` — $bytes bytes ($mib MiB)"
               echo
             fi
+            if [ -f dist/iso-layout.txt ]; then
+              echo '```'
+              sed -n '/== AngelData partition ==/,$p' dist/iso-layout.txt
+              echo '```'
+              echo
+            fi
             echo "Signed: no. No release signing key is available in this repository, so the ISO is unsigned and no public key is published with it."
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -153,8 +173,11 @@ jobs:
             dist/serial-clean.log
             dist/usb-serial.log
             dist/usb-serial-clean.log
+            dist/usb-reboot-serial.log
+            dist/usb-reboot-serial-clean.log
             dist/shell.png
             dist/usb-shell.png
+            dist/usb-reboot-shell.png
             dist/proof.txt
           if-no-files-found: warn
           retention-days: 30

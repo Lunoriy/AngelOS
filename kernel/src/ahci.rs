@@ -54,8 +54,10 @@ const GHC_IE: u32 = 1 << 1;
 // no per-command interrupt bit in the header; completion interrupts come from
 // PxIE plus the I bit of the last PRD entry.
 const CMD_CFL_DWORDS: u32 = 5;
+const CMD_ATAPI: u32 = 1 << 5;
 const CMD_WRITE: u32 = 1 << 6;
 const CMD_CLEAR_BUSY: u32 = 1 << 10;
+const CMD_TABLE_ACMD: u64 = 0x40;
 const PORT_IE_DHRS: u32 = 1 << 0;
 const PORT_IE_DPS: u32 = 1 << 5;
 const PORT_IE_TFES: u32 = 1 << 30;
@@ -67,6 +69,7 @@ const IS_TFES: u32 = 1 << 30;
 // PxIS bit 0 is DHRS (D2H Register FIS received), a normal completion flag.
 // Errors are reported through TFES and the task-file ERR bit, not bit 0.
 const SATA_SIG_ATA: u32 = 0x0000_0101;
+const SATA_SIG_ATAPI: u32 = 0xEB14_0101;
 
 const WAIT_SPINS: usize = 2_000_000;
 
@@ -113,6 +116,7 @@ pub struct Info {
     pub implemented_ports: u32,
     pub port: u8,
     pub signature: u32,
+    pub atapi: bool,
     pub ssts: u32,
     pub tfd: u32,
     pub sector_read: bool,
@@ -146,6 +150,7 @@ impl Info {
         implemented_ports: 0,
         port: 0xff,
         signature: 0,
+        atapi: false,
         ssts: 0,
         tfd: 0,
         sector_read: false,
@@ -488,6 +493,149 @@ fn transfer(
     Err(TransferError::Timeout)
 }
 
+/// Program one ATAPI PACKET command with a DMA data stage. The packet lives in
+/// the command table ACMD field at 0x40 and the PRDT starts at 0x80, so the
+/// command table layout matches the one the ATA path uses.
+fn atapi_command(
+    base: u64,
+    port: u8,
+    cdb: &[u8; 12],
+    buffer: &mut dma::Buffer,
+    bytes: usize,
+    read: bool,
+) -> Result<u32, TransferError> {
+    if bytes == 0 || bytes > dma::PAGE_BYTES || bytes % 512 != 0 {
+        return Err(refuse(TransferError::Plan(prdt::PlanError::Overlong)));
+    }
+    let mut entries = [prdt::Entry::ZERO; PRD_ENTRIES_PER_TRANSFER];
+    let plan = match prdt::build(buffer.address(), bytes, dma::PAGE_BYTES, &mut entries) {
+        Ok(plan) => plan,
+        Err(error) => return Err(refuse(TransferError::Plan(error))),
+    };
+    let prdtl = plan.prdtl();
+    if let Err(error) = prdt::check_prdtl(plan, prdtl) {
+        return Err(refuse(TransferError::Plan(error)));
+    }
+    if !wait_port_ready(base, port) {
+        LAST_TFD.store(mmio_read32(base, port_offset(port) + PX_TFD), Ordering::Relaxed);
+        return Err(refuse(TransferError::NotReady));
+    }
+    let pbase = port_offset(port);
+    let cmd = page_address(ptr::addr_of!(CMD_LIST));
+    let table = page_address(ptr::addr_of!(TABLE));
+    clear_page(cmd);
+    clear_page(page_address(ptr::addr_of!(FIS)));
+    clear_page(table);
+    mmio_write32(base, pbase + PX_IS, 0xFFFF_FFFF);
+    mmio_write32(base, pbase + PX_SERR, 0xFFFF_FFFF);
+    let flags = CMD_CFL_DWORDS
+        | CMD_CLEAR_BUSY
+        | CMD_ATAPI
+        | if read { 0 } else { CMD_WRITE };
+    unsafe {
+        ptr::write_volatile(cmd as *mut u32, flags | ((prdtl as u32) << 16));
+        ptr::write_volatile((cmd + 4) as *mut u32, 0);
+        ptr::write_volatile((cmd + 8) as *mut u32, table as u32);
+        ptr::write_volatile((cmd + 12) as *mut u32, (table >> 32) as u32);
+    }
+    // H2D Register FIS for PACKET (0xA0): feature bit 0 selects DMA and the
+    // byte count limit sits in LBA mid/high (FIS bytes 5 and 6).
+    unsafe {
+        ptr::write_volatile((table + 0) as *mut u8, 0x27);
+        ptr::write_volatile((table + 1) as *mut u8, 0x80);
+        ptr::write_volatile((table + 2) as *mut u8, 0xA0);
+        ptr::write_volatile((table + 3) as *mut u8, 0x01);
+        ptr::write_volatile((table + 4) as *mut u8, 0);
+        ptr::write_volatile((table + 5) as *mut u8, bytes as u8);
+        ptr::write_volatile((table + 6) as *mut u8, (bytes >> 8) as u8);
+        ptr::write_volatile((table + 7) as *mut u8, 0x40);
+        let mut index = 0usize;
+        while index < cdb.len() {
+            ptr::write_volatile((table + CMD_TABLE_ACMD + index as u64) as *mut u8, cdb[index]);
+            index += 1;
+        }
+    }
+    let mut index = 0;
+    while index < plan.count {
+        let entry = entries[index];
+        let at = table + prdt::PRDT_OFFSET as u64 + index as u64 * prdt::PRD_ENTRY_BYTES as u64;
+        unsafe {
+            ptr::write_volatile(at as *mut u64, entry.address);
+            ptr::write_volatile((at + 8) as *mut u32, 0);
+            ptr::write_volatile((at + 12) as *mut u32, entry.dbc());
+        }
+        index += 1;
+    }
+    mmio_write32(base, pbase + PX_CI, COMMAND_SLOT);
+    for _ in 0..WAIT_SPINS {
+        if mmio_read32(base, pbase + PX_CI) & COMMAND_SLOT == 0 {
+            let status = mmio_read32(base, pbase + PX_IS);
+            let tfd = mmio_read32(base, pbase + PX_TFD);
+            let word = unsafe { ptr::read_volatile((cmd + 4) as *const u32) };
+            let prdbc_high = word >> 16;
+            let prdbc = if prdbc_high != 0 { prdbc_high } else { word & 0xFFFF };
+            let dw0 = unsafe { ptr::read_volatile(cmd as *const u32) };
+            LAST_PRDTL.store(dw0 >> 16, Ordering::Relaxed);
+            LAST_PRDBC.store(prdbc, Ordering::Relaxed);
+            LAST_TFD.store(tfd, Ordering::Relaxed);
+            if status & IS_TFES != 0 || tfd & TFD_ERR != 0 {
+                FAILED.fetch_add(1, Ordering::Relaxed);
+                return Err(TransferError::Port);
+            }
+            if prdbc as usize > bytes {
+                FAILED.fetch_add(1, Ordering::Relaxed);
+                return Err(refuse(TransferError::Overrun(prdbc)));
+            }
+            TRANSFERS.fetch_add(1, Ordering::Relaxed);
+            return Ok(prdbc);
+        }
+        core::hint::spin_loop();
+    }
+    FAILED.fetch_add(1, Ordering::Relaxed);
+    Err(TransferError::Timeout)
+}
+
+/// Read one 512-byte sector from the ATAPI CD-ROM by reading the 2048-byte
+/// CD sector that contains it and slicing out the requested block.
+pub fn cd_read_sector(lba: u64, out: &mut [u8; 512]) -> bool {
+    let info = unsafe { INFO };
+    if !info.found || info.port == 0xFF || !info.atapi {
+        return false;
+    }
+    let Some(byte_offset) = lba.checked_mul(512) else {
+        return false;
+    };
+    let block = byte_offset / 2048;
+    if block > u32::MAX as u64 {
+        return false;
+    }
+    let within = (byte_offset % 2048) as usize;
+    let Some(mut buffer) = dma::Buffer::acquire() else {
+        refuse(TransferError::DmaUnavailable);
+        return false;
+    };
+    buffer.zero();
+    let cdb = [
+        0x28,
+        0,
+        (block >> 24) as u8,
+        (block >> 16) as u8,
+        (block >> 8) as u8,
+        block as u8,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+    ];
+    if atapi_command(info.bar, info.port, &cdb, &mut buffer, 2048, true).is_err() {
+        return false;
+    }
+    out.copy_from_slice(&buffer.as_slice()[within..within + 512]);
+    true
+}
+
 /// Issue one non-NCQ READ DMA EXT for one 512-byte sector.
 fn read_sector_raw(base: u64, port: u8, lba: u64, out: &mut [u8; 512], interrupt: bool) -> bool {
     let Some(mut buffer) = dma::Buffer::acquire() else {
@@ -532,7 +680,7 @@ fn write_sector_raw(base: u64, port: u8, lba: u64, input: &[u8; 512]) -> bool {
 /// for a transfer larger than the buffer it owns.
 pub fn read_sectors(lba: u64, out: &mut [u8]) -> Result<usize, TransferError> {
     let info = unsafe { INFO };
-    if !info.found || info.port == 0xFF {
+    if !info.found || info.port == 0xFF || info.atapi {
         return Err(TransferError::NotReady);
     }
     if out.is_empty() || out.len() > dma::PAGE_BYTES {
@@ -552,7 +700,7 @@ pub fn read_sectors(lba: u64, out: &mut [u8]) -> Result<usize, TransferError> {
 /// by one DMA page, and the caller must flush before calling the write durable.
 pub fn write_sectors(lba: u64, input: &[u8]) -> Result<usize, TransferError> {
     let info = unsafe { INFO };
-    if !info.found || info.port == 0xFF {
+    if !info.found || info.port == 0xFF || info.atapi {
         return Err(TransferError::NotReady);
     }
     if input.is_empty() || input.len() > dma::PAGE_BYTES {
@@ -839,7 +987,7 @@ pub fn transfer_test() -> TransferReport {
         error: "AHCI port is not initialized",
     };
     let info = unsafe { INFO };
-    if !info.found || info.port == 0xFF {
+    if !info.found || info.port == 0xFF || info.atapi {
         report.checks = 1;
         report.failures = 1;
         return report;
@@ -915,7 +1063,7 @@ pub fn transfer_test() -> TransferReport {
 /// the directory store writes its small record area serially and flushes it.
 pub fn write_sector(lba: u64, input: &[u8; 512]) -> bool {
     let info = unsafe { INFO };
-    if !info.found || info.port == 0xFF {
+    if !info.found || info.port == 0xFF || info.atapi {
         return false;
     }
     write_sector_raw(info.bar, info.port, lba, input)
@@ -924,7 +1072,7 @@ pub fn write_sector(lba: u64, input: &[u8; 512]) -> bool {
 /// Flush the drive's volatile write cache after a persistence commit.
 pub fn flush_cache() -> bool {
     let info = unsafe { INFO };
-    if !info.found || info.port == 0xFF {
+    if !info.found || info.port == 0xFF || info.atapi {
         return false;
     }
     flush_port(info.port)
@@ -981,31 +1129,46 @@ pub fn init() -> Info {
     let ghc = mmio_read32(abar, HBA_GHC);
     mmio_write32(abar, HBA_GHC, ghc | (1 << 31));
 
-    let mut chosen = None;
+    let mut ata = None;
+    let mut atapi = None;
     for port in 0..ports as u8 {
         if implemented & (1 << port) == 0 {
             continue;
         }
         let ssts = mmio_read32(abar, port_offset(port) + PX_SSTS);
         let signature = mmio_read32(abar, port_offset(port) + PX_SIG);
-        if ssts & 0xF == 3 && signature == SATA_SIG_ATA {
-            chosen = Some((port, ssts, signature));
-            break;
+        if ssts & 0xF != 3 {
+            continue;
+        }
+        if signature == SATA_SIG_ATA && ata.is_none() {
+            ata = Some((port, ssts, signature));
+        } else if signature == SATA_SIG_ATAPI && atapi.is_none() {
+            atapi = Some((port, ssts, signature));
         }
     }
-    let Some((port, ssts, signature)) = chosen else {
-        report.error = "no ATA disk on an implemented AHCI port";
+    let Some((port, ssts, signature, is_atapi)) = ata
+        .map(|item| (item.0, item.1, item.2, false))
+        .or_else(|| atapi.map(|item| (item.0, item.1, item.2, true)))
+    else {
+        report.error = "no ATA disk or ATAPI CD-ROM on an implemented AHCI port";
         unsafe { INFO = report };
         return report;
     };
     report.port = port;
     report.ssts = ssts;
     report.signature = signature;
+    report.atapi = is_atapi;
     let cmd = page_address(ptr::addr_of!(CMD_LIST));
     let fis = page_address(ptr::addr_of!(FIS));
     if !start_port(abar, port, cmd, fis) {
         report.error = "AHCI port did not enter ST/FRE state";
         report.tfd = mmio_read32(abar, port_offset(port) + PX_TFD);
+        unsafe { INFO = report };
+        return report;
+    }
+    if is_atapi {
+        report.error = "";
+        report.sector_read = true;
         unsafe { INFO = report };
         return report;
     }
@@ -1059,11 +1222,23 @@ pub fn init() -> Info {
     report
 }
 
+/// True when an ATA disk port is active and can take READ/WRITE DMA EXT.
+pub fn ata_available() -> bool {
+    let info = unsafe { INFO };
+    info.found && info.port != 0xFF && !info.atapi
+}
+
+/// True when an ATAPI CD-ROM port is active. The media is read-only.
+pub fn atapi_available() -> bool {
+    let info = unsafe { INFO };
+    info.found && info.port != 0xFF && info.atapi
+}
+
 /// Read one sector through the already-configured port. Used by the future GPT
 /// parser; this function never writes to the disk.
 pub fn read_sector(lba: u64, out: &mut [u8; 512]) -> bool {
     let info = unsafe { INFO };
-    if !info.found || info.port == 0xFF {
+    if !info.found || info.port == 0xFF || info.atapi {
         return false;
     }
     read_sector_raw(info.bar, info.port, lba, out, false)

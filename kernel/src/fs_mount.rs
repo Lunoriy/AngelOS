@@ -50,7 +50,7 @@ impl BlockDevice for AhciDisk {
             return Err(FsError::Io);
         }
         let mut sector = [0u8; SECTOR];
-        if !block::read_sector(block::Device::Ahci, self.base + lba, &mut sector) {
+        if !block::read_sector(block::boot_device(), self.base + lba, &mut sector) {
             return Err(FsError::Io);
         }
         out.copy_from_slice(&sector);
@@ -63,14 +63,19 @@ impl BlockDevice for AhciDisk {
         }
         let mut sector = [0u8; SECTOR];
         sector.copy_from_slice(data);
-        if !block::write_sector(block::Device::Ahci, self.base + lba, &sector) {
+        if !block::write_sector(block::boot_device(), self.base + lba, &sector) {
             return Err(FsError::Io);
         }
         Ok(())
     }
 
     fn flush(&mut self) -> Result<(), FsError> {
-        block::flush(block::Device::Ahci).map_err(|_| FsError::Io)
+        if block::boot_read_only() {
+            // Nothing was written on read-only media, so there is nothing to
+            // flush and unmount stays possible.
+            return Ok(());
+        }
+        block::flush(block::boot_device()).map_err(|_| FsError::Io)
     }
 }
 
@@ -271,10 +276,16 @@ pub fn read_at(path: &str, offset: usize, out: &mut [u8]) -> Result<usize, &'sta
 }
 
 pub fn create_file(path: &str, uid: u32, gid: u32, mode: u16) -> Result<(), &'static str> {
+    if block::boot_read_only() {
+        return Err("read-only media (CD-ROM)");
+    }
     with_volume(&|volume| volume.create_file(path, uid, gid, mode).map(|_| ()))
 }
 
 pub fn mkdir(path: &str, uid: u32, gid: u32, mode: u16) -> Result<(), &'static str> {
+    if block::boot_read_only() {
+        return Err("read-only media (CD-ROM)");
+    }
     with_volume(&|volume| volume.mkdir(path, uid, gid, mode).map(|_| ()))
 }
 
@@ -287,6 +298,9 @@ pub fn chown(path: &str, uid: Option<u32>, gid: Option<u32>) -> Result<(), &'sta
 }
 
 pub fn write_file(path: &str, data: &[u8]) -> Result<(), &'static str> {
+    if block::boot_read_only() {
+        return Err("read-only media (CD-ROM)");
+    }
     with_volume(&|volume| volume.write_file(path, data))
 }
 
@@ -307,10 +321,16 @@ pub fn rename(from: &str, to: &str) -> Result<(), &'static str> {
 }
 
 pub fn unlink(path: &str) -> Result<(), &'static str> {
+    if block::boot_read_only() {
+        return Err("read-only media (CD-ROM)");
+    }
     with_volume(&|volume| volume.unlink(path))
 }
 
 pub fn rmdir(path: &str) -> Result<(), &'static str> {
+    if block::boot_read_only() {
+        return Err("read-only media (CD-ROM)");
+    }
     with_volume(&|volume| volume.rmdir(path))
 }
 

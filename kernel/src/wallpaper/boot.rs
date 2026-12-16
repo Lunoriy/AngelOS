@@ -63,7 +63,7 @@ struct DiskReader;
 
 impl SectorReader for DiskReader {
     fn read(&mut self, lba: u64, out: &mut [u8; plan::SECTOR_BYTES]) -> bool {
-        block::read_sector(block::Device::Ahci, lba, out)
+        block::read_sector(block::boot_device(), lba, out)
     }
 }
 

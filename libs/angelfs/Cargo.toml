@@ -10,3 +10,11 @@ name = "angelfs"
 path = "src/lib.rs"
 
 [dependencies]
+
+[features]
+host-tool = []
+
+[[bin]]
+name = "angelfs-format"
+path = "src/bin/angelfs-format.rs"
+required-features = ["host-tool"]

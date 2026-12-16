@@ -48,6 +48,7 @@ mod browser;
 mod clock;
 mod cpu;
 mod dma;
+mod ehci;
 mod files_ui;
 mod fs_mount;
 mod gfx;
@@ -93,6 +94,7 @@ mod terminal;
 mod uefi;
 mod user;
 mod users;
+mod usb_msc;
 mod vfs;
 mod wallpaper;
 mod xhci;
@@ -477,7 +479,12 @@ fn kernel_main() -> usize {
             "[ ahci ] controller  BAR5={:#x} | version {:#x} | PI={:#x} | port {}",
             ahci.bar, ahci.version, ahci.implemented_ports, ahci.port
         );
-        if ahci.sector_read {
+        if ahci.atapi {
+            kprintln!(
+                "[ ahci ] atapi       ATAPI CD-ROM on port {} | read-only media",
+                ahci.port
+            );
+        } else if ahci.sector_read {
             kprintln!(
                 "[ ahci ] sector 0    read {} bytes | signature {:#06x} | first {:02x} {:02x} {:02x} {:02x}",
                 512,
@@ -545,6 +552,18 @@ fn kernel_main() -> usize {
         }
     } else {
         kprintln!("[ nvme ] storage    unavailable: {}", nvme.error);
+    }
+
+    let ehci = ehci::init();
+    if ehci.found && ehci.ready {
+        kprintln!(
+            "[ ehci ] ready       USB mass storage on port {} | {} sectors x 512 B | writable",
+            ehci.port, ehci.sectors
+        );
+    } else if ehci.found {
+        kprintln!("[ ehci ] unavailable: {}", ehci.error);
+    } else {
+        kprintln!("[ ehci ] storage    unavailable: {}", ehci.error);
     }
 
     let gpt = gpt::init();
@@ -747,16 +766,29 @@ fn kernel_main() -> usize {
     );
     kprintln!("[ vfs ] angelfs    {}", fs_mount::probe());
     if store_ready {
-        kprintln!(
-            "[ vfs ] store      AngelData LBA {} | generation {} | persistent directories: PASS",
-            store_lba, store_generation
-        );
+        if block::boot_read_only() {
+            kprintln!(
+                "[ vfs ] store      AngelData LBA {} | generation {} | read-only media ({}) | writes refused",
+                store_lba,
+                store_generation,
+                block::media_name()
+            );
+        } else {
+            kprintln!(
+                "[ vfs ] store      AngelData LBA {} | generation {} | persistent directories: PASS",
+                store_lba, store_generation
+            );
+        }
         let (files_ready, files_generation, files_error) = store::file_status();
         kprintln!(
             "[ vfs ] files      {} files | ANGELFILE generation {} | persistent file table: {}",
             vfs::file_count(),
             files_generation,
-            if files_ready && files_error == "ok" { "PASS" } else { files_error }
+            if files_ready && files_error == "ok" {
+                "PASS"
+            } else {
+                files_error
+            }
         );
     } else {
         kprintln!("[ vfs ] store      unavailable: {}", store_error);
