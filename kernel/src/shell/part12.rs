@@ -382,6 +382,23 @@ fn command_linux_run(args: &[&str]) {
     }
 }
 
+/// `settings` and Ctrl+S: the settings window on the compositor.
+fn command_settings() {
+    match crate::settings::window::open() {
+        Ok(summary) => crate::kprintln!(
+            "[settings] window    closed after {} action(s)",
+            summary.actions
+        ),
+        Err(reason) => crate::kprintln!("[settings] unavailable: {}", reason),
+    }
+}
+
+/// The password prompt the login work already has. The Account page of the
+/// settings window calls this, so there is one prompt, not two.
+pub fn password_prompt() {
+    command_passwd(&[]);
+}
+
 fn execute(text: &str) {
     let mut args = [""; 8];
     let mut count = 0usize;
@@ -494,6 +511,7 @@ fn execute(text: &str) {
         "layout" => command_layout(args),
         "profile" => command_profile(args),
         "bench" | "perf" => command_bench(args),
+        "settings" => command_settings(),
         "uptime" => print_uptime(),
         "history" => print_history(),
         "version" => print_version(),

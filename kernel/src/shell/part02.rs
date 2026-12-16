@@ -66,6 +66,7 @@ const COMMANDS: &[CommandHelp] = &[
     CommandHelp { name: "dns", argument: Some("<name>|cache"), description: "resolve a name over UDP port 53 or list the TTL cache" },
     CommandHelp { name: "dhcp", argument: None, description: "request an address over DHCP and adopt the lease" },
     CommandHelp { name: "install", argument: None, description: "copy the running boot payload to another AHCI disk (root)" },
+    CommandHelp { name: "settings", argument: None, description: "settings window: appearance, display, network, account, about" },
     CommandHelp { name: "uptime", argument: None, description: "time since boot" },
     CommandHelp { name: "history", argument: None, description: "command history" },
     CommandHelp { name: "version", argument: None, description: "kernel identification" },

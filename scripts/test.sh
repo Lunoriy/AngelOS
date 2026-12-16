@@ -12,9 +12,41 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=scripts/emulator-env.sh
 . "$ROOT/scripts/emulator-env.sh"
+# shellcheck source=scripts/login-input.sh
+. "$ROOT/scripts/login-input.sh"
 
 LOG="$ROOT/build/serial.log"
 mkdir -p "$ROOT/build"
+export PATH="$HOME/.cargo/bin:$PATH"
+
+# Native Git crate on the AngelFS test harness: init, two commits, index bytes,
+# checkout and error paths. The test also exports build/git-test-repo for the
+# real host git check below.
+echo "[test] git host test"
+if ! cargo test -p angelgit --target x86_64-unknown-linux-gnu >"$ROOT/build/git-host.log" 2>&1; then
+    echo "  FAIL  git host test, see build/git-host.log"
+    exit 1
+fi
+echo "[test] git host test: PASS"
+
+# Real Git proof on the exported repository, copied to a temporary directory so
+# host git never sees the project checkout.
+if command -v git >/dev/null 2>&1 && [ -d "$ROOT/build/git-test-repo/.git" ]; then
+    GIT_TMP="$(mktemp -d)"
+    cp -R "$ROOT/build/git-test-repo/." "$GIT_TMP/"
+    if git -C "$GIT_TMP" fsck --strict --no-progress >"$ROOT/build/git-fsck.log" 2>&1 \
+        && git -C "$GIT_TMP" cat-file -p HEAD >/dev/null 2>>"$ROOT/build/git-fsck.log" \
+        && git -C "$GIT_TMP" log --oneline >/dev/null 2>>"$ROOT/build/git-fsck.log"; then
+        echo "[test] git fsck --strict: PASS"
+    else
+        echo "  FAIL  git rejected build/git-test-repo, see build/git-fsck.log"
+        rm -rf "$GIT_TMP"
+        exit 1
+    fi
+    rm -rf "$GIT_TMP"
+else
+    echo "[test] git not installed or export missing: git fsck skipped"
+fi
 
 # The browser's parser, address bar and TLS 1.3 client are plain host crates with
 # no hardware behind them, so they run in a second, before the emulator starts.
@@ -76,7 +108,22 @@ APS=$((CPUS - 1))
 echo "[test] booting AngelOS! (headless, scripted shell input, $CPUS vCPUs)"
 
 (
-    sleep 9
+    # Wait for the first-boot or login prompt instead of a fixed sleep: OVMF
+    # and TCG boot time varies across hosts, and typing before the prompt loses
+    # the first password characters.
+    for _ in $(seq 1 240); do
+        if grep -qF "New password:" "$LOG" 2>/dev/null ||
+            grep -qF "angelos login:" "$LOG" 2>/dev/null; then
+            break
+        fi
+        sleep 0.25
+    done
+    sleep 0.5
+    # The first boot asks for the root password once, then for the login.
+    # `angelos` is the test value from scripts/login-input.sh.
+    angel_set_root_password
+    angel_login
+    sleep 2
     printf 'sysinfo\r'
     sleep 2
     printf 'hw\r'
@@ -159,6 +206,24 @@ echo "[test] booting AngelOS! (headless, scripted shell input, $CPUS vCPUs)"
     sleep 10
     printf 'ps\r'
     sleep 3
+    printf 'kill 2 19\r'
+    sleep 1
+    printf 'ps\r'
+    sleep 3
+    printf 'kill 2 18\r'
+    sleep 1
+    printf 'ps\r'
+    sleep 3
+    printf 'kill 9999 15\r'
+    sleep 1
+    printf 'user run ipc_test\r'
+    sleep 22
+    printf 'linux-run /system/bin/linux-probe --threads\r'
+    sleep 20
+    printf 'linux-run /system/bin/linux-probe --exit-group\r'
+    sleep 6
+    printf 'linux-run /system/bin/linux-probe --thread-fault\r'
+    sleep 6
     printf 'user run argspawn\r'
     sleep 3
     printf 'user smp\r'
@@ -211,6 +276,26 @@ echo "[test] booting AngelOS! (headless, scripted shell input, $CPUS vCPUs)"
     sleep 1
     printf 'rmdir /tmp/dircheck\r'
     sleep 1
+    printf 'user run permtest\r'
+    sleep 2
+    printf 'write /tmp/permfile hello permissions\r'
+    sleep 2
+    printf 'write /tmp/rootfile root data\r'
+    sleep 1
+    printf 'ls -l /tmp\r'
+    sleep 1
+    printf 'chmod 0640 /tmp/permfile\r'
+    sleep 1
+    printf 'umask\r'
+    sleep 1
+    printf 'umask 077\r'
+    sleep 1
+    printf 'write /tmp/umaskfile masked\r'
+    sleep 1
+    printf 'umask 022\r'
+    sleep 1
+    printf 'chown angel:angel /tmp/permfile\r'
+    sleep 1
     printf 'user run id\r'
     sleep 2
     printf 'su angel\r'
@@ -220,6 +305,28 @@ echo "[test] booting AngelOS! (headless, scripted shell input, $CPUS vCPUs)"
     printf 'id\r'
     sleep 1
     printf 'home\r'
+    sleep 1
+    printf 'ls -l /home\r'
+    sleep 1
+    printf 'user run permtest\r'
+    sleep 2
+    printf 'write /etc/vfs-denied x\r'
+    sleep 1
+    printf 'chmod 0777 /tmp/rootfile\r'
+    sleep 1
+    printf 'chown angel:angel /tmp/rootfile\r'
+    sleep 1
+    printf 'write /home/angel/ownfile data\r'
+    sleep 1
+    printf 'chmod 0600 /home/angel/ownfile\r'
+    sleep 1
+    printf 'umask 077\r'
+    sleep 1
+    printf 'write /home/angel/maskedfile x\r'
+    sleep 1
+    printf 'ls -l /home/angel\r'
+    sleep 1
+    printf 'umask 022\r'
     sleep 1
     printf 'mkdir /root/denied\r'
     sleep 1
@@ -346,9 +453,12 @@ sed 's/\x1b\[[0-9;]*m//g' "$LOG" >"$CLEAN"
 # every declared #[test] must have run and none of them may fail. A build and
 # an exit status alone would not show a test that the binary never ran.
 host_result() {
-    local name="$1" log="$2" source="$3"
-    local declared passed
-    declared="$(grep -c '^#\[test\]' "$source")"
+    local name="$1" log="$2"
+    shift 2
+    local declared=0 passed source
+    for source in "$@"; do
+        declared=$((declared + $(grep -c '^#\[test\]' "$source")))
+    done
     passed="$(sed -n 's/^test result: ok\. \([0-9]\+\) passed; 0 failed;.*/\1/p' "$log" | tail -n 1)"
     if [ -z "$passed" ]; then
         echo "  FAIL  $name: no 'test result: ok. ... 0 failed' line in $log"
@@ -391,6 +501,182 @@ if "$RUSTC" --edition 2021 --test "$ROOT/tests/terminal.rs" -o "$ROOT/build/term
     fi
 else
     echo "  FAIL  terminal host test did not build or run, see build/terminal-host.log"
+    FAILED_HOST=1
+fi
+
+# Host test for the DNS client: query and answer parsing, compressed names,
+# CNAME chains, pointer loops, malformed packets, the 1 s/3 s retry state
+# machine and the 32-entry TTL cache. It builds the no_std codec as a host rlib
+# and feeds it fake packets, so no NIC or emulator is involved.
+DNS_HOST_LOG="$ROOT/build/dns-host.log"
+DNS_RLIB="$ROOT/build/libangeldns.rlib"
+echo "[test] dns host test"
+if "$RUSTC" --edition 2021 --crate-name angeldns --crate-type rlib \
+    "$ROOT/libs/angeldns/src/lib.rs" -o "$DNS_RLIB" \
+    >"$DNS_HOST_LOG" 2>&1 \
+    && "$RUSTC" --edition 2021 --test "$ROOT/tests/dns.rs" \
+        --extern angeldns="$DNS_RLIB" -o "$ROOT/build/dns_test" \
+        >>"$DNS_HOST_LOG" 2>&1 \
+    && "$ROOT/build/dns_test" >>"$DNS_HOST_LOG" 2>&1; then
+    if ! host_result "dns host test" "$DNS_HOST_LOG" "$ROOT/tests/dns.rs"; then
+        FAILED_HOST=1
+    fi
+else
+    echo "  FAIL  dns host test did not build or run, see build/dns-host.log"
+    FAILED_HOST=1
+fi
+
+# Host tests for the password hash and the login prompt. tests/crypto.rs checks
+# SHA-256, HMAC-SHA-256 and PBKDF2 against the published vectors; tests/login.rs
+# checks the password rules, the lockout counter and that the prompt never
+# echoes a password. Both compile the kernel modules into a host binary, so a
+# broken hash fails here instead of only at the login screen.
+echo "[test] crypto and login host tests"
+for name in crypto login; do
+    HOST_LOG="$ROOT/build/$name-host.log"
+    if "$RUSTC" --edition 2021 --test "$ROOT/tests/$name.rs" -o "$ROOT/build/${name}_test" \
+        >"$HOST_LOG" 2>&1 && "$ROOT/build/${name}_test" >>"$HOST_LOG" 2>&1; then
+        if ! host_result "$name host test" "$HOST_LOG" "$ROOT/tests/$name.rs"; then
+            FAILED_HOST=1
+        fi
+    else
+        echo "  FAIL  $name host test did not build or run, see build/$name-host.log"
+        FAILED_HOST=1
+    fi
+done
+
+# Host test for the permission matrix, root bypass, umask, errno values,
+# Linux stat layout and symbolic mode formatting used by `ls -l`.
+PERM_HOST_LOG="$ROOT/build/permissions-host.log"
+echo "[test] permissions host test"
+if "$RUSTC" --edition 2021 --test "$ROOT/tests/permissions.rs" -o "$ROOT/build/permissions_test" \
+    >"$PERM_HOST_LOG" 2>&1 && "$ROOT/build/permissions_test" >>"$PERM_HOST_LOG" 2>&1; then
+    if ! host_result "permissions host test" "$PERM_HOST_LOG" "$ROOT/tests/permissions.rs"; then
+        FAILED_HOST=1
+    fi
+else
+    echo "  FAIL  permissions host test did not build or run, see build/permissions-host.log"
+    FAILED_HOST=1
+fi
+
+# Host test for AngelFS permission metadata and old-image defaults.
+ANGELFS_PERM_LOG="$ROOT/build/angelfs-permissions-host.log"
+echo "[test] angelfs permissions host test"
+if (cd "$ROOT" && PATH="$HOME/.cargo/bin:$PATH" cargo test -p angelfs --target x86_64-unknown-linux-gnu --test permissions) \
+    >"$ANGELFS_PERM_LOG" 2>&1; then
+    if ! host_result "angelfs permissions host test" "$ANGELFS_PERM_LOG" "$ROOT/libs/angelfs/tests/permissions.rs"; then
+        FAILED_HOST=1
+    fi
+else
+    echo "  FAIL  angelfs permissions host test did not build or run, see build/angelfs-permissions-host.log"
+    FAILED_HOST=1
+fi
+
+# Host test for the editor buffer: insert, delete, line split and join at the
+# cursor, the cursor over long lines, the view that scrolls to keep it visible,
+# the status and help rows, and the save that refuses a read-only file. It
+# compiles the buffer and screen model only; nothing here boots the kernel.
+EDITOR_HOST_LOG="$ROOT/build/editor-host.log"
+echo "[test] editor host test"
+if "$RUSTC" --edition 2021 --test "$ROOT/tests/editor.rs" -o "$ROOT/build/editor_test" \
+    >"$EDITOR_HOST_LOG" 2>&1 && "$ROOT/build/editor_test" >>"$EDITOR_HOST_LOG" 2>&1; then
+    if ! host_result "editor host test" "$EDITOR_HOST_LOG" "$ROOT/tests/editor.rs"; then
+        FAILED_HOST=1
+    fi
+else
+    echo "  FAIL  editor host test did not build or run, see build/editor-host.log"
+    FAILED_HOST=1
+fi
+
+# Host test for ring-3 fault recovery: handled vectors kill only the faulting
+# process, ring-0 and double faults still panic, cleanup releases the slot and
+# its memory, surfaces and handles, and a second fault in the same slot becomes
+# not responding. It compiles the pure fault policy only; nothing boots here.
+FAULT_HOST_LOG="$ROOT/build/fault-host.log"
+echo "[test] fault recovery host test"
+if "$RUSTC" --edition 2021 --test "$ROOT/tests/fault_recovery.rs" -o "$ROOT/build/fault_test" \
+    >"$FAULT_HOST_LOG" 2>&1 && "$ROOT/build/fault_test" >>"$FAULT_HOST_LOG" 2>&1; then
+    if ! host_result "fault recovery host test" "$FAULT_HOST_LOG" "$ROOT/tests/fault_recovery.rs"; then
+        FAILED_HOST=1
+    fi
+else
+    echo "  FAIL  fault recovery host test did not build or run, see build/fault-host.log"
+    FAILED_HOST=1
+fi
+# Host test for the Linux syscall layer: dispatch, argument and negative errno
+# conversion, user pointer validation, -ENOSYS for unsupported calls and the
+# per-process fd table. Nothing here boots the kernel.
+LINUX_HOST_LOG="$ROOT/build/linux-syscall-host.log"
+echo "[test] linux syscall host test"
+if "$RUSTC" --edition 2021 --test "$ROOT/tests/linux_syscall.rs" -o "$ROOT/build/linux_syscall_test" \
+    >"$LINUX_HOST_LOG" 2>&1 && "$ROOT/build/linux_syscall_test" >>"$LINUX_HOST_LOG" 2>&1; then
+    if ! host_result "linux syscall host test" "$LINUX_HOST_LOG" \
+        "$ROOT/tests/linux_syscall.rs" \
+        "$ROOT/tests/linux_syscall_extra.rs"; then
+        FAILED_HOST=1
+    fi
+else
+    echo "  FAIL  linux syscall host test did not build or run, see build/linux-syscall-host.log"
+    FAILED_HOST=1
+fi
+
+# Host test for the part 3 Linux ELF path: OSABI detection and marker,
+# static-only loader rejections, and checked argument/errno mapping.
+LINUX_ELF_HOST_LOG="$ROOT/build/linux-elf-host.log"
+echo "[test] linux ELF loader host test"
+if "$RUSTC" --edition 2021 --test "$ROOT/tests/linux_syscall_part3.rs" -o "$ROOT/build/linux_elf_test" \
+    >"$LINUX_ELF_HOST_LOG" 2>&1 && "$ROOT/build/linux_elf_test" >>"$LINUX_ELF_HOST_LOG" 2>&1; then
+    if ! host_result "linux ELF loader host test" "$LINUX_ELF_HOST_LOG" "$ROOT/tests/linux_syscall_part3.rs"; then
+        FAILED_HOST=1
+    fi
+else
+    echo "  FAIL  linux ELF loader host test did not build or run, see build/linux-elf-host.log"
+    FAILED_HOST=1
+fi
+
+# Host tests for init: /etc/init.conf parser, start order, cycle detection and
+# restart backoff. Pure C, no emulator; the same module runs in user/init.c.
+echo "[test] init host test"
+INIT_HOST_LOG="$ROOT/build/init-host.log"
+if gcc -std=c11 -O2 -Wall -Wextra -Werror "$ROOT/tests/init.c" "$ROOT/user/initlib.c" \
+    -o "$ROOT/build/init_host_test" >"$INIT_HOST_LOG" 2>&1 &&
+    "$ROOT/build/init_host_test" >>"$INIT_HOST_LOG" 2>&1 &&
+    grep -q '0 failures: PASS' "$INIT_HOST_LOG"; then
+    echo "[test] init host test: PASS ($(sed -n 's/^\[init-host\] //p' "$INIT_HOST_LOG" | tail -n 1))"
+else
+    echo "  FAIL  init host test did not build or run, see build/init-host.log"
+    FAILED_HOST=1
+fi
+
+# Host test for part 4 Linux work: execve argument copying and close-on-exec,
+# ioctl termios and fstat isatty, AF_INET SOCK_STREAM syscalls with non-blocking
+# EAGAIN, and the pure TCP state machine transitions.
+LINUX_PART4_HOST_LOG="$ROOT/build/linux-part4-host.log"
+echo "[test] linux exec/socket host test"
+if "$RUSTC" --edition 2021 --test "$ROOT/tests/linux_syscall_part4.rs" -o "$ROOT/build/linux_part4_test" \
+    >"$LINUX_PART4_HOST_LOG" 2>&1 && "$ROOT/build/linux_part4_test" >>"$LINUX_PART4_HOST_LOG" 2>&1; then
+    if ! host_result "linux exec/socket host test" "$LINUX_PART4_HOST_LOG" "$ROOT/tests/linux_syscall_part4.rs"; then
+        FAILED_HOST=1
+    fi
+else
+    echo "  FAIL  linux exec/socket host test did not build or run, see build/linux-part4-host.log"
+    FAILED_HOST=1
+fi
+
+# Host test for the keyboard layouts: the complete US and DE tables for every
+# scancode and all three planes, runtime switching and the Ctrl+Alt+L combo,
+# saving the layout in /etc/settings.conf while keeping the other lines, the
+# UTF-8 decoder and terminal slots, the masked password path, and the editor
+# round trip with German in the file name and in the file.
+KEYMAP_HOST_LOG="$ROOT/build/keymap-host.log"
+echo "[test] keymap host test"
+if "$RUSTC" --edition 2021 --test "$ROOT/tests/keymap.rs" -o "$ROOT/build/keymap_test" \
+    >"$KEYMAP_HOST_LOG" 2>&1 && "$ROOT/build/keymap_test" >>"$KEYMAP_HOST_LOG" 2>&1; then
+    if ! host_result "keymap host test" "$KEYMAP_HOST_LOG" "$ROOT/tests/keymap.rs"; then
+        FAILED_HOST=1
+    fi
+else
+    echo "  FAIL  keymap host test did not build or run, see build/keymap-host.log"
     FAILED_HOST=1
 fi
 
@@ -592,7 +878,7 @@ expect "[user] parallel"
 expect "angel-ush:"
 # The init supervisor heartbeat can legally interleave with ush output. Require
 # both observable fragments instead of byte-adjacent output across processes.
-expect "ush> "
+expect "ush [US] root@angelos:"
 expect "Hello AngelOS! from Ring 3"
 expect "[user] ush PASS"
 expect "[init] angel-init service supervisor"
@@ -611,20 +897,54 @@ expect "[init] start attempt=3"
 expect "[init] long-lived service started"
 expect "[svc] long-lived"
 expect "[init] supervisor alive"
-expect "[ps] pid ppid state uid gid name"
+expect "[ps] pid ppid state uid gid name threads"
 expect "[ps] pid=1 ppid=0 state=run uid=0 gid=0 name=init"
 expect "[ps] pid=2 ppid=1 state=run uid=0 gid=0 name=service"
+expect "[ps]   thread pid=1 tid=1"
+expect "[ps]   thread pid=2 tid=2"
 expect "[ps] done"
+expect "[kill] pid=2 sig=19: sent"
+expect "[ps] pid=2 ppid=1 state=stopped uid=0 gid=0 name=service"
+expect "[kill] pid=2 sig=18: sent"
+expect "[kill] pid=9999 sig=15: no such process"
+expect "[ipc] blocking and EOF: PASS"
+expect "[ipc] ring buffer wraparound: PASS"
+expect "[ipc] blocking write full: PASS"
+expect "[ipc] EPIPE on closed reader: PASS"
+expect "[ipc] dup/dup2 numbers: PASS"
+expect "[ipc] wait4 status: PASS"
+expect "[ipc] signals default actions: PASS"
+expect "[ipc] pending: survived blocked return"
+expect "[ipc] pending return to ring 3: PASS"
+expect "[ipc] both sides block no deadlock: PASS"
+expect "[ipc] summary 9 checks, 0 failures: PASS"
+expect "linux-probe: threads tid PASS"
+expect "linux-probe: threads bad-flags PASS"
+expect "linux-probe: threads result=2000 PASS"
+expect "linux-probe: threads shared-fd PASS"
+expect "linux-probe: threads stack-isolation PASS"
+expect "linux-probe: threads exit-one PASS"
+expect "linux-probe: threads futex-order PASS"
+expect "linux-probe: threads teardown PASS"
+expect "linux-probe: exit-group start"
+expect "linux-probe: exit-group worker calls exit_group"
+expect_absent "linux-probe: exit-group survived"
+expect "[linux] '/system/bin/linux-probe' exited with status 7"
+expect "linux-probe: fault-thread start"
+expect "linux-probe: fault-thread worker triggers"
+expect_absent "linux-probe: fault-thread survived"
+expect_absent "linux-probe: fault-thread main survived"
+expect "[linux] '/system/bin/linux-probe' exited with status -1"
 expect "ANGEL USER MANAGER"
 expect "[users] account   root uid=0 gid=0 home=/root"
 expect "[users] account   angel uid=1000 gid=1000 home=/home/angel"
-expect "[users] self-test 20 checks, 0 failures: PASS"
+expect "[users] self-test 27 checks, 0 failures: PASS"
 expect "[users] whoami    root"
 expect "[users] id        uid=0(root) gid=0(root)"
 expect "[users] home      /root"
 expect "[users] home-dir  directory owner=0:0 mode=0o700"
-expect "[vfs] self-test 40 checks, 0 failures: PASS"
-expect "[vfs] format    dir v1 | files v1 | accounts v1 | backup superblocks yes | migration no"
+expect "[vfs] self-test 85 checks, 0 failures: PASS"
+expect "[vfs] format    dir v1 | files v1 | accounts v2 | backup superblocks yes | migration no"
 expect "[vfs] inode     ino ppid type  name | live VFS table"
 expect "[vfs] inode     0   0    dir  / | size 0"
 expect "[vfs] write     /tmp/filecheck (21 bytes, mode=0o644)"
@@ -636,12 +956,26 @@ expect "[vfs] entry     angel"
 expect "[vfs] mkdir     /tmp/dircheck"
 expect "[vfs] cwd       /tmp/dircheck"
 expect "[vfs] rmdir     /tmp/dircheck"
+expect "[user] permtest PASS"
+expect "[vfs] long      -rw-r--r-- owner=root(0) group=root(0)"
+expect "[vfs] chmod     /tmp/permfile mode=0o640 (-rw-r-----) owner=0:0"
+expect "[vfs] umask     0o022"
+expect "[vfs] umask     0o077 (was 0o022)"
+expect "[vfs] write     /tmp/umaskfile (6 bytes, mode=0o600)"
+expect "[vfs] chown     /tmp/permfile owner=1000:1000 (angel(1000):angel(1000))"
 expect "angel-id: uid=0 gid=0 ring=3"
 expect "[users] switch    root -> angel"
 expect "[users] whoami    angel"
 expect "[users] id        uid=1000(angel) gid=1000(angel)"
 expect "[users] home      /home/angel"
 expect "[users] home-dir  directory owner=1000:1000 mode=0o755"
+expect "[vfs] long      drwxr-xr-x owner=angel(1000) group=angel(1000) size=0 angel"
+expect "[vfs] error     write /etc/vfs-denied: permission denied"
+expect "[vfs] error     chmod /tmp/rootfile: operation not permitted"
+expect "[vfs] error     chown /tmp/rootfile: operation not permitted"
+expect "[vfs] chmod     /home/angel/ownfile mode=0o600 (-rw-------) owner=1000:1000"
+expect "[vfs] write     /home/angel/maskedfile (1 bytes, mode=0o600)"
+expect "[vfs] long      -rw------- owner=angel(1000) group=angel(1000) size=1 maskedfile"
 expect "[vfs] error     mkdir /root/denied: permission denied"
 expect "[vfs] error     ls /root: permission denied"
 expect "[vfs] mkdir     /home/angel/work"
@@ -658,6 +992,14 @@ expect "angel-id: uid=1001 gid=1001 ring=3"
 expect "[users] switch    bob -> root"
 expect "[users] userdel   bob uid=1001 removed"
 expect "[users] whoami    root"
+# The login gate in front of the shell: the one-time root password screen, the
+# login itself, and the parameters it runs with.
+expect "[login] gate       password prompt before the shell"
+expect "angelos login: "
+expect "Password set for root."
+expect "Welcome, root."
+# A wrong password in the middle of the run is refused and logged.
+expect "[login] failure   angel wrong password (1/3)"
 
 if [ "$FAILED" -ne 0 ]; then
     echo "[test] $FAILED assertion(s) failed; log: $CLEAN" >&2

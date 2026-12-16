@@ -225,6 +225,13 @@ impl Shell {
                     serial::write_str("\x1b[2J\x1b[1H");
                     redraw(len);
                 }
+                0x13 => {
+                    // Ctrl+S: the settings window, from the middle of a line.
+                    // The line is kept; the prompt is redrawn when the window
+                    // closes.
+                    command_settings();
+                    redraw(len);
+                }
                 0x15 => {
                     len = 0;
                     utf8.reset();
