@@ -23,6 +23,9 @@ fn vfs_error(error: &'static str) -> GitError {
         "not a directory" => GitError::NotADirectory,
         "not a regular file" | "target is a directory" => GitError::IsADirectory,
         "permission denied" => GitError::Io("permission denied"),
+        "file content exceeds 262144 bytes" | "file exceeds the size limit" => {
+            GitError::InvalidArgument("file is too large for AngelFS (256 KiB limit)")
+        }
         other => GitError::Io(other),
     }
 }
@@ -76,61 +79,10 @@ impl FileSystem for VfsFs {
     }
 }
 
-fn split_args(text: &str) -> Result<Vec<String>, &'static str> {
-    let mut args = Vec::new();
-    let mut current = String::new();
-    let mut has_token = false;
-    let mut single = false;
-    let mut double = false;
-    for character in text.chars() {
-        if single {
-            if character == '\'' {
-                single = false;
-            } else {
-                current.push(character);
-            }
-            has_token = true;
-        } else if double {
-            if character == '"' {
-                double = false;
-            } else {
-                current.push(character);
-            }
-            has_token = true;
-        } else {
-            match character {
-                '\'' => {
-                    single = true;
-                    has_token = true;
-                }
-                '"' => {
-                    double = true;
-                    has_token = true;
-                }
-                value if value.is_whitespace() => {
-                    if has_token {
-                        args.push(core::mem::take(&mut current));
-                        has_token = false;
-                    }
-                }
-                value => {
-                    current.push(value);
-                    has_token = true;
-                }
-            }
-        }
-    }
-    if single || double {
-        return Err("unterminated quote");
-    }
-    if has_token {
-        args.push(current);
-    }
-    Ok(args)
-}
+const USAGE: &str = "git <init|status|add <path>|commit -m \"message\"|log|diff|checkout <branch>|branch [name]|rev-parse HEAD>";
 
 pub fn command(text: &str) -> (i64, Option<bool>) {
-    let args = match split_args(text) {
+    let args = match angelgit::split_args(text) {
         Ok(args) => args,
         Err(error) => {
             crate::kprintln!("[git] error     {}", error);
@@ -138,9 +90,7 @@ pub fn command(text: &str) -> (i64, Option<bool>) {
         }
     };
     if args.len() < 2 {
-        crate::kprintln!(
-            "[git] usage     git <init|status|add|commit|log|diff|checkout|branch|rev-parse>"
-        );
+        crate::kprintln!("[git] usage     {}", USAGE);
         return (2, None);
     }
     let mut cwd = [0u8; crate::vfs::PATH_MAX];
@@ -178,7 +128,15 @@ pub fn command(text: &str) -> (i64, Option<bool>) {
             (0, dirty)
         }
         Err(error) => {
-            crate::kprintln!("[git] error     {}: {}", args[1], error.message());
+            let message = error.message();
+            if message.starts_with("usage:") || message == "missing git subcommand" {
+                crate::kprintln!("[git] usage     {}", message);
+            } else {
+                crate::kprintln!("[git] error     {}: {}", args[1], message);
+                if message == "unknown git subcommand" {
+                    crate::kprintln!("[git] usage     {}", USAGE);
+                }
+            }
             (1, None)
         }
     }

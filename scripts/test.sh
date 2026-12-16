@@ -57,6 +57,34 @@ else
     echo "[test] git not installed or export missing: git fsck skipped"
 fi
 
+# Shell-path proof: the repo created through git init/add/commit/branch/checkout
+# commands on AngelFS, checked with host git for strict objects, history, the
+# system account identity and a clean index after checkout.
+SHELL_REPO="$ROOT/build/git-shell-repo"
+if command -v git >/dev/null 2>&1 && [ -d "$SHELL_REPO/.git" ]; then
+    GIT_TMP="$(mktemp -d)"
+    cp -R "$SHELL_REPO/." "$GIT_TMP/"
+    GIT_LOG="$ROOT/build/git-shell-check.log"
+    GIT_HISTORY="$ROOT/build/git-shell-log.log"
+    if git -C "$GIT_TMP" fsck --strict --no-progress >"$GIT_LOG" 2>&1 \
+        && git -C "$GIT_TMP" log --oneline --all >"$GIT_HISTORY" 2>>"$GIT_LOG" \
+        && grep -q "first commit" "$GIT_HISTORY" \
+        && grep -q "second commit" "$GIT_HISTORY" \
+        && [ "$(git -C "$GIT_TMP" branch --show-current)" = "feature" ] \
+        && [ "$(git -C "$GIT_TMP" log main -1 --format='%an <%ae>|%cn <%ce>')" = "root <root@angelos.local>|root <root@angelos.local>" ] \
+        && [ -z "$(git -C "$GIT_TMP" status --porcelain)" ]; then
+        echo "[test] git shell workflow fsck/log: PASS"
+    else
+        echo "  FAIL  git shell workflow check, see build/git-shell-check.log"
+        rm -rf "$GIT_TMP"
+        exit 1
+    fi
+    rm -rf "$GIT_TMP"
+else
+    echo "[test] git not installed or shell export missing: shell git check skipped"
+fi
+
+
 bash "$ROOT/scripts/test-browser.sh" || exit 1
 
 rustc --edition 2021 --test "$ROOT/tests/orbital.rs" -o "$ROOT/build/orbital-test" || exit 1

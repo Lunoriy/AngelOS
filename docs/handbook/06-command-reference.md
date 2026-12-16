@@ -67,6 +67,15 @@ prints
 | --- | --- | --- |
 | `vfs` | `vfs test` | persistent tree; `info`, `test`, `mount`, `unmount`, `fsck` |
 | `angelfs` | `angelfs info` | AngelFS volume; `info`, `format`, `mount`, `unmount`, `fsck`, `test` |
+| `git init` | `git init` | create `.git` in the current directory on branch `main` |
+| `git status` | `git status` | staged, unstaged and untracked paths |
+| `git add` | `git add note.txt` | stage one or more files or directories; `.` stages the tree |
+| `git commit` | `git commit -m "first"` | commit the index with the current account as author and committer |
+| `git log` | `git log` | commit history with hash, author, date and message |
+| `git diff` | `git diff` | unified diff of the working tree against HEAD |
+| `git checkout` | `git checkout feature` | switch branch and update files and index |
+| `git branch` | `git branch feature` | list branches or create one at HEAD |
+| `git rev-parse` | `git rev-parse HEAD` | print the current commit hash |
 | `ls` | `ls /` | list a directory |
 | `mkdir` | `mkdir /work` | create a directory |
 | `rmdir` | `rmdir /work` | remove an empty directory |
@@ -127,9 +136,29 @@ root@angelos:/# cat /work/note
 hello world
 ```
 
+A Git repository on a mounted AngelFS directory:
+
+```text
+root@angelos:/# angelfs mount /mnt
+root@angelos:/# mkdir /mnt/project
+root@angelos:/# cd /mnt/project
+root@angelos:/# write note.txt hello
+root@angelos:/# git init
+root@angelos:/# git add note.txt
+root@angelos:/# git commit -m "first commit"
+root@angelos:/# git branch feature
+root@angelos:/# git checkout feature
+```
+
+The repository uses the standard layout: `.git/HEAD`, `.git/refs/heads/*`,
+`.git/objects/xx/yyyy` and `.git/index` version 2. Commits record the current
+account as `name <name@angelos.local>` for author and committer, plus the kernel
+wall-clock time and the message. `git add` reports a clear error when a loose
+object would exceed the AngelFS file limit (256 KiB).
+
 ## Notes
 
-- `help` prints 58 entries. `sched` and `echo` are implemented and are not in
+- `help` prints 66 entries. `sched` and `echo` are implemented and are not in
   that list.
 - `reboot`, `shutdown`, `halt` and `poweroff` do nothing without the word `now`
   after the command name; a bare name prints one line and leaves the machine

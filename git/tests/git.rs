@@ -8,10 +8,10 @@
 use std::path::{Path, PathBuf};
 
 use angelfs::ramdisk::RamDisk;
-use angelfs::{BlockDevice, Error as FsError, Volume};
-use angelgit::index::IndexEntry;
+use angelfs::{BlockDevice, Error as FsError, Volume, MAX_FILE_BYTES};
+use angelgit::index::{self, IndexEntry};
 use angelgit::sha1;
-use angelgit::{DirEntry, FileInfo, FileSystem, GitError, Repo};
+use angelgit::{split_args, DirEntry, FileInfo, FileSystem, GitError, Repo};
 
 fn reference_sha1(data: &[u8]) -> [u8; 20] {
     let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
@@ -586,4 +586,235 @@ fn index_entry_size_padding_rule() {
     assert_eq!(IndexEntry::on_disk_size(9), 72);
     assert_eq!(IndexEntry::on_disk_size(10), 80);
     assert_eq!(IndexEntry::on_disk_size(38), 104);
+}
+
+#[test]
+fn shell_commands_commit_branch_checkout_and_export() {
+    let mut volume = fresh_volume();
+    create_work_file(&mut volume, "/notes.txt", b"alpha\n");
+    let t1 = 1_700_000_100u64;
+    let t2 = 1_700_000_200u64;
+    let author = "root";
+    let email = "root@angelos.local";
+
+    {
+        let mut fs = VolumeFs::new(&mut volume);
+        let mut repo = Repo::new(&mut fs, "/");
+        let init = split_args("git init").expect("parse init");
+        assert_eq!(init, ["git", "init"]);
+        assert_eq!(
+            split_args("git commit -m \"unterminated"),
+            Err("unterminated quote")
+        );
+        assert!(repo.run(&init[1..], t1, author, email).unwrap().contains("Initialized empty Git repository"));
+        assert_eq!(
+            repo.run(&["add"], t1, author, email).unwrap_err().message(),
+            "usage: git add <path>"
+        );
+        assert_eq!(
+            repo.run(&["status", "extra"], t1, author, email).unwrap_err().message(),
+            "usage: git status"
+        );
+        assert_eq!(
+            repo.run(&["init", "again"], t1, author, email).unwrap_err().message(),
+            "usage: git init"
+        );
+        assert_eq!(
+            repo.run(&["log", "extra"], t1, author, email).unwrap_err().message(),
+            "usage: git log"
+        );
+        assert_eq!(
+            repo.run(&["diff", "extra"], t1, author, email).unwrap_err().message(),
+            "usage: git diff"
+        );
+        assert_eq!(
+            repo.run(&["frobnicate"], t1, author, email).unwrap_err().message(),
+            "unknown git subcommand"
+        );
+        assert_eq!(
+            repo.run(&["checkout", "missing"], t1, author, email).unwrap_err().message(),
+            "branch not found"
+        );
+        let status = repo.run(&["status"], t1, author, email).unwrap();
+        assert!(status.contains("On branch main\n"));
+        assert!(status.contains("Untracked files:\n  notes.txt\n"));
+
+        let add = split_args("git add notes.txt").expect("parse add");
+        let added = repo.run(&add[1..], t1, author, email).unwrap();
+        assert!(added.contains("Added 1 path(s) from notes.txt"));
+        let commit = split_args("git commit -m \"first commit\"").expect("parse commit");
+        assert_eq!(commit, ["git", "commit", "-m", "first commit"]);
+        let committed = repo.run(&commit[1..], t1, author, email).unwrap();
+        assert!(committed.starts_with("[main "));
+        assert!(committed.contains("] first commit\n"));
+        let head = repo.run(&["rev-parse", "HEAD"], t1, author, email).unwrap();
+        assert_eq!(head.trim().len(), 40);
+        assert_eq!(
+            repo.run(&["branch", "feature"], t1, author, email).unwrap(),
+            "Created branch 'feature'\n"
+        );
+    }
+
+    volume
+        .write_file("/notes.txt", b"alpha\nbeta\n")
+        .expect("modify notes");
+    create_work_file(&mut volume, "/extra.txt", b"more\n");
+
+    {
+        let mut fs = VolumeFs::new(&mut volume);
+        let mut repo = Repo::new(&mut fs, "/");
+        let status = repo.run(&["status"], t2, author, email).unwrap();
+        assert!(status.contains("Changes not staged for commit:"));
+        assert!(status.contains("  modified: notes.txt\n"));
+        assert!(status.contains("Untracked files:\n  extra.txt\n"));
+        let diff = repo.run(&["diff"], t2, author, email).unwrap();
+        assert!(diff.contains("diff --git a/notes.txt b/notes.txt\n"));
+        assert!(diff.contains("+beta\n"));
+        assert!(diff.contains("+++ b/extra.txt\n"));
+        let added = repo
+            .run(&["add", "notes.txt", "extra.txt"], t2, author, email)
+            .unwrap();
+        assert!(added.contains("Added 2 path(s) from notes.txt extra.txt"));
+        let commit = split_args("git commit -m \"second commit\"").expect("parse second commit");
+        let committed = repo.run(&commit[1..], t2, author, email).unwrap();
+        assert!(committed.contains("] second commit\n"));
+        let log = repo.run(&["log"], t2, author, email).unwrap();
+        assert!(log.contains("first commit"));
+        assert!(log.contains("second commit"));
+        assert!(log.contains("Author: root <root@angelos.local> 1700000100 +0000\n"));
+        assert!(log.contains("Author: root <root@angelos.local> 1700000200 +0000\n"));
+        let branches = repo.run(&["branch"], t2, author, email).unwrap();
+        assert!(branches.contains("* main\n"));
+        assert!(branches.contains("  feature\n"));
+        assert_eq!(repo.run(&["diff"], t2, author, email).unwrap(), "");
+        assert_eq!(
+            repo.run(&["checkout", "feature"], t2, author, email).unwrap(),
+            "Switched to branch 'feature'\n"
+        );
+    }
+
+    assert_eq!(volume.read_file("/notes.txt").unwrap(), b"alpha\n");
+    assert_eq!(volume.stat("/extra.txt").unwrap_err(), FsError::NotFound);
+    assert_eq!(
+        String::from_utf8(volume.read_file("/.git/HEAD").unwrap()).unwrap(),
+        "ref: refs/heads/feature\n"
+    );
+    assert!(volume.stat("/.git/refs/heads/main").is_ok());
+    assert!(volume.stat("/.git/refs/heads/feature").is_ok());
+    let index_bytes = volume.read_file("/.git/index").unwrap();
+    assert_eq!(&index_bytes[0..4], b"DIRC");
+    assert_eq!(&index_bytes[4..8], &2u32.to_be_bytes());
+    let exported = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../build/git-shell-repo");
+    export_volume(&mut volume, &exported);
+    assert!(exported.join(".git/HEAD").is_file());
+    assert!(exported.join(".git/index").is_file());
+}
+
+#[test]
+fn corrupt_index_stale_index_object_and_size_errors() {
+    let author = "root";
+    let email = "root@angelos.local";
+
+    // A valid checksum over a header with a huge entry count must not allocate.
+    let mut volume = fresh_volume();
+    create_work_file(&mut volume, "/notes.txt", b"alpha\n");
+    {
+        let mut fs = VolumeFs::new(&mut volume);
+        let mut repo = Repo::new(&mut fs, "/");
+        repo.init().unwrap();
+    }
+    let mut huge = Vec::new();
+    huge.extend_from_slice(b"DIRC");
+    huge.extend_from_slice(&2u32.to_be_bytes());
+    huge.extend_from_slice(&u32::MAX.to_be_bytes());
+    let digest = reference_sha1(&huge);
+    huge.extend_from_slice(&digest);
+    create_work_file(&mut volume, "/.git/index", &huge);
+    {
+        let mut fs = VolumeFs::new(&mut volume);
+        let mut repo = Repo::new(&mut fs, "/");
+        assert_eq!(
+            repo.status().unwrap_err().message(),
+            "index is corrupt or has an unsupported format"
+        );
+        assert_eq!(
+            repo.commit("broken", author, email, 100).unwrap_err().message(),
+            "index is corrupt or has an unsupported format"
+        );
+    }
+
+    // A syntactically valid index whose object is missing must fail on commit.
+    let mut volume = fresh_volume();
+    create_work_file(&mut volume, "/a.txt", b"hello\n");
+    {
+        let mut fs = VolumeFs::new(&mut volume);
+        let mut repo = Repo::new(&mut fs, "/");
+        repo.init().unwrap();
+    }
+    let stale = index::encode(&[IndexEntry {
+        path: String::from("a.txt"),
+        oid: [0xAB; 20],
+        ctime_seconds: 100,
+        ctime_nanos: 0,
+        mtime_seconds: 100,
+        mtime_nanos: 0,
+        dev: 0,
+        ino: 1,
+        mode: 0o100644,
+        uid: 0,
+        gid: 0,
+        size: 6,
+    }])
+    .unwrap();
+    create_work_file(&mut volume, "/.git/index", &stale);
+    {
+        let mut fs = VolumeFs::new(&mut volume);
+        let mut repo = Repo::new(&mut fs, "/");
+        assert!(repo.status().unwrap().contains("modified: a.txt"));
+        assert_eq!(
+            repo.commit("stale", author, email, 100).unwrap_err().message(),
+            "object is missing, corrupt or uses an unsupported compression"
+        );
+    }
+
+    // Corrupt blob data gives a clean object error for diff and checkout.
+    let mut volume = fresh_volume();
+    create_work_file(&mut volume, "/a.txt", b"hello\n");
+    {
+        let mut fs = VolumeFs::new(&mut volume);
+        let mut repo = Repo::new(&mut fs, "/");
+        repo.init().unwrap();
+        repo.add("a.txt", 100).unwrap();
+        repo.commit("first", author, email, 100).unwrap();
+    }
+    let blob = object_oid("blob", b"hello\n");
+    let blob_hex = hex(&blob);
+    let object_path = format!("/.git/objects/{}/{}", &blob_hex[..2], &blob_hex[2..]);
+    volume
+        .write_file(&object_path, b"not a zlib stream")
+        .expect("corrupt blob object");
+    {
+        let mut fs = VolumeFs::new(&mut volume);
+        let mut repo = Repo::new(&mut fs, "/");
+        assert_eq!(
+            repo.diff().unwrap_err().message(),
+            "object is missing, corrupt or uses an unsupported compression"
+        );
+        assert_eq!(
+            repo.checkout("main", 200).unwrap_err().message(),
+            "object is missing, corrupt or uses an unsupported compression"
+        );
+    }
+
+    // A file at the AngelFS byte limit expands past it as a loose object.
+    let mut volume = fresh_volume();
+    let large = vec![0x55u8; MAX_FILE_BYTES];
+    create_work_file(&mut volume, "/large.bin", &large);
+    {
+        let mut fs = VolumeFs::new(&mut volume);
+        let mut repo = Repo::new(&mut fs, "/");
+        repo.init().unwrap();
+        let error = repo.add("large.bin", 100).unwrap_err();
+        assert_eq!(error.message(), "file exceeds the size limit");
+    }
 }

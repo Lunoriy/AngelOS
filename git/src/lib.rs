@@ -399,19 +399,33 @@ impl<'a> Repo<'a> {
 
     /// Stage one file or a directory tree in the index.
     pub fn add(&mut self, path: &str, now: u64) -> Result<String, GitError> {
+        self.add_paths(&[path], now)
+    }
+
+    /// Stage one or more files or directory trees in a single index write.
+    pub fn add_paths(&mut self, paths: &[&str], now: u64) -> Result<String, GitError> {
         self.require_repo()?;
-        let cleaned = normalize_repo_path(path)?;
-        let paths = self.collect_add_paths(&cleaned)?;
         if paths.is_empty() {
-            return Err(GitError::NotFound);
+            return Err(GitError::InvalidArgument("usage: git add <path>"));
         }
         let mut entries = self.read_index()?;
         let mut map: BTreeMap<String, IndexEntry> = entries
             .drain(..)
             .map(|entry| (entry.path.clone(), entry))
             .collect();
-        let count = paths.len();
-        for rel in paths {
+        let mut files: Vec<String> = Vec::new();
+        for path in paths {
+            let cleaned = normalize_repo_path(path)?;
+            let collected = self.collect_add_paths(&cleaned)?;
+            if collected.is_empty() {
+                return Err(GitError::NotFound);
+            }
+            files.extend(collected);
+        }
+        files.sort();
+        files.dedup();
+        let count = files.len();
+        for rel in files {
             let abs = self.path(&rel);
             let info = self.fs.stat(&abs)?.ok_or(GitError::NotFound)?;
             if info.is_dir {
@@ -439,7 +453,11 @@ impl<'a> Repo<'a> {
             );
         }
         self.write_index(map.into_values().collect())?;
-        Ok(format!("Added {} path(s) from {}\n", count, path))
+        Ok(format!(
+            "Added {} path(s) from {}\n",
+            count,
+            paths.join(" ")
+        ))
     }
 
     fn parse_commit(data: &[u8]) -> Result<CommitData, GitError> {
@@ -616,6 +634,12 @@ impl<'a> Repo<'a> {
             }
         };
         let entries = self.read_index()?;
+        for entry in &entries {
+            let (kind, _) = self.read_object(&entry.oid)?;
+            if kind != "blob" {
+                return Err(GitError::InvalidObject);
+            }
+        }
         let tree = self
             .build_tree_object(&entries)?
             .ok_or(GitError::NothingToCommit)?;
@@ -949,17 +973,23 @@ impl<'a> Repo<'a> {
         let command = words.first().copied().unwrap_or("");
         match command {
             "" => Err(GitError::InvalidArgument("missing git subcommand")),
-            "init" => self.init(),
-            "status" => self.status(),
+            "init" => {
+                if words.len() != 1 {
+                    return Err(GitError::InvalidArgument("usage: git init"));
+                }
+                self.init()
+            }
+            "status" => {
+                if words.len() != 1 {
+                    return Err(GitError::InvalidArgument("usage: git status"));
+                }
+                self.status()
+            }
             "add" => {
-                let path = words
-                    .get(1)
-                    .copied()
-                    .ok_or(GitError::InvalidArgument("usage: git add <path>"))?;
-                if words.len() > 2 {
+                if words.len() < 2 {
                     return Err(GitError::InvalidArgument("usage: git add <path>"));
                 }
-                self.add(path, now)
+                self.add_paths(&words[1..], now)
             }
             "commit" => {
                 if words.get(1) != Some(&"-m") {
@@ -980,8 +1010,18 @@ impl<'a> Repo<'a> {
                 let subject = message.lines().next().unwrap_or("");
                 Ok(format!("[{} {}] {}\n", branch, &hash[..7], subject))
             }
-            "log" => self.log(),
-            "diff" => self.diff(),
+            "log" => {
+                if words.len() != 1 {
+                    return Err(GitError::InvalidArgument("usage: git log"));
+                }
+                self.log()
+            }
+            "diff" => {
+                if words.len() != 1 {
+                    return Err(GitError::InvalidArgument("usage: git diff"));
+                }
+                self.diff()
+            }
             "checkout" => {
                 let branch = words
                     .get(1)
@@ -1006,6 +1046,61 @@ impl<'a> Repo<'a> {
             _ => Err(GitError::InvalidArgument("unknown git subcommand")),
         }
     }
+}
+
+/// Split a shell command line into words. Single and double quotes group
+/// whitespace into one argument; an unterminated quote is an error.
+pub fn split_args(text: &str) -> Result<Vec<String>, &'static str> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut has_token = false;
+    let mut single = false;
+    let mut double = false;
+    for character in text.chars() {
+        if single {
+            if character == '\'' {
+                single = false;
+            } else {
+                current.push(character);
+            }
+            has_token = true;
+        } else if double {
+            if character == '"' {
+                double = false;
+            } else {
+                current.push(character);
+            }
+            has_token = true;
+        } else {
+            match character {
+                '\'' => {
+                    single = true;
+                    has_token = true;
+                }
+                '"' => {
+                    double = true;
+                    has_token = true;
+                }
+                value if value.is_whitespace() => {
+                    if has_token {
+                        args.push(core::mem::take(&mut current));
+                        has_token = false;
+                    }
+                }
+                value => {
+                    current.push(value);
+                    has_token = true;
+                }
+            }
+        }
+    }
+    if single || double {
+        return Err("unterminated quote");
+    }
+    if has_token {
+        args.push(current);
+    }
+    Ok(args)
 }
 
 fn clamp_time(now: u64) -> u32 {

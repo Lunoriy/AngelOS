@@ -46,7 +46,7 @@ const COMMANDS: &[CommandHelp] = &[
     CommandHelp { name: "pkg", argument: Some("[list|available|update|install|remove|info] [name] [version]"), description: "packages: list, install from disk or mirror, run, remove" },
     CommandHelp { name: "vfs", argument: Some("[info|test|mount|unmount|fsck]"), description: "real persistent directory tree, permissions and self-test" },
     CommandHelp { name: "angelfs", argument: Some("[info|format|mount|unmount|fsck|test]"), description: "AngelFS volume: mount, unmount, offline checker, RAM self-test" },
-    CommandHelp { name: "git", argument: Some("<init|status|add|commit|log|diff|checkout|branch|rev-parse>"), description: "native Git repository in the current VFS directory" },
+    CommandHelp { name: "git", argument: Some("<init|status|add <path>|commit -m \"msg\"|log|diff|checkout <branch>|branch [name]|rev-parse HEAD>"), description: "native Git repository in the current VFS directory (AngelFS)" },
     CommandHelp { name: "ls", argument: Some("[-l] [path]"), description: "list a directory in the VFS (long: mode, owner, group)" },
     CommandHelp { name: "chmod", argument: Some("<mode> <path>"), description: "change permission bits (owner or root)" },
     CommandHelp { name: "chown", argument: Some("<owner>[:<group>] <path>"), description: "change owner and group (root only)" },

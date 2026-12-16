@@ -56,6 +56,10 @@ pub fn parse(data: &[u8]) -> Result<Vec<IndexEntry>, GitError> {
     if digest != data[body_end..] {
         return Err(GitError::InvalidIndex);
     }
+    let max_entries = (body_end - HEADER_SIZE) / IndexEntry::on_disk_size(0);
+    if count > max_entries {
+        return Err(GitError::InvalidIndex);
+    }
 
     let mut entries = Vec::with_capacity(count);
     let mut pos = HEADER_SIZE;
@@ -79,6 +83,9 @@ pub fn parse(data: &[u8]) -> Result<Vec<IndexEntry>, GitError> {
         }
         let name =
             core::str::from_utf8(&entry[62..62 + name_len]).map_err(|_| GitError::InvalidIndex)?;
+        if !valid_path(name) {
+            return Err(GitError::InvalidIndex);
+        }
         let mut oid = [0u8; 20];
         oid.copy_from_slice(&entry[40..60]);
         entries.push(IndexEntry {
@@ -136,4 +143,13 @@ pub fn encode(entries: &[IndexEntry]) -> Result<Vec<u8>, GitError> {
     let digest = sha1::sha1(&out);
     out.extend_from_slice(&digest);
     Ok(out)
+}
+
+fn valid_path(path: &str) -> bool {
+    if path.is_empty() || path.starts_with('/') || path.as_bytes().contains(&0) {
+        return false;
+    }
+    path.split('/').all(|part| {
+        !part.is_empty() && part != "." && part != ".." && part != ".git"
+    })
 }

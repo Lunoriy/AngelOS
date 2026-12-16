@@ -65,21 +65,25 @@ fn version_2_image_mounts_with_owner_root_and_default_modes() {
     Volume::format_at_version(&mut disk, TEST_BLOCKS, VERSION_2).expect("format v2");
     let mut volume = Volume::mount(disk).expect("mount v2");
     assert_eq!(volume.version(), VERSION_2);
+    let root = volume.stat("/").expect("stat root v2");
+    assert_eq!((root.uid, root.gid, root.mode), (0, 0, 0o755));
+    assert_eq!((root.created, root.modified, root.accessed), (0, 0, 0));
     volume.mkdir("/etc", 1000, 1000, 0o700).expect("mkdir v2");
     volume
         .create_file("/etc/conf", 1000, 1000, 0o600)
         .expect("create v2");
     volume.write_file("/etc/conf", b"old").expect("write v2");
+    assert_eq!(volume.version(), VERSION);
     volume.sync().expect("sync v2");
     let device = volume.into_device();
 
-    let mut volume = Volume::mount(device).expect("remount v2");
+    let mut volume = Volume::mount(device).expect("remount v3");
     assert_eq!(volume.version(), VERSION);
-    let root = volume.stat("/").expect("stat root v2");
+    let root = volume.stat("/").expect("stat root v3");
     assert_eq!((root.uid, root.gid, root.mode), (0, 0, 0o755));
-    let dir = volume.stat("/etc").expect("stat dir v2");
+    let dir = volume.stat("/etc").expect("stat dir v3");
     assert_eq!((dir.uid, dir.gid, dir.mode), (1000, 1000, 0o700));
-    let file = volume.stat("/etc/conf").expect("stat file v2");
+    let file = volume.stat("/etc/conf").expect("stat file v3");
     assert_eq!((file.uid, file.gid, file.mode), (1000, 1000, 0o600));
     assert_eq!(volume.read_file("/etc/conf").unwrap(), b"old");
     assert!(volume.check().clean());
