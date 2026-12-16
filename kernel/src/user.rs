@@ -72,6 +72,8 @@ fn image(name: &str) -> Option<&'static [u8]> {
         "args" => Some(elf::ARGS),
         "argspawn" => Some(elf::ARGSPAWN),
         "permtest" => Some(elf::PERMTEST),
+        "ipc_probe" => Some(elf::IPC_PROBE),
+        "ipc_crash" => Some(elf::IPC_CRASH),
         _ => None,
     }
 }
