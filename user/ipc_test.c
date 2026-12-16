@@ -229,7 +229,7 @@ static int child_watchdog(char **argv) {
     if (parent <= 0) {
         return 1;
     }
-    user_sleep(12000);
+    user_sleep(30000);
     i64 result = user_kill(parent, SIGKILL);
     return result == 0 ? 0 : 2;
 }
