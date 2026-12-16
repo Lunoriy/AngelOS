@@ -30,7 +30,8 @@ use self::usb_hotplug::{
 };
 use self::usb_msc::{Exchange, Link};
 use crate::xhci_core::{
-    decode_mouse_report, register_window_bytes, wait_until, Consumer, Deadline, Decoder, MouseEvent,
+    command_completion, command_ring_crcr, command_trb_control, decode_mouse_report,
+    event_trb_ready, register_window_bytes, wait_until, Consumer, Deadline, Decoder, MouseEvent,
     MouseQueue, Ring, PORT_BASE, PORT_STRIDE, REPORT_BYTES,
 };
 
@@ -52,10 +53,12 @@ const CRCR: u64 = 0x18;
 const DCBAAP: u64 = 0x30;
 const CONFIG: u64 = 0x38;
 
-const IMAN: u64 = 0x00;
-const ERSTSZ: u64 = 0x08;
-const ERSTBA: u64 = 0x10;
-const ERDP: u64 = 0x18;
+// Runtime register offsets from RTSOFF. The first 0x20 bytes are MFINDEX and
+// reserved space; interrupter 0 starts at 0x20.
+const IMAN: u64 = 0x20;
+const ERSTSZ: u64 = 0x28;
+const ERSTBA: u64 = 0x30;
+const ERDP: u64 = 0x38;
 
 const USBCMD_RS: u32 = 1 << 0;
 const USBCMD_HCRST: u32 = 1 << 1;
@@ -157,6 +160,10 @@ static mut MSC_OUT_RING: [Page; MAX_DEVICES] = [const { Page([0; 4096]) }; MAX_D
 static mut MSC_PACKET: [Page; MAX_DEVICES] = [const { Page([0; 4096]) }; MAX_DEVICES];
 static mut MSC_DATA: [Page; MAX_DEVICES] = [const { Page([0; 4096]) }; MAX_DEVICES];
 static mut DATA: Page = Page([0; 4096]);
+/// Copy of the last descriptor DMA write read with volatile loads. The device
+/// updates `DATA` behind the compiler's back, so descriptor parsing must not
+/// reuse a cached non-volatile load from an earlier device or request.
+static mut DESCRIPTORS: [u8; 512] = [0; 512];
 static mut REPORTS: [Page; MAX_DEVICES] = [const { Page([0; 4096]) }; MAX_DEVICES];
 static mut SCRATCH_ARRAY: Page = Page([0; 4096]);
 static mut SCRATCH: [Page; MAX_SCRATCHPAD] = [const { Page([0; 4096]) }; MAX_SCRATCHPAD];
@@ -233,6 +240,17 @@ fn trb_event_slot(trb: &Trb) -> u8 {
 /// Device Context Index carried by a Transfer event, in bits 20:16.
 fn trb_event_endpoint(trb: &Trb) -> u8 {
     ((trb.control >> 16) & 0x1F) as u8
+}
+
+/// Name of a command TRB type for the timeout diagnostic line.
+fn command_name(kind: u32) -> &'static str {
+    match kind {
+        TRB_ENABLE_SLOT => "Enable Slot",
+        TRB_ADDRESS_DEVICE => "Address Device",
+        TRB_CONFIGURE_ENDPOINT => "Configure Endpoint",
+        TRB_RESET_DEVICE => "Reset Device",
+        _ => "unknown command",
+    }
 }
 
 /// Push one TRB on a producer ring and write the Link TRB when it wraps.

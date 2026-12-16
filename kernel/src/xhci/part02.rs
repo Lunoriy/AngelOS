@@ -15,6 +15,7 @@ struct Transfer {
 fn disable(ctl: &mut Controller, state: &'static str, error: &'static str) -> Info {
     ctl.ready = false;
     ctl.enumerated = true;
+    ctl.halt();
     unsafe {
         INFO.running = false;
     }
@@ -68,6 +69,10 @@ struct Controller {
     mouse_live: bool,
     command_code: u32,
     command_slot: u8,
+    /// Last event TRB this driver consumed, for command timeout diagnostics.
+    last_event: Trb,
+    last_event_index: u16,
+    last_event_valid: bool,
 }
 
 impl Controller {
@@ -104,6 +109,9 @@ impl Controller {
             mouse_live: false,
             command_code: 0,
             command_slot: 0,
+            last_event: Trb::empty(),
+            last_event_index: 0,
+            last_event_valid: false,
         }
     }
 
@@ -179,12 +187,14 @@ impl Controller {
     fn poll_event(&mut self) -> Option<Trb> {
         let (index, cycle) = self.events.slot();
         let trb = read_trb(page_address(ptr::addr_of_mut!(EVT_RING)), index);
-        let trb_cycle = trb.control & TRB_CYCLE != 0;
-        if trb_cycle != cycle {
+        if !event_trb_ready(trb.control, cycle) {
             return None;
         }
         self.events.advance();
         let (next, _) = self.events.slot();
+        self.last_event = trb;
+        self.last_event_index = index;
+        self.last_event_valid = true;
         self.update_erdp(next);
         Some(trb)
     }
@@ -233,16 +243,20 @@ impl Controller {
     }
 
     fn command(&mut self, trb: Trb) -> Result<(u32, u8), &'static str> {
-        push_trb(
-            page_address(ptr::addr_of_mut!(CMD_RING)),
-            &mut self.cmd,
-            trb,
-        );
+        let command_ring = page_address(ptr::addr_of_mut!(CMD_RING));
+        let (trb_index, _) = self.cmd.slot();
+        let trb_address = command_ring + trb_index as u64 * 16;
+        let kind = trb_type(&trb);
+        push_trb(command_ring, &mut self.cmd, trb);
+        // Doorbell 0 targets the host controller command ring.
         self.doorbell(0, 0);
         let start = tsc();
         let deadline = Deadline::after(start, cpu::info().tsc_hz, CMD_TIMEOUT_US);
         loop {
             while let Some(event) = self.poll_event() {
+                if let Some((code, slot)) = command_completion(event.status, event.control) {
+                    return Ok((code, slot));
+                }
                 match trb_type(&event) {
                     EVT_COMMAND => {
                         let code = event.status >> 24;
@@ -261,9 +275,52 @@ impl Controller {
                 }
             }
             if deadline.reached(tsc()) {
+                kprintln!(
+                    "[ xhci ] cmd timeout {} (type {}) | ring {:#x} | TRB {:#x} | doorbell0 0x0 | db {:#x} | CRCR {:#x}",
+                    command_name(kind),
+                    kind,
+                    command_ring,
+                    trb_address,
+                    self.db,
+                    self.read64(self.op, CRCR)
+                );
+                if self.last_event_valid {
+                    kprintln!(
+                        "[ xhci ] last event  index {} | param {:#x} | status {:#x} | control {:#x} | type {} | code {}",
+                        self.last_event_index,
+                        self.last_event.param,
+                        self.last_event.status,
+                        self.last_event.control,
+                        trb_type(&self.last_event),
+                        self.last_event.status >> 24
+                    );
+                } else {
+                    kprintln!("[ xhci ] last event  none consumed since reset");
+                }
                 return Err("no Command Completion event arrived in time");
             }
             core::hint::spin_loop();
+        }
+    }
+
+    /// Stop the controller and wait a bounded time for USBSTS.HCH. A timeout
+    /// leaves the boot alive; `disable` still marks the driver unavailable.
+    fn halt(&mut self) {
+        if self.op == 0 || self.status() & USBSTS_HCH != 0 {
+            return;
+        }
+        let command = self.usbcmd();
+        self.write32(self.op, USBCMD, command & !USBCMD_RS);
+        match self.wait_bits(self.op, USBSTS, USBSTS_HCH, true, RESET_TIMEOUT_US) {
+            Some(elapsed) => kprintln!(
+                "[ xhci ] halt        USBCMD.RS=0 | HCH=1 after {} us | USBSTS {:#x}",
+                elapsed,
+                self.status()
+            ),
+            None => kprintln!(
+                "[ xhci ] halt        USBCMD.RS=0 but USBSTS.HCH stayed 0 | USBSTS {:#x}",
+                self.status()
+            ),
         }
     }
 

@@ -1,25 +1,29 @@
-branch=k-xhci-boot
-base=df1c1fc8cc8190e4789d8ac0f259f1316c945e2a
+branch=k-xhci-commands
+base=c95f8406912e16564bdb3b56659e0931a7221e98
 reapply=false
-Switched to a new branch 'integrate/k-xhci-boot'
+Switched to a new branch 'integrate/k-xhci-commands'
 M	build/gates.txt
-branch 'integrate/k-xhci-boot' set up to track 'origin/main'.
+branch 'integrate/k-xhci-commands' set up to track 'origin/main'.
 checkout code=0
 Auto-merging docs/architecture/usb.md
 CONFLICT (content): Merge conflict in docs/architecture/usb.md
 Auto-merging kernel/src/xhci.rs
 CONFLICT (content): Merge conflict in kernel/src/xhci.rs
 Auto-merging kernel/src/xhci_core.rs
+CONFLICT (content): Merge conflict in kernel/src/xhci_core.rs
+Auto-merging tests/xhci_hid.rs
+CONFLICT (content): Merge conflict in tests/xhci_hid.rs
 Automatic merge failed; fix conflicts and then commit the result.
 merge code=1
-unmerged: docs/architecture/usb.md kernel/src/xhci.rs
+unmerged: docs/architecture/usb.md kernel/src/xhci.rs kernel/src/xhci_core.rs tests/xhci_hid.rs
 main.rs: no conflict
 md union docs/architecture/usb.md code=0
 Updated 1 path from the index
 theirs kernel/src/xhci.rs code=0
+Updated 1 path from the index
+theirs kernel/src/xhci_core.rs code=0
+Updated 1 path from the index
+theirs tests/xhci_hid.rs code=0
 commit code=0
-head is now 8225dc1
-8225dc1 Fix the xHCI boot hang with a QEMU xHCI controller
-stage gates
-gate check=0 build=0 docs=0 smoke=0
-stage record
+head is now 340b1f2
+340b1f2 fix(xhci): complete commands and enumerate HID devices

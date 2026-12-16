@@ -82,10 +82,20 @@ fn endpoint_context(
 // --------------------------- descriptor scan ------------------------------
 
 fn descriptor_bytes(length: usize) -> &'static [u8] {
-    let pointer = ptr::addr_of!(DATA) as *const u8;
-    // SAFETY: the control transfer wrote `length` bytes into this page, and the
-    // length is clamped to the page before the slice is built.
-    unsafe { core::slice::from_raw_parts(pointer, length.min(4096)) }
+    let length = length.min(512);
+    let source = ptr::addr_of!(DATA) as *const u8;
+    let copy = ptr::addr_of_mut!(DESCRIPTORS) as *mut u8;
+    // SAFETY: the control transfer wrote `length` bytes into the DATA page and
+    // the copy buffer holds 512 bytes, the largest configuration descriptor
+    // this driver accepts. Volatile loads cover DMA writes to `DATA`.
+    unsafe {
+        let mut index = 0usize;
+        while index < length {
+            ptr::write_volatile(copy.add(index), ptr::read_volatile(source.add(index)));
+            index += 1;
+        }
+        core::slice::from_raw_parts(copy, length)
+    }
 }
 
 // ------------------------------ enumeration -------------------------------
@@ -214,6 +224,15 @@ fn program_structures(ctl: &mut Controller, scratchpad: u32) -> Result<(), &'sta
     ctl.write32(ctl.op, CONFIG, ctl.max_slots as u32);
     ctl.write32(ctl.op, DNCTRL, 0);
 
+    // Command Ring Control Register: the command ring base address in bits
+    // 63:4 (bits 3:0 are reserved) and RCS=1, the initial producer cycle state.
+    // HCRST resets CRCR to zero; without this write every command stays unseen.
+    ctl.write64(
+        ctl.op,
+        CRCR,
+        command_ring_crcr(page_address(ptr::addr_of_mut!(CMD_RING))),
+    );
+
     // Event Ring Segment Table: one segment of EVT_TRBS TRBs.
     let erst = page_address(ptr::addr_of_mut!(ERST));
     // SAFETY: the ERST page is driver-owned and one entry is used.
@@ -225,7 +244,7 @@ fn program_structures(ctl: &mut Controller, scratchpad: u32) -> Result<(), &'sta
     ctl.write32(ctl.rt, ERSTSZ, 1);
     ctl.write64(ctl.rt, ERSTBA, erst);
     // Interrupts stay masked; the shell thread polls the event ring.
-    ctl.write32(ctl.rt, IMAN, 2);
+    ctl.write32(ctl.rt, IMAN, 0);
     ctl.erase_events();
     Ok(())
 }
@@ -296,7 +315,7 @@ fn enable_slot(ctl: &mut Controller) -> Result<u8, &'static str> {
     let (code, slot) = ctl.command(Trb {
         param: 0,
         status: 0,
-        control: TRB_ENABLE_SLOT << TRB_TYPE_SHIFT,
+        control: command_trb_control(TRB_ENABLE_SLOT, 0),
     })?;
     if code != CC_SUCCESS || slot == 0 {
         return Err("Enable Slot did not return a slot id");
@@ -317,6 +336,7 @@ fn address_device(
     // The output device context for this slot must be blank, and the array must
     // point at it; otherwise the controller has nowhere to put the slot state.
     zero_page(device_slot(ptr::addr_of_mut!(DEV_CTX), index));
+    zero_page(device_slot(ptr::addr_of_mut!(EP0_RING), index));
     // SAFETY: `slot` is the id Enable Slot returned, so it is below MaxSlots and
     // inside the DCBAA page.
     unsafe {
@@ -346,7 +366,7 @@ fn address_device(
     let (code, completed_slot) = ctl.command(Trb {
         param: context,
         status: 0,
-        control: (TRB_ADDRESS_DEVICE << TRB_TYPE_SHIFT) | ((slot as u32) << 24),
+        control: command_trb_control(TRB_ADDRESS_DEVICE, slot),
     })?;
     if code != CC_SUCCESS {
         return Err("Address Device failed");
@@ -368,7 +388,7 @@ fn reset_device(ctl: &mut Controller, slot: u8) -> Result<(), &'static str> {
     let (code, _) = ctl.command(Trb {
         param: 0,
         status: 0,
-        control: (TRB_RESET_DEVICE << TRB_TYPE_SHIFT) | ((slot as u32) << 24),
+        control: command_trb_control(TRB_RESET_DEVICE, slot),
     })?;
     if code != CC_SUCCESS {
         return Err("Reset Device failed on a USB 2 port");
@@ -589,7 +609,7 @@ fn configure_endpoint(
     let (code, _) = ctl.command(Trb {
         param: context,
         status: 0,
-        control: (TRB_CONFIGURE_ENDPOINT << TRB_TYPE_SHIFT) | ((slot as u32) << 24),
+        control: command_trb_control(TRB_CONFIGURE_ENDPOINT, slot),
     })?;
     if code != CC_SUCCESS {
         return Err("Configure Endpoint failed");
@@ -690,7 +710,7 @@ fn configure_bulk(
     let (code, _) = ctl.command(Trb {
         param: base,
         status: 0,
-        control: (TRB_CONFIGURE_ENDPOINT << TRB_TYPE_SHIFT) | ((slot as u32) << 24),
+        control: command_trb_control(TRB_CONFIGURE_ENDPOINT, slot),
     })?;
     if code != CC_SUCCESS {
         return Err("Configure Endpoint failed for the bulk endpoints");

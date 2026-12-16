@@ -360,9 +360,11 @@ pub fn usage_to_make(usage: u8) -> Option<u8> {
 pub struct Decoder {
     shift: bool,
     control: bool,
+    alt: bool,
+    altgr: bool,
     caps: bool,
     previous: [u8; 6],
-    queue: [u8; 8],
+    queue: [u8; 32],
     head: u8,
     len: u8,
     rollovers: u32,
@@ -374,9 +376,11 @@ impl Decoder {
         Decoder {
             shift: false,
             control: false,
+            alt: false,
+            altgr: false,
             caps: false,
             previous: [0; 6],
-            queue: [0; 8],
+            queue: [0; 32],
             head: 0,
             len: 0,
             rollovers: 0,
@@ -390,6 +394,10 @@ impl Decoder {
 
     pub fn control(&self) -> bool {
         self.control
+    }
+
+    pub fn altgr(&self) -> bool {
+        self.altgr
     }
 
     pub fn caps(&self) -> bool {
@@ -436,6 +444,9 @@ impl Decoder {
         let modifiers = report[0];
         self.shift = modifiers & 0x22 != 0;
         self.control = modifiers & 0x11 != 0;
+        // HID modifier bit 2 is left Alt; bit 6 is right Alt (AltGr).
+        self.alt = modifiers & 0x04 != 0;
+        self.altgr = modifiers & 0x40 != 0;
 
         let mut keys = [0u8; 6];
         keys.copy_from_slice(&report[2..8]);
@@ -484,14 +495,26 @@ impl Decoder {
                 }
                 _ => {
                     if let Some(make) = usage_to_make(key) {
+                        if keymap::is_switch_combo(make, self.control, self.alt, self.altgr) {
+                            keymap::toggle_and_save();
+                            continue;
+                        }
                         if let Some(sequence) = keymap::sequence_for_make(make) {
                             for byte in sequence {
                                 self.push(*byte);
                             }
-                        } else if let Some(byte) =
-                            keymap::byte_for_make(make, self.shift, self.caps, self.control)
-                        {
-                            self.push(byte);
+                        } else {
+                            let mods = keymap::Mods {
+                                shift: self.shift,
+                                caps: self.caps,
+                                control: self.control,
+                                altgr: self.altgr,
+                            };
+                            let mut encoded = [0u8; 4];
+                            let count = keymap::encode_key(keymap::current(), make, mods, &mut encoded);
+                            for byte in &encoded[..count] {
+                                self.push(*byte);
+                            }
                         }
                     }
                 }

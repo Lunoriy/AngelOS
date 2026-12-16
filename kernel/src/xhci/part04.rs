@@ -427,7 +427,7 @@ fn attach_device(
 ) -> Result<Option<Attachment>, &'static str> {
     let slot = enable_slot(ctl)?;
     ctl.devices.set_slot(device, slot);
-    let address = address_device(ctl, device, slot, speed, port)?;
+    let mut address = address_device(ctl, device, slot, speed, port)?;
     kprintln!(
         "[ xhci ] slot {}      enabled | device address {}",
         slot,
@@ -435,9 +435,17 @@ fn attach_device(
     );
 
     // A USB 2 device needs the device-level reset after it has been addressed;
-    // the port itself was reset before Address Device.
+    // the port itself was reset before Address Device. Reset Device returns the
+    // slot to Default, so the slot must be addressed again before Configure
+    // Endpoint accepts it.
     if (1..=3).contains(&speed) {
         reset_device(ctl, slot)?;
+        address = address_device(ctl, device, slot, speed, port)?;
+        kprintln!(
+            "[ xhci ] reset       slot {} reset | addressed again as {}",
+            slot,
+            address
+        );
     }
 
     let length = ctl.get_descriptor(device, 1, 18)?;
@@ -577,6 +585,12 @@ fn drain(ctl: &mut Controller) {
                     ctl.decoder.feed(&report);
                 } else if kind == Kind::Mouse {
                     if let Some(mouse) = decode_mouse_report(&report[..length]) {
+                        if !ctl.mouse_live {
+                            kprintln!(
+                                "[ xhci ] mouse       report received | dx {} dy {} buttons {:#x}",
+                                mouse.dx, mouse.dy, mouse.buttons
+                            );
+                        }
                         ctl.mouse.push(mouse);
                         ctl.mouse_live = true;
                         unsafe {
@@ -617,15 +631,15 @@ pub fn try_read() -> Option<u8> {
     if !ctl.ready {
         return None;
     }
-    if let Some(byte) = ctl.decoder.pop() {
-        ctl.live = true;
-        unsafe {
-            INFO.live = true;
-        }
-        return Some(byte);
+    let mut byte = ctl.decoder.pop();
+    if byte.is_none() {
+        drain(ctl);
+        byte = ctl.decoder.pop();
     }
-    drain(ctl);
-    if let Some(byte) = ctl.decoder.pop() {
+    if let Some(byte) = byte {
+        if !ctl.live {
+            kprintln!("[ xhci ] keyboard    key press received | USB HID boot keyboard is live");
+        }
         ctl.live = true;
         unsafe {
             INFO.live = true;
