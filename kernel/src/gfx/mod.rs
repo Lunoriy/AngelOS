@@ -1040,6 +1040,7 @@ pub fn decode_pixel(format: u32, raw: u32) -> u32 {
 // Window layer and kernel integration
 // ---------------------------------------------------------------------------
 
+pub mod wm;
 pub mod windows;
 
 #[cfg(any(target_os = "none", target_os = "uefi"))]
