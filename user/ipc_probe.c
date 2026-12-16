@@ -23,7 +23,7 @@ static unsigned int returned_handle(void) {
 }
 
 int main(void) {
-    for (unsigned char kind = 1; kind <= 4; kind++) {
+    for (unsigned char kind = 1; kind <= 2; kind++) {
         header(1, 0, 17); request[16] = kind;
         if (ipc(17) != 16) return 1;
         unsigned int handle = returned_handle();

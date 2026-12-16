@@ -145,7 +145,15 @@ static inline i64 user_munmap(void *address, u64 length) {
 static inline i64 user_spawn(const char *name) { return syscall1(SYS_SPAWN, (i64)name); }
 static inline i64 user_spawn_args(const char *name, char *const argv[], i64 argc,
                                   char *const envp[], i64 envc) {
-    return syscall5(SYS_SPAWN_ARGS, (i64)name, (i64)argv, argc, (i64)envp, envc);
+    register i64 r10 __asm__("r10") = argc;
+    register i64 r8 __asm__("r8") = (i64)envp;
+    register i64 r9 __asm__("r9") = envc;
+    i64 result;
+    __asm__ volatile("syscall" : "=a"(result)
+                     : "a"((i64)SYS_SPAWN_ARGS), "D"((i64)name), "S"((i64)argv),
+                       "r"(r10), "r"(r8), "r"(r9)
+                     : "rcx", "r11", "memory");
+    return result;
 }
 static inline i64 user_wait(i64 pid) { return syscall2(SYS_WAIT, pid, 0); }
 static inline i64 user_close(int fd) { return syscall1(SYS_CLOSE, fd); }
