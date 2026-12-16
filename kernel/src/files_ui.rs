@@ -65,7 +65,7 @@ impl Canvas for splash::Surface {
     fn hit(&self, x: u32, y: u32) -> Option<(u32, u32)> { splash::Surface::hit(self, x, y) }
 }
 
-struct TileCanvas<'a> { surface: &'a mut gfx::Surface, rect: Rect }
+struct TileCanvas<'a> { surface: &'a mut gfx::Surface, rect: Rect, tint: u32, radius: i32 }
 
 impl Canvas for TileCanvas<'_> {
     fn cols(&self) -> u32 { ((self.rect.width - 16).max(0) / 8) as u32 }
@@ -77,10 +77,10 @@ impl Canvas for TileCanvas<'_> {
         self.surface.set_blur_radius(gfx::tokens::BLUR_RADIUS);
         let area = Rect::new(0, 0, self.rect.width, self.rect.height);
         if self.surface.shadow {
-            self.surface.fill_round_rect(area, gfx::tokens::FLOAT_RADIUS,
-                gfx::tokens::GLASS_TINT);
+            self.surface.fill_round_rect(area, self.radius,
+                self.tint);
         } else {
-            self.surface.fill_rect(area, gfx::tokens::GLASS_TINT);
+            self.surface.fill_rect(area, self.tint);
         }
     }
     fn cell(&mut self, column: u32, row: u32, byte: u8, selected: bool) {
@@ -593,13 +593,24 @@ impl Session {
     pub fn new() -> Self { Self { app: App::new() } }
 
     pub fn paint(&self, surface: &mut gfx::Surface, rect: Rect) {
-        let mut canvas = TileCanvas { surface, rect };
+        self.paint_with_alpha(surface, rect, (gfx::tokens::GLASS_TINT >> 24) as u8);
+    }
+
+    pub fn paint_with_alpha(&self, surface: &mut gfx::Surface, rect: Rect, alpha: u8) {
+        self.paint_with_style(surface, rect, alpha, gfx::tokens::FLOAT_RADIUS);
+    }
+
+    pub fn paint_with_style(&self, surface: &mut gfx::Surface, rect: Rect, alpha: u8,
+        radius: i32) {
+        let tint = ((alpha as u32) << 24) | (gfx::tokens::GLASS_TINT & 0x00ff_ffff);
+        let mut canvas = TileCanvas { surface, rect, tint, radius };
         self.app.draw(&mut canvas);
     }
 
     pub fn click(&mut self, surface: &mut gfx::Surface, rect: Rect, x: i32, y: i32) -> bool {
         self.app.cursor = (x.max(0) as u32, y.max(0) as u32);
-        let canvas = TileCanvas { surface, rect };
+        let canvas = TileCanvas { surface, rect, tint: gfx::tokens::GLASS_TINT,
+            radius: gfx::tokens::FLOAT_RADIUS };
         let clicked = self.app.mouse(&canvas, input::Mouse { dx: 0, dy: 0, buttons: 1 });
         self.app.mouse(&canvas, input::Mouse { dx: 0, dy: 0, buttons: 0 });
         clicked

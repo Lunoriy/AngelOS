@@ -202,6 +202,8 @@ fn translate(code: u8) -> Option<u8> {
                 }
                 0x10 => { crate::gfx::desktop::close_focused(); return None; }
                 0x12 => { crate::gfx::desktop::open_files(); return None; }
+                0x19 => { crate::gfx::desktop::open_settings(); return None; }
+                0x32 => { crate::gfx::desktop::open_editor("/tmp/note"); return None; }
                 0x1F => { crate::gfx::desktop::toggle_axis(); return None; }
                 0x2F => { crate::gfx::desktop::toggle_float(); return None; }
                 _ => {}

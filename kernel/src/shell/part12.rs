@@ -474,6 +474,7 @@ fn execute(text: &str) {
         "write" => command_write(args),
         "cat" => command_cat(args),
         "edit" => command_edit(args),
+        "settings" => { crate::gfx::desktop::open_settings(); },
         "rm" => command_rm(args),
         "cd" => command_cd(args),
         "pwd" => command_pwd(),

@@ -259,7 +259,7 @@ pub fn relayout_tile(compositor: &mut gfx::Compositor, id: u32, rect: Rect,
     floating: bool) -> bool {
     if *surface_id() != Some(id) { return false; }
     let Some(old) = terminal() else { return false; };
-    if window() == rect && (old.style().radius > 0) == floating {
+    if window() == rect && compositor.surface(id).is_some_and(|surface| surface.shadow == floating) {
         return true;
     }
     let Some(mut next) = old.resized(rect.width, rect.height) else { return false; };
@@ -283,6 +283,21 @@ pub fn relayout_tile(compositor: &mut gfx::Compositor, id: u32, rect: Rect,
     *state() = Some(next);
     unsafe { WINDOW = rect; }
     true
+}
+
+pub fn set_tile_material(compositor: &mut gfx::Compositor, id: u32,
+    alpha: u8, blur: i32, radius: i32, floating: bool) {
+    if *surface_id() != Some(id) { return; }
+    let Some(widget) = terminal() else { return; };
+    let mut style = widget.style();
+    let next_radius = if floating { radius } else { 0 };
+    if style.opacity != alpha || style.radius != next_radius {
+        style.opacity = alpha;
+        style.radius = next_radius;
+        widget.set_style(style);
+        if let Some(surface) = compositor.surface_mut(id) { widget.redraw(surface); }
+    }
+    if let Some(surface) = compositor.surface_mut(id) { surface.set_blur_radius(blur); }
 }
 
 /// Fill the border, the body and the title bar, then draw the title.

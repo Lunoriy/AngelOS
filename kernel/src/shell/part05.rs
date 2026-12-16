@@ -389,7 +389,9 @@ fn command_edit(args: &[&str]) {
         crate::kprintln!("[edit] usage     edit <path>");
         return;
     };
-    crate::editor::platform::run(path);
+    if !crate::gfx::desktop::open_editor(path) {
+        crate::editor::platform::run(path);
+    }
 }
 
 fn command_rm(args: &[&str]) {

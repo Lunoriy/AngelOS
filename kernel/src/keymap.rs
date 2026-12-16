@@ -6,10 +6,10 @@
 //! Modifier state is passed in, not stored: the callers own their own shift,
 //! caps and control flags because they update them from different sources.
 
-/// Unshifted byte for a set-1 make code. `None` for keys this table does not
-/// translate (Escape, function keys, modifier codes).
+/// Unshifted byte for a set-1 make code. `None` for function and modifier keys.
 pub fn unshifted(code: u8) -> Option<u8> {
     Some(match code {
+        0x01 => 0x1B,
         0x02 => b'1',
         0x03 => b'2',
         0x04 => b'3',

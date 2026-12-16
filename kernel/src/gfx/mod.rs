@@ -56,6 +56,8 @@ pub const CORNER_ALL: u8 = 0b1111;
 
 /// Desktop background colour behind every surface.
 pub mod tokens;
+pub mod widget;
+pub mod settings;
 pub const BACKGROUND: u32 = tokens::WALLPAPER;
 
 /// Colour of the test panel.

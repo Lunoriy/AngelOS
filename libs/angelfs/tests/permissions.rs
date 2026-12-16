@@ -60,7 +60,7 @@ fn version_3_persists_mode_owner_group_and_chmod_chown() {
 }
 
 #[test]
-fn version_2_image_mounts_with_owner_root_and_default_modes() {
+fn version_2_image_upgrades_on_write_and_keeps_new_permissions() {
     let mut disk = angelfs::ramdisk::RamDisk::new(TEST_BLOCKS as u64 * 8);
     Volume::format_at_version(&mut disk, TEST_BLOCKS, VERSION_2).expect("format v2");
     let mut volume = Volume::mount(disk).expect("mount v2");
@@ -74,13 +74,14 @@ fn version_2_image_mounts_with_owner_root_and_default_modes() {
     let device = volume.into_device();
 
     let mut volume = Volume::mount(device).expect("remount v2");
-    assert_eq!(volume.version(), VERSION_2);
+    assert_eq!(volume.version(), VERSION);
     let root = volume.stat("/").expect("stat root v2");
     assert_eq!((root.uid, root.gid, root.mode), (0, 0, 0o755));
     let dir = volume.stat("/etc").expect("stat dir v2");
-    assert_eq!((dir.uid, dir.gid, dir.mode), (0, 0, 0o755));
+    assert_eq!((dir.uid, dir.gid, dir.mode), (1000, 1000, 0o700));
     let file = volume.stat("/etc/conf").expect("stat file v2");
-    assert_eq!((file.uid, file.gid, file.mode), (0, 0, 0o644));
+    assert_eq!((file.uid, file.gid, file.mode), (1000, 1000, 0o600));
+    assert_eq!(file.size, 3);
     assert_eq!(volume.read_file("/etc/conf").unwrap(), b"old");
     assert!(volume.check().clean());
 }

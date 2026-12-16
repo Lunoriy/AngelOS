@@ -1,7 +1,9 @@
 use super::{OutputLayout, WindowManager, WORKSPACES};
 use crate::gfx::{tokens, Compositor, Rect, OPAQUE};
 
-const BAR_Z: i32 = i32::MAX - 1;
+// Tile borders sit above tile content and below floating windows. The bar is
+// outside the work area, so it remains visible at this layer.
+const BAR_Z: i32 = 11;
 const DIGITS: [u8; 9 * 5] = [
     0b010, 0b110, 0b010, 0b010, 0b111,
     0b111, 0b001, 0b111, 0b100, 0b111,

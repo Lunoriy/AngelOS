@@ -387,3 +387,18 @@ fn ctrl_q_asks_before_it_drops_changes() {
     assert_eq!(editor.key(Key::Quit), Outcome::Idle);
     assert_eq!(editor.key(Key::Char(b'y')), Outcome::Quit);
 }
+
+#[test]
+fn a_resized_editor_and_pointer_keep_the_cursor_in_the_visible_grid() {
+    let mut editor = Editor::new("note", b"first\nsecond\nthird\n", 10, 80, false);
+    editor.resize(4, 12);
+    editor.point(2, 4);
+    assert_eq!(editor.buffer().line(), 2);
+    assert_eq!(editor.buffer().column(), 4);
+    editor.point(20, 100);
+    assert_eq!(editor.buffer().line(), 2);
+    assert_eq!(editor.buffer().column(), 5);
+    let (row, column) = editor.screen_cursor();
+    assert!(row < editor.text_rows());
+    assert!(column < 12);
+}

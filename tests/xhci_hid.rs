@@ -106,6 +106,7 @@ fn enter_backspace_tab_and_space_match_the_ps2_bytes() {
     assert_eq!(Some(b'\r'), byte_for_make(0x1C, false, false, false));
     assert_eq!(Some(0x08), byte_for_make(0x0E, false, false, false));
     assert_eq!(Some(b'\t'), byte_for_make(0x0F, false, false, false));
+    assert_eq!(Some(0x1B), byte_for_make(0x01, false, false, false));
     assert_eq!(Some(b' '), byte_for_make(0x39, false, false, false));
 }
 

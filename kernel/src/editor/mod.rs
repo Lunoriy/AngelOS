@@ -270,6 +270,12 @@ impl Buffer {
         self.column = self.lines[self.line].len();
         self.goal = self.column;
     }
+
+    pub fn move_to(&mut self, line: usize, column: usize) {
+        self.line = line.min(self.lines.len() - 1);
+        self.column = column.min(self.lines[self.line].len());
+        self.goal = self.column;
+    }
 }
 
 /// The editor screen: buffer, view window, file name and the read-only flag.
@@ -321,6 +327,17 @@ impl Editor {
     pub fn set_message(&mut self, text: &str) {
         self.message.clear();
         self.message.push_str(text);
+    }
+
+    pub fn resize(&mut self, rows: usize, columns: usize) {
+        self.rows = rows.max(3);
+        self.columns = columns.max(1);
+        self.sync_view();
+    }
+
+    pub fn point(&mut self, row: usize, column: usize) {
+        self.buffer.move_to(self.top.saturating_add(row), self.left.saturating_add(column));
+        self.sync_view();
     }
 
     /// Rows left for file text: everything except the status and help rows.
@@ -574,6 +591,9 @@ fn render_line(line: &[u8], left: usize, width: usize) -> String {
 /// no console, no VFS and no keyboard exist.
 #[cfg(any(target_os = "none", target_os = "uefi"))]
 pub mod platform;
+
+#[cfg(any(target_os = "none", target_os = "uefi"))]
+pub mod desktop;
 
 /// Cut a string to `width` bytes on a character boundary.
 fn clip(text: &str, width: usize) -> String {

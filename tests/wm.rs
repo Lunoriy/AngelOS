@@ -351,3 +351,24 @@ fn floating_terminal_keeps_work_area_margins_and_glass_layer() {
     assert_eq!(layer.blur_radius, 24);
     assert_eq!(host.route(&mut compositor, InputEvent::Key).unwrap().unwrap().id, terminal);
 }
+
+#[test]
+fn editor_and_settings_receive_only_visible_focused_input() {
+    let mut compositor = gfx::Compositor::new(1280, 800, gfx::BACKGROUND).unwrap();
+    let mut host = AppHost::new(&mut compositor).unwrap();
+    let terminal = host.open_tiled(&mut compositor, AppKind::Terminal, tile_min(), None).unwrap();
+    let editor = host.open_tiled(&mut compositor, AppKind::Editor, tile_min(), None).unwrap();
+    assert_eq!(host.route(&mut compositor, InputEvent::Key).unwrap().unwrap().id, editor);
+    let settings = host.open_float(&mut compositor, AppKind::Settings,
+        Rect::new(400, 216, 480, 400), MIN_FLOAT).unwrap();
+    assert_eq!(host.route(&mut compositor, InputEvent::Key).unwrap().unwrap().id, settings);
+    assert_eq!(host.route(&mut compositor, InputEvent::PointerPress { x: 100, y: 100 })
+        .unwrap().unwrap().id, terminal);
+    assert_eq!(host.route(&mut compositor, InputEvent::Key).unwrap().unwrap().id, terminal);
+    host.switch_workspace(&mut compositor, 2).unwrap();
+    assert!(host.route(&mut compositor, InputEvent::Key).unwrap().is_none());
+    host.switch_workspace(&mut compositor, 1).unwrap();
+    assert_eq!(host.route(&mut compositor, InputEvent::Key).unwrap().unwrap().id, terminal);
+    host.close(&mut compositor, terminal).unwrap();
+    assert_eq!(host.route(&mut compositor, InputEvent::Key).unwrap().unwrap().id, settings);
+}

@@ -1,7 +1,8 @@
-P3 gates from 4dbf598e, 2026-12-16
+P3 gates from 134e9c97, 2026-12-16
 bash scripts/build.sh: PASS
 cargo check -p angelos-kernel --target x86_64-unknown-none: PASS
 python3 scripts/check-docs.py: PASS
 bash scripts/smoke.sh: PASS
-Host tests: wm 12/12, login_screen 6/6, terminal 27/27, shell_config 4/4
-Full scripts/test.sh: unavailable (parted, mkfs.fat and mtools absent)
+Host tests: gfx 32/32, terminal 27/27, wm 13/13, editor 20/20, settings 3/3, login_screen 6/6, shell_config 4/4, angelfs permissions 3/3
+Full scripts/test.sh: PASS
+QEMU graphical check: PASS (login card, shell, settings preview and rollback, editor tile)
