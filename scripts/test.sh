@@ -78,7 +78,7 @@ APS=$((CPUS - 1))
 echo "[test] booting AngelOS! (headless, scripted shell input, $CPUS vCPUs)"
 
 (
-    sleep 9
+    sleep 20
     # The first boot asks for the root password once, then for the login.
     # `angelos` is the test value from scripts/login-input.sh.
     angel_set_root_password
@@ -218,6 +218,26 @@ echo "[test] booting AngelOS! (headless, scripted shell input, $CPUS vCPUs)"
     sleep 1
     printf 'rmdir /tmp/dircheck\r'
     sleep 1
+    printf 'user run permtest\r'
+    sleep 2
+    printf 'write /tmp/permfile hello permissions\r'
+    sleep 2
+    printf 'write /tmp/rootfile root data\r'
+    sleep 1
+    printf 'ls -l /tmp\r'
+    sleep 1
+    printf 'chmod 0640 /tmp/permfile\r'
+    sleep 1
+    printf 'umask\r'
+    sleep 1
+    printf 'umask 077\r'
+    sleep 1
+    printf 'write /tmp/umaskfile masked\r'
+    sleep 1
+    printf 'umask 022\r'
+    sleep 1
+    printf 'chown angel:angel /tmp/permfile\r'
+    sleep 1
     printf 'user run id\r'
     sleep 2
     printf 'su angel\r'
@@ -227,6 +247,28 @@ echo "[test] booting AngelOS! (headless, scripted shell input, $CPUS vCPUs)"
     printf 'id\r'
     sleep 1
     printf 'home\r'
+    sleep 1
+    printf 'ls -l /home\r'
+    sleep 1
+    printf 'user run permtest\r'
+    sleep 2
+    printf 'write /etc/vfs-denied x\r'
+    sleep 1
+    printf 'chmod 0777 /tmp/rootfile\r'
+    sleep 1
+    printf 'chown angel:angel /tmp/rootfile\r'
+    sleep 1
+    printf 'write /home/angel/ownfile data\r'
+    sleep 1
+    printf 'chmod 0600 /home/angel/ownfile\r'
+    sleep 1
+    printf 'umask 077\r'
+    sleep 1
+    printf 'write /home/angel/maskedfile x\r'
+    sleep 1
+    printf 'ls -l /home/angel\r'
+    sleep 1
+    printf 'umask 022\r'
     sleep 1
     printf 'mkdir /root/denied\r'
     sleep 1
@@ -419,6 +461,33 @@ for name in crypto login; do
         FAILED_HOST=1
     fi
 done
+
+# Host test for the permission matrix, root bypass, umask, errno values,
+# Linux stat layout and symbolic mode formatting used by `ls -l`.
+PERM_HOST_LOG="$ROOT/build/permissions-host.log"
+echo "[test] permissions host test"
+if "$RUSTC" --edition 2021 --test "$ROOT/tests/permissions.rs" -o "$ROOT/build/permissions_test" \
+    >"$PERM_HOST_LOG" 2>&1 && "$ROOT/build/permissions_test" >>"$PERM_HOST_LOG" 2>&1; then
+    if ! host_result "permissions host test" "$PERM_HOST_LOG" "$ROOT/tests/permissions.rs"; then
+        FAILED_HOST=1
+    fi
+else
+    echo "  FAIL  permissions host test did not build or run, see build/permissions-host.log"
+    FAILED_HOST=1
+fi
+
+# Host test for AngelFS permission metadata and old-image defaults.
+ANGELFS_PERM_LOG="$ROOT/build/angelfs-permissions-host.log"
+echo "[test] angelfs permissions host test"
+if (cd "$ROOT" && PATH="$HOME/.cargo/bin:$PATH" cargo test -p angelfs --target x86_64-unknown-linux-gnu --test permissions) \
+    >"$ANGELFS_PERM_LOG" 2>&1; then
+    if ! host_result "angelfs permissions host test" "$ANGELFS_PERM_LOG" "$ROOT/libs/angelfs/tests/permissions.rs"; then
+        FAILED_HOST=1
+    fi
+else
+    echo "  FAIL  angelfs permissions host test did not build or run, see build/angelfs-permissions-host.log"
+    FAILED_HOST=1
+fi
 
 # Host test for the editor buffer: insert, delete, line split and join at the
 # cursor, the cursor over long lines, the view that scrolls to keep it visible,
@@ -641,7 +710,7 @@ expect "[users] whoami    root"
 expect "[users] id        uid=0(root) gid=0(root)"
 expect "[users] home      /root"
 expect "[users] home-dir  directory owner=0:0 mode=0o700"
-expect "[vfs] self-test 40 checks, 0 failures: PASS"
+expect "[vfs] self-test 85 checks, 0 failures: PASS"
 expect "[vfs] format    dir v1 | files v1 | accounts v2 | backup superblocks yes | migration no"
 expect "[vfs] inode     ino ppid type  name | live VFS table"
 expect "[vfs] inode     0   0    dir  / | size 0"
@@ -654,12 +723,26 @@ expect "[vfs] entry     angel"
 expect "[vfs] mkdir     /tmp/dircheck"
 expect "[vfs] cwd       /tmp/dircheck"
 expect "[vfs] rmdir     /tmp/dircheck"
+expect "[user] permtest PASS"
+expect "[vfs] long      -rw-r--r-- owner=root(0) group=root(0)"
+expect "[vfs] chmod     /tmp/permfile mode=0o640 (-rw-r-----) owner=0:0"
+expect "[vfs] umask     0o022"
+expect "[vfs] umask     0o077 (was 0o022)"
+expect "[vfs] write     /tmp/umaskfile (6 bytes, mode=0o600)"
+expect "[vfs] chown     /tmp/permfile owner=1000:1000 (angel(1000):angel(1000))"
 expect "angel-id: uid=0 gid=0 ring=3"
 expect "[users] switch    root -> angel"
 expect "[users] whoami    angel"
 expect "[users] id        uid=1000(angel) gid=1000(angel)"
 expect "[users] home      /home/angel"
 expect "[users] home-dir  directory owner=1000:1000 mode=0o755"
+expect "[vfs] long      drwxr-xr-x owner=angel(1000) group=angel(1000) size=0 angel"
+expect "[vfs] error     write /etc/vfs-denied: permission denied"
+expect "[vfs] error     chmod /tmp/rootfile: operation not permitted"
+expect "[vfs] error     chown /tmp/rootfile: operation not permitted"
+expect "[vfs] chmod     /home/angel/ownfile mode=0o600 (-rw-------) owner=1000:1000"
+expect "[vfs] write     /home/angel/maskedfile (1 bytes, mode=0o600)"
+expect "[vfs] long      -rw------- owner=angel(1000) group=angel(1000) size=1 maskedfile"
 expect "[vfs] error     mkdir /root/denied: permission denied"
 expect "[vfs] error     ls /root: permission denied"
 expect "[vfs] mkdir     /home/angel/work"

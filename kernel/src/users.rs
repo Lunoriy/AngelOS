@@ -15,9 +15,10 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use crate::login::{self, Auth, Credential};
+use crate::permissions::{Credentials, UMASK_DEFAULT};
 use crate::store::{self, AccountRecord};
 use crate::sync::SpinLock;
 use crate::vfs;
@@ -104,6 +105,9 @@ static UNKNOWN_GATE: SpinLock<login::Failures> = SpinLock::new(login::Failures::
 /// Account index of the current kernel-shell login. Processes get their own
 /// credentials; this is only the shell's identity across commands.
 static SHELL_INDEX: AtomicUsize = AtomicUsize::new(ROOT_INDEX);
+/// The shell's per-process umask. It is inherited by processes the shell
+/// starts and is not reset by `su` or `sudo`.
+static SHELL_UMASK: AtomicU32 = AtomicU32::new(UMASK_DEFAULT as u32);
 
 fn text(bytes: &[u8]) -> &str {
     let end = bytes.iter().position(|byte| *byte == 0).unwrap_or(bytes.len());
@@ -334,6 +338,13 @@ pub fn lookup_uid(uid: u32) -> Option<Account> {
     let state = ACCOUNTS.lock();
     (0..state.count)
         .find(|index| state.accounts[*index].uid == uid)
+        .map(|index| state.accounts[index])
+}
+
+pub fn lookup_gid(gid: u32) -> Option<Account> {
+    let state = ACCOUNTS.lock();
+    (0..state.count)
+        .find(|index| state.accounts[*index].gid == gid)
         .map(|index| state.accounts[index])
 }
 
@@ -605,6 +616,21 @@ pub fn shell_gid() -> u32 {
 
 pub fn shell_is_root() -> bool {
     shell_uid() == 0
+}
+
+pub fn shell_umask() -> u16 {
+    (SHELL_UMASK.load(Ordering::Acquire) & 0o777) as u16
+}
+
+/// Set the shell umask and return the previous value.
+pub fn set_shell_umask(umask: u16) -> u16 {
+    let previous = SHELL_UMASK.swap((umask & 0o777) as u32, Ordering::AcqRel);
+    (previous & 0o777) as u16
+}
+
+/// Effective shell credentials, group list and umask for VFS operations.
+pub fn shell_credentials() -> Credentials {
+    Credentials::from_uid_gid(shell_uid(), shell_gid()).with_umask(shell_umask())
 }
 
 /// Switch the shell login identity. Returns the new account.

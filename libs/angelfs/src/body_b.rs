@@ -31,7 +31,7 @@ impl<D: BlockDevice> Volume<D> {
         self.geo().max_file_bytes
     }
 
-    /// Format a volume with the current on-disk version (version 2). Both
+    /// Format a volume with the current on-disk version (version 3). Both
     /// superblock slots are erased and slot 0 is written with generation 1.
     /// Formatting is deliberately destructive and is not a crash-safe
     /// operation; it is the only operation that touches both slots.
@@ -46,7 +46,8 @@ impl<D: BlockDevice> Volume<D> {
         Self::format_at_version(dev, total_blocks, VERSION_1)
     }
 
-    /// Format a volume with an explicit version. Only versions 1 and 2 exist.
+    /// Format a volume with an explicit version. Versions 1, 2 and 3 exist;
+    /// older versions mount with the historical ownership and mode defaults.
     pub fn format_at_version(dev: &mut D, total_blocks: u32, version: u32) -> Result<(), Error> {
         let geo = geometry(version).ok_or(Error::UnsupportedVersion(version))?;
         if total_blocks < geo.min_blocks || total_blocks > MAX_BLOCKS {
@@ -608,6 +609,37 @@ impl<D: BlockDevice> Volume<D> {
         }
     }
 
+    /// Change the mode bits of one file or directory.
+    pub fn chmod(&mut self, path: &str, mode: u16) -> Result<(), Error> {
+        let ino = self.resolve(path)?;
+        if !self.inodes[ino as usize].in_use() {
+            return Err(Error::NotFound);
+        }
+        self.inodes[ino as usize].mode = mode & 0o777;
+        self.commit()
+    }
+
+    /// Change the owner and/or group of one file or directory.
+    pub fn chown(
+        &mut self,
+        path: &str,
+        uid: Option<u32>,
+        gid: Option<u32>,
+    ) -> Result<(), Error> {
+        let ino = self.resolve(path)?;
+        if !self.inodes[ino as usize].in_use() {
+            return Err(Error::NotFound);
+        }
+        let node = &mut self.inodes[ino as usize];
+        if let Some(uid) = uid {
+            node.uid = uid;
+        }
+        if let Some(gid) = gid {
+            node.gid = gid;
+        }
+        self.commit()
+    }
+
     /// Stat one path.
     pub fn stat(&self, path: &str) -> Result<EntryInfo, Error> {
         let ino = self.resolve(path)?;
@@ -776,7 +808,7 @@ impl<D: BlockDevice> Volume<D> {
             let node = &mut self.inodes[ino as usize];
             node.uid = uid;
             node.gid = gid;
-            node.mode = mode;
+            node.mode = mode & 0o777;
         }
         self.commit()?;
         Ok(ino)
@@ -1145,7 +1177,7 @@ impl<D: BlockDevice> Volume<D> {
             let node = &mut self.inodes[ino as usize];
             node.uid = uid;
             node.gid = gid;
-            node.mode = mode;
+            node.mode = mode & 0o777;
             node.dir_slot = dir_slot;
             node.blocks = 1;
         }
@@ -1179,7 +1211,7 @@ impl<D: BlockDevice> Volume<D> {
             }
             index += 1;
         }
-        if geo.version >= VERSION && node.indirect != NONE {
+        if geo.version >= VERSION_2 && node.indirect != NONE {
             self.release_block(node.indirect);
         }
         self.inodes[ino as usize] = Inode::EMPTY;

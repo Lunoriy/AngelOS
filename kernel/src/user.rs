@@ -41,6 +41,7 @@ fn image(name: &str) -> Option<&'static [u8]> {
         "exitstatus" => Some(elf::EXITSTATUS),
         "args" => Some(elf::ARGS),
         "argspawn" => Some(elf::ARGSPAWN),
+        "permtest" => Some(elf::PERMTEST),
         _ => None,
     }
 }
@@ -249,6 +250,19 @@ fn spawn_as_priority_affinity(
     )
 }
 
+/// Spawn an embedded image with inherited credentials, groups and umask.
+pub fn spawn_with_credentials(
+    name: &str,
+    parent_pid: u32,
+    cpu: usize,
+    creds: crate::permissions::Credentials,
+    argv: &[&[u8]],
+    envp: &[&[u8]],
+) -> Option<u32> {
+    let bytes = image(name)?;
+    spawn_bytes_credentials_affinity(bytes, name, parent_pid, cpu, creds, argv, envp, 0, true)
+}
+
 fn spawn_bytes_priority_affinity(
     bytes: &[u8],
     name: &str,
@@ -256,6 +270,31 @@ fn spawn_bytes_priority_affinity(
     cpu: usize,
     uid: u32,
     gid: u32,
+    argv: &[&[u8]],
+    envp: &[&[u8]],
+    priority: u8,
+    pinned: bool,
+) -> Option<u32> {
+    spawn_bytes_credentials_affinity(
+        bytes,
+        name,
+        parent_pid,
+        cpu,
+        crate::permissions::Credentials::from_uid_gid(uid, gid)
+            .with_umask(crate::users::shell_umask()),
+        argv,
+        envp,
+        priority,
+        pinned,
+    )
+}
+
+fn spawn_bytes_credentials_affinity(
+    bytes: &[u8],
+    name: &str,
+    parent_pid: u32,
+    cpu: usize,
+    creds: crate::permissions::Credentials,
     argv: &[&[u8]],
     envp: &[&[u8]],
     priority: u8,
@@ -279,7 +318,7 @@ fn spawn_bytes_priority_affinity(
             return None;
         }
     };
-    let index = match process::allocate(parent_pid, root, name, uid, gid) {
+    let index = match process::allocate_credentials(parent_pid, root, name, creds) {
         Some(index) => index,
         None => {
             paging::destroy_user_root(root);
@@ -358,20 +397,26 @@ pub fn run_file_as(
     argv: &[&[u8]],
     envp: &[&[u8]],
 ) -> bool {
-    let bytes = match crate::vfs::read_file(path, uid, gid) {
+    let creds = crate::permissions::Credentials::from_uid_gid(uid, gid)
+        .with_umask(crate::users::shell_umask());
+    let bytes = match crate::vfs::execute_file_as(path, creds) {
         Ok(bytes) => bytes,
         Err(error) => {
-            crate::kprintln!("  user        '{}' cannot be loaded from {}: {}", name, path, error);
+            crate::kprintln!(
+                "  user        '{}' cannot be loaded from {}: {}",
+                name,
+                path,
+                error.message
+            );
             return false;
         }
     };
-    let Some(pid) = spawn_bytes_priority_affinity(
+    let Some(pid) = spawn_bytes_credentials_affinity(
         &bytes,
         name,
         0,
         smp::current_index(),
-        uid,
-        gid,
+        creds,
         argv,
         envp,
         0,

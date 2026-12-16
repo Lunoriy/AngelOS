@@ -13,49 +13,54 @@ use crate::browser::tcp::Wire;
 use crate::{browser, pkg, pkg_net, user, users, vfs};
 
 struct VfsVolume {
-    uid: u32,
-    gid: u32,
+    creds: crate::permissions::Credentials,
 }
 
 impl VfsVolume {
     fn for_shell() -> Self {
         Self {
-            uid: users::shell_uid(),
-            gid: users::shell_gid(),
+            creds: users::shell_credentials(),
         }
     }
 }
 
 impl pkg::Volume for VfsVolume {
     fn read(&mut self, path: &str) -> Result<Vec<u8>, String> {
-        vfs::read_file(path, self.uid, self.gid).map_err(String::from)
+        vfs::read_file_as(path, self.creds).map_err(|error| String::from(error.message))
     }
 
     fn write(&mut self, path: &str, data: &[u8]) -> Result<(), String> {
-        let result = if vfs::stat(path).is_some() {
-            vfs::write_file(path, data, self.uid, self.gid)
+        let mode = if path.ends_with("/manifest") {
+            0o644
+        } else if path.contains("/.staging-") {
+            0o755
         } else {
-            vfs::create_file(path, data, self.uid, self.gid)
+            0o644
         };
-        result.map(|_| ()).map_err(String::from)
+        let result = if vfs::stat_as(path, self.creds).is_ok() {
+            vfs::write_file_as(path, data, self.creds)
+        } else {
+            vfs::create_file_mode_as(path, data, self.creds, mode)
+        };
+        result.map(|_| ()).map_err(|error| String::from(error.message))
     }
 
     fn remove(&mut self, path: &str) -> Result<(), String> {
-        vfs::unlink(path, self.uid, self.gid).map_err(String::from)
+        vfs::unlink_as(path, self.creds).map_err(|error| String::from(error.message))
     }
 
     fn mkdir(&mut self, path: &str) -> Result<(), String> {
-        vfs::mkdir(path, self.uid, self.gid)
+        vfs::mkdir_as(path, self.creds)
             .map(|_| ())
-            .map_err(String::from)
+            .map_err(|error| String::from(error.message))
     }
 
     fn rmdir(&mut self, path: &str) -> Result<(), String> {
-        vfs::rmdir(path, self.uid, self.gid).map_err(String::from)
+        vfs::rmdir_as(path, self.creds).map_err(|error| String::from(error.message))
     }
 
     fn list(&mut self, path: &str) -> Result<Vec<pkg::VolumeEntry>, String> {
-        vfs::list(path, self.uid, self.gid)
+        vfs::list_as(path, self.creds)
             .map(|entries| {
                 entries
                     .into_iter()
@@ -68,19 +73,21 @@ impl pkg::Volume for VfsVolume {
                     })
                     .collect()
             })
-            .map_err(String::from)
+            .map_err(|error| String::from(error.message))
     }
 
     fn exists(&mut self, path: &str) -> bool {
-        vfs::stat(path).is_some()
+        vfs::stat_as(path, self.creds).is_ok()
     }
 
     fn is_dir(&mut self, path: &str) -> bool {
-        vfs::stat(path).map(|entry| entry.is_dir()).unwrap_or(false)
+        vfs::stat_as(path, self.creds)
+            .map(|entry| entry.is_dir())
+            .unwrap_or(false)
     }
 
     fn rename(&mut self, from: &str, to: &str) -> Result<(), String> {
-        vfs::rename(from, to, self.uid, self.gid).map_err(String::from)
+        vfs::rename_as(from, to, self.creds).map_err(|error| String::from(error.message))
     }
 
     fn max_file_bytes(&self) -> usize {
@@ -268,11 +275,14 @@ impl pkg_net::Prompter for ShellConfirmer {
 }
 
 fn load_mirror() -> Result<Option<pkg_net::Mirror>, String> {
-    let bytes = match vfs::read_file(pkg_net::CONFIG_PATH, users::shell_uid(), users::shell_gid()) {
+    let bytes = match vfs::read_file_as(pkg_net::CONFIG_PATH, users::shell_credentials()) {
         Ok(bytes) => bytes,
         Err(error) => {
-            if vfs::stat(pkg_net::CONFIG_PATH).is_some() {
-                return Err(format!("cannot read {}: {}", pkg_net::CONFIG_PATH, error));
+            if vfs::stat_as(pkg_net::CONFIG_PATH, users::shell_credentials()).is_ok() {
+                return Err(format!(
+                    "cannot read {}: {}",
+                    pkg_net::CONFIG_PATH, error.message
+                ));
             }
             return Ok(None);
         }

@@ -13,15 +13,17 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use crate::permissions::{self, EINVAL, STAT_SIZE};
+use crate::vfs::VfsError;
 use crate::{arch, paging, process, sched, serial};
 
 pub const SYS_WRITE: u64 = 0;
 pub const SYS_READ: u64 = 1;
 pub const SYS_EXIT: u64 = 2;
 pub const SYS_GETPID: u64 = 3;
-pub const SYS_YIELD: u64 = 4;
+pub const SYS_STAT: u64 = 4;
 pub const SYS_SLEEP: u64 = 5;
-pub const SYS_MMAP: u64 = 6;
+pub const SYS_LSTAT: u64 = 6;
 pub const SYS_MUNMAP: u64 = 7;
 pub const SYS_SPAWN: u64 = 8;
 pub const SYS_WAIT: u64 = 9;
@@ -30,6 +32,11 @@ pub const SYS_SPAWN_ARGS: u64 = 11;
 pub const SYS_GETUID: u64 = 12;
 pub const SYS_GETGID: u64 = 13;
 pub const SYS_PROC_LIST: u64 = 14;
+pub const SYS_YIELD: u64 = 15;
+pub const SYS_MMAP: u64 = 16;
+pub const SYS_CHMOD: u64 = 90;
+pub const SYS_CHOWN: u64 = 92;
+pub const SYS_UMASK: u64 = 95;
 
 const PROT_WRITE: u64 = 2;
 const PROT_EXEC: u64 = 4;
@@ -261,6 +268,20 @@ fn copy_user_string(root: u64, pointer: u64, buffer: &mut [u8]) -> Option<usize>
     None
 }
 
+fn copy_path(root: u64, pointer: u64, buffer: &mut [u8; 256]) -> Option<usize> {
+    paging::user_access_begin();
+    let length = copy_user_string(root, pointer, buffer);
+    paging::user_access_end();
+    length
+}
+
+fn syscall_return(result: Result<(), VfsError>) -> u64 {
+    match result {
+        Ok(()) => 0,
+        Err(error) => error.code as u64,
+    }
+}
+
 fn delay_ms(milliseconds: u64) {
     // Blocking sleep: the thread leaves the run queue until its TSC deadline.
     // Unlike a busy wait, this lets the interactive shell run while a service
@@ -359,6 +380,85 @@ pub extern "C" fn angel_syscall_dispatch(frame: *mut SyscallFrame) -> u64 {
         SYS_GETPID => process::current_pid() as u64,
         SYS_GETUID => process::current_credentials().0 as u64,
         SYS_GETGID => process::current_credentials().1 as u64,
+        SYS_STAT | SYS_LSTAT => {
+            let Some(root) = current_root() else {
+                return ERROR;
+            };
+            let mut path_bytes = [0u8; 256];
+            let Some(length) = copy_path(root, rdi, &mut path_bytes) else {
+                return EINVAL as u64;
+            };
+            let Ok(path) = core::str::from_utf8(&path_bytes[..length]) else {
+                return EINVAL as u64;
+            };
+            let creds = process::current_credentials_full();
+            match crate::vfs::stat_as(path, creds) {
+                Ok(item) => {
+                    let encoded = permissions::encode_stat(
+                        item.ino,
+                        item.is_dir,
+                        item.size as u32,
+                        item.mode,
+                        item.uid,
+                        item.gid,
+                    );
+                    let Some(destination) = copy_user_bytes_mut(root, rsi, STAT_SIZE as u64) else {
+                        return EINVAL as u64;
+                    };
+                    paging::user_access_begin();
+                    destination.copy_from_slice(&encoded);
+                    paging::user_access_end();
+                    0
+                }
+                Err(error) => error.code as u64,
+            }
+        }
+        SYS_CHMOD => {
+            let Some(root) = current_root() else {
+                return ERROR;
+            };
+            let mut path_bytes = [0u8; 256];
+            let Some(length) = copy_path(root, rdi, &mut path_bytes) else {
+                return EINVAL as u64;
+            };
+            let Ok(path) = core::str::from_utf8(&path_bytes[..length]) else {
+                return EINVAL as u64;
+            };
+            let creds = process::current_credentials_full();
+            let mode = (rsi & 0o777) as u16;
+            match crate::vfs::chmod_as(path, creds, mode) {
+                Ok(_) => 0,
+                Err(error) => error.code as u64,
+            }
+        }
+        SYS_CHOWN => {
+            let Some(root) = current_root() else {
+                return ERROR;
+            };
+            let mut path_bytes = [0u8; 256];
+            let Some(length) = copy_path(root, rdi, &mut path_bytes) else {
+                return EINVAL as u64;
+            };
+            let Ok(path) = core::str::from_utf8(&path_bytes[..length]) else {
+                return EINVAL as u64;
+            };
+            let creds = process::current_credentials_full();
+            let owner = rsi as u32;
+            let group = rdx as u32;
+            let uid = if owner == u32::MAX { None } else { Some(owner) };
+            let gid = if group == u32::MAX { None } else { Some(group) };
+            match crate::vfs::chown_as(path, creds, uid, gid) {
+                Ok(_) => 0,
+                Err(error) => error.code as u64,
+            }
+        }
+        SYS_UMASK => {
+            let Some(index) = process::current_index() else {
+                return ERROR;
+            };
+            let previous = process::set_umask(index, (rdi & 0o777) as u16);
+            previous as u64
+        }
         SYS_PROC_LIST => {
             let Some(root) = current_root() else {
                 return ERROR;
@@ -431,8 +531,15 @@ pub extern "C" fn angel_syscall_dispatch(frame: *mut SyscallFrame) -> u64 {
                 return ERROR;
             };
             let parent = process::current_pid();
-            let (uid, gid) = process::current_credentials();
-            match crate::user::spawn_as(name, parent, crate::smp::current_index(), uid, gid, &[], &[]) {
+            let creds = process::current_credentials_full();
+            match crate::user::spawn_with_credentials(
+                name,
+                parent,
+                crate::smp::current_index(),
+                creds,
+                &[],
+                &[],
+            ) {
                 Some(pid) => pid as u64,
                 None => ERROR,
             }
@@ -468,13 +575,12 @@ pub extern "C" fn angel_syscall_dispatch(frame: *mut SyscallFrame) -> u64 {
                 envp[index] = &env_bytes[index][..env_lengths[index]];
             }
             let parent = process::current_pid();
-            let (uid, gid) = process::current_credentials();
-            match crate::user::spawn_as(
+            let creds = process::current_credentials_full();
+            match crate::user::spawn_with_credentials(
                 name,
                 parent,
                 crate::smp::current_index(),
-                uid,
-                gid,
+                creds,
                 &argv[..r10 as usize],
                 &envp[..r9 as usize],
             ) {

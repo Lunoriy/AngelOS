@@ -27,15 +27,15 @@ const ESCAPE_WAIT_TICKS: u64 = 2;
 /// Run the editor on `path` until the user quits. Returns after the screen has
 /// been cleared, so the shell prompt starts on a clean terminal.
 pub fn run(path: &str) {
-    let account = users::shell_account();
-    let content = match vfs::read_file(path, account.uid, account.gid) {
+    let creds = users::shell_credentials();
+    let content = match vfs::read_file_as(path, creds) {
         Ok(content) => content,
         Err(error) => {
-            crate::kprintln!("[edit] error     {}: {}", path, error);
+            crate::kprintln!("[edit] error     {}: {}", path, error.message);
             return;
         }
     };
-    let readonly = !vfs::writable(path, account.uid, account.gid);
+    let readonly = !vfs::writable_as(path, creds);
     let (rows, columns) = screen_size();
     let mut editor = Editor::new(path, &content, rows, columns, readonly);
     let mut frame = Vec::new();
@@ -49,7 +49,7 @@ pub fn run(path: &str) {
         match editor.key(key) {
             Outcome::Idle => draw(&mut editor, &mut frame),
             Outcome::Save => {
-                save(&mut editor, path, account.uid, account.gid);
+                save(&mut editor, path, creds);
                 draw(&mut editor, &mut frame);
             }
             Outcome::Quit => break,
@@ -99,8 +99,12 @@ fn paint(text: &str) {
 
 /// Save through the VFS and report a disk that did not take the write, which
 /// the VFS keeps in RAM.
-fn save(editor: &mut Editor, path: &str, uid: u32, gid: u32) {
-    let saved = editor.save_with(|bytes| vfs::write_file(path, bytes, uid, gid).map(|_| ()));
+fn save(editor: &mut Editor, path: &str, creds: crate::permissions::Credentials) {
+    let saved = editor.save_with(|bytes| {
+        vfs::write_file_as(path, bytes, creds)
+            .map(|_| ())
+            .map_err(|error| error.message)
+    });
     if !saved {
         return;
     }

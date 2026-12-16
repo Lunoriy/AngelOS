@@ -9,9 +9,9 @@ typedef unsigned int u32;
 #define SYS_READ 1
 #define SYS_EXIT 2
 #define SYS_GETPID 3
-#define SYS_YIELD 4
+#define SYS_STAT 4
 #define SYS_SLEEP 5
-#define SYS_MMAP 6
+#define SYS_LSTAT 6
 #define SYS_MUNMAP 7
 #define SYS_SPAWN 8
 #define SYS_WAIT 9
@@ -20,6 +20,29 @@ typedef unsigned int u32;
 #define SYS_GETUID 12
 #define SYS_GETGID 13
 #define SYS_PROC_LIST 14
+#define SYS_YIELD 15
+#define SYS_MMAP 16
+#define SYS_CHMOD 90
+#define SYS_CHOWN 92
+#define SYS_UMASK 95
+
+#define ANGEL_S_IFDIR 040000
+#define ANGEL_S_IFREG 0100000
+
+struct angel_stat {
+    unsigned long st_dev;
+    unsigned long st_ino;
+    unsigned long st_nlink;
+    unsigned int st_mode;
+    unsigned int st_uid;
+    unsigned int st_gid;
+    unsigned int __pad0;
+    unsigned long st_rdev;
+    long st_size;
+    long st_blksize;
+    long st_blocks;
+    long __unused[9];
+};
 
 #define PROT_READ 1
 #define PROT_WRITE 2
@@ -93,6 +116,19 @@ static inline i64 user_getpid(void) { return syscall0(SYS_GETPID); }
 static inline i64 user_getuid(void) { return syscall0(SYS_GETUID); }
 static inline i64 user_getgid(void) { return syscall0(SYS_GETGID); }
 static inline i64 user_yield(void) { return syscall0(SYS_YIELD); }
+static inline i64 user_stat(const char *path, struct angel_stat *buffer) {
+    return syscall2(SYS_STAT, (i64)path, (i64)buffer);
+}
+static inline i64 user_lstat(const char *path, struct angel_stat *buffer) {
+    return syscall2(SYS_LSTAT, (i64)path, (i64)buffer);
+}
+static inline i64 user_chmod(const char *path, i64 mode) {
+    return syscall2(SYS_CHMOD, (i64)path, mode);
+}
+static inline i64 user_chown(const char *path, i64 owner, i64 group) {
+    return syscall3(SYS_CHOWN, (i64)path, owner, group);
+}
+static inline i64 user_umask(i64 mask) { return syscall1(SYS_UMASK, mask); }
 static inline i64 user_sleep(u64 milliseconds) { return syscall1(SYS_SLEEP, (i64)milliseconds); }
 static inline void *user_mmap(u64 length, i64 prot) {
     return (void *)syscall2(SYS_MMAP, (i64)length, prot);

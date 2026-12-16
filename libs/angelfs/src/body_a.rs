@@ -9,8 +9,11 @@ pub const SECTORS_PER_BLOCK: u64 = (BLOCK_SIZE / SECTOR_SIZE) as u64;
 pub const MAGIC: [u8; 8] = *b"ANGELFS\0";
 /// Metadata snapshot header magic.
 pub const META_MAGIC: [u8; 8] = *b"ANGELMD\0";
-/// On-disk format version written by [`Volume::format`].
-pub const VERSION: u32 = 2;
+/// On-disk format version written by [`Volume::format`]. Version 3 adds the
+/// permission fields (mode, owner uid, group gid) for files and directories.
+pub const VERSION: u32 = 3;
+/// Version 2 kept the same geometry without enforced permission defaults.
+pub const VERSION_2: u32 = 2;
 /// Old on-disk format version; a reader accepts it and mounts it as before.
 pub const VERSION_1: u32 = 1;
 
@@ -115,24 +118,30 @@ const GEO_V1: Geometry = Geometry {
     directory_chains: false,
 };
 
-const GEO_V2: Geometry = Geometry {
-    version: VERSION,
-    inode_blocks: INODE_BLOCKS,
-    inode_count: INODE_COUNT,
-    dir_blocks: DIR_BLOCKS,
-    meta_blocks: META_BLOCKS,
-    data_first_block: DATA_FIRST_BLOCK,
-    min_blocks: MIN_BLOCKS,
-    direct_blocks: DIRECT_BLOCKS,
-    max_file_blocks: MAX_FILE_BLOCKS,
-    max_file_bytes: MAX_FILE_BYTES,
-    directory_chains: true,
-};
+const fn modern_geometry(version: u32) -> Geometry {
+    Geometry {
+        version,
+        inode_blocks: INODE_BLOCKS,
+        inode_count: INODE_COUNT,
+        dir_blocks: DIR_BLOCKS,
+        meta_blocks: META_BLOCKS,
+        data_first_block: DATA_FIRST_BLOCK,
+        min_blocks: MIN_BLOCKS,
+        direct_blocks: DIRECT_BLOCKS,
+        max_file_blocks: MAX_FILE_BLOCKS,
+        max_file_bytes: MAX_FILE_BYTES,
+        directory_chains: true,
+    }
+}
+
+const GEO_V2: Geometry = modern_geometry(VERSION_2);
+const GEO_V3: Geometry = modern_geometry(VERSION);
 
 fn geometry(version: u32) -> Option<Geometry> {
     match version {
         VERSION_1 => Some(GEO_V1),
-        VERSION => Some(GEO_V2),
+        VERSION_2 => Some(GEO_V2),
+        VERSION => Some(GEO_V3),
         _ => None,
     }
 }
@@ -509,11 +518,19 @@ fn decode_inode(bytes: &[u8], version: u32) -> Result<Inode, Error> {
         }
         indirect = le32(bytes, 96);
     }
+    let (mode, uid, gid) = if kind != KIND_FREE && version < VERSION {
+        // Old images predate permission metadata: read them as root-owned
+        // with the historical default modes.
+        let mode = if kind == KIND_DIR { 0o755 } else { 0o644 };
+        (mode, 0u32, 0u32)
+    } else {
+        (le16(bytes, 0) & 0o777, le32(bytes, 4), le32(bytes, 8))
+    };
     Ok(Inode {
-        mode: le16(bytes, 0),
+        mode,
         kind,
-        uid: le32(bytes, 4),
-        gid: le32(bytes, 8),
+        uid,
+        gid,
         size: le32(bytes, 12),
         blocks: le32(bytes, 16),
         dir_slot: le32(bytes, 20),
@@ -577,7 +594,7 @@ fn encode_dir_block(entries: &DirBlock, version: u32) -> [u8; BLOCK_SIZE] {
         }
         index += 1;
     }
-    if version >= VERSION {
+    if version >= VERSION_2 {
         put32(&mut block, DIR_ENTRIES * DIR_ENTRY_SIZE, entries.next);
     }
     set_block_crc(&mut block);
@@ -602,7 +619,7 @@ fn decode_dir_block(block: &[u8; BLOCK_SIZE], version: u32) -> Result<DirBlock, 
         };
         slot += 1;
     }
-    let next = if version >= VERSION {
+    let next = if version >= VERSION_2 {
         le32(block, DIR_ENTRIES * DIR_ENTRY_SIZE)
     } else {
         NONE
@@ -1048,7 +1065,7 @@ fn analyze<D: BlockDevice>(
                 }
                 index += 1;
             }
-            if geo.version >= VERSION {
+            if geo.version >= VERSION_2 {
                 let indirect_expected = expected.saturating_sub(geo.direct_blocks);
                 if expected > geo.direct_blocks {
                     let indirect = node.indirect;

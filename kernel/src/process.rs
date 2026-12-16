@@ -7,6 +7,7 @@
 
 use core::sync::atomic::{fence, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
+use crate::permissions::{Credentials, MAX_GROUPS, UMASK_DEFAULT};
 use crate::{memmap, paging};
 
 pub const MAX_PROCESSES: usize = 16;
@@ -24,6 +25,11 @@ pub struct Process {
     pub root: AtomicU64,
     pub uid: AtomicU32,
     pub gid: AtomicU32,
+    pub euid: AtomicU32,
+    pub egid: AtomicU32,
+    pub groups: [AtomicU32; MAX_GROUPS],
+    pub group_count: AtomicU8,
+    pub umask: AtomicU32,
     pub thread_id: AtomicU64,
     pub next_mmap: AtomicU64,
     pub fds: AtomicU32,
@@ -40,6 +46,11 @@ impl Process {
             root: AtomicU64::new(0),
             uid: AtomicU32::new(0),
             gid: AtomicU32::new(0),
+            euid: AtomicU32::new(0),
+            egid: AtomicU32::new(0),
+            groups: [const { AtomicU32::new(0) }; MAX_GROUPS],
+            group_count: AtomicU8::new(0),
+            umask: AtomicU32::new(UMASK_DEFAULT as u32),
             thread_id: AtomicU64::new(0),
             next_mmap: AtomicU64::new(MMAP_BASE),
             fds: AtomicU32::new(0b111),
@@ -56,6 +67,15 @@ impl Process {
 static PROCESSES: [Process; MAX_PROCESSES] = [const { Process::empty() }; MAX_PROCESSES];
 
 pub fn allocate(parent: u32, root: u64, name: &str, uid: u32, gid: u32) -> Option<usize> {
+    allocate_credentials(parent, root, name, Credentials::from_uid_gid(uid, gid))
+}
+
+pub fn allocate_credentials(
+    parent: u32,
+    root: u64,
+    name: &str,
+    creds: Credentials,
+) -> Option<usize> {
     for (index, process) in PROCESSES.iter().enumerate() {
         if process
             .state
@@ -71,8 +91,27 @@ pub fn allocate(parent: u32, root: u64, name: &str, uid: u32, gid: u32) -> Optio
                 (*slot).parent = parent;
                 (*slot).exit_code.store(0, Ordering::Release);
                 (*slot).root.store(root, Ordering::Release);
-                (*slot).uid.store(uid, Ordering::Release);
-                (*slot).gid.store(gid, Ordering::Release);
+                (*slot).uid.store(creds.uid, Ordering::Release);
+                (*slot).gid.store(creds.gid, Ordering::Release);
+                (*slot).euid.store(creds.uid, Ordering::Release);
+                (*slot).egid.store(creds.gid, Ordering::Release);
+                let mut group = 0usize;
+                while group < MAX_GROUPS {
+                    (*slot).groups[group].store(0, Ordering::Release);
+                    group += 1;
+                }
+                let limit = if creds.group_count > MAX_GROUPS {
+                    MAX_GROUPS
+                } else {
+                    creds.group_count
+                };
+                group = 0usize;
+                while group < limit {
+                    (*slot).groups[group].store(creds.groups[group], Ordering::Release);
+                    group += 1;
+                }
+                (*slot).group_count.store(limit as u8, Ordering::Release);
+                (*slot).umask.store((creds.umask & 0o777) as u32, Ordering::Release);
                 (*slot).thread_id.store(0, Ordering::Release);
                 (*slot).next_mmap.store(MMAP_BASE, Ordering::Release);
                 (*slot).fds.store(0b111, Ordering::Release);
@@ -158,16 +197,107 @@ pub fn credentials(index: usize) -> Option<(u32, u32)> {
         None
     } else {
         Some((
+            PROCESSES[index].euid.load(Ordering::Acquire),
+            PROCESSES[index].egid.load(Ordering::Acquire),
+        ))
+    }
+}
+
+pub fn real_credentials(index: usize) -> Option<(u32, u32)> {
+    if index >= MAX_PROCESSES {
+        None
+    } else {
+        Some((
             PROCESSES[index].uid.load(Ordering::Acquire),
             PROCESSES[index].gid.load(Ordering::Acquire),
         ))
     }
 }
 
+fn read_credentials(index: usize, effective: bool) -> Option<Credentials> {
+    let process = PROCESSES.get(index)?;
+    let (uid, gid) = if effective {
+        (
+            process.euid.load(Ordering::Acquire),
+            process.egid.load(Ordering::Acquire),
+        )
+    } else {
+        (
+            process.uid.load(Ordering::Acquire),
+            process.gid.load(Ordering::Acquire),
+        )
+    };
+    let mut groups = [0u32; MAX_GROUPS];
+    let limit = (process.group_count.load(Ordering::Acquire) as usize).min(MAX_GROUPS);
+    let mut index = 0usize;
+    while index < limit {
+        groups[index] = process.groups[index].load(Ordering::Acquire);
+        index += 1;
+    }
+    Some(Credentials {
+        uid,
+        gid,
+        groups,
+        group_count: limit,
+        umask: (process.umask.load(Ordering::Acquire) & 0o777) as u16,
+    })
+}
+
+pub fn effective_credentials(index: usize) -> Option<Credentials> {
+    read_credentials(index, true)
+}
+
+pub fn real_credentials_full(index: usize) -> Option<Credentials> {
+    read_credentials(index, false)
+}
+
+pub fn current_credentials_full() -> Credentials {
+    current_index()
+        .and_then(effective_credentials)
+        .unwrap_or_else(Credentials::root)
+}
+
 pub fn current_credentials() -> (u32, u32) {
     current_index()
         .and_then(credentials)
         .unwrap_or((0, 0))
+}
+
+pub fn set_groups(index: usize, groups: &[u32]) -> bool {
+    if index >= MAX_PROCESSES {
+        return false;
+    }
+    let process = &PROCESSES[index];
+    let limit = groups.len().min(MAX_GROUPS);
+    let mut position = 0usize;
+    while position < limit {
+        process.groups[position].store(groups[position], Ordering::Release);
+        position += 1;
+    }
+    while position < MAX_GROUPS {
+        process.groups[position].store(0, Ordering::Release);
+        position += 1;
+    }
+    process
+        .group_count
+        .store(limit as u8, Ordering::Release);
+    true
+}
+
+pub fn set_umask(index: usize, umask: u16) -> u16 {
+    if index >= MAX_PROCESSES {
+        return UMASK_DEFAULT;
+    }
+    let masked = (umask & 0o777) as u32;
+    let previous = PROCESSES[index].umask.swap(masked, Ordering::AcqRel);
+    (previous & 0o777) as u16
+}
+
+pub fn umask(index: usize) -> u16 {
+    if index >= MAX_PROCESSES {
+        return UMASK_DEFAULT;
+    }
+    (PROCESSES[index].umask.load(Ordering::Acquire) & 0o777) as u16
 }
 
 pub fn state(index: usize) -> u8 {
@@ -362,8 +492,8 @@ pub fn snapshot(out: &mut [Info]) -> usize {
             pid: process.pid,
             parent: process.parent,
             state: state as u32,
-            uid: process.uid.load(Ordering::Acquire),
-            gid: process.gid.load(Ordering::Acquire),
+            uid: process.euid.load(Ordering::Acquire),
+            gid: process.egid.load(Ordering::Acquire),
             name: process.name,
         };
         count += 1;

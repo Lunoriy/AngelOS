@@ -27,7 +27,7 @@ LDFLAGS=(
 )
 
 gcc "${CFLAGS[@]}" -c "$ROOT/user/runtime.c" -o "$OUT/runtime.o"
-for app in hello info id memtest syscall_test spawn_test multi ush init ps fault stackoverflow isolation_child isolation sysbench ring kernelaccess codewrite sleepyield exitcode exitstatus args argspawn python; do
+for app in hello info id memtest syscall_test spawn_test multi ush init ps fault stackoverflow isolation_child isolation sysbench ring kernelaccess codewrite sleepyield exitcode exitstatus args argspawn python permtest; do
     gcc "${CFLAGS[@]}" -c "$ROOT/user/$app.c" -o "$OUT/$app.o"
     gcc "${LDFLAGS[@]}" "$OUT/runtime.o" "$OUT/$app.o" -o "$OUT/$app.elf"
 done

@@ -271,6 +271,14 @@ pub fn mkdir(path: &str, uid: u32, gid: u32, mode: u16) -> Result<(), &'static s
     with_volume(&|volume| volume.mkdir(path, uid, gid, mode).map(|_| ()))
 }
 
+pub fn chmod(path: &str, mode: u16) -> Result<(), &'static str> {
+    with_volume(&|volume| volume.chmod(path, mode))
+}
+
+pub fn chown(path: &str, uid: Option<u32>, gid: Option<u32>) -> Result<(), &'static str> {
+    with_volume(&|volume| volume.chown(path, uid, gid))
+}
+
 pub fn write_file(path: &str, data: &[u8]) -> Result<(), &'static str> {
     with_volume(&|volume| volume.write_file(path, data))
 }

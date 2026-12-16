@@ -14,6 +14,7 @@ a new `## [<version>] - <date>` section.
 
 ### Added
 
+- File permissions: mode, owner and group in AngelFS inodes (version 3, old images mount as root with 0755/0644 defaults), enforced VFS checks with groups and umask, chmod/chown/umask/stat/lstat syscalls, `ls -l`, `chmod`, `chown`, `umask`, and permission tests.
 - Boot splash: the loader and first kernel steps draw the AngelOS mark, wordmark, four-step progress line and `Starting ...` from code with the existing 13x15 font, and clear the surface before the normal console; see `docs/media/splash/`.
 - Refreshed the angel and ush prompts, welcome banner and grouped help.
 
