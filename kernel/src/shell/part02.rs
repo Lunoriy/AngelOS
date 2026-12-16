@@ -30,8 +30,7 @@ const COMMANDS: &[CommandHelp] = &[
     CommandHelp { name: "pkg", argument: Some("[list|available|update|install|remove|info] [name] [version]"), description: "packages: list, install from disk or mirror, run, remove" },
     CommandHelp { name: "vfs", argument: Some("[info|test|mount|unmount|fsck]"), description: "real persistent directory tree, permissions and self-test" },
     CommandHelp { name: "angelfs", argument: Some("[info|format|mount|unmount|fsck|test]"), description: "AngelFS volume: mount, unmount, offline checker, RAM self-test" },
-    CommandHelp { name: "ls", argument: Some("[-l] [path]"), description: "list a directory in the VFS" },
-    CommandHelp { name: "stat", argument: Some("<path>"), description: "name, size, type, created/modified/accessed times" },
+    CommandHelp { name: "ls", argument: Some("[path]"), description: "list a directory in the VFS" },
     CommandHelp { name: "mkdir", argument: Some("<path>"), description: "create a directory with the current identity" },
     CommandHelp { name: "rmdir", argument: Some("<path>"), description: "remove an empty directory" },
     CommandHelp { name: "write", argument: Some("<path> [text...]"), description: "create or overwrite a persistent VFS file (max 256 KiB)" },
@@ -54,9 +53,9 @@ const COMMANDS: &[CommandHelp] = &[
     CommandHelp { name: "heap", argument: Some("[info|test|trim|audit]"), description: "slab heap, GlobalAlloc (Box, Vec), invariants" },
     CommandHelp { name: "profile", argument: Some("[max|latency|network|storage|balanced]"), description: "switch performance profile" },
     CommandHelp { name: "bench", argument: Some("[tsc|mem|alu|alloc|all]"), description: "live measurements" },
-    CommandHelp { name: "date", argument: Some("[rtc|set|offset]"), description: "clock in the local zone and UTC; set writes the RTC (root)" },
-    CommandHelp { name: "time", argument: None, description: "clock time in the local zone" },
-    CommandHelp { name: "dns", argument: Some("<name>"), description: "resolve a name over UDP port 53" },
+    CommandHelp { name: "date", argument: None, description: "calendar date from the CMOS real-time clock (UTC)" },
+    CommandHelp { name: "time", argument: None, description: "clock time from the CMOS real-time clock (UTC)" },
+    CommandHelp { name: "dns", argument: Some("<name>|cache"), description: "resolve a name over UDP port 53 or list the TTL cache" },
     CommandHelp { name: "dhcp", argument: None, description: "request an address over DHCP and adopt the lease" },
     CommandHelp { name: "install", argument: None, description: "copy the running boot payload to another AHCI disk (root)" },
     CommandHelp { name: "uptime", argument: None, description: "time since boot" },
@@ -140,20 +139,6 @@ fn print_sysinfo() {
     crate::kprintln!("  kernel      AngelOS! {}", VERSION);
     crate::kprintln!("  profile     {} ({} Hz tick)", profile.name(), hz);
     crate::kprintln!("  uptime      {}.{:03} s  ({} ticks)", milliseconds / 1000, milliseconds % 1000, interrupts::ticks());
-    if clock::anchored() {
-        let stamp = clock::now();
-        let local = clock::format(stamp);
-        let utc = clock::format_with_offset(stamp, 0);
-        crate::kprintln!(
-            "  date        {} {} ({:+} min) | {} UTC",
-            core::str::from_utf8(&local).unwrap_or("?"),
-            clock::settings::zone_name(),
-            clock::settings::offset_minutes(),
-            core::str::from_utf8(&utc).unwrap_or("?")
-        );
-    } else {
-        crate::kprintln!("  date        unavailable: the CMOS real-time clock did not answer at boot");
-    }
     crate::kprintln!("  boot        {} ms from firmware entry to shell prompt", boot);
     crate::kprintln!("  cpu         {}  {}C/{}T", cpu.brand_str(), cpu.cores, cpu.logical);
     crate::kprintln!("  memory      {} MiB usable | {} / {} frames free | bitmap {} KiB",

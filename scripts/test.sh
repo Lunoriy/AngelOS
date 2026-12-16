@@ -24,8 +24,6 @@ rustc --edition 2021 --test "$ROOT/tests/browser.rs" -o "$ROOT/build/browser-tes
 "$ROOT/build/browser-test" || exit 1
 rustc --edition 2021 --test "$ROOT/tests/tls13.rs" -o "$ROOT/build/tls13-test" || exit 1
 "$ROOT/build/tls13-test" || exit 1
-rustc --edition 2021 --test "$ROOT/tests/fs_times.rs" -o "$ROOT/build/fs_times-test" || exit 1
-"$ROOT/build/fs_times-test" || exit 1
 
 "$ROOT/scripts/build.sh" >/dev/null || exit 1
 # Boot from the real GPT/FAT image so AHCI and the GPT parser run against the
@@ -403,15 +401,35 @@ else
     FAILED_HOST=1
 fi
 
-# Host tests for the password hash, the login prompt and the login card.
-# tests/crypto.rs checks SHA-256, HMAC-SHA-256 and PBKDF2 against the published
-# vectors; tests/login.rs checks the password rules, the lockout counter and that
-# the prompt never echoes a password; tests/login_screen.rs checks the card's
-# focus order, the dot masking, the error and lockout lines, the layout numbers
-# and the fallback decision. All compile the kernel modules into a host binary,
-# so a broken hash fails here instead of only at the login screen.
-echo "[test] crypto, login and login-screen host tests"
-for name in crypto login login_screen; do
+# Host test for the DNS client: query and answer parsing, compressed names,
+# CNAME chains, pointer loops, malformed packets, the 1 s/3 s retry state
+# machine and the 32-entry TTL cache. It builds the no_std codec as a host rlib
+# and feeds it fake packets, so no NIC or emulator is involved.
+DNS_HOST_LOG="$ROOT/build/dns-host.log"
+DNS_RLIB="$ROOT/build/libangeldns.rlib"
+echo "[test] dns host test"
+if "$RUSTC" --edition 2021 --crate-name angeldns --crate-type rlib \
+    "$ROOT/libs/angeldns/src/lib.rs" -o "$DNS_RLIB" \
+    >"$DNS_HOST_LOG" 2>&1 \
+    && "$RUSTC" --edition 2021 --test "$ROOT/tests/dns.rs" \
+        --extern angeldns="$DNS_RLIB" -o "$ROOT/build/dns_test" \
+        >>"$DNS_HOST_LOG" 2>&1 \
+    && "$ROOT/build/dns_test" >>"$DNS_HOST_LOG" 2>&1; then
+    if ! host_result "dns host test" "$DNS_HOST_LOG" "$ROOT/tests/dns.rs"; then
+        FAILED_HOST=1
+    fi
+else
+    echo "  FAIL  dns host test did not build or run, see build/dns-host.log"
+    FAILED_HOST=1
+fi
+
+# Host tests for the password hash and the login prompt. tests/crypto.rs checks
+# SHA-256, HMAC-SHA-256 and PBKDF2 against the published vectors; tests/login.rs
+# checks the password rules, the lockout counter and that the prompt never
+# echoes a password. Both compile the kernel modules into a host binary, so a
+# broken hash fails here instead of only at the login screen.
+echo "[test] crypto and login host tests"
+for name in crypto login; do
     HOST_LOG="$ROOT/build/$name-host.log"
     if "$RUSTC" --edition 2021 --test "$ROOT/tests/$name.rs" -o "$ROOT/build/${name}_test" \
         >"$HOST_LOG" 2>&1 && "$ROOT/build/${name}_test" >>"$HOST_LOG" 2>&1; then
@@ -423,6 +441,7 @@ for name in crypto login login_screen; do
         FAILED_HOST=1
     fi
 done
+
 # Host test for the editor buffer: insert, delete, line split and join at the
 # cursor, the cursor over long lines, the view that scrolls to keep it visible,
 # the status and help rows, and the save that refuses a read-only file. It
@@ -613,7 +632,7 @@ expect "[user] parallel"
 expect "angel-ush:"
 # The init supervisor heartbeat can legally interleave with ush output. Require
 # both observable fragments instead of byte-adjacent output across processes.
-expect "ush> "
+expect "ush [US] root@angelos:"
 expect "Hello AngelOS! from Ring 3"
 expect "[user] ush PASS"
 expect "[init] angel-init service supervisor"

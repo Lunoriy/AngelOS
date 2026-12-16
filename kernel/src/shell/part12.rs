@@ -209,11 +209,46 @@ fn command_time() {
     );
 }
 
+fn print_dns_cache() {
+    let status = net::dns::cache_status();
+    crate::kprintln!(
+        "[dns] cache      {}/{} entries | hits {} misses {} inserts {} evictions {}",
+        status.entries,
+        status.capacity,
+        status.hits,
+        status.misses,
+        status.inserts,
+        status.evictions
+    );
+    let entries = net::dns::cache_entries();
+    let mut shown = 0usize;
+    for slot in entries.iter() {
+        if let Some(entry) = slot {
+            let seconds = entry.remaining_ms.saturating_add(999) / 1000;
+            crate::kprintln!(
+                "[dns] cache      {}  {}  ttl {} s remaining",
+                net::dns::name_text(&entry.name),
+                net::ip_text(entry.address),
+                seconds
+            );
+            shown += 1;
+        }
+    }
+    if shown == 0 {
+        crate::kprintln!("[dns] cache      empty");
+    }
+}
+
 fn command_dns(args: &[&str]) {
-    let Some(name) = args.first() else {
-        crate::kprintln!("[dns] usage      dns <name>   (fully qualified, e.g. dns example.com)");
+    let Some(argument) = args.first() else {
+        crate::kprintln!("[dns] usage      dns <name> | dns cache   (e.g. dns example.com)");
         return;
     };
+    if *argument == "cache" {
+        print_dns_cache();
+        return;
+    }
+    let name = *argument;
     let started = net::now_ms();
     match net::dns::resolve4(name) {
         Ok(address) => {
