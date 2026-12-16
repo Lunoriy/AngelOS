@@ -4,7 +4,6 @@ The `iso` workflow builds one file, `AngelOS-<version>-x86_64.iso`, on a clean
 GitHub runner. It is a hybrid UEFI image: the same file boots from a CD-ROM
 passed to QEMU and from a USB stick written with `dd`. The ISO is built from
 the loader, kernel and wallpaper in the ESP that `scripts/make-image.sh`
-already produces.
 already produces, plus an `AngelData` partition with an empty, preformatted
 AngelFS volume.
 
@@ -27,20 +26,6 @@ holds:
 | `AngelOS-<version>-x86_64.iso` | the hybrid ISO |
 | `AngelOS-<version>-x86_64.iso.sha256` | digest only, for a quick comparison |
 | `SHA256SUMS` | `sha256sum -c` format |
-| `iso-layout.txt` | GPT partitions and the El Torito boot entry |
-| `proof.txt` | ISO size, hash, prompt times and the QEMU + OVMF result |
-| `serial.log`, `serial-clean.log` | COM1 log of the CD-ROM boot |
-| `shell.png` | framebuffer screenshot at the shell prompt |
-| `usb-serial.log`, `usb-serial-clean.log` | COM1 log of the USB-stick boot |
-| `usb-shell.png` | framebuffer screenshot at the USB-stick shell prompt |
-
-The exact size and SHA-256 are recorded in the job summary and `proof.txt`. The
-image is mostly a 16 MiB FAT16 EFI boot image; the 63 MiB ESP from the GPT
-image and the `AngelData` partition are not copied whole.
-
-The job fails when the serial log does not reach the shell prompt in time. A
-failed job uploads whatever it produced, including the serial log, so the
-failure can be inspected.
 | `iso-layout.txt` | GPT partitions, the `AngelData` label and size, and the El Torito boot entry |
 | `proof.txt` | ISO size, hash, boot times and the three QEMU + OVMF results |
 | `serial.log`, `serial-clean.log` | COM1 log of the CD-ROM boot |
@@ -74,7 +59,6 @@ FAT32 EFI System Partition from 1 MiB to 64 MiB (label `ANGELOS`) and an
 /WALL.BMP               desktop image
 ```
 
-The script then takes the ESP straight out of that GPT image and checks it:
 The script takes the ESP out of that GPT image and checks it:
 
 ```
@@ -109,9 +93,6 @@ sectors, so it can describe at most about 32 MiB. With the 63 MiB partition
 xorriso writes 0 there and OVMF does not boot it as a CD. The 16 MiB image
 holds the same loader, kernel and wallpaper and fits the field.
 
-`xorriso` packs the ISO in one step. The FAT image is appended as a real GPT
-EFI System Partition and the El Torito EFI boot entry points at the same
-bytes, so there is only one copy of the FAT image in the file:
 The `AngelData` partition is built next. `libs/angelfs` has a small host tool
 behind the `host-tool` Cargo feature; it writes an empty AngelFS v2 volume
 (the root inode only) into `build/iso/angeldata.img`:
@@ -185,8 +166,6 @@ bash scripts/iso-boot-proof.sh dist/AngelOS-<version>-x86_64.iso
 ```
 
 The scripts write the ISO and checksums to `dist/` and remove the temporary
-FAT image and ISO tree under `build/` when they finish. The checksum files are
-written by:
 FAT image, AngelData image and ISO tree under `build/` when they finish. The
 checksum files are written by:
 
@@ -201,11 +180,6 @@ sha256sum AngelOS-<version>-x86_64.iso | awk '{print $1}' \
 The `.sha256` file holds only the digest, like the file from `scripts/release.sh`.
 `SHA256SUMS` holds `<digest>  <filename>` and is the file `sha256sum -c` reads.
 
-## Boot proof
-
-`scripts/iso-boot-proof.sh` starts QEMU with OVMF and no hard disk in two
-configurations. Each waits up to 90 seconds for the serial marker and the
-shell prompt, takes a screenshot with the QEMU monitor, and quits:
 ## How the kernel handles CD and USB media
 
 The block layer owns two media-specific devices in addition to AHCI ATA disks
@@ -319,7 +293,6 @@ qemu-system-x86_64 \
     -cdrom dist/AngelOS-<version>-x86_64.iso \
     -monitor unix:build/iso-proof/monitor.sock,server=on,wait=off
 
-# USB-stick path: the same ISO as a raw USB storage device
 # USB-stick path: a writable copy of the ISO as a raw USB storage device
 qemu-system-x86_64 \
     -machine q35 -m 2048M -cpu max -smp 1 -vga std -display none \
@@ -328,20 +301,6 @@ qemu-system-x86_64 \
     -no-reboot \
     -drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE" \
     -drive if=pflash,format=raw,file="$OVMF_VARS" \
-    -drive if=none,id=usbstick,format=raw,readonly=on,file="dist/AngelOS-<version>-x86_64.iso" \
-    -device qemu-xhci,id=xhci \
-    -device usb-storage,drive=usbstick,bus=xhci.0 \
-    -monitor unix:build/iso-proof/monitor.sock,server=on,wait=off
-```
-
-The driver uses `-chardev stdio` and points the serial port at COM1, the same
-path the existing boot tests use. The kernel opens the Files window before the
-shell, so the driver sends one Escape 0.6 seconds after `to shell prompt`
-appears, as a person closing the window would. It then waits for the
-`root@angelos... #` prompt in the ANSI-stripped serial log, dumps the
-framebuffer with the monitor command `screendump build/iso-proof/<mode>.ppm`,
-and converts it to PNG with Pillow. A timeout or a missing screenshot fails
-the script and the job.
     -drive if=none,id=usbstick,format=raw,file=build/iso-proof/usb.img \
     -device ich9-usb-ehci1,id=ehci \
     -device usb-storage,drive=usbstick,bus=ehci.0,removable=on,bootindex=1 \
@@ -410,7 +369,6 @@ checksum only and remember that the download is unsigned.
 
 Writing the ISO with `dd` or an image writer overwrites the whole device, not
 just one partition. Check the device name twice. Secure Boot must be off; the
-loader is not signed.
 loader is not signed. This is the write that makes `AngelData` writable and
 keeps files across reboots.
 
@@ -465,16 +423,6 @@ device, but Rufus in DD mode is the simpler path.
   needs a test for GOP modes, memory map layout, the fixed kernel load address
   at `0x0400_0000` and the single `ExitBootServices` attempt; see
   [UEFI boot path](UEFI_BOOT.md).
-- **No persistent store.** The ISO contains the ESP files only, not the
-  `AngelData` partition. Booting from a CD or from the written ISO reports the
-  persistent store as unavailable and runs the shell without it. Use the raw
-  GPT image when persistence is needed.
-- **x86-64 UEFI only.** There is no 32-bit or ARM build, no BIOS/CSM boot and
-  no NVRAM boot entry. The firmware must use the removable-media fallback path
-  `\EFI\BOOT\BOOTX64.EFI`.
-- **No CD/DVD media test.** The ISO is tested as a QEMU CD-ROM and as a QEMU
-  USB storage device. A physical optical disc and a physical USB stick written
-  with `dd` are still untested.
 - **USB persistence is proven on QEMU EHCI only.** The USB mass storage driver
   is an EHCI root-port driver. Real sticks on EHCI controllers, port reset
   timing, write-cache flush behaviour and machines whose USB ports are xHCI

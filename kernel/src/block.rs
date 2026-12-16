@@ -1,4 +1,4 @@
-//! ANGEL BLOCK — synchronized sector I/O over AHCI and NVMe.
+//! ANGEL BLOCK — synchronized sector I/O over AHCI, NVMe, CD-ROM and USB sticks.
 //!
 //! The layer provides one explicit request at a time, a bounded write-through
 //! sector cache and typed errors. AHCI and NVMe remain polling drivers; this
@@ -11,9 +11,12 @@
 //! cache flush. A driver path that bypasses this module (for example the
 //! explicit NVMe write self-test) must call [`invalidate`] before cached data
 //! may be used again.
+//!
+//! A CD-ROM is read only; `write` and `flush` refuse it with [`Error::ReadOnly`].
+//! A USB stick is read through xHCI (read only) or EHCI (writable).
 
 use crate::sync::SpinLock;
-use crate::{ahci, ehci, nvme};
+use crate::{ahci, ehci, nvme, xhci::usb_storage};
 
 pub const SECTOR_BYTES: usize = 512;
 pub const CACHE_SLOTS: usize = 16;
@@ -24,7 +27,9 @@ pub const SOFTWARE_QUEUE_DEPTH: usize = 1;
 pub enum Device {
     Ahci,
     Nvme,
+    /// An ATAPI CD-ROM. Reads only.
     Cd,
+    /// A USB stick through xHCI (reads only, hotplug) or EHCI (writable).
     Usb,
 }
 
@@ -57,7 +62,11 @@ pub fn boot_device() -> Device {
 
 /// True when the media cannot take writes.
 pub fn read_only(device: Device) -> bool {
-    matches!(device, Device::Cd)
+    match device {
+        Device::Cd => true,
+        Device::Usb => !ehci::available(),
+        _ => false,
+    }
 }
 
 pub fn boot_read_only() -> bool {
@@ -172,12 +181,45 @@ pub fn info(device: Device) -> DeviceInfo {
             }
         }
         Device::Usb => {
-            let report = ehci::info();
+            let ehci_report = ehci::info();
+            if ehci_report.ready {
+                return DeviceInfo {
+                    available: true,
+                    sector_size: SECTOR_BYTES as u32,
+                    sectors: ehci_report.sectors,
+                    error: "ok",
+                };
+            }
+            let report = usb_storage::info();
+            if report.present && report.ready {
+                if report.block_bytes != SECTOR_BYTES as u32 {
+                    return DeviceInfo {
+                        available: false,
+                        sector_size: report.block_bytes,
+                        sectors: report.sectors,
+                        error: "block layer supports only 512-byte USB blocks",
+                    };
+                }
+                return DeviceInfo {
+                    available: true,
+                    sector_size: report.block_bytes,
+                    sectors: report.sectors,
+                    error: "ok",
+                };
+            }
+            if ehci_report.found {
+                return DeviceInfo {
+                    available: false,
+                    sector_size: SECTOR_BYTES as u32,
+                    sectors: ehci_report.sectors,
+                    error: ehci_report.error,
+                };
+            }
             DeviceInfo {
-                available: report.ready,
-                sector_size: SECTOR_BYTES as u32,
+                available: false,
+                sector_size: report.block_bytes,
                 sectors: report.sectors,
-                error: if report.ready { "ok" } else { report.error },
+                error: report.error,
             }
         }
     }
@@ -343,7 +385,13 @@ pub fn read(device: Device, lba: u64, out: &mut [u8; SECTOR_BYTES]) -> Result<()
         Device::Ahci => ahci::read_sector(lba, out),
         Device::Nvme => nvme::read_sector(lba, out),
         Device::Cd => ahci::cd_read_sector(lba, out),
-        Device::Usb => ehci::read_sector(lba, out),
+        Device::Usb => {
+            if ehci::available() {
+                ehci::read_sector(lba, out)
+            } else {
+                usb_storage::read_sector(lba, out)
+            }
+        }
     };
     if !ok {
         return Err(record_error(Error::Io));

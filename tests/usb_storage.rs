@@ -116,16 +116,19 @@ fn test_unit_ready_is_six_zero_bytes() {
 #[test]
 fn inquiry_asks_for_the_allocation_it_was_given() {
     let command = inquiry(36);
-    assert_cb(command, &[0x12, 0, 0, 0, 0, 36]);
+    assert_cb(command, &[0x12, 0, 0, 0, 36, 0]);
     assert!(command.in_data);
     assert_eq!(command.data_bytes, 36);
 
     let large = inquiry(255);
-    assert_cb(large, &[0x12, 0, 0, 0, 0, 255]);
+    assert_cb(large, &[0x12, 0, 0, 0, 255, 0]);
 
-    // Too small for the fields the driver reads: no data at all.
+    // Too small or too large for the one-byte allocation field: no data at all.
     let refused = inquiry(8);
     assert_eq!(refused.data_bytes, 0);
+    let too_large = inquiry(256);
+    assert_eq!(too_large.data_bytes, 0);
+    assert_cb(too_large, &[0x00, 0, 0, 0, 0, 0]);
 }
 
 #[test]

@@ -1,32 +1,54 @@
-branch=k-xhci-commands
-base=c95f8406912e16564bdb3b56659e0931a7221e98
+branch=k-iso-persist
+base=36b8a7465e321fecd0fc75648b471eb5d0759f2d
 reapply=false
-Switched to a new branch 'integrate/k-xhci-commands'
+Switched to a new branch 'integrate/k-iso-persist'
 M	build/gates.txt
-branch 'integrate/k-xhci-commands' set up to track 'origin/main'.
+branch 'integrate/k-iso-persist' set up to track 'origin/main'.
 checkout code=0
-Auto-merging docs/architecture/usb.md
-CONFLICT (content): Merge conflict in docs/architecture/usb.md
-Auto-merging kernel/src/xhci.rs
-CONFLICT (content): Merge conflict in kernel/src/xhci.rs
-Auto-merging kernel/src/xhci_core.rs
-CONFLICT (content): Merge conflict in kernel/src/xhci_core.rs
-Auto-merging tests/xhci_hid.rs
-CONFLICT (content): Merge conflict in tests/xhci_hid.rs
+Auto-merging .github/workflows/iso.yml
+CONFLICT (add/add): Merge conflict in .github/workflows/iso.yml
+Auto-merging CHANGELOG.md
+CONFLICT (content): Merge conflict in CHANGELOG.md
+Auto-merging README.md
+CONFLICT (content): Merge conflict in README.md
+Auto-merging docs/ISO.md
+CONFLICT (add/add): Merge conflict in docs/ISO.md
+Auto-merging kernel/src/block.rs
+CONFLICT (content): Merge conflict in kernel/src/block.rs
+Auto-merging kernel/src/fs_mount.rs
+Auto-merging kernel/src/main.rs
+Auto-merging kernel/src/shell/part05.rs
+CONFLICT (content): Merge conflict in kernel/src/shell/part05.rs
+Auto-merging kernel/src/shell/part09.rs
+CONFLICT (content): Merge conflict in kernel/src/shell/part09.rs
+Auto-merging kernel/src/usb_msc.rs
+CONFLICT (add/add): Merge conflict in kernel/src/usb_msc.rs
+Auto-merging kernel/src/wallpaper/boot.rs
+Auto-merging scripts/iso-boot-proof.sh
+CONFLICT (add/add): Merge conflict in scripts/iso-boot-proof.sh
+Auto-merging scripts/make-iso.sh
+CONFLICT (add/add): Merge conflict in scripts/make-iso.sh
 Automatic merge failed; fix conflicts and then commit the result.
 merge code=1
-unmerged: docs/architecture/usb.md kernel/src/xhci.rs kernel/src/xhci_core.rs tests/xhci_hid.rs
+unmerged: .github/workflows/iso.yml CHANGELOG.md README.md docs/ISO.md kernel/src/block.rs kernel/src/shell/part05.rs kernel/src/shell/part09.rs kernel/src/usb_msc.rs scripts/iso-boot-proof.sh scripts/make-iso.sh
 main.rs: no conflict
-md union docs/architecture/usb.md code=0
 Updated 1 path from the index
-theirs kernel/src/xhci.rs code=0
+theirs .github/workflows/iso.yml code=0
+md union CHANGELOG.md code=0
+md union README.md code=0
+md union docs/ISO.md code=0
 Updated 1 path from the index
-theirs kernel/src/xhci_core.rs code=0
+theirs kernel/src/block.rs code=0
 Updated 1 path from the index
-theirs tests/xhci_hid.rs code=0
+theirs kernel/src/shell/part05.rs code=0
+Updated 1 path from the index
+theirs kernel/src/shell/part09.rs code=0
+Updated 1 path from the index
+theirs kernel/src/usb_msc.rs code=0
+Updated 1 path from the index
+theirs scripts/iso-boot-proof.sh code=0
+Updated 1 path from the index
+theirs scripts/make-iso.sh code=0
 commit code=0
-head is now 340b1f2
-340b1f2 fix(xhci): complete commands and enumerate HID devices
-stage gates
-gate check=0 build=0 docs=0 smoke=0
-stage record
+head is now 77d00f5
+77d00f5 ci: add ISO build and boot proof workflow

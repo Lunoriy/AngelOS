@@ -5,8 +5,9 @@
 //! bytes a USB stick answers, the parsers for the few replies the driver reads,
 //! and the error classification of one bulk-only exchange.
 //!
-//! `kernel/src/ehci.rs` moves the bytes over bulk and control endpoints;
-//! this file owns the wire format and the decision what a reply means.
+//! `kernel/src/xhci.rs` and `kernel/src/ehci.rs` move the bytes; this file owns
+//! the wire format and the decision what a reply means. `tests/usb_storage.rs`
+//! compiles this file into a host binary unchanged.
 
 // ------------------------------- constants --------------------------------
 
