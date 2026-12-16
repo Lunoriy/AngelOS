@@ -59,13 +59,13 @@ pub mod palette {
     // Design geometry at 1024x768. [`super::layout`] scales these numbers.
     pub const BASE_WIDTH: i32 = 1024;
     pub const BASE_HEIGHT: i32 = 768;
-    pub const CARD_WIDTH: i32 = 420;
-    pub const CARD_MIN_HEIGHT: i32 = 260;
+    pub const CARD_WIDTH: i32 = 400;
+    pub const CARD_MIN_HEIGHT: i32 = 320;
     pub const CARD_RADIUS: i32 = 16;
     pub const CARD_BORDER: i32 = 1;
-    pub const LOGO: i32 = 96;
+    pub const LOGO: i32 = 120;
     pub const LOGO_TOP: i32 = 24;
-    pub const CONTENT_MARGIN: i32 = 28;
+    pub const CONTENT_MARGIN: i32 = 24;
     pub const UNDERLINE: i32 = 1;
     pub const DOT_SPACING: i32 = 10;
     pub const DOT_RADIUS: i32 = 3;
@@ -86,13 +86,13 @@ pub const GLYPH_HEIGHT: i32 = 15;
 pub const GLYPH_GAP: i32 = 1;
 
 /// Title, labels and hints, so no string lives in the drawing code.
-pub const TITLE: &str = "AngelOS";
-pub const LABEL_USER: &str = "user";
-pub const LABEL_PASSWORD: &str = "password";
-pub const FOOTER: &str = "Enter to sign in";
+pub const TITLE: &str = "AngelOS!";
+pub const LABEL_USER: &str = "Username";
+pub const LABEL_PASSWORD: &str = "Password";
+pub const FOOTER: &str = "Unlock";
 pub const CONSOLE_HINT: &str = "Ctrl+Alt+F2 console";
 /// One line for every refusal. It never names the account or the reason.
-pub const WRONG: &str = "wrong user or password";
+pub const WRONG: &str = "Invalid username or password";
 
 /// Width of `text` when drawn at `scale`, without a trailing gap.
 pub fn text_width(text: &str, scale: i32) -> i32 {
@@ -116,6 +116,7 @@ pub fn subtitle(version: &str) -> String {
 pub enum Field {
     User,
     Password,
+    Unlock,
 }
 
 impl Field {
@@ -123,7 +124,8 @@ impl Field {
     pub fn next(self) -> Field {
         match self {
             Field::User => Field::Password,
-            Field::Password => Field::User,
+            Field::Password => Field::Unlock,
+            Field::Unlock => Field::User,
         }
     }
 }
@@ -136,6 +138,7 @@ pub enum Key {
     Backspace,
     Tab,
     Enter,
+    Escape,
     /// Esc: leave the card and use the text prompt.
     Console,
     /// Anything the screen has no use for, including control bytes.
@@ -150,7 +153,8 @@ pub fn key_from_byte(byte: u8) -> Key {
         0x7F | 0x08 => Key::Backspace,
         // Esc and Ctrl-C both leave the card: on the serial line there is no
         // modifier state, and a boot screen must always have a way out.
-        0x1B | 0x03 => Key::Console,
+        0x1B => Key::Escape,
+        0x03 => Key::Console,
         0x20..=0x7E => Key::Character(byte),
         _ => Key::Ignore,
     }
@@ -224,6 +228,9 @@ impl Form {
 
     /// Drop the password, keep the user name.
     pub fn clear_password(&mut self) {
+        for index in 0..self.password.len() {
+            unsafe { core::ptr::write_volatile(self.password.as_mut_ptr().add(index), 0); }
+        }
         self.password.clear();
     }
 
@@ -238,6 +245,7 @@ impl Form {
             // Esc leaves the card even while a lockout runs, so a broken screen
             // or a wrong clock never traps the operator at the boot.
             Key::Console => Event::Console,
+            Key::Escape => { self.clear_password(); Event::Redraw },
             Key::Ignore => Event::None,
             _ if !self.enabled => Event::None,
             Key::Tab => {
@@ -248,7 +256,12 @@ impl Form {
             // change the meaning of the key.
             Key::Enter => Event::Submit,
             Key::Backspace => {
+                if self.focus == Field::Unlock { return Event::None; }
+                let password = self.focus == Field::Password;
                 let target = self.active_mut();
+                if password && !target.is_empty() {
+                    unsafe { core::ptr::write_volatile(target.as_mut_ptr().add(target.len() - 1), 0); }
+                }
                 if target.pop().is_some() {
                     Event::Redraw
                 } else {
@@ -259,7 +272,9 @@ impl Form {
                 let limit = match self.focus {
                     Field::User => login::NAME_MAX,
                     Field::Password => login::PASSWORD_MAX,
+                    Field::Unlock => return Event::None,
                 };
+                if self.focus == Field::User && !self.password.is_empty() { self.clear_password(); }
                 let target = self.active_mut();
                 if target.len() < limit {
                     target.push(byte as char);
@@ -275,8 +290,13 @@ impl Form {
         match self.focus {
             Field::User => &mut self.user,
             Field::Password => &mut self.password,
+            Field::Unlock => &mut self.password,
         }
     }
+}
+
+impl Drop for Form {
+    fn drop(&mut self) { self.clear_password(); }
 }
 
 impl Default for Form {
@@ -416,60 +436,28 @@ pub fn scaled_by(value: i32, scale: i32) -> i32 {
 /// design height of 260 px. At 1024x768 it does: the brief's numbers add up to
 /// more than 260 px, and a card that clips its own footer is not finished.
 pub fn layout(width: i32, height: i32) -> Layout {
-    let scaled = scaled_by;
-    let by_width = width.max(1) * 100 / palette::BASE_WIDTH;
-    let by_height = height.max(1) * 100 / palette::BASE_HEIGHT;
-    let scale = by_width.min(by_height).clamp(60, 150);
-
-    let card_width = scaled(palette::CARD_WIDTH, scale);
-    let margin = scaled(palette::CONTENT_MARGIN, scale);
-    let line_width = card_width - 2 * margin;
-    let logo_size = scaled(palette::LOGO, scale);
-
-    let logo = Rect::new((card_width - logo_size) / 2, scaled(palette::LOGO_TOP, scale), logo_size, logo_size);
-    let title_y = logo.bottom() + scaled(2, scale);
-    let title_height = GLYPH_HEIGHT * 2;
-    let subtitle_y = title_y + title_height + scaled(2, scale);
-    let user_label_y = subtitle_y + GLYPH_HEIGHT + scaled(10, scale);
-    let user_value_y = user_label_y + GLYPH_HEIGHT + scaled(1, scale);
-    let user_line_y = user_value_y + GLYPH_HEIGHT + scaled(2, scale);
-    let password_label_y = user_line_y + scaled(10, scale);
-    let password_value_y = password_label_y + GLYPH_HEIGHT + scaled(1, scale);
-    let password_line_y = password_value_y + GLYPH_HEIGHT + scaled(2, scale);
-    let error_y = password_line_y + scaled(10, scale);
-    let footer_y = error_y + GLYPH_HEIGHT + scaled(8, scale);
-    let content_bottom = footer_y + GLYPH_HEIGHT + scaled(12, scale);
-
-    let card_height = content_bottom.max(scaled(palette::CARD_MIN_HEIGHT, scale));
-    let card = Rect::new(
-        (width - card_width) / 2,
-        (height - card_height) / 2,
-        card_width,
-        card_height,
-    );
-
+    let card_width = if width >= 1152 { 400 } else { 352 };
+    let card_height = 320;
+    let card = Rect::new((width - card_width) / 2, (height - card_height) / 2,
+        card_width, card_height);
+    let field_width = card_width - 2 * palette::CONTENT_MARGIN;
     Layout {
-        scale,
+        scale: 100,
         card,
-        radius: scaled(palette::CARD_RADIUS, scale),
-        border: scaled(palette::CARD_BORDER, scale).max(1),
-        logo,
-        title_y,
-        subtitle_y,
-        user_label_y,
-        user_value_y,
-        user_line: Rect::new(margin, user_line_y, line_width, scaled(palette::UNDERLINE, scale).max(1)),
-        password_label_y,
-        password_value_y,
-        password_line: Rect::new(
-            margin,
-            password_line_y,
-            line_width,
-            scaled(palette::UNDERLINE, scale).max(1),
-        ),
-        error_y,
-        footer_y,
-        hint_y: height - scaled(20, scale),
+        radius: palette::CARD_RADIUS,
+        border: palette::CARD_BORDER,
+        logo: Rect::new((card_width - palette::LOGO) / 2, 24, palette::LOGO, 40),
+        title_y: 36,
+        subtitle_y: 64,
+        user_label_y: 88,
+        user_value_y: 118,
+        user_line: Rect::new(24, 108, field_width, 36),
+        password_label_y: 156,
+        password_value_y: 186,
+        password_line: Rect::new(24, 176, field_width, 36),
+        error_y: 220,
+        footer_y: 252,
+        hint_y: height - 20,
         centre: card_width / 2,
     }
 }
@@ -479,6 +467,8 @@ pub fn underline(layout: &Layout, field: Field) -> Rect {
     match field {
         Field::User => layout.user_line,
         Field::Password => layout.password_line,
+        Field::Unlock => Rect::new(palette::CONTENT_MARGIN, layout.footer_y,
+            layout.card.width - 2 * palette::CONTENT_MARGIN, 36),
     }
 }
 

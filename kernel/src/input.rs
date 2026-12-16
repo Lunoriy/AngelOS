@@ -20,6 +20,7 @@ const DATA: u16 = 0x60;
 static mut SHIFT: bool = false;
 static mut CONTROL: bool = false;
 static mut ALT: bool = false;
+static mut SUPER: bool = false;
 static mut CAPS: bool = false;
 static mut EXTENDED: bool = false;
 static mut PENDING: [u8; 6] = [0; 6];
@@ -130,12 +131,29 @@ fn translate(code: u8) -> Option<u8> {
     unsafe {
         if EXTENDED {
             EXTENDED = false;
+            if make == 0x5B || make == 0x5C {
+                SUPER = !released;
+                return None;
+            }
             if make == 0x38 {
                 ALT = !released;
                 return None;
             }
             if released {
                 return None;
+            }
+            if SUPER {
+                let direction = match make {
+                    0x4B => Some(crate::gfx::wm::Direction::Left),
+                    0x4D => Some(crate::gfx::wm::Direction::Right),
+                    0x48 => Some(crate::gfx::wm::Direction::Up),
+                    0x50 => Some(crate::gfx::wm::Direction::Down),
+                    _ => None,
+                };
+                if let Some(direction) = direction {
+                    crate::gfx::desktop::arrow(direction, CONTROL, SHIFT);
+                    return None;
+                }
             }
             return match make {
                 0x48 => pending(&[0x1B, b'[', b'A']),
@@ -176,17 +194,34 @@ fn translate(code: u8) -> Option<u8> {
         if released {
             return None;
         }
+        if SUPER {
+            match make {
+                0x02..=0x0A => {
+                    crate::gfx::desktop::workspace(make - 0x01, SHIFT);
+                    return None;
+                }
+                0x10 => { crate::gfx::desktop::close_focused(); return None; }
+                0x12 => { crate::gfx::desktop::open_files(); return None; }
+                0x1F => { crate::gfx::desktop::toggle_axis(); return None; }
+                0x2F => { crate::gfx::desktop::toggle_float(); return None; }
+                _ => {}
+            }
+        }
         // Window-layer keys. The layer is told about the event here, from the
         // keyboard driver that owns the scancodes; it never polls the keyboard
         // itself. A consumed chord is not passed on to the console reader.
         if ALT {
             match make {
                 0x0F => {
-                    crate::gfx::platform::window_alt_tab(SHIFT);
+                    if !crate::gfx::desktop::alt_tab(SHIFT) {
+                        crate::gfx::platform::window_alt_tab(SHIFT);
+                    }
                     return None;
                 }
                 0x3E => {
-                    crate::gfx::platform::window_close_active();
+                    if !crate::gfx::desktop::close_focused() {
+                        crate::gfx::platform::window_close_active();
+                    }
                     return None;
                 }
                 0x02 | 0x03 | 0x04 => {
@@ -253,7 +288,9 @@ pub fn read_byte() -> u8 {
     loop {
         pump_pointer();
         if let Some(byte) = try_read() {
-            return byte;
+            if let Some(owner_byte) = crate::gfx::desktop::route_key(byte) {
+                return owner_byte;
+            }
         }
         crate::interrupts::idle();
     }
@@ -312,7 +349,9 @@ pub fn pump_pointer() {
     }
     let (x, y) = crate::gfx::platform::cursor().unwrap_or((0, 0));
     if presses > reported && pointer().buttons() & MOUSE_LEFT != 0 {
-        crate::gfx::platform::window_pointer_click(x, y);
+        if !crate::gfx::desktop::pointer_click(x, y) {
+            crate::gfx::platform::window_pointer_click(x, y);
+        }
     }
     crate::kprintln!(
         "[mouse] click      buttons 0x{:02x} at {},{} | {} report(s)",

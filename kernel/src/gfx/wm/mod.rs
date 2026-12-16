@@ -6,6 +6,8 @@ mod tree;
 pub use tree::{Axis, Gaps, MinSize, Node, SplitTree, Tile, TreeError, WindowId, MIN_TILE};
 mod ui;
 pub use ui::OutputUi;
+mod apps;
+pub use apps::{AppHost, AppKind, AppSurface};
 
 pub const WORKSPACES: usize = 9;
 pub const MAX_WINDOWS: usize = 32;

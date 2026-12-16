@@ -29,6 +29,83 @@ use files_view::{
     visible_window, wrap_text, Action, Actions, Command, Entry, FileSystem, Node, MAX_VIEW_LINES,
 };
 use crate::{auth_gate, fs_mount, input, splash};
+use crate::gfx::{self, Rect};
+use crate::terminal::font8x16;
+
+trait Canvas {
+    fn cols(&self) -> u32;
+    fn rows(&self) -> u32;
+    fn screen_width(&self) -> u32;
+    fn screen_height(&self) -> u32;
+    fn clear(&mut self);
+    fn cell(&mut self, column: u32, row: u32, byte: u8, selected: bool);
+    fn hit(&self, x: u32, y: u32) -> Option<(u32, u32)>;
+    fn text(&mut self, column: u32, row: u32, text: &str, selected: bool) -> u32 {
+        let mut at = column;
+        for byte in text.bytes() {
+            self.cell(at, row, if byte.is_ascii() { byte } else { b'?' }, selected);
+            at += 1;
+        }
+        at
+    }
+    fn select_row(&mut self, row: u32, from: u32, to: u32) {
+        for column in from..to.min(self.cols()) { self.cell(column, row, b' ', true); }
+    }
+}
+
+impl Canvas for splash::Surface {
+    fn cols(&self) -> u32 { splash::Surface::cols(self) }
+    fn rows(&self) -> u32 { splash::Surface::rows(self) }
+    fn screen_width(&self) -> u32 { splash::Surface::screen_width(self) }
+    fn screen_height(&self) -> u32 { splash::Surface::screen_height(self) }
+    fn clear(&mut self) { splash::Surface::clear(self) }
+    fn cell(&mut self, column: u32, row: u32, byte: u8, selected: bool) {
+        splash::Surface::cell(self, column, row, byte, selected)
+    }
+    fn hit(&self, x: u32, y: u32) -> Option<(u32, u32)> { splash::Surface::hit(self, x, y) }
+}
+
+struct TileCanvas<'a> { surface: &'a mut gfx::Surface, rect: Rect }
+
+impl Canvas for TileCanvas<'_> {
+    fn cols(&self) -> u32 { ((self.rect.width - 16).max(0) / 8) as u32 }
+    fn rows(&self) -> u32 { ((self.rect.height - 16).max(0) / 16) as u32 }
+    fn screen_width(&self) -> u32 { self.rect.right().max(0) as u32 }
+    fn screen_height(&self) -> u32 { self.rect.bottom().max(0) as u32 }
+    fn clear(&mut self) {
+        self.surface.pixels.fill(0);
+        self.surface.set_blur_radius(gfx::tokens::BLUR_RADIUS);
+        let area = Rect::new(0, 0, self.rect.width, self.rect.height);
+        if self.surface.shadow {
+            self.surface.fill_round_rect(area, gfx::tokens::FLOAT_RADIUS,
+                gfx::tokens::GLASS_TINT);
+        } else {
+            self.surface.fill_rect(area, gfx::tokens::GLASS_TINT);
+        }
+    }
+    fn cell(&mut self, column: u32, row: u32, byte: u8, selected: bool) {
+        if column >= self.cols() || row >= self.rows() { return; }
+        let x = 8 + column as i32 * 8;
+        let y = 8 + row as i32 * 16;
+        if selected { self.surface.fill_rect(Rect::new(x, y, 8, 16), gfx::tokens::SELECTION); }
+        let glyph = font8x16::glyph(byte);
+        for (dy, bits) in glyph.iter().enumerate() {
+            for dx in 0..8 {
+                if bits & (0x80 >> dx) != 0 {
+                    self.surface.put(x + dx, y + dy as i32, gfx::tokens::PRIMARY);
+                }
+            }
+        }
+    }
+    fn hit(&self, x: u32, y: u32) -> Option<(u32, u32)> {
+        let x = x as i32 - self.rect.x - 8;
+        let y = y as i32 - self.rect.y - 8;
+        if x < 0 || y < 0 { return None; }
+        let column = (x / 8) as u32;
+        let row = (y / 16) as u32;
+        if column < self.cols() && row < self.rows() { Some((column, row)) } else { None }
+    }
+}
 
 /// Rows 0 and 1 are the title and the rule; the body starts at row 2.
 const BODY_TOP: u32 = 2;
@@ -295,7 +372,7 @@ impl App {
         self.refresh_selecting(select.as_deref(), old);
     }
 
-    fn draw(&self, surface: &splash::Surface) {
+    fn draw(&self, surface: &mut impl Canvas) {
         surface.clear();
         let cols = surface.cols();
         let rows = surface.rows();
@@ -396,7 +473,7 @@ impl App {
     /// Apply one mouse report: move the cursor, select the row under it, and
     /// open the entry when the same row is clicked twice. Returns true when the
     /// window has to be drawn again.
-    fn mouse(&mut self, surface: &splash::Surface, mouse: input::Mouse) -> bool {
+    fn mouse(&mut self, surface: &impl Canvas, mouse: input::Mouse) -> bool {
         if !self.actions.is_idle() {
             return false;
         }
@@ -507,6 +584,62 @@ fn read_escape() -> Key {
     }
 }
 
+pub struct Session { app: App }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SessionAction { None, Redraw, Close }
+
+impl Session {
+    pub fn new() -> Self { Self { app: App::new() } }
+
+    pub fn paint(&self, surface: &mut gfx::Surface, rect: Rect) {
+        let mut canvas = TileCanvas { surface, rect };
+        self.app.draw(&mut canvas);
+    }
+
+    pub fn click(&mut self, surface: &mut gfx::Surface, rect: Rect, x: i32, y: i32) -> bool {
+        self.app.cursor = (x.max(0) as u32, y.max(0) as u32);
+        let canvas = TileCanvas { surface, rect };
+        let clicked = self.app.mouse(&canvas, input::Mouse { dx: 0, dy: 0, buttons: 1 });
+        self.app.mouse(&canvas, input::Mouse { dx: 0, dy: 0, buttons: 0 });
+        clicked
+    }
+
+    pub fn key(&mut self, byte: u8) -> SessionAction {
+        match byte {
+            0x1B => match read_escape() {
+                Key::Up if self.app.actions.is_idle() => self.app.select(false),
+                Key::Down if self.app.actions.is_idle() => self.app.select(true),
+                Key::Right if self.app.actions.is_idle() => self.app.open(),
+                Key::Left if self.app.actions.is_idle() => self.app.up(),
+                Key::Delete if self.app.actions.is_idle() => self.app.start_delete(),
+                Key::Function(2) if self.app.actions.is_idle() => self.app.start_rename(),
+                Key::Function(5) if self.app.actions.is_idle() => self.app.start_copy(),
+                Key::Escape if self.app.actions.is_idle() => return SessionAction::Close,
+                Key::Escape => { self.app.actions.cancel(); },
+                _ => return SessionAction::None,
+            },
+            b'\r' | b'\n' => {
+                if self.app.actions.is_idle() { self.app.open(); }
+                else if let Some(command) = self.app.actions.submit() { self.app.perform(command); }
+            }
+            0x08 | 0x7F => {
+                if self.app.actions.is_idle() { self.app.up(); }
+                else { self.app.actions.backspace(); }
+            }
+            b'y' | b'Y' if matches!(self.app.actions.action, Action::ConfirmDelete { .. }) => {
+                if let Some(command) = self.app.actions.confirm_delete(true) { self.app.perform(command); }
+            }
+            b'n' | b'N' if matches!(self.app.actions.action, Action::ConfirmDelete { .. }) => {
+                self.app.actions.confirm_delete(false);
+            }
+            byte if !self.app.actions.is_idle() => self.app.actions.push(byte),
+            _ => return SessionAction::None,
+        }
+        SessionAction::Redraw
+    }
+}
+
 /// Open the window and take over the screen until it closes. A machine without
 /// a framebuffer keeps its serial console: the call returns at once. Before a
 /// successful login the gate refuses both the user files and the surface.
@@ -514,14 +647,14 @@ pub fn start() {
     if auth_gate::authorize(auth_gate::Scope::UserFiles).is_err() {
         return;
     }
-    let Ok(Some(surface)) = auth_gate::desktop_surface(splash::surface) else {
+    let Ok(Some(mut surface)) = auth_gate::desktop_surface(splash::surface) else {
         return;
     };
     // A missing mouse is not an error; the window stays keyboard-only.
     input::init_mouse();
     let mut app = App::new();
     app.cursor = (surface.screen_width() / 2, surface.screen_height() / 2);
-    app.draw(&surface);
+    app.draw(&mut surface);
 
     loop {
         let mut redraw = false;
@@ -625,7 +758,7 @@ pub fn start() {
             None => {}
         }
         if redraw {
-            app.draw(&surface);
+            app.draw(&mut surface);
         } else {
             crate::interrupts::idle();
         }

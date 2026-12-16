@@ -1,17 +1,7 @@
-branch=k-prep-pipes
-base=5cd7c134c92b27a386d8cf0e3326af89d8fd1687
-reapply=false
-Switched to a new branch 'integrate/k-prep-pipes'
-M	build/gates.txt
-branch 'integrate/k-prep-pipes' set up to track 'origin/main'.
-checkout code=0
-Automatic merge went well; stopped before committing as requested
-merge code=0
-unmerged: 
-main.rs: no conflict
-commit code=0
-head is now 9709826
-9709826 ci: prep scripts for the pipes-signals merge
-stage gates
-gate check=0 build=0 docs=0 smoke=0
-stage record
+P3 gates from 4dbf598e, 2026-12-16
+bash scripts/build.sh: PASS
+cargo check -p angelos-kernel --target x86_64-unknown-none: PASS
+python3 scripts/check-docs.py: PASS
+bash scripts/smoke.sh: PASS
+Host tests: wm 12/12, login_screen 6/6, terminal 27/27, shell_config 4/4
+Full scripts/test.sh: unavailable (parted, mkfs.fat and mtools absent)
