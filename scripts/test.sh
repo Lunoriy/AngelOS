@@ -608,6 +608,20 @@ else
     echo "  FAIL  fault recovery host test did not build or run, see build/fault-host.log"
     FAILED_HOST=1
 fi
+# Host test for job control: process group inheritance, terminal signal
+# routing, wait status encoding for exits and stops, and the shell job table.
+JOBCTL_HOST_LOG="$ROOT/build/job-control-host.log"
+echo "[test] job control host test"
+if "$RUSTC" --edition 2021 --test "$ROOT/tests/job_control.rs" -o "$ROOT/build/job_control_test" \
+    >"$JOBCTL_HOST_LOG" 2>&1 && "$ROOT/build/job_control_test" >>"$JOBCTL_HOST_LOG" 2>&1; then
+    if ! host_result "job control host test" "$JOBCTL_HOST_LOG" "$ROOT/tests/job_control.rs"; then
+        FAILED_HOST=1
+    fi
+else
+    echo "  FAIL  job control host test did not build or run, see build/job-control-host.log"
+    FAILED_HOST=1
+fi
+
 # Host test for the Linux syscall layer: dispatch, argument and negative errno
 # conversion, user pointer validation, -ENOSYS for unsupported calls and the
 # per-process fd table. Nothing here boots the kernel.

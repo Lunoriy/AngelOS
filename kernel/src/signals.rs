@@ -1,25 +1,24 @@
-//! ANGEL SIGNALS — pending masks, default actions and ring-3 delivery.
+//! ANGEL SIGNALS — pending masks, default actions, process groups and ring-3
+//! delivery.
 //!
 //! Signals carry no user handlers in this slice. Every process has a pending
 //! mask, a block mask and an ignore mask. A pending unblocked signal is handled
 //! at the next return to ring 3: the syscall return path calls
 //! [`deliver_current`], and the timer tick calls [`poll_tick`] when the
 //! interrupted frame is ring 3. Default actions are terminate through the
-//! normal exit path (SIGTERM, SIGINT, SIGKILL), stop and continue through the
-//! scheduler (SIGSTOP, SIGCONT), and ignore (SIGCHLD). SIGKILL can never be
-//! blocked or ignored.
+//! normal exit path (SIGTERM, SIGINT, SIGQUIT, SIGKILL), stop through the
+//! scheduler (SIGSTOP, SIGTSTP, SIGTTIN), continue (SIGCONT) and ignore
+//! (SIGCHLD). SIGKILL can never be blocked or ignored.
+//!
+//! Terminal signals go only to the foreground process group stored in
+//! `process.rs`; group 0 is the kernel shell and never receives them.
 
 use crate::interrupts;
 use crate::process;
 use crate::sched;
 use crate::sync::SpinLock;
 
-pub const SIGINT: u32 = 2;
-pub const SIGKILL: u32 = 9;
-pub const SIGTERM: u32 = 15;
-pub const SIGCHLD: u32 = 17;
-pub const SIGCONT: u32 = 18;
-pub const SIGSTOP: u32 = 19;
+pub use crate::jobctl::{SIGCHLD, SIGCONT, SIGINT, SIGKILL, SIGQUIT, SIGSTOP, SIGTERM, SIGTSTP, SIGTTIN};
 const MAX_SIGNAL: u32 = 31;
 
 const EPERM: i64 = -1;
@@ -39,7 +38,11 @@ fn signal_bit(signal: u32) -> u64 {
 }
 
 fn fatal_mask() -> u64 {
-    signal_bit(SIGKILL) | signal_bit(SIGTERM) | signal_bit(SIGINT)
+    signal_bit(SIGKILL) | signal_bit(SIGTERM) | signal_bit(SIGINT) | signal_bit(SIGQUIT)
+}
+
+fn stop_mask() -> u64 {
+    signal_bit(SIGSTOP) | signal_bit(SIGTSTP) | signal_bit(SIGTTIN)
 }
 
 fn deliverable_mask(index: usize) -> u64 {
@@ -60,17 +63,15 @@ fn fatal_pending_locked(index: usize) -> bool {
         || (pending & fatal_mask() & !blocked & !ignored & !kill != 0)
 }
 
+/// True when the current process has a deliverable fatal or stop signal.
+/// Reads only atomics so callers such as wait4 may hold WAIT_LOCK without
+/// taking SIGNAL_LOCK in the opposite order.
 pub fn interrupt_pending() -> bool {
     let Some(index) = process::current_index() else {
         return false;
     };
-    let flags = interrupts::irq_save();
-    let guard = SIGNAL_LOCK.lock();
     let pending = deliverable_mask(index);
-    let result = pending & (fatal_mask() | signal_bit(SIGSTOP)) != 0;
-    drop(guard);
-    interrupts::irq_restore(flags);
-    result
+    pending & (fatal_mask() | stop_mask()) != 0
 }
 
 /// Set the signal block mask. SIGKILL is removed from every mask. Returns the
@@ -131,6 +132,66 @@ pub fn send_signal(caller_uid: u32, pid: u32, signal: i64) -> i64 {
     0
 }
 
+/// Send a signal to every process in a process group. Used by the terminal
+/// input layer for SIGINT, SIGQUIT and SIGTSTP and by the shell for `kill %n`.
+pub fn send_group_signal(pgid: u32, signal: u32) {
+    if pgid == 0 || pgid == crate::jobctl::SHELL_PGID {
+        return;
+    }
+    let mut index = 0usize;
+    while index < process::MAX_PROCESSES {
+        let state = process::state(index);
+        if state != process::FREE && state != process::ZOMBIE && process::pgid(index) == pgid {
+            send_to_index(index, signal);
+        }
+        index += 1;
+    }
+}
+
+/// Group send with the same-user permission rule as `send_signal`. Returns 0
+/// when at least one process in the group was signalled, ESRCH when the group
+/// has no live process, or EPERM when every member belongs to another user.
+pub fn send_group_signal_as(caller_uid: u32, pgid: u32, signal: i64) -> i64 {
+    if signal < 0 || signal > MAX_SIGNAL as i64 {
+        return EINVAL;
+    }
+    if pgid == 0 || pgid == crate::jobctl::SHELL_PGID {
+        return ESRCH;
+    }
+    let mut found = false;
+    let mut sent = false;
+    let mut denied = false;
+    let mut index = 0usize;
+    while index < process::MAX_PROCESSES {
+        let state = process::state(index);
+        if state == process::FREE
+            || state == process::ZOMBIE
+            || process::pgid(index) != pgid
+        {
+            index += 1;
+            continue;
+        }
+        found = true;
+        let target_uid = process::credentials(index).map(|(uid, _)| uid).unwrap_or(0);
+        if caller_uid != 0 && caller_uid != target_uid {
+            denied = true;
+        } else {
+            if signal != 0 {
+                send_to_index(index, signal as u32);
+            }
+            sent = true;
+        }
+        index += 1;
+    }
+    if !found {
+        ESRCH
+    } else if !sent && denied {
+        EPERM
+    } else {
+        0
+    }
+}
+
 fn send_to_index(index: usize, signal: u32) {
     if index >= process::MAX_PROCESSES {
         return;
@@ -152,16 +213,15 @@ fn send_to_index(index: usize, signal: u32) {
             wake = process::thread_id(index);
         }
         SIGCONT => {
-            process::clear_pending(index, signal_bit(SIGSTOP));
+            process::clear_pending(index, stop_mask());
             if !ignored {
                 process::set_pending(index, bit);
             }
-            if process::state(index) == process::STOPPED {
-                process::set_state(index, process::RUNNING);
+            if process::continue_process(index) {
                 wake = process::thread_id(index);
             }
         }
-        SIGSTOP => {
+        SIGSTOP | SIGTSTP | SIGTTIN => {
             if !ignored {
                 process::set_pending(index, bit);
                 if !blocked {
@@ -178,7 +238,7 @@ fn send_to_index(index: usize, signal: u32) {
         _ => {
             if !ignored {
                 process::set_pending(index, bit);
-                if !blocked && (bit & (fatal_mask() | signal_bit(SIGSTOP)) != 0) {
+                if !blocked && (bit & (fatal_mask() | stop_mask()) != 0) {
                     wake = process::thread_id(index);
                 }
             }
@@ -191,9 +251,9 @@ fn send_to_index(index: usize, signal: u32) {
     }
 }
 
-/// Exit path notification: mark SIGCHLD pending on the parent and wake it if
-/// it is blocked in wait4 or a sleep.
-pub fn notify_child_exit(parent_pid: u32) {
+/// Notify a parent that a child exited or stopped: mark SIGCHLD pending and
+/// wake it if it is blocked in wait4 or a sleep.
+pub fn notify_parent_event(parent_pid: u32) {
     let Some(parent) = process::index_for_pid(parent_pid) else {
         return;
     };
@@ -214,9 +274,14 @@ pub fn notify_child_exit(parent_pid: u32) {
     }
 }
 
+/// Exit path notification: mark SIGCHLD pending on the parent and wake it.
+pub fn notify_child_exit(parent_pid: u32) {
+    notify_parent_event(parent_pid);
+}
+
 /// Handle pending unblocked signals at the syscall return to ring 3. Fatal
-/// signals leave through the common exit path; SIGSTOP blocks the thread in
-/// the scheduler until SIGCONT.
+/// signals leave through the common exit path; stop signals block the thread
+/// in the scheduler until SIGCONT.
 pub fn deliver_current() {
     loop {
         let Some(index) = process::current_index() else {
@@ -233,21 +298,24 @@ pub fn deliver_current() {
         let signal = deliverable.trailing_zeros();
         process::clear_pending(index, signal_bit(signal));
         match signal {
-            SIGKILL | SIGTERM | SIGINT => {
+            SIGKILL | SIGTERM | SIGINT | SIGQUIT => {
                 drop(guard);
                 interrupts::irq_restore(flags);
                 sched::exit_signal(signal);
             }
-            SIGSTOP => {
+            SIGSTOP | SIGTSTP | SIGTTIN => {
                 if process::state(index) == process::STOPPED {
                     drop(guard);
                     interrupts::irq_restore(flags);
                     continue;
                 }
-                process::set_state(index, process::STOPPED);
+                let parent = process::mark_stopped(index, signal);
                 sched::block_current();
                 drop(guard);
                 interrupts::irq_restore(flags);
+                if parent != 0 {
+                    notify_parent_event(parent);
+                }
                 stop_wait(index);
             }
             SIGCHLD | SIGCONT => {
@@ -299,21 +367,24 @@ pub fn poll_tick() -> TickAction {
         let signal = deliverable.trailing_zeros();
         process::clear_pending(index, signal_bit(signal));
         match signal {
-            SIGKILL | SIGTERM | SIGINT => {
+            SIGKILL | SIGTERM | SIGINT | SIGQUIT => {
                 drop(guard);
                 interrupts::irq_restore(flags);
                 return TickAction::Exit(signal);
             }
-            SIGSTOP => {
+            SIGSTOP | SIGTSTP | SIGTTIN => {
                 if process::state(index) == process::STOPPED {
                     drop(guard);
                     interrupts::irq_restore(flags);
                     continue;
                 }
-                process::set_state(index, process::STOPPED);
+                let parent = process::mark_stopped(index, signal);
                 sched::block_current();
                 drop(guard);
                 interrupts::irq_restore(flags);
+                if parent != 0 {
+                    notify_parent_event(parent);
+                }
                 return TickAction::Stopped;
             }
             SIGCHLD | SIGCONT => {

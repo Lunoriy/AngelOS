@@ -10,6 +10,7 @@ a new `## [<version>] - <date>` section.
 
 ## [Unreleased]
 
+- Job control: process groups, foreground terminal routing (SIGINT/SIGQUIT/SIGTSTP), SIGCONT/SIGTSTP/SIGTTIN, WUNTRACED wait status, shell `cmd &`, `jobs`, `fg %n`, `bg %n` and `kill %n`; host tests in `tests/job_control.rs` and QEMU proof `scripts/job-control-test.sh`.
 - Linux syscall layer (part 4): execve(59) for static AngelFS ELFs with copied argv/envp, Linux stack layout and close-on-exec, ioctl(16) TCGETS/TCSETS console termios, AF_INET SOCK_STREAM socket/bind/listen/connect/accept/sendto/recvfrom with blocking scheduler waits and non-blocking `-EAGAIN`, probe `--exec`/`--net` modes and host tests in `tests/linux_syscall_part4.rs`.
 - Threads: shared-memory clone with per-thread stacks, gettid/tgkill/futex/sched_yield, process-wide fault/exit_group kill, grouped `ps` thread rows and `linux-probe --threads` tests.
 

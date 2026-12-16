@@ -350,12 +350,16 @@ fn command_reboot(args: &[&str]) {
 /// the Linux syscall table; an OSABI 0 image is accepted only with the small
 /// explicit `--osabi-none-linux` marker after the path. `/system/bin/linux-probe`
 /// is a built-in system image embedded in the kernel.
-fn command_linux_run(args: &[&str]) {
+fn command_linux_run(args: &[&str], background: bool, command_line: &str) {
     let Some(path) = args.first().copied() else {
         crate::kprintln!("[linux] usage     linux-run <path> [--osabi-none-linux] [args...]");
         crate::kprintln!("[linux] note      OSABI 3 is Linux; ELFOSABI_NONE needs --osabi-none-linux");
         return;
     };
+    if !job_table_has_room() {
+        crate::kprintln!("[linux] {} {}", path, status(false));
+        return;
+    }
     let mut osabi_none_linux = false;
     let mut argv: Vec<&[u8]> = Vec::with_capacity(args.len());
     argv.push(path.as_bytes());
@@ -367,18 +371,43 @@ fn command_linux_run(args: &[&str]) {
         }
     }
     let account = users::shell_account();
-    let ok = crate::user::run_linux_file(
+    let foreground = !background;
+    let pid = match crate::user::spawn_linux_job(
         path,
         account.uid,
         account.gid,
         &argv,
         &[],
         osabi_none_linux,
-    );
-    if ok {
-        crate::kprintln!("[linux] {} {}", path, status(true));
-    } else {
-        crate::kprintln!("[linux] {} non-zero exit", path);
+        foreground,
+    ) {
+        Ok(pid) => pid,
+        Err(message) => {
+            crate::kprintln!("{}", message);
+            crate::kprintln!("[linux] {} non-zero exit", path);
+            return;
+        }
+    };
+    let Some(number) = track_job(pid, foreground, command_line) else {
+        return;
+    };
+    if background {
+        return;
+    }
+    match wait_foreground_job(number, pid) {
+        ForegroundResult::Stopped => {}
+        ForegroundResult::Exited(exit) => {
+            if !foregound_success(exit) {
+                crate::kprintln!(
+                    "[linux] '{}' exited with status {}",
+                    path,
+                    exit_code_text(exit)
+                );
+                crate::kprintln!("[linux] {} non-zero exit", path);
+            } else {
+                crate::kprintln!("[linux] {} PASS", path);
+            }
+        }
     }
 }
 
@@ -400,9 +429,16 @@ pub fn password_prompt() {
 }
 
 fn execute(text: &str) {
+    let (line, background) = jobctl::split_background(text);
+    if line.is_empty() {
+        if background {
+            crate::kprintln!("[angel] usage: place a command before '&'");
+        }
+        return;
+    }
     let mut args = [""; 8];
     let mut count = 0usize;
-    let mut words = text.split_whitespace();
+    let mut words = line.split_whitespace();
     let command = words.next().unwrap_or("");
     for word in words {
         if count < args.len() {
@@ -465,16 +501,19 @@ fn execute(text: &str) {
         "irq" => command_irq(args),
         "smp" => command_smp(args),
         "sched" => command_sched(args),
-        "user" => command_user(args),
-        "linux-run" => command_linux_run(args),
+        "user" => command_user(args, background, line),
+        "linux-run" => command_linux_run(args, background, line),
         "users" => command_users(args),
-        "ps" => command_ps(),
+        "ps" => command_ps(background, line),
         "init" => command_init(args),
         "kill" => command_kill(args),
+        "jobs" => command_jobs(),
+        "fg" => command_fg(args),
+        "bg" => command_bg(args),
         "pkg" => crate::pkg_shell::command(args),
         "vfs" => command_vfs(args),
         "angelfs" => command_angelfs(args),
-        "git" => crate::git_cmd::command(text),
+        "git" => crate::git_cmd::command(line),
         "ls" => command_ls(args),
         "stat" => command_stat(args),
         "chmod" => command_chmod(args),
@@ -495,8 +534,8 @@ fn execute(text: &str) {
         "userdel" => command_userdel(args),
         "passwd" => command_passwd(args),
         "su" => command_su(args),
-        "fly" => command_elevate(text, "fly"),
-        "sudo" => command_elevate(text, "sudo"),
+        "fly" => command_elevate(line, "fly"),
+        "sudo" => command_elevate(line, "sudo"),
         "fault" => {
             crate::kprintln!(
                 "[fault] triggering breakpoint to verify exception entry; stage 2 halts on faults by design"
@@ -532,22 +571,28 @@ fn execute(text: &str) {
         "dns" => command_dns(args),
         "dhcp" => command_dhcp(),
         "install" => installer::run(),
-        other => {
-            if crate::pkg_shell::run_if_installed(other, args) {
-                return;
+        other => match crate::pkg_shell::find_installed(other) {
+            crate::pkg_shell::InstalledProgram::Found(path) => {
+                command_installed_job(&path, other, args, background, line);
             }
-            crate::kprintln!("{}", Ink(ERROR, format_args!("angel: command not found: {}", other)));
-            crate::kprintln!("{}", Ink(DIM, "       type 'help' for the command list"));
-        }
+            crate::pkg_shell::InstalledProgram::Error => {}
+            crate::pkg_shell::InstalledProgram::NotFound => {
+                crate::kprintln!("{}", Ink(ERROR, format_args!("angel: command not found: {}", other)));
+                crate::kprintln!("{}", Ink(DIM, "       type 'help' for the command list"));
+            }
+        },
     }
 }
 
 pub fn run() -> ! {
     let _ = crate::keymap::restore();
+    process::set_foreground_pgid(crate::jobctl::SHELL_PGID);
     if shell_ref().show_banner {
         print_welcome();
     }
     loop {
+        settle_background_jobs();
+        background_tick(false);
         print_prompt();
         let len = match shell().read_line() {
             Some(len) => len,

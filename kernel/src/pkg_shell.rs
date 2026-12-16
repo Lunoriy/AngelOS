@@ -10,7 +10,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::browser::tcp::Wire;
-use crate::{browser, pkg, pkg_net, user, users, vfs};
+use crate::{browser, pkg, pkg_net, users, vfs};
 
 struct VfsVolume {
     creds: crate::permissions::Credentials,
@@ -573,32 +573,23 @@ pub fn command(args: &[&str]) {
     }
 }
 
-/// Resolve an unknown shell command through the program search path and run
-/// it. Returns `true` when an installed package provides the command, so the
-/// shell does not print "command not found".
-pub fn run_if_installed(command: &str, args: &[&str]) -> bool {
+/// Result of resolving an unknown shell command through the program search
+/// path. The shell launches a found image as a job so it gets its own process
+/// group and can be stopped and continued like any other program.
+pub enum InstalledProgram {
+    Found(String),
+    NotFound,
+    Error,
+}
+
+pub fn find_installed(command: &str) -> InstalledProgram {
     let mut volume = VfsVolume::for_shell();
     match pkg::find_program(&mut volume, command) {
-        Ok(Some(hit)) => {
-            let mut argv: Vec<&[u8]> = Vec::with_capacity(args.len() + 1);
-            argv.push(command.as_bytes());
-            for argument in args {
-                argv.push(argument.as_bytes());
-            }
-            let _ = user::run_file_as(
-                &hit.path,
-                command,
-                users::shell_uid(),
-                users::shell_gid(),
-                &argv,
-                &[],
-            );
-            true
-        }
-        Ok(None) => false,
+        Ok(Some(hit)) => InstalledProgram::Found(hit.path),
+        Ok(None) => InstalledProgram::NotFound,
         Err(error) => {
             print_error(&error);
-            true
+            InstalledProgram::Error
         }
     }
 }

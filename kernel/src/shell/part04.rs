@@ -33,24 +33,9 @@ fn command_splash(args: &[&str]) {
     }
 }
 
-fn command_user(args: &[&str]) {
+fn command_user(args: &[&str], background: bool, command_line: &str) {
     match args.first().copied().unwrap_or("") {
-        "run" => {
-            let name = args.get(1).copied().unwrap_or("hello");
-            let account = users::shell_account();
-            let ok = if matches!(name, "ush" | "shell") {
-                // ush has no chdir or account lookup. Pass the login prompt as text.
-                let line = alloc::format!("{}", prompt(&account, &mut [0; vfs::PATH_MAX], true));
-                if shell_ref().show_banner {
-                    crate::kprint!("{}", ui::Banner(VERSION, "angel-ush: ring 3"));
-                }
-                user::run_with_args_as(name, account.uid, account.gid,
-                    &[name.as_bytes(), line.as_bytes(), VERSION.as_bytes()], &[])
-            } else {
-                user::run_as(name, account.uid, account.gid)
-            };
-            crate::kprintln!("[user] {} {}", name, status(ok));
-        }
+        "run" => command_user_run(args, background, command_line),
         "test" => {
             let mut failures = 0usize;
             let checks = [
@@ -213,15 +198,80 @@ fn command_users(args: &[&str]) {
     }
 }
 
-fn command_ps() {
-    if !user::run_as("ps", users::shell_uid(), users::shell_gid()) {
+fn command_ps(background: bool, command_line: &str) {
+    if !job_table_has_room() {
         crate::kprintln!("[ps] command FAIL");
+        return;
+    }
+    let foreground = !background;
+    let Some(pid) = user::spawn_job_as(
+        "ps",
+        users::shell_uid(),
+        users::shell_gid(),
+        &[],
+        &[],
+        foreground,
+    ) else {
+        crate::kprintln!("[ps] command FAIL");
+        return;
+    };
+    let Some(number) = track_job(pid, foreground, command_line) else {
+        return;
+    };
+    if background {
+        return;
+    }
+    match wait_foreground_job(number, pid) {
+        ForegroundResult::Stopped => {}
+        ForegroundResult::Exited(exit) => {
+            if !foregound_success(exit) {
+                crate::kprintln!("[ps] command FAIL");
+            }
+        }
     }
 }
 
 fn command_kill(args: &[&str]) {
-    let (Some(pid_text), Some(sig_text)) = (args.first().copied(), args.get(1).copied()) else {
-        crate::kprintln!("[kill] usage       kill <pid> <sig>");
+    let Some(first) = args.first().copied() else {
+        crate::kprintln!("[kill] usage       kill <pid> <sig> | kill %n [sig]");
+        return;
+    };
+    let uid = users::shell_uid();
+    if first.starts_with('%') {
+        let Some(number) = jobctl::parse_job_spec(first) else {
+            crate::kprintln!("[kill] error       invalid job spec '{}'", first);
+            return;
+        };
+        let signal = match args.get(1).copied() {
+            Some(text) => parse_usize(text, usize::MAX),
+            None => jobctl::SIGTERM as usize,
+        };
+        if signal == usize::MAX || signal > jobctl::SIGTTIN as usize {
+            crate::kprintln!("[kill] error       invalid signal (got '{}')", args.get(1).copied().unwrap_or(""));
+            return;
+        }
+        let Some(job) = job_table().find(number) else {
+            crate::kprintln!("[kill] {}: no such job", first);
+            return;
+        };
+        let pgid = job.pgid;
+        let result = crate::signals::send_group_signal_as(uid, pgid, signal as i64);
+        if result == 0 {
+            crate::kprintln!("[kill] {} sig={}: sent", first, signal);
+        } else {
+            let reason = match result {
+                -1 => "permission denied",
+                -3 => "no such process",
+                -22 => "invalid signal",
+                _ => "send failed",
+            };
+            crate::kprintln!("[kill] {} sig={}: {}", first, signal, reason);
+        }
+        return;
+    }
+    let pid_text = first;
+    let Some(sig_text) = args.get(1).copied() else {
+        crate::kprintln!("[kill] usage       kill <pid> <sig> | kill %n [sig]");
         return;
     };
     let pid = parse_usize(pid_text, usize::MAX);
@@ -230,7 +280,6 @@ fn command_kill(args: &[&str]) {
         crate::kprintln!("[kill] error       invalid pid or signal (got '{}' '{}')", pid_text, sig_text);
         return;
     }
-    let uid = users::shell_uid();
     let result = crate::signals::send_signal(uid, pid as u32, signal as i64);
     if result == 0 {
         crate::kprintln!("[kill] pid={} sig={}: sent", pid, signal);

@@ -483,10 +483,16 @@ impl linux_syscall::Services for LinuxServices {
         let Some(buffer) = copy_user_bytes_mut(self.root, address, length) else {
             return Err(linux_syscall::EFAULT);
         };
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        if !crate::jobctl::terminal_read_allowed_for(self.index) {
+            return Err(linux_syscall::EAGAIN);
+        }
         let mut count = 0usize;
         paging::user_access_begin();
         while count < buffer.len() {
-            match serial::try_read() {
+            match crate::input::try_read() {
                 Some(byte) => {
                     buffer[count] = byte;
                     count += 1;
@@ -1088,10 +1094,16 @@ fn dispatch_inner(frame: *mut SyscallFrame) -> u64 {
                     let Some(buffer) = copy_user_bytes_mut(root, rsi, rdx) else {
                         return EFAULT;
                     };
+                    if buffer.is_empty() {
+                        return 0;
+                    }
+                    if !crate::jobctl::terminal_read_allowed_for(index) {
+                        return ERROR;
+                    }
                     let mut count = 0usize;
                     paging::user_access_begin();
                     while count < buffer.len() {
-                        match serial::try_read() {
+                        match crate::input::try_read() {
                             Some(byte) => {
                                 buffer[count] = byte;
                                 count += 1;
@@ -1425,7 +1437,7 @@ fn dispatch_inner(frame: *mut SyscallFrame) -> u64 {
                 return ERROR;
             };
             let parent_pid = process::current_pid();
-            if rdx & !1 != 0 {
+            if !crate::jobctl::wait_options_valid(rdx) {
                 return EINVAL_RET;
             }
             if rsi != 0 && !paging::user_range_ok(root, rsi, 4, true, false) {

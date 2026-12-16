@@ -206,7 +206,15 @@ impl Shell {
         self.history_pos = self.history_count;
 
         loop {
-            let byte = input::read_byte();
+            let byte = loop {
+                if let Some(byte) = input::poll_byte() {
+                    break byte;
+                }
+                if background_tick(true) {
+                    redraw(len);
+                }
+                interrupts::idle();
+            };
             if utf8.is_pending() || byte >= 0x80 {
                 if let Some(ch) = utf8.feed(byte) {
                     if !ch.is_control() && push_line_char(&mut len, ch) {

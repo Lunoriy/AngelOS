@@ -33,6 +33,12 @@ static mut PENDING_INDEX: usize = 0;
 static mut PENDING_LEN: usize = 0;
 /// A byte a panel read but does not own. Returned before any device byte.
 static mut UNREAD: i16 = -1;
+/// Bytes read from the console while a foreground job was running. They were
+/// not control characters, so they wait here for the program's next read.
+const STASH_CAP: usize = 128;
+static mut STASH: [u8; STASH_CAP] = [0; STASH_CAP];
+static mut STASH_HEAD: usize = 0;
+static mut STASH_LEN: usize = 0;
 
 /// Give one byte back to the reader. The Files window uses this when a key it
 /// does not handle closes it, so the shell still receives that key.
@@ -253,13 +259,32 @@ fn poll_keyboard() -> Option<u8> {
     None
 }
 
-/// Non-blocking read: UART first, then a keyboard.
-///
-/// A USB keyboard only wins over PS/2 after it has actually delivered a key
-/// byte (`xhci::keyboard_live`). Until then PS/2 is asked first, which keeps a
-/// machine whose USB controller has no keyboard attached exactly as it was, and
-/// the USB path is still polled last so the first USB key can start it.
-pub fn try_read() -> Option<u8> {
+fn stash(byte: u8) {
+    // SAFETY: only the boot/shell thread calls the input driver.
+    unsafe {
+        if STASH_LEN < STASH_CAP {
+            let tail = (STASH_HEAD + STASH_LEN) % STASH_CAP;
+            STASH[tail] = byte;
+            STASH_LEN += 1;
+        }
+    }
+}
+
+fn pop_stash() -> Option<u8> {
+    // SAFETY: only the boot/shell thread calls the input driver.
+    unsafe {
+        if STASH_LEN == 0 {
+            return None;
+        }
+        let byte = STASH[STASH_HEAD];
+        STASH_HEAD = (STASH_HEAD + 1) % STASH_CAP;
+        STASH_LEN -= 1;
+        Some(byte)
+    }
+}
+
+/// One unfiltered byte from any console source.
+fn read_raw() -> Option<u8> {
     if let Some(byte) = pop_unread() {
         return Some(byte);
     }
@@ -281,16 +306,53 @@ pub fn try_read() -> Option<u8> {
     crate::xhci::try_read()
 }
 
+/// Non-blocking read: UART first, then a keyboard. Terminal control characters
+/// go to the foreground process group as signals and are not returned.
+///
+/// A USB keyboard only wins over PS/2 after it has actually delivered a key
+/// byte (`xhci::keyboard_live`). Until then PS/2 is asked first, which keeps a
+/// machine whose USB controller has no keyboard attached exactly as it was, and
+/// the USB path is still polled last so the first USB key can start it.
+pub fn try_read() -> Option<u8> {
+    if let Some(byte) = pop_stash() {
+        return Some(byte);
+    }
+    let byte = read_raw()?;
+    crate::jobctl::filter_byte(byte)
+}
+
+/// Called by the shell while it waits for a foreground job. Control characters
+/// become signals for the foreground group; ordinary bytes are kept for the
+/// program's next read so no typed input is lost.
+pub fn pump_terminal() {
+    loop {
+        let Some(byte) = read_raw() else {
+            return;
+        };
+        match crate::jobctl::filter_byte(byte) {
+            Some(byte) => stash(byte),
+            None => return,
+        }
+    }
+}
+
 /// Blocking read used by the shell. `hlt` keeps the machine idle between polls;
 /// the timer interrupt wakes it even when no keyboard IRQ is installed.
 ///
 /// The pointer is polled in this loop because this is where the shell waits
 /// between keys. A mouse that moves on its own therefore needs no key press: the
 /// move is composed and presented before the machine goes back to sleep.
+/// One non-blocking poll of the console, including mouse updates. The shell
+/// uses this while waiting for a command line so it can report background
+/// jobs between polls.
+pub fn poll_byte() -> Option<u8> {
+    pump_pointer();
+    try_read()
+}
+
 pub fn read_byte() -> u8 {
     loop {
-        pump_pointer();
-        if let Some(byte) = try_read() {
+        if let Some(byte) = poll_byte() {
             return byte;
         }
         crate::interrupts::idle();
