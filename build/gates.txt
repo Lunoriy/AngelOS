@@ -1,13 +1,17 @@
-branch=fault-recovery
-base=7d718f0ad07919b7e468793530c08dea2f4227a7
+branch=git
+base=28e417ebe1d3c449773aa26a23e59de469ac1219
 reapply=false
-Switched to a new branch 'integrate/fault-recovery'
+Switched to a new branch 'integrate/git'
 M	build/gates.txt
-branch 'integrate/fault-recovery' set up to track 'origin/main'.
+branch 'integrate/git' set up to track 'origin/main'.
 checkout code=0
 Auto-merging CHANGELOG.md
 CONFLICT (content): Merge conflict in CHANGELOG.md
 Auto-merging kernel/src/main.rs
+Auto-merging kernel/src/shell/part02.rs
+Auto-merging kernel/src/shell/part12.rs
+Auto-merging kernel/src/vfs.rs
+Auto-merging libs/angelfs/src/body_a.rs
 Auto-merging scripts/test.sh
 Automatic merge failed; fix conflicts and then commit the result.
 merge code=1
@@ -15,8 +19,8 @@ unmerged: CHANGELOG.md
 main.rs: no conflict
 md union CHANGELOG.md code=0
 commit code=0
-head is now d0e2c01
-d0e2c01 fault: recover ring-3 exceptions without killing the kernel
+head is now 9137ee5
+9137ee5 git: add native Git objects, index and kernel shell command
 stage gates
 gate check=0 build=0 docs=0 smoke=0
 stage record
