@@ -20,3 +20,6 @@ theirs kernel/src/xhci.rs code=0
 commit code=0
 head is now 8225dc1
 8225dc1 Fix the xHCI boot hang with a QEMU xHCI controller
+stage gates
+gate check=0 build=0 docs=0 smoke=0
+stage record
