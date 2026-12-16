@@ -7,7 +7,7 @@
 //! to the `AngelData` partition through `store.rs`; without that partition the
 //! tree remains RAM-only and reports that honestly.
 //!
-//! Files are real VFS nodes with owner/mode and up to 256 KiB of content. The
+//! Files are real VFS nodes with owner/mode. The
 //! persistent file table is independent of the directory table. When an
 //! AngelFS volume is mounted on a directory, that subtree is a mirror of the
 //! volume: the mirror keeps names, owners, modes and sizes, mutations below
@@ -32,12 +32,7 @@ use crate::sync::SpinLock;
 
 pub const NAME_MAX: usize = 56;
 pub const PATH_MAX: usize = 160;
-/// Node table size. One fully loaded AngelFS volume (620 inodes) plus the
-/// default directories fits, with room for dead nodes that are not compacted.
-pub const MAX_NODES: usize = 1024;
-/// Live files the VFS accepts, matching the AngelFS inode count.
-pub const MAX_FILES: usize = angelfs::INODE_COUNT;
-/// Per-file limit, matching the AngelFS version 2 file limit.
+/// Maximum addressable AngelFS file size; available blocks determine actual capacity.
 pub const FILE_CONTENT_MAX: usize = angelfs::MAX_FILE_BYTES;
 
 const MODE_DIR: u16 = 0o755;
@@ -252,9 +247,6 @@ fn push_node(
     gid: u32,
     mode: u16,
 ) -> Result<usize, &'static str> {
-    if state.nodes.len() >= MAX_NODES {
-        return Err("directory table full");
-    }
     let index = state.nodes.len();
     let now = now_seconds();
     state.nodes.push(Node {
@@ -295,15 +287,6 @@ fn push_file_node(
     size: usize,
     mirrored: bool,
 ) -> Result<usize, &'static str> {
-    if state.nodes.len() >= MAX_NODES {
-        return Err("VFS node table full");
-    }
-    if live_file_count(state) >= MAX_FILES {
-        return Err("file table full");
-    }
-    if size > FILE_CONTENT_MAX || content.len() > FILE_CONTENT_MAX {
-        return Err("file content exceeds 262144 bytes");
-    }
     let index = state.nodes.len();
     let now = now_seconds();
     state.nodes.push(Node {
@@ -731,9 +714,6 @@ pub fn mkdir_mode(path: &str, uid: u32, gid: u32, mode: u16) -> Result<Entry, &'
     let result = {
         let mut state = TREE.lock();
         if let Some(relative) = mount_relative(&state, path) {
-            if state.nodes.len() >= MAX_NODES {
-                return Err("directory table full");
-            }
             // The volume is authoritative for a mounted subtree, so the disk
             // change happens before the mirror is touched.
             fs_mount::mkdir(&relative, uid, gid, mode)?;
@@ -880,15 +860,12 @@ pub fn create_file_mode(
             return Err("name already exists");
         }
         if let Some(relative) = mount_relative(&state, path) {
-            if state.nodes.len() >= MAX_NODES {
-                return Err("VFS node table full");
-            }
-            if live_file_count(&state) >= MAX_FILES {
-                return Err("file table full");
-            }
             fs_mount::create_file(&relative, uid, gid, mode)?;
             if !content.is_empty() {
-                fs_mount::write_file(&relative, content)?;
+                if let Err(error) = fs_mount::write_file(&relative, content) {
+                    let _ = fs_mount::unlink(&relative);
+                    return Err(error);
+                }
             }
             mirrored = true;
         }
@@ -920,9 +897,6 @@ pub fn create_file_mode(
 }
 
 pub fn write_file(path: &str, content: &[u8], uid: u32, gid: u32) -> Result<Entry, &'static str> {
-    if content.len() > FILE_CONTENT_MAX {
-        return Err("file content exceeds 262144 bytes");
-    }
     let mut mirrored = false;
     let stamp = now_seconds();
     let result = {
@@ -980,10 +954,7 @@ pub fn write_at(
 ) -> Result<usize, &'static str> {
     let end = offset
         .checked_add(data.len())
-        .ok_or("file content exceeds 262144 bytes")?;
-    if end > FILE_CONTENT_MAX {
-        return Err("file content exceeds 262144 bytes");
-    }
+        .ok_or("file size overflow")?;
     let mut mirrored = false;
     let stamp = now_seconds();
     let result = {
@@ -1029,9 +1000,6 @@ pub fn write_at(
 /// Set the length of a regular file. Growing zero-fills, shrinking drops the
 /// tail; the inode size and times are updated.
 pub fn truncate(path: &str, length: usize, uid: u32, gid: u32) -> Result<(), &'static str> {
-    if length > FILE_CONTENT_MAX {
-        return Err("file content exceeds 262144 bytes");
-    }
     let mut mirrored = false;
     let stamp = now_seconds();
     let result = {
@@ -1381,22 +1349,6 @@ pub fn mount_angelfs(point: &str, uid: u32, gid: u32) -> Result<(), &'static str
             return Err(error);
         }
     };
-    let dirs = entries.iter().filter(|(_, info)| info.is_dir).count();
-    let files = entries.iter().filter(|(_, info)| !info.is_dir).count();
-    let alive = state.nodes.iter().filter(|node| node.alive).count();
-    if alive + dirs + files > MAX_NODES {
-        let _ = fs_mount::unmount();
-        return Err("volume holds more nodes than the VFS mirror can hold");
-    }
-    if files > MAX_FILES {
-        let _ = fs_mount::unmount();
-        return Err("volume holds more files than the VFS mirror supports");
-    }
-    if entries.iter().any(|(_, info)| info.size as usize > FILE_CONTENT_MAX) {
-        let _ = fs_mount::unmount();
-        return Err("volume holds a file larger than the 256 KiB VFS mirror");
-    }
-
     let baseline = state.nodes.len();
     let point_children = state.nodes[index].children.clone();
     entries.sort_by_key(|(path, _)| path.matches('/').count());
