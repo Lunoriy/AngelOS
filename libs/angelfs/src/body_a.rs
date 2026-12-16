@@ -10,9 +10,11 @@ pub const MAGIC: [u8; 8] = *b"ANGELFS\0";
 /// Metadata snapshot header magic.
 pub const META_MAGIC: [u8; 8] = *b"ANGELMD\0";
 /// On-disk format version written by [`Volume::format`]. Version 3 adds the
-/// permission fields (mode, owner uid, group gid) for files and directories.
+/// permission fields (mode, owner uid, group gid) for files and directories,
+/// and the inode timestamps (created, modified, accessed).
 pub const VERSION: u32 = 3;
-/// Version 2 kept the same geometry without enforced permission defaults.
+/// Version 2 kept the same geometry without the version 3 permission defaults
+/// or the inode timestamps.
 pub const VERSION_2: u32 = 2;
 /// Old on-disk format version; a reader accepts it and mounts it as before.
 pub const VERSION_1: u32 = 1;
@@ -36,8 +38,9 @@ pub const DIR_ENTRY_SIZE: usize = 64;
 pub const DIR_ENTRIES: usize = 63;
 /// Longest name stored in a directory entry.
 pub const DIR_NAME_MAX: usize = 56;
-/// Longest path component accepted by the API (matches the kernel VFS).
-pub const NAME_MAX: usize = 32;
+/// Longest path component accepted by the API (matches the kernel VFS and the
+/// 56-byte on-disk field; fits a 38-character Git loose object name).
+pub const NAME_MAX: usize = 56;
 /// Direct block pointers per version 2 inode.
 pub const DIRECT_BLOCKS: usize = 8;
 /// Block pointers an indirect block can hold (its last four bytes are the CRC).
@@ -434,6 +437,9 @@ pub struct Inode {
     pub blocks: u32,
     pub dir_slot: u32,
     pub parent: u32,
+    pub created: u64,
+    pub modified: u64,
+    pub accessed: u64,
     pub pointers: [u32; 16],
     pub indirect: u32,
 }
@@ -448,6 +454,9 @@ impl Inode {
         blocks: 0,
         dir_slot: NONE,
         parent: 0,
+        created: 0,
+        modified: 0,
+        accessed: 0,
         pointers: [NONE; 16],
         indirect: NONE,
     };
@@ -487,6 +496,11 @@ fn encode_inode(inode: &Inode, out: &mut [u8], version: u32) {
             put32(out, 32 + index * 4, inode.pointers[index]);
             index += 1;
         }
+        if version >= VERSION {
+            put64(out, 64, inode.created);
+            put64(out, 72, inode.modified);
+            put64(out, 80, inode.accessed);
+        }
         put32(out, 96, inode.indirect);
     }
     let crc = crc32(&out[..INODE_SIZE - 4]);
@@ -503,6 +517,9 @@ fn decode_inode(bytes: &[u8], version: u32) -> Result<Inode, Error> {
     }
     let mut pointers = [NONE; 16];
     let indirect;
+    let created;
+    let modified;
+    let accessed;
     if version == VERSION_1 {
         let mut index = 0usize;
         while index < V1_DIRECT_BLOCKS {
@@ -510,11 +527,23 @@ fn decode_inode(bytes: &[u8], version: u32) -> Result<Inode, Error> {
             index += 1;
         }
         indirect = NONE;
+        created = 0;
+        modified = 0;
+        accessed = 0;
     } else {
         let mut index = 0usize;
         while index < DIRECT_BLOCKS {
             pointers[index] = le32(bytes, 32 + index * 4);
             index += 1;
+        }
+        if version >= VERSION {
+            created = le64(bytes, 64);
+            modified = le64(bytes, 72);
+            accessed = le64(bytes, 80);
+        } else {
+            created = 0;
+            modified = 0;
+            accessed = 0;
         }
         indirect = le32(bytes, 96);
     }
@@ -535,6 +564,9 @@ fn decode_inode(bytes: &[u8], version: u32) -> Result<Inode, Error> {
         blocks: le32(bytes, 16),
         dir_slot: le32(bytes, 20),
         parent: le32(bytes, 24),
+        created,
+        modified,
+        accessed,
         pointers,
         indirect,
     })
@@ -1471,6 +1503,12 @@ pub struct EntryInfo {
     pub uid: u32,
     pub gid: u32,
     pub mode: u16,
+    /// Creation (birth) time, seconds since the UNIX epoch.
+    pub created: u64,
+    /// Last modification time, seconds since the UNIX epoch.
+    pub modified: u64,
+    /// Last access time, seconds since the UNIX epoch.
+    pub accessed: u64,
 }
 
 /// Runtime information about an opened volume.

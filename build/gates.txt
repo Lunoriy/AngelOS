@@ -1,28 +1,66 @@
-branch=linux-syscalls-4
-base=db97ae7dbb035e2a6dbae73a37a97aff9e1d1b28
+branch=fs-permissions
+base=0c6d160f10031a15abe9b3ec76f1d18ff977e8fa
 reapply=false
-Switched to a new branch 'integrate/linux-syscalls-4'
+Switched to a new branch 'integrate/fs-permissions'
 M	build/gates.txt
-branch 'integrate/linux-syscalls-4' set up to track 'origin/main'.
+branch 'integrate/fs-permissions' set up to track 'origin/main'.
 checkout code=0
 Auto-merging CHANGELOG.md
+CONFLICT (content): Merge conflict in CHANGELOG.md
+Auto-merging kernel/src/elf.rs
+Auto-merging kernel/src/fs_mount.rs
+Auto-merging kernel/src/main.rs
+Auto-merging kernel/src/pkg_shell.rs
 Auto-merging kernel/src/process.rs
+CONFLICT (content): Merge conflict in kernel/src/process.rs
+Auto-merging kernel/src/shell/part02.rs
+CONFLICT (content): Merge conflict in kernel/src/shell/part02.rs
+Auto-merging kernel/src/shell/part05.rs
+CONFLICT (content): Merge conflict in kernel/src/shell/part05.rs
+Auto-merging kernel/src/shell/part12.rs
+CONFLICT (content): Merge conflict in kernel/src/shell/part12.rs
 Auto-merging kernel/src/syscall.rs
+CONFLICT (content): Merge conflict in kernel/src/syscall.rs
+Auto-merging kernel/src/user.rs
+CONFLICT (content): Merge conflict in kernel/src/user.rs
+Auto-merging kernel/src/vfs.rs
+CONFLICT (content): Merge conflict in kernel/src/vfs.rs
+Auto-merging libs/angelfs/src/body_a.rs
+CONFLICT (content): Merge conflict in libs/angelfs/src/body_a.rs
+Auto-merging libs/angelfs/src/body_b.rs
+CONFLICT (content): Merge conflict in libs/angelfs/src/body_b.rs
 Auto-merging scripts/build-user.sh
 CONFLICT (content): Merge conflict in scripts/build-user.sh
 Auto-merging scripts/test.sh
-CONFLICT (content): Merge conflict in scripts/test.sh
+Auto-merging user/runtime.h
+CONFLICT (content): Merge conflict in user/runtime.h
 Automatic merge failed; fix conflicts and then commit the result.
 merge code=1
-unmerged: scripts/build-user.sh scripts/test.sh
+unmerged: CHANGELOG.md kernel/src/process.rs kernel/src/shell/part02.rs kernel/src/shell/part05.rs kernel/src/shell/part12.rs kernel/src/syscall.rs kernel/src/user.rs kernel/src/vfs.rs libs/angelfs/src/body_a.rs libs/angelfs/src/body_b.rs scripts/build-user.sh user/runtime.h
 main.rs: no conflict
+md union CHANGELOG.md code=0
+Updated 1 path from the index
+theirs kernel/src/process.rs code=0
+Updated 1 path from the index
+theirs kernel/src/shell/part02.rs code=0
+Updated 1 path from the index
+theirs kernel/src/shell/part05.rs code=0
+Updated 1 path from the index
+theirs kernel/src/shell/part12.rs code=0
+Updated 1 path from the index
+theirs kernel/src/syscall.rs code=0
+Updated 1 path from the index
+theirs kernel/src/user.rs code=0
+Updated 1 path from the index
+theirs kernel/src/vfs.rs code=0
+Updated 1 path from the index
+theirs libs/angelfs/src/body_a.rs code=0
+Updated 1 path from the index
+theirs libs/angelfs/src/body_b.rs code=0
 Updated 1 path from the index
 theirs scripts/build-user.sh code=0
 Updated 1 path from the index
-theirs scripts/test.sh code=0
+theirs user/runtime.h code=0
 commit code=0
-head is now 3d77912
-3d77912 linux: add execve, console ioctl and AF_INET stream sockets
-stage gates
-gate check=0 build=0 docs=0 smoke=0
-stage record
+head is now cac3f42
+cac3f42 fs: enforce Unix permissions across AngelFS, VFS, syscalls and shell

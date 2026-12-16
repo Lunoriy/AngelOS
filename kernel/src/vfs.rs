@@ -31,7 +31,7 @@ use crate::permissions::{self, Credentials, EACCES, EEXIST, EINVAL, EIO, ENOENT,
 use crate::store::{self, FileRecord, Record};
 use crate::sync::SpinLock;
 
-pub const NAME_MAX: usize = 32;
+pub const NAME_MAX: usize = 56;
 pub const PATH_MAX: usize = 160;
 /// Node table size. One fully loaded AngelFS volume (620 inodes) plus the
 /// default directories fits, with room for dead nodes that are not compacted.
@@ -60,6 +60,12 @@ pub struct Entry {
     pub children: usize,
     pub size: usize,
     pub is_dir: bool,
+    /// Creation (birth) time, seconds since the UNIX epoch.
+    pub created: u64,
+    /// Last modification time, seconds since the UNIX epoch.
+    pub modified: u64,
+    /// Last access time, seconds since the UNIX epoch.
+    pub accessed: u64,
 }
 
 impl Entry {
@@ -121,6 +127,9 @@ struct Node {
     /// the content itself stays on disk and is read block-wise.
     size: usize,
     content: Vec<u8>,
+    created: u64,
+    modified: u64,
+    accessed: u64,
 }
 
 struct State {
@@ -164,6 +173,16 @@ fn mount_relative(state: &State, path: &str) -> Option<String> {
 }
 
 static TREE: SpinLock<State> = SpinLock::new(State::new());
+
+/// Seconds since the UNIX epoch from the kernel wall clock.
+fn now_seconds() -> u64 {
+    let unix = crate::clock::now().unix();
+    if unix < 0 {
+        0
+    } else {
+        unix as u64
+    }
+}
 
 fn live(state: &State, index: usize) -> bool {
     state.nodes.get(index).map(|node| node.alive).unwrap_or(false)
@@ -299,6 +318,9 @@ fn entry(state: &State, index: usize) -> Option<Entry> {
         children: node.children.iter().filter(|child| live(state, **child)).count(),
         size: node.size,
         is_dir: node.is_dir,
+        created: node.created,
+        modified: node.modified,
+        accessed: node.accessed,
     })
 }
 
@@ -314,6 +336,7 @@ fn push_node(
         return Err("directory table full");
     }
     let index = state.nodes.len();
+    let now = now_seconds();
     state.nodes.push(Node {
         name: String::from(name),
         parent,
@@ -325,6 +348,9 @@ fn push_node(
         is_dir: true,
         size: 0,
         content: Vec::new(),
+        created: now,
+        modified: now,
+        accessed: now,
     });
     state.nodes[parent].children.push(index);
     Ok(index)
@@ -359,6 +385,7 @@ fn push_file_node(
         return Err("file content exceeds 262144 bytes");
     }
     let index = state.nodes.len();
+    let now = now_seconds();
     state.nodes.push(Node {
         name: String::from(name),
         parent,
@@ -370,6 +397,9 @@ fn push_file_node(
         is_dir: false,
         size,
         content: if mirrored { Vec::new() } else { content.to_vec() },
+        created: now,
+        modified: now,
+        accessed: now,
     });
     state.nodes[parent].children.push(index);
     Ok(index)
@@ -668,6 +698,7 @@ pub fn init() -> bool {
     if !state.nodes.is_empty() {
         return true;
     }
+    let now = now_seconds();
     state.nodes.push(Node {
         name: String::from("/"),
         parent: 0,
@@ -679,6 +710,9 @@ pub fn init() -> bool {
         is_dir: true,
         size: 0,
         content: Vec::new(),
+        created: now,
+        modified: now,
+        accessed: now,
     });
     if let Some(mut records) = loaded {
         if !records.is_empty() {
@@ -888,6 +922,64 @@ pub fn mkdir(path: &str, uid: u32, gid: u32) -> Result<Entry, &'static str> {
     mkdir_as(path, Credentials::from_uid_gid(uid, gid)).map_err(|error| error.message)
 }
 
+/// Create a directory with explicit permission bits (no umask applied); used by
+/// the Linux syscall layer where the caller already applied its own rules.
+pub fn mkdir_mode(path: &str, uid: u32, gid: u32, mode: u16) -> Result<Entry, &'static str> {
+    mkdir_mode_checked(path, uid, gid, mode).map_err(|error| error.message)
+}
+
+fn mkdir_mode_checked(path: &str, uid: u32, gid: u32, mode: u16) -> Result<Entry, VfsError> {
+    let creds = Credentials::from_uid_gid(uid, gid);
+    let mode = permissions::normalize_mode(mode);
+    let mut mirrored = false;
+    let result = {
+        let mut state = TREE.lock();
+        let (parent_path, name) =
+            split_parent(path).map_err(|message| VfsError::new(EINVAL, message))?;
+        let parent = resolve_checked(&state, parent_path, &creds).map_err(|error| {
+            if error.code == ENOENT {
+                error.with_message("parent directory does not exist")
+            } else {
+                error
+            }
+        })?;
+        if !live(&state, parent) || !state.nodes[parent].is_dir {
+            return Err(VfsError::new(ENOTDIR, "parent is not a directory"));
+        }
+        permissions::check_modify_dir(
+            state.nodes[parent].mode,
+            state.nodes[parent].uid,
+            state.nodes[parent].gid,
+            &creds,
+        )
+        .map_err(|_| VfsError::permission_denied())?;
+        if state.nodes[parent]
+            .children
+            .iter()
+            .any(|child| state.nodes[*child].alive && state.nodes[*child].name == name)
+        {
+            return Err(VfsError::new(EEXIST, "name already exists"));
+        }
+        if state.nodes.len() >= MAX_NODES {
+            return Err(storage_error("directory table full"));
+        }
+        if let Some(relative) = mount_relative(&state, path) {
+            if name.is_empty() || name.len() > NAME_MAX {
+                return Err(VfsError::new(EINVAL, "invalid directory name"));
+            }
+            fs_mount::mkdir(&relative, creds.uid, creds.gid, mode).map_err(storage_error)?;
+            mirrored = true;
+        }
+        let index = push_node(&mut state, parent, name, creds.uid, creds.gid, mode)
+            .map_err(storage_error)?;
+        entry(&state, index).ok_or(storage_error("directory disappeared"))
+    };
+    if result.is_ok() && !mirrored {
+        let _ = persist();
+    }
+    result
+}
+
 pub fn rmdir_as(path: &str, creds: Credentials) -> Result<(), VfsError> {
     let mut mirrored = false;
     let result = {
@@ -921,12 +1013,20 @@ pub fn rmdir(path: &str, uid: u32, gid: u32) -> Result<(), &'static str> {
 /// no rename operation.
 pub fn rename_as(from: &str, to: &str, creds: Credentials) -> Result<(), VfsError> {
     let mut state = TREE.lock();
+    let mut mirrored = false;
     if let Some(point) = state.mount.as_ref() {
-        if under_path(point, from) || under_path(point, to) {
-            return Err(VfsError::new(
-                EINVAL,
-                "rename is not supported inside a mounted volume",
-            ));
+        let from_inside = under_path(point, from);
+        let to_inside = under_path(point, to);
+        if from_inside || to_inside {
+            if !(from_inside && to_inside) {
+                return Err(VfsError::new(EINVAL, "rename cannot cross the mount point"));
+            }
+            let relative_from = mount_relative(&state, from)
+                .ok_or(VfsError::new(EINVAL, "cannot rename the mount point"))?;
+            let relative_to = mount_relative(&state, to)
+                .ok_or(VfsError::new(EINVAL, "cannot rename the mount point"))?;
+            fs_mount::rename(&relative_from, &relative_to).map_err(storage_error)?;
+            mirrored = true;
         }
     }
     let (from_parent_path, _from_name) =
@@ -1017,8 +1117,10 @@ pub fn rename_as(from: &str, to: &str, creds: Credentials) -> Result<(), VfsErro
     state.nodes[source].parent = to_parent;
     state.nodes[source].name = String::from(to_name);
     drop(state);
-    let _ = persist();
-    let _ = persist_files();
+    if !mirrored {
+        let _ = persist();
+        let _ = persist_files();
+    }
     Ok(())
 }
 
@@ -1078,6 +1180,14 @@ pub fn create_file_mode_as(
             }
             mirrored = true;
         }
+        let mirrored_info = if mirrored {
+            match mount_relative(&state, path) {
+                Some(relative) => fs_mount::stat(&relative).ok(),
+                None => None,
+            }
+        } else {
+            None
+        };
         let index = if mirrored {
             push_mirrored_file(
                 &mut state,
@@ -1101,6 +1211,12 @@ pub fn create_file_mode_as(
             )
             .map_err(storage_error)?
         };
+        if let Some(info) = mirrored_info {
+            let node = &mut state.nodes[index];
+            node.created = info.created;
+            node.modified = info.modified;
+            node.accessed = info.accessed;
+        }
         entry(&state, index).ok_or(storage_error("file disappeared"))
     };
     if result.is_ok() && !mirrored {
@@ -1127,6 +1243,20 @@ pub fn create_file(
         .map_err(|error| error.message)
 }
 
+/// Create a file with explicit permission bits (no umask applied); used by the
+/// Linux syscall layer.
+pub fn create_file_mode(
+    path: &str,
+    content: &[u8],
+    uid: u32,
+    gid: u32,
+    mode: u16,
+) -> Result<Entry, &'static str> {
+    let creds = Credentials::from_uid_gid(uid, gid).with_umask(0);
+    create_file_mode_as(path, content, creds, mode)
+        .map_err(|error| error.message)
+}
+
 pub fn write_file_as(
     path: &str,
     content: &[u8],
@@ -1136,6 +1266,7 @@ pub fn write_file_as(
         return Err(storage_error("file content exceeds 262144 bytes"));
     }
     let mut mirrored = false;
+    let stamp = now_seconds();
     let result = {
         let mut state = TREE.lock();
         let index = resolve_checked(&state, path, &creds).map_err(|error| {
@@ -1162,12 +1293,27 @@ pub fn write_file_as(
             fs_mount::write_file(&relative, content).map_err(storage_error)?;
             state.nodes[index].content.clear();
             state.nodes[index].size = content.len();
+            state.nodes[index].modified = stamp;
+            state.nodes[index].created = stamp;
             mirrored = true;
         } else {
             state.nodes[index].content.clear();
             state.nodes[index].content.extend_from_slice(content);
             state.nodes[index].size = content.len();
+            state.nodes[index].modified = stamp;
+            state.nodes[index].created = stamp;
         }
+        let modified = if mirrored {
+            match mount_relative(&state, path) {
+                Some(relative) => fs_mount::stat(&relative)
+                    .map(|info| info.modified)
+                    .unwrap_or_else(|_| now_seconds()),
+                None => now_seconds(),
+            }
+        } else {
+            now_seconds()
+        };
+        state.nodes[index].modified = modified;
         entry(&state, index).ok_or(storage_error("file disappeared"))
     };
     if result.is_ok() && !mirrored {
@@ -1184,6 +1330,143 @@ pub fn write_file(
 ) -> Result<Entry, &'static str> {
     write_file_as(path, content, Credentials::from_uid_gid(uid, gid))
         .map_err(|error| error.message)
+}
+
+/// Write `data` at `offset` without changing bytes outside the range. A gap
+/// between the old end and the offset is zero-filled. Works on RAM-backed
+/// files and on the mounted AngelFS volume.
+pub fn write_at(
+    path: &str,
+    offset: usize,
+    data: &[u8],
+    uid: u32,
+    gid: u32,
+) -> Result<usize, &'static str> {
+    let creds = Credentials::from_uid_gid(uid, gid);
+    write_at_as(path, offset, data, creds).map_err(|error| error.message)
+}
+
+pub fn write_at_as(
+    path: &str,
+    offset: usize,
+    data: &[u8],
+    creds: Credentials,
+) -> Result<usize, VfsError> {
+    let end = offset
+        .checked_add(data.len())
+        .ok_or_else(|| storage_error("file content exceeds 262144 bytes"))?;
+    if end > FILE_CONTENT_MAX {
+        return Err(storage_error("file content exceeds 262144 bytes"));
+    }
+    let mut mirrored = false;
+    let stamp = now_seconds();
+    let result = {
+        let mut state = TREE.lock();
+        let index = resolve_checked(&state, path, &creds).map_err(|error| {
+            if error.code == ENOENT {
+                error.with_message("file does not exist")
+            } else {
+                error
+            }
+        })?;
+        if !live(&state, index) {
+            return Err(VfsError::new(ENOENT, "file does not exist"));
+        }
+        if state.nodes[index].is_dir {
+            return Err(VfsError::new(EINVAL, "not a regular file"));
+        }
+        permissions::check_write(
+            state.nodes[index].mode,
+            state.nodes[index].uid,
+            state.nodes[index].gid,
+            &creds,
+        )
+        .map_err(|_| VfsError::permission_denied())?;
+        if let Some(relative) = mount_relative(&state, path) {
+            fs_mount::write_at(&relative, offset, data).map_err(storage_error)?;
+            let node = &mut state.nodes[index];
+            node.size = node.size.max(end);
+            node.modified = stamp;
+            node.created = stamp;
+            mirrored = true;
+        } else {
+            let node = &mut state.nodes[index];
+            if node.content.len() < offset {
+                node.content.resize(offset, 0);
+            }
+            if node.content.len() < end {
+                node.content.resize(end, 0);
+            }
+            node.content[offset..end].copy_from_slice(data);
+            node.size = node.content.len();
+            node.modified = stamp;
+            node.created = stamp;
+        }
+        Ok(data.len())
+    };
+    if result.is_ok() && !mirrored {
+        let _ = persist_files();
+    }
+    result
+}
+
+/// Set the length of a regular file. Growing zero-fills, shrinking drops the
+/// tail; the inode size and times are updated.
+pub fn truncate(path: &str, length: usize, uid: u32, gid: u32) -> Result<(), &'static str> {
+    let creds = Credentials::from_uid_gid(uid, gid);
+    truncate_as(path, length, creds).map_err(|error| error.message)
+}
+
+pub fn truncate_as(path: &str, length: usize, creds: Credentials) -> Result<(), VfsError> {
+    if length > FILE_CONTENT_MAX {
+        return Err(storage_error("file content exceeds 262144 bytes"));
+    }
+    let mut mirrored = false;
+    let stamp = now_seconds();
+    let result = {
+        let mut state = TREE.lock();
+        let index = resolve_checked(&state, path, &creds).map_err(|error| {
+            if error.code == ENOENT {
+                error.with_message("file does not exist")
+            } else {
+                error
+            }
+        })?;
+        if !live(&state, index) {
+            return Err(VfsError::new(ENOENT, "file does not exist"));
+        }
+        if state.nodes[index].is_dir {
+            return Err(VfsError::new(EINVAL, "not a regular file"));
+        }
+        permissions::check_write(
+            state.nodes[index].mode,
+            state.nodes[index].uid,
+            state.nodes[index].gid,
+            &creds,
+        )
+        .map_err(|_| VfsError::permission_denied())?;
+        if let Some(relative) = mount_relative(&state, path) {
+            let mut content = fs_mount::read_file(&relative).map_err(storage_error)?;
+            content.resize(length, 0);
+            fs_mount::write_file(&relative, &content).map_err(storage_error)?;
+            let node = &mut state.nodes[index];
+            node.size = length;
+            node.modified = stamp;
+            node.created = stamp;
+            mirrored = true;
+        } else {
+            let node = &mut state.nodes[index];
+            node.content.resize(length, 0);
+            node.size = length;
+            node.modified = stamp;
+            node.created = stamp;
+        }
+        Ok(())
+    };
+    if result.is_ok() && !mirrored {
+        let _ = persist_files();
+    }
+    result
 }
 
 /// True when `creds` may overwrite `path` through [`write_file`].
@@ -1217,7 +1500,7 @@ pub fn read_file_as(path: &str, creds: Credentials) -> Result<Vec<u8>, VfsError>
     if let Some(result) = crate::xhci::usb_mount::read_file(path) {
         return result.map_err(|message| VfsError::new(EIO, message));
     }
-    let state = TREE.lock();
+    let mut state = TREE.lock();
     let index = resolve_checked(&state, path, &creds).map_err(|error| {
         if error.code == ENOENT {
             error.with_message("file does not exist")
@@ -1236,9 +1519,23 @@ pub fn read_file_as(path: &str, creds: Credentials) -> Result<Vec<u8>, VfsError>
     )
     .map_err(|_| VfsError::permission_denied())?;
     if let Some(relative) = mount_relative(&state, path) {
+        state.nodes[index].accessed = now_seconds();
         drop(state);
-        return fs_mount::read_file(&relative).map_err(storage_error);
+        let result = fs_mount::read_file(&relative);
+        if result.is_ok() {
+            let stamp = fs_mount::stat(&relative)
+                .map(|info| info.accessed)
+                .unwrap_or_else(|_| now_seconds());
+            let mut state = TREE.lock();
+            if let Some(index) = resolve_in(&state, path) {
+                if live(&state, index) {
+                    state.nodes[index].accessed = stamp;
+                }
+            }
+        }
+        return result.map_err(storage_error);
     }
+    state.nodes[index].accessed = now_seconds();
     Ok(state.nodes[index].content.clone())
 }
 
@@ -1256,7 +1553,7 @@ pub fn read_at_as(
     out: &mut [u8],
     creds: Credentials,
 ) -> Result<usize, VfsError> {
-    let state = TREE.lock();
+    let mut state = TREE.lock();
     let index = resolve_checked(&state, path, &creds).map_err(|error| {
         if error.code == ENOENT {
             error.with_message("file does not exist")
@@ -1275,15 +1572,30 @@ pub fn read_at_as(
     )
     .map_err(|_| VfsError::permission_denied())?;
     if let Some(relative) = mount_relative(&state, path) {
+        state.nodes[index].accessed = now_seconds();
         drop(state);
-        return fs_mount::read_at(&relative, offset, out).map_err(storage_error);
+        let result = fs_mount::read_at(&relative, offset, out);
+        if result.is_ok() {
+            let stamp = fs_mount::stat(&relative)
+                .map(|info| info.accessed)
+                .unwrap_or_else(|_| now_seconds());
+            let mut state = TREE.lock();
+            if let Some(index) = resolve_in(&state, path) {
+                if live(&state, index) {
+                    state.nodes[index].accessed = stamp;
+                }
+            }
+        }
+        return result.map_err(storage_error);
     }
     let content = &state.nodes[index].content;
     if offset >= content.len() || out.is_empty() {
+        state.nodes[index].accessed = now_seconds();
         return Ok(0);
     }
     let amount = out.len().min(content.len() - offset);
     out[..amount].copy_from_slice(&content[offset..offset + amount]);
+    state.nodes[index].accessed = now_seconds();
     Ok(amount)
 }
 
@@ -1338,10 +1650,13 @@ pub fn unlink_as(path: &str, creds: Credentials) -> Result<(), VfsError> {
             fs_mount::unlink(&relative).map_err(storage_error)?;
             mirrored = true;
         }
+        let stamp = now_seconds();
         state.nodes[index].alive = false;
         state.nodes[index].size = 0;
         state.nodes[index].content.clear();
         state.nodes[parent].children.retain(|child| *child != index);
+        state.nodes[parent].modified = stamp;
+        state.nodes[parent].created = stamp;
         Ok(())
     };
     if result.is_ok() && !mirrored {
@@ -1535,8 +1850,8 @@ fn import_node(state: &mut State, path: &str, info: &EntryInfo) -> bool {
     let Some(parent) = resolve_in(state, parent_path) else {
         return false;
     };
-    if info.is_dir {
-        push_node(state, parent, name, info.uid, info.gid, info.mode).is_ok()
+    let result = if info.is_dir {
+        push_node(state, parent, name, info.uid, info.gid, info.mode)
     } else {
         push_mirrored_file(
             state,
@@ -1547,8 +1862,15 @@ fn import_node(state: &mut State, path: &str, info: &EntryInfo) -> bool {
             info.mode,
             info.size as usize,
         )
-        .is_ok()
-    }
+    };
+    let Ok(index) = result else {
+        return false;
+    };
+    let node = &mut state.nodes[index];
+    node.created = info.created;
+    node.modified = info.modified;
+    node.accessed = info.accessed;
+    true
 }
 
 fn detach_subtree(state: &mut State, index: usize) {

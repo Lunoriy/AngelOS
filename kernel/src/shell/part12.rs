@@ -48,35 +48,207 @@ fn parse_hex(text: &str, fallback: u64) -> u64 {
     }
 }
 
-fn command_date() {
+fn command_date(args: &[&str]) {
+    match args.first().copied() {
+        None => print_clock_now(),
+        Some("rtc") => print_rtc_reading(),
+        Some("set") => command_date_set(&args[1..]),
+        Some("offset") => command_date_offset(&args[1..]),
+        Some(other) => crate::kprintln!(
+            "[clock] usage      date | date rtc | date set <yyyy-mm-dd> <hh:mm:ss> | date offset <minutes> (got '{}')",
+            other
+        ),
+    }
+}
+
+/// The steady clock: anchored to the boot reading and advanced by the timer
+/// ticks. The printed UTC and local times come from the same timestamp, so the
+/// offset never moves the stored clock.
+fn print_clock_now() {
+    if !clock::anchored() {
+        crate::kprintln!("[clock] date       no clock: the CMOS real-time clock did not answer at boot");
+        return;
+    }
+    let stamp = clock::now();
+    let local = clock::format(stamp);
+    let utc = clock::format_with_offset(stamp, 0);
+    crate::kprintln!(
+        "[clock] date       {} {} ({:+} min) | {} UTC",
+        core::str::from_utf8(&local).unwrap_or("?"),
+        clock::settings::zone_name(),
+        clock::settings::offset_minutes(),
+        core::str::from_utf8(&utc).unwrap_or("?")
+    );
+}
+
+/// A fresh hardware reading, printed next to the tick clock so the two can be
+/// compared without trusting either one.
+fn print_rtc_reading() {
     match clock::read_rtc() {
         Some(stamp) => {
-            let text = clock::format(stamp);
+            let text = clock::format_with_offset(stamp, 0);
+            let difference = stamp.unix().saturating_sub(clock::now().unix());
             crate::kprintln!(
-                "[clock] date       {} UTC",
+                "[clock] rtc        {} UTC | tick clock differs by {:+} s",
+                core::str::from_utf8(&text).unwrap_or("?"),
+                difference
+            );
+        }
+        None => crate::kprintln!("[clock] rtc        CMOS real-time clock did not answer"),
+    }
+}
+
+/// `date set <yyyy-mm-dd> <hh:mm:ss>`: root only. The value is UTC, written to
+/// the CMOS clock so the next boot keeps it, and the tick clock is re-anchored
+/// to the same value.
+fn command_date_set(args: &[&str]) {
+    if !clock::may_set_clock(users::shell_uid()) {
+        crate::kprintln!(
+            "\x1b[38;5;203mangel: permission denied\x1b[0m: 'date set' requires root (try fly date set <yyyy-mm-dd> <hh:mm:ss>)"
+        );
+        return;
+    }
+    let (Some(date), Some(time)) = (args.first().copied(), args.get(1).copied()) else {
+        crate::kprintln!("[clock] usage      date set <yyyy-mm-dd> <hh:mm:ss>   (UTC)");
+        return;
+    };
+    let Some(fields) = clock::parse_date_time(date, time) else {
+        crate::kprintln!(
+            "[clock] error      {} {} is not a real UTC time in 2000..2099",
+            date,
+            time
+        );
+        return;
+    };
+    let wanted = clock::fields_to_unix(fields);
+    match clock::set_rtc(fields) {
+        Some(read_back) if clock::fields_to_unix(read_back) == wanted => {
+            let text = clock::format_with_offset(wanted, 0);
+            crate::kprintln!(
+                "[clock] set        {} UTC written to the RTC and read back | tick clock re-anchored",
                 core::str::from_utf8(&text).unwrap_or("?")
             );
         }
-        None => crate::kprintln!("[clock] date       CMOS real-time clock did not answer"),
+        Some(read_back) => {
+            let text = clock::format_with_offset(clock::fields_to_unix(read_back), 0);
+            crate::kprintln!(
+                "[clock] error      the RTC read back {} UTC instead of the value written",
+                core::str::from_utf8(&text).unwrap_or("?")
+            );
+        }
+        None => crate::kprintln!("[clock] error      the RTC did not answer after the write"),
+    }
+}
+
+fn parse_signed(text: &str) -> Option<i32> {
+    let (negative, digits) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
+    };
+    if digits.is_empty() {
+        return None;
+    }
+    let mut value = 0i32;
+    for byte in digits.bytes() {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        value = value.checked_mul(10)?.checked_add((byte - b'0') as i32)?;
+    }
+    Some(if negative { -value } else { value })
+}
+
+/// `date offset <minutes>`: root only. The value goes into /etc/settings.conf
+/// and is applied to the printed time at once; the stored clock stays UTC.
+fn command_date_offset(args: &[&str]) {
+    if !clock::may_set_clock(users::shell_uid()) {
+        crate::kprintln!(
+            "\x1b[38;5;203mangel: permission denied\x1b[0m: 'date offset' requires root (try fly date offset <minutes>)"
+        );
+        return;
+    }
+    let Some(text) = args.first().copied() else {
+        crate::kprintln!(
+            "[clock] usage      date offset <minutes>   ({} is {:+} min in winter)",
+            clock::settings::DEFAULT_ZONE,
+            clock::settings::DEFAULT_OFFSET_MINUTES
+        );
+        return;
+    };
+    let Some(minutes) = parse_signed(text) else {
+        crate::kprintln!("[clock] error      '{}' is not a whole number of minutes", text);
+        return;
+    };
+    match clock::settings::set_offset_minutes(minutes) {
+        Ok(applied) => {
+            let local = clock::format(clock::now());
+            crate::kprintln!(
+                "[clock] offset     {:+} min written to {} | local time now {}",
+                applied,
+                clock::settings::PATH,
+                core::str::from_utf8(&local).unwrap_or("?")
+            );
+        }
+        Err(error) => crate::kprintln!("[clock] error      {}: {}", clock::settings::PATH, error),
     }
 }
 
 fn command_time() {
-    match clock::read_rtc() {
-        Some(stamp) => {
-            let text = clock::format(stamp);
-            let text = core::str::from_utf8(&text).unwrap_or("??????????????????");
-            crate::kprintln!("[clock] time       {} UTC", &text[11..19]);
+    if !clock::anchored() {
+        crate::kprintln!("[clock] time       no clock: the CMOS real-time clock did not answer at boot");
+        return;
+    }
+    let stamp = clock::now();
+    let local = clock::format(stamp);
+    let text = core::str::from_utf8(&local).unwrap_or("??????????????????");
+    crate::kprintln!(
+        "[clock] time       {} {} ({:+} min)",
+        &text[11..19],
+        clock::settings::zone_name(),
+        clock::settings::offset_minutes()
+    );
+}
+
+fn print_dns_cache() {
+    let status = net::dns::cache_status();
+    crate::kprintln!(
+        "[dns] cache      {}/{} entries | hits {} misses {} inserts {} evictions {}",
+        status.entries,
+        status.capacity,
+        status.hits,
+        status.misses,
+        status.inserts,
+        status.evictions
+    );
+    let entries = net::dns::cache_entries();
+    let mut shown = 0usize;
+    for slot in entries.iter() {
+        if let Some(entry) = slot {
+            let seconds = entry.remaining_ms.saturating_add(999) / 1000;
+            crate::kprintln!(
+                "[dns] cache      {}  {}  ttl {} s remaining",
+                net::dns::name_text(&entry.name),
+                net::ip_text(entry.address),
+                seconds
+            );
+            shown += 1;
         }
-        None => crate::kprintln!("[clock] time        CMOS real-time clock did not answer"),
+    }
+    if shown == 0 {
+        crate::kprintln!("[dns] cache      empty");
     }
 }
 
 fn command_dns(args: &[&str]) {
-    let Some(name) = args.first() else {
-        crate::kprintln!("[dns] usage      dns <name>   (fully qualified, e.g. dns example.com)");
+    let Some(argument) = args.first() else {
+        crate::kprintln!("[dns] usage      dns <name> | dns cache   (e.g. dns example.com)");
         return;
     };
+    if *argument == "cache" {
+        print_dns_cache();
+        return;
+    }
+    let name = *argument;
     let started = net::now_ms();
     match net::dns::resolve4(name) {
         Ok(address) => {
@@ -131,8 +303,36 @@ fn command_shutdown(args: &[&str]) {
         return;
     }
     crate::kprintln!("[angel] shutting down through ACPI S5");
+    crate::syscall::request_init_shutdown();
+    let mut waited = 0u64;
+    while !crate::syscall::init_shutdown_done() && waited < 4000 {
+        sched::sleep_ms(50);
+        waited += 50;
+    }
+    if crate::syscall::init_shutdown_done() {
+        crate::kprintln!("[angel] shutdown   init stopped all services");
+    } else {
+        crate::kprintln!("[angel] shutdown   init stop timeout after {} ms", waited);
+    }
     power::init();
     power::shutdown()
+}
+
+/// `init status`: show the state line published by the ring-3 supervisor.
+fn command_init(args: &[&str]) {
+    match args.first().copied().unwrap_or("status") {
+        "status" => {
+            let mut buffer = [0u8; 512];
+            let count = crate::syscall::init_status(&mut buffer);
+            if count == 0 {
+                crate::kprintln!("[init] status     init has not published a status");
+            } else {
+                let text = core::str::from_utf8(&buffer[..count]).unwrap_or("?");
+                crate::kprintln!("[init] status     {}", text);
+            }
+        }
+        other => crate::kprintln!("[init] usage      init status  (got '{}')", other),
+    }
 }
 
 /// Same guard for `reboot`.
@@ -144,6 +344,38 @@ fn command_reboot(args: &[&str]) {
     crate::kprintln!("[angel] resetting the machine");
     power::init();
     power::reboot()
+}
+
+/// Run a static Linux x86-64 ELF through the kernel loader. OSABI 3 selects
+/// the Linux syscall table; an OSABI 0 image is accepted only with the small
+/// explicit `--osabi-none-linux` marker after the path. `/system/bin/linux-probe`
+/// is a built-in system image embedded in the kernel.
+fn command_linux_run(args: &[&str]) {
+    let Some(path) = args.first().copied() else {
+        crate::kprintln!("[linux] usage     linux-run <path> [--osabi-none-linux] [args...]");
+        crate::kprintln!("[linux] note      OSABI 3 is Linux; ELFOSABI_NONE needs --osabi-none-linux");
+        return;
+    };
+    let mut osabi_none_linux = false;
+    let mut argv: Vec<&[u8]> = Vec::with_capacity(args.len());
+    argv.push(path.as_bytes());
+    for argument in args.iter().skip(1) {
+        if *argument == crate::elf::OSABI_NONE_LINUX_MARKER {
+            osabi_none_linux = true;
+        } else {
+            argv.push(argument.as_bytes());
+        }
+    }
+    let account = users::shell_account();
+    let ok = crate::user::run_linux_file(
+        path,
+        account.uid,
+        account.gid,
+        &argv,
+        &[],
+        osabi_none_linux,
+    );
+    crate::kprintln!("[linux] {} {}", path, status(ok));
 }
 
 fn execute(text: &str) {
@@ -213,12 +445,16 @@ fn execute(text: &str) {
         "smp" => command_smp(args),
         "sched" => command_sched(args),
         "user" => command_user(args),
+        "linux-run" => command_linux_run(args),
         "users" => command_users(args),
         "ps" => command_ps(),
+        "init" => command_init(args),
         "pkg" => crate::pkg_shell::command(args),
         "vfs" => command_vfs(args),
         "angelfs" => command_angelfs(args),
+        "git" => crate::git_cmd::command(text),
         "ls" => command_ls(args),
+        "stat" => command_stat(args),
         "chmod" => command_chmod(args),
         "chown" => command_chown(args),
         "umask" => command_umask(args),
@@ -267,7 +503,7 @@ fn execute(text: &str) {
         }
         "reboot" => command_reboot(args),
         "shutdown" | "halt" | "poweroff" => command_shutdown(args),
-        "date" => command_date(),
+        "date" => command_date(args),
         "time" => command_time(),
         "dns" => command_dns(args),
         "dhcp" => command_dhcp(),

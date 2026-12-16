@@ -9,6 +9,12 @@ fn print_cwd() {
     crate::kprintln!("[vfs] cwd       ?");
 }
 
+fn format_stamp(seconds: u64) -> String {
+    let unix = seconds.min(i64::MAX as u64) as i64;
+    let text = clock::format(clock::Timestamp::from_unix(unix));
+    String::from(core::str::from_utf8(&text).unwrap_or("??????????????????"))
+}
+
 fn account_label(uid: u32) -> String {
     match users::lookup_uid(uid) {
         Some(account) => alloc::format!("{}({})", account.name(), uid),
@@ -27,11 +33,13 @@ fn long_entry(entry: &vfs::Entry) -> String {
     let mode = crate::permissions::format_mode(entry.is_dir, entry.mode);
     let mode_text = core::str::from_utf8(&mode).unwrap_or("??????????");
     alloc::format!(
-        "{} owner={} group={} size={} {}",
+        "{} owner={} group={} size={} modified={} accessed={} {}",
         mode_text,
         account_label(entry.uid),
         group_label(entry.gid),
         entry.size,
+        format_stamp(entry.modified),
+        format_stamp(entry.accessed),
         entry.name
     )
 }
@@ -73,6 +81,25 @@ fn vfs_list(args: &[&str]) {
 
 fn command_ls(args: &[&str]) {
     vfs_list(args);
+}
+
+fn command_stat(args: &[&str]) {
+    let Some(path) = args.first().copied() else {
+        crate::kprintln!("[vfs] usage     stat <path>");
+        return;
+    };
+    match vfs::stat(path) {
+        Some(entry) => {
+            crate::kprintln!("[vfs] stat      {}", path);
+            crate::kprintln!("[vfs] name      {}", entry.name);
+            crate::kprintln!("[vfs] type      {}", if entry.is_dir() { "dir" } else { "file" });
+            crate::kprintln!("[vfs] size      {}", entry.size);
+            crate::kprintln!("[vfs] created   {}", format_stamp(entry.created));
+            crate::kprintln!("[vfs] modified  {}", format_stamp(entry.modified));
+            crate::kprintln!("[vfs] accessed  {}", format_stamp(entry.accessed));
+        }
+        None => crate::kprintln!("[vfs] error     stat {}: file does not exist", path),
+    }
 }
 
 fn parse_octal_mode(text: &str) -> Option<u16> {

@@ -27,10 +27,25 @@ LDFLAGS=(
 )
 
 gcc "${CFLAGS[@]}" -c "$ROOT/user/runtime.c" -o "$OUT/runtime.o"
-for app in hello info id memtest syscall_test spawn_test multi ush init ps fault stackoverflow isolation_child isolation sysbench ring kernelaccess codewrite sleepyield exitcode exitstatus args argspawn python permtest; do
+for app in hello info id memtest syscall_test spawn_test multi ush ps fault stackoverflow isolation_child isolation sysbench ring kernelaccess codewrite sleepyield exitcode exitstatus args argspawn python permtest; do
     gcc "${CFLAGS[@]}" -c "$ROOT/user/$app.c" -o "$OUT/$app.o"
     gcc "${LDFLAGS[@]}" "$OUT/runtime.o" "$OUT/$app.o" -o "$OUT/$app.elf"
 done
+
+# Freestanding Linux x86-64 probe: its own _start, no AngelOS runtime and no
+# libc. The linker emits ELFOSABI_NONE, so set EI_OSABI to ELFOSABI_LINUX (3)
+# explicitly; the kernel loader uses OSABI 3 to select the Linux syscall table.
+gcc -c "$ROOT/user/linux-probe/start.S" -o "$OUT/linux-probe-start.o"
+gcc "${CFLAGS[@]}" -c "$ROOT/user/linux-probe/probe.c" -o "$OUT/linux-probe-probe.o"
+gcc "${LDFLAGS[@]}" "$OUT/linux-probe-start.o" "$OUT/linux-probe-probe.o" -o "$OUT/linux-probe.elf"
+printf '\003' | dd of="$OUT/linux-probe.elf" bs=1 seek=7 conv=notrunc status=none
+# init links its shared parser/order/backoff module (also host-tested).
+gcc "${CFLAGS[@]}" -c "$ROOT/user/initlib.c" -o "$OUT/initlib.o"
+gcc "${CFLAGS[@]}" -c "$ROOT/user/init.c" -o "$OUT/init.o"
+gcc "${LDFLAGS[@]}" "$OUT/runtime.o" "$OUT/initlib.o" "$OUT/init.o" -o "$OUT/init.elf"
+gcc "${CFLAGS[@]}" -c "$ROOT/user/linux-probe/child.c" -o "$OUT/linux-probe-child.o"
+gcc "${LDFLAGS[@]}" "$OUT/linux-probe-start.o" "$OUT/linux-probe-child.o" -o "$OUT/linux-probe-child.elf"
+printf '\003' | dd of="$OUT/linux-probe-child.elf" bs=1 seek=7 conv=notrunc status=none
 
 # C++17 without libstdc++: same ELF64 loader, same C runtime, no exceptions/RTTI.
 # The supervised test service reads its attempt number from argv. Only this
