@@ -72,10 +72,15 @@ check "[installer] install     disk 1: PASS" "$INSTALL_LOG.clean"
     printf 'mkdir /home/angel/keep\r'
     sleep 2
     printf 'useradd bob\r'
+    sleep 1
+    # useradd asks for the new password twice, with no echo.
+    printf 'secret\r'
+    sleep 1
+    printf 'secret\r'
     sleep 2
     printf 'shutdown\r'
     sleep 3
-) | timeout 30 "$ANGEL_QEMU" \
+) | timeout 35 "$ANGEL_QEMU" \
     -machine q35 -m 512M -cpu max -smp 2 \
     -display none -serial stdio -monitor none -no-reboot \
     -drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE" \
