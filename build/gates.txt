@@ -1,64 +1,17 @@
-branch=pipes-signals
-base=802d7755a41803f20c064b2994c97f4f8ca7fd16
+branch=k-prep-threads
+base=eed9385e6f1f2e717fa7c0d3b7e1b3e3a386fbb9
 reapply=false
-Switched to a new branch 'integrate/pipes-signals'
+Switched to a new branch 'integrate/k-prep-threads'
 M	build/gates.txt
-branch 'integrate/pipes-signals' set up to track 'origin/main'.
+branch 'integrate/k-prep-threads' set up to track 'origin/main'.
 checkout code=0
-Auto-merging CHANGELOG.md
-CONFLICT (content): Merge conflict in CHANGELOG.md
-Auto-merging kernel/src/elf.rs
-CONFLICT (content): Merge conflict in kernel/src/elf.rs
-Auto-merging kernel/src/main.rs
-CONFLICT (content): Merge conflict in kernel/src/main.rs
-Auto-merging kernel/src/process.rs
-CONFLICT (content): Merge conflict in kernel/src/process.rs
-Auto-merging kernel/src/sched.rs
-Auto-merging kernel/src/shell/part02.rs
-CONFLICT (content): Merge conflict in kernel/src/shell/part02.rs
-Auto-merging kernel/src/shell/part04.rs
-Auto-merging kernel/src/shell/part12.rs
-CONFLICT (content): Merge conflict in kernel/src/shell/part12.rs
-Auto-merging kernel/src/syscall.rs
-CONFLICT (content): Merge conflict in kernel/src/syscall.rs
-Auto-merging kernel/src/user.rs
-CONFLICT (content): Merge conflict in kernel/src/user.rs
-Auto-merging scripts/build-user.sh
-CONFLICT (content): Merge conflict in scripts/build-user.sh
-Auto-merging scripts/test.sh
-Auto-merging user/ps.c
-CONFLICT (content): Merge conflict in user/ps.c
-Auto-merging user/runtime.h
-CONFLICT (content): Merge conflict in user/runtime.h
-Automatic merge failed; fix conflicts and then commit the result.
-merge code=1
-unmerged: CHANGELOG.md kernel/src/elf.rs kernel/src/main.rs kernel/src/process.rs kernel/src/shell/part02.rs kernel/src/shell/part12.rs kernel/src/syscall.rs kernel/src/user.rs scripts/build-user.sh user/ps.c user/runtime.h
-main.rs added: 2 line(s)
-  mod pipes;
-  mod signals;
-main.rs code=0
-md union CHANGELOG.md code=0
-Updated 1 path from the index
-theirs kernel/src/elf.rs code=0
-Updated 1 path from the index
-theirs kernel/src/process.rs code=0
-Updated 1 path from the index
-theirs kernel/src/shell/part02.rs code=0
-Updated 1 path from the index
-theirs kernel/src/shell/part12.rs code=0
-Updated 1 path from the index
-theirs kernel/src/syscall.rs code=0
-Updated 1 path from the index
-theirs kernel/src/user.rs code=0
-Updated 1 path from the index
-theirs scripts/build-user.sh code=0
-Updated 1 path from the index
-theirs user/ps.c code=0
-Updated 1 path from the index
-theirs user/runtime.h code=0
+Automatic merge went well; stopped before committing as requested
+merge code=0
+unmerged: 
+main.rs: no conflict
 commit code=0
-head is now c0e91c2
-c0e91c2 kernel: add pipes, signals, wait4 and shell kill
+head is now 3af4428
+3af4428 ci: prep scripts for the threads merge
 stage gates
 gate check=0 build=0 docs=0 smoke=0
 stage record
