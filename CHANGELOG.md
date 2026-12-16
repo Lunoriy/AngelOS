@@ -14,6 +14,7 @@ a new `## [<version>] - <date>` section.
 
 ### Added
 
+- Pipes and signals: 4096-byte ring-buffer pipes with blocking read/write, dup/dup2, EOF and EPIPE; pending signal masks with default actions for TERM, INT, KILL, STOP, CONT and CHLD, wait4 and a shell kill command.
 - Boot splash: the loader and first kernel steps draw the AngelOS mark, wordmark, four-step progress line and `Starting ...` from code with the existing 13x15 font, and clear the surface before the normal console; see `docs/media/splash/`.
 - Refreshed the angel and ush prompts, welcome banner and grouped help.
 

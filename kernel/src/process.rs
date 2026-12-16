@@ -1,12 +1,14 @@
-//! ANGEL PROCESS — process identity, parent/child links and exit state.
+//! ANGEL PROCESS — process identity, parent/child links, signal state and exit.
 //!
-//! A process owns one address space and currently one user thread. The
-//! scheduler owns threads; this table owns the externally visible process
-//! lifecycle. Slots are released only after a parent has waited (or after a
-//! dedicated reaper in a later slice).
+//! A process owns one address space and one user thread. The scheduler owns
+//! threads; this table owns the externally visible process lifecycle. Slots
+//! are released only after a parent has waited (or after a dedicated reaper in
+//! a later slice).
 
 use core::sync::atomic::{fence, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
+use crate::interrupts;
+use crate::sync::SpinLock;
 use crate::{memmap, paging};
 
 pub const MAX_PROCESSES: usize = 16;
@@ -14,6 +16,7 @@ pub const MAX_PROCESSES: usize = 16;
 pub const FREE: u8 = 0;
 pub const RUNNING: u8 = 1;
 pub const ZOMBIE: u8 = 2;
+pub const STOPPED: u8 = 3;
 
 #[repr(C)]
 pub struct Process {
@@ -21,12 +24,15 @@ pub struct Process {
     pub parent: u32,
     pub state: AtomicU8,
     pub exit_code: AtomicI32,
+    pub term_signal: AtomicU32,
+    pub pending: AtomicU64,
+    pub blocked: AtomicU64,
+    pub ignored: AtomicU64,
     pub root: AtomicU64,
     pub uid: AtomicU32,
     pub gid: AtomicU32,
     pub thread_id: AtomicU64,
     pub next_mmap: AtomicU64,
-    pub fds: AtomicU32,
     pub name: [u8; 16],
 }
 
@@ -37,12 +43,15 @@ impl Process {
             parent: 0,
             state: AtomicU8::new(FREE),
             exit_code: AtomicI32::new(0),
+            term_signal: AtomicU32::new(0),
+            pending: AtomicU64::new(0),
+            blocked: AtomicU64::new(0),
+            ignored: AtomicU64::new(0),
             root: AtomicU64::new(0),
             uid: AtomicU32::new(0),
             gid: AtomicU32::new(0),
             thread_id: AtomicU64::new(0),
             next_mmap: AtomicU64::new(MMAP_BASE),
-            fds: AtomicU32::new(0b111),
             name: [0; 16],
         }
     }
@@ -54,6 +63,7 @@ impl Process {
 }
 
 static PROCESSES: [Process; MAX_PROCESSES] = [const { Process::empty() }; MAX_PROCESSES];
+static WAIT_LOCK: SpinLock<()> = SpinLock::new(());
 
 pub fn allocate(parent: u32, root: u64, name: &str, uid: u32, gid: u32) -> Option<usize> {
     for (index, process) in PROCESSES.iter().enumerate() {
@@ -70,12 +80,15 @@ pub fn allocate(parent: u32, root: u64, name: &str, uid: u32, gid: u32) -> Optio
                 (*slot).pid = (index + 1) as u32;
                 (*slot).parent = parent;
                 (*slot).exit_code.store(0, Ordering::Release);
+                (*slot).term_signal.store(0, Ordering::Release);
+                (*slot).pending.store(0, Ordering::Release);
+                (*slot).blocked.store(0, Ordering::Release);
+                (*slot).ignored.store(0, Ordering::Release);
                 (*slot).root.store(root, Ordering::Release);
                 (*slot).uid.store(uid, Ordering::Release);
                 (*slot).gid.store(gid, Ordering::Release);
                 (*slot).thread_id.store(0, Ordering::Release);
                 (*slot).next_mmap.store(MMAP_BASE, Ordering::Release);
-                (*slot).fds.store(0b111, Ordering::Release);
                 (*slot).name = [0; 16];
                 let bytes = name.as_bytes();
                 let count = bytes.len().min(15);
@@ -83,6 +96,7 @@ pub fn allocate(parent: u32, root: u64, name: &str, uid: u32, gid: u32) -> Optio
                     (*slot).name[offset] = bytes[offset];
                 }
             }
+            crate::pipes::init_process_fds(index, parent);
             fence(Ordering::SeqCst);
             return Some(index);
         }
@@ -90,25 +104,13 @@ pub fn allocate(parent: u32, root: u64, name: &str, uid: u32, gid: u32) -> Optio
     None
 }
 
-pub fn fd_open(index: usize, fd: u64) -> bool {
-    if index >= MAX_PROCESSES || fd > 2 {
-        return false;
-    }
-    PROCESSES[index].fds.load(Ordering::Acquire) & (1 << fd) != 0
-}
-
-pub fn close_fd(index: usize, fd: u64) -> bool {
-    if index >= MAX_PROCESSES || fd > 2 {
-        return false;
-    }
-    let bit = 1u32 << fd;
-    let previous = PROCESSES[index].fds.fetch_and(!bit, Ordering::AcqRel);
-    previous & bit != 0
-}
-
 pub fn release(index: usize) {
     if index < MAX_PROCESSES {
+        let flags = interrupts::irq_save();
+        let guard = WAIT_LOCK.lock();
         PROCESSES[index].state.store(FREE, Ordering::Release);
+        drop(guard);
+        interrupts::irq_restore(flags);
     }
 }
 
@@ -118,15 +120,95 @@ pub fn set_thread(index: usize, thread_id: u64) {
     }
 }
 
+pub fn thread_id(index: usize) -> u64 {
+    if index >= MAX_PROCESSES {
+        0
+    } else {
+        PROCESSES[index].thread_id.load(Ordering::Acquire)
+    }
+}
+
+pub fn set_state(index: usize, state: u8) {
+    if index < MAX_PROCESSES {
+        PROCESSES[index].state.store(state, Ordering::Release);
+    }
+}
+
+pub fn set_pending(index: usize, bits: u64) {
+    if index < MAX_PROCESSES {
+        PROCESSES[index].pending.fetch_or(bits, Ordering::AcqRel);
+    }
+}
+
+pub fn clear_pending(index: usize, bits: u64) {
+    if index < MAX_PROCESSES {
+        PROCESSES[index].pending.fetch_and(!bits, Ordering::AcqRel);
+    }
+}
+
+pub fn pending_mask(index: usize) -> u64 {
+    if index >= MAX_PROCESSES {
+        0
+    } else {
+        PROCESSES[index].pending.load(Ordering::Acquire)
+    }
+}
+
+pub fn blocked_mask(index: usize) -> u64 {
+    if index >= MAX_PROCESSES {
+        0
+    } else {
+        PROCESSES[index].blocked.load(Ordering::Acquire)
+    }
+}
+
+pub fn set_blocked_mask(index: usize, mask: u64) {
+    if index < MAX_PROCESSES {
+        PROCESSES[index].blocked.store(mask, Ordering::Release);
+    }
+}
+
+pub fn ignored_mask(index: usize) -> u64 {
+    if index >= MAX_PROCESSES {
+        0
+    } else {
+        PROCESSES[index].ignored.load(Ordering::Acquire)
+    }
+}
+
+pub fn set_ignored_mask(index: usize, mask: u64) {
+    if index < MAX_PROCESSES {
+        PROCESSES[index].ignored.store(mask, Ordering::Release);
+    }
+}
+
+pub fn term_signal(index: usize) -> u32 {
+    if index >= MAX_PROCESSES {
+        0
+    } else {
+        PROCESSES[index].term_signal.load(Ordering::Acquire)
+    }
+}
+
 pub fn mark_exit(index: usize, code: i32) {
+    mark_exit_with_signal(index, code, 0);
+}
+
+pub fn mark_exit_with_signal(index: usize, code: i32, signal: u32) {
     if index >= MAX_PROCESSES {
         return;
     }
+    let flags = interrupts::irq_save();
+    let guard = WAIT_LOCK.lock();
     let process = &PROCESSES[index];
-    if process.state.load(Ordering::Acquire) == RUNNING {
+    let state = process.state.load(Ordering::Acquire);
+    if state == RUNNING || state == STOPPED {
         process.exit_code.store(code, Ordering::Release);
+        process.term_signal.store(signal, Ordering::Release);
         process.state.store(ZOMBIE, Ordering::Release);
     }
+    drop(guard);
+    interrupts::irq_restore(flags);
 }
 
 pub fn pid(index: usize) -> u32 {
@@ -191,35 +273,128 @@ pub fn index_for_pid(pid: u32) -> Option<usize> {
         return None;
     }
     let index = pid as usize - 1;
-    (index < MAX_PROCESSES && PROCESSES[index].pid == pid && PROCESSES[index].state.load(Ordering::Acquire) != FREE)
+    (index < MAX_PROCESSES
+        && PROCESSES[index].pid == pid
+        && PROCESSES[index].state.load(Ordering::Acquire) != FREE)
         .then_some(index)
 }
 
-/// Wait for a direct child to become a zombie. Returns the child exit code, or
-/// -1 for an invalid/foreign pid or a timeout. The slot is released only by
-/// the parent, so a child never waits forever on a reused pid by accident.
-pub fn wait(parent_pid: u32, child_pid: u32) -> i32 {
-    let Some(index) = index_for_pid(child_pid) else {
-        return -1;
-    };
-    if parent(index) != parent_pid {
-        return -1;
+fn find_child(parent_pid: u32, child_pid: i64) -> Option<usize> {
+    for index in 0..MAX_PROCESSES {
+        let process = &PROCESSES[index];
+        if process.state.load(Ordering::Acquire) == FREE || process.parent != parent_pid {
+            continue;
+        }
+        if child_pid > 0 && process.pid != child_pid as u32 {
+            continue;
+        }
+        if child_pid < -1 {
+            continue;
+        }
+        return Some(index);
     }
-    let deadline = unsafe { core::arch::x86_64::_rdtsc() }
-        + crate::cpu::info().tsc_hz.max(1) * 5; // 5 s
-    while state(index) != ZOMBIE {
-        if unsafe { core::arch::x86_64::_rdtsc() } > deadline {
+    None
+}
+
+/// Wait for a direct child to become a zombie. Returns the child exit code, or
+/// -1 for an invalid/foreign pid or a timeout. The kernel-shell caller uses
+/// pid 0 and keeps the bounded idle poll; a ring-3 parent blocks in the
+/// scheduler and is woken by the child exit path.
+pub fn wait(parent_pid: u32, child_pid: u32) -> i32 {
+    if parent_pid == 0 {
+        let Some(index) = index_for_pid(child_pid) else {
+            return -1;
+        };
+        if parent(index) != parent_pid {
             return -1;
         }
-        // The syscall entered with IF=0. `idle` enables interrupts and halts
-        // until the next timer, which lets the scheduler run the child.
-        crate::interrupts::idle();
+        let deadline = unsafe { core::arch::x86_64::_rdtsc() }
+            + crate::cpu::info().tsc_hz.max(1) * 5; // 5 s
+        while state(index) != ZOMBIE {
+            if unsafe { core::arch::x86_64::_rdtsc() } > deadline {
+                return -1;
+            }
+            // The syscall entered with IF=0. `idle` enables interrupts and
+            // halts until the next timer, which lets the scheduler run the child.
+            crate::interrupts::idle();
+        }
+        let code = exit_code(index);
+        PROCESSES[index].state.store(FREE, Ordering::Release);
+        return code;
     }
-    let code = exit_code(index);
-    // The scheduler's idle reaper owns the address space. The process slot can
-    // be released now; the pid cannot be observed by the parent after this.
-    PROCESSES[index].state.store(FREE, Ordering::Release);
-    code
+    let child = child_pid as i64;
+    loop {
+        let flags = interrupts::irq_save();
+        let guard = WAIT_LOCK.lock();
+        let Some(index) = find_child(parent_pid, child) else {
+            drop(guard);
+            interrupts::irq_restore(flags);
+            return -1;
+        };
+        if state(index) == ZOMBIE {
+            let code = exit_code(index);
+            PROCESSES[index].state.store(FREE, Ordering::Release);
+            drop(guard);
+            interrupts::irq_restore(flags);
+            return code;
+        }
+        if crate::signals::interrupt_pending() {
+            drop(guard);
+            interrupts::irq_restore(flags);
+            return -1;
+        }
+        crate::sched::block_current();
+        drop(guard);
+        interrupts::irq_restore(flags);
+        crate::sched::wait_blocked();
+    }
+}
+
+/// `wait4(2)` for a ring-3 parent. Returns `(pid, wstatus)` on success, `(0, 0)`
+/// for WNOHANG with a running child, or a negative errno in the first tuple
+/// field. The status uses the Linux encoding: exit code in bits 8..15, or the
+/// terminating signal in bits 0..6.
+pub fn wait4_call(parent_pid: u32, child_pid: i64, options: u64) -> (i64, u32) {
+    if options & !1 != 0 || child_pid < -1 {
+        return (-22, 0);
+    }
+    loop {
+        let flags = interrupts::irq_save();
+        let guard = WAIT_LOCK.lock();
+        let Some(index) = find_child(parent_pid, child_pid) else {
+            drop(guard);
+            interrupts::irq_restore(flags);
+            return (-10, 0);
+        };
+        if state(index) == ZOMBIE {
+            let pid = PROCESSES[index].pid;
+            let code = exit_code(index);
+            let signal = term_signal(index);
+            PROCESSES[index].state.store(FREE, Ordering::Release);
+            drop(guard);
+            interrupts::irq_restore(flags);
+            let status = if signal != 0 {
+                signal & 0x7f
+            } else {
+                ((code as u32) & 0xff) << 8
+            };
+            return (pid as i64, status);
+        }
+        if options & 1 != 0 {
+            drop(guard);
+            interrupts::irq_restore(flags);
+            return (0, 0);
+        }
+        if crate::signals::interrupt_pending() {
+            drop(guard);
+            interrupts::irq_restore(flags);
+            return (-4, 0);
+        }
+        crate::sched::block_current();
+        drop(guard);
+        interrupts::irq_restore(flags);
+        crate::sched::wait_blocked();
+    }
 }
 
 /// First address the per-process mmap cursor hands out. It must sit inside the

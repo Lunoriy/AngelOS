@@ -41,6 +41,7 @@ fn image(name: &str) -> Option<&'static [u8]> {
         "exitstatus" => Some(elf::EXITSTATUS),
         "args" => Some(elf::ARGS),
         "argspawn" => Some(elf::ARGSPAWN),
+        "ipc_test" => Some(elf::IPC_TEST),
         _ => None,
     }
 }

@@ -215,6 +215,7 @@ fn execute(text: &str) {
         "user" => command_user(args),
         "users" => command_users(args),
         "ps" => command_ps(),
+        "kill" => command_kill(args),
         "pkg" => crate::pkg_shell::command(args),
         "vfs" => command_vfs(args),
         "angelfs" => command_angelfs(args),

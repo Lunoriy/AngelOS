@@ -13,7 +13,7 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::{arch, paging, process, sched, serial};
+use crate::{arch, paging, pipes, process, sched, serial, signals};
 
 pub const SYS_WRITE: u64 = 0;
 pub const SYS_READ: u64 = 1;
@@ -30,6 +30,25 @@ pub const SYS_SPAWN_ARGS: u64 = 11;
 pub const SYS_GETUID: u64 = 12;
 pub const SYS_GETGID: u64 = 13;
 pub const SYS_PROC_LIST: u64 = 14;
+pub const SYS_PIPE: u64 = 15;
+pub const SYS_DUP: u64 = 16;
+pub const SYS_DUP2: u64 = 17;
+pub const SYS_KILL: u64 = 18;
+pub const SYS_WAIT4: u64 = 19;
+pub const SYS_SIGMASK: u64 = 20;
+pub const SYS_SIGNAL: u64 = 21;
+
+// Linux x86-64 numbers for the same calls, so a Linux-style program can use
+// this kernel without the native numbers.
+const LINUX_PIPE: u64 = 22;
+const LINUX_DUP: u64 = 32;
+const LINUX_DUP2: u64 = 33;
+const LINUX_WAIT4: u64 = 61;
+const LINUX_KILL: u64 = 62;
+
+const EBADF: u64 = (-9i64) as u64;
+const EFAULT: u64 = (-14i64) as u64;
+const EINVAL: u64 = (-22i64) as u64;
 
 const PROT_WRITE: u64 = 2;
 const PROT_EXEC: u64 = 4;
@@ -283,6 +302,14 @@ fn write_serial(bytes: &[u8]) -> u64 {
 #[no_mangle]
 pub extern "C" fn angel_syscall_dispatch(frame: *mut SyscallFrame) -> u64 {
     SYSCALL_COUNT.fetch_add(1, Ordering::Relaxed);
+    let result = dispatch_inner(frame);
+    // A pending unblocked signal is handled at this return to ring 3. Fatal
+    // signals exit here; SIGSTOP blocks the thread until SIGCONT.
+    signals::deliver_current();
+    result
+}
+
+fn dispatch_inner(frame: *mut SyscallFrame) -> u64 {
     if frame.is_null() {
         return ERROR;
     }
@@ -300,57 +327,61 @@ pub extern "C" fn angel_syscall_dispatch(frame: *mut SyscallFrame) -> u64 {
             let Some(root) = current_root() else {
                 return ERROR;
             };
-            let fd = rdi;
-            let Some(bytes) = copy_user_bytes(root, rsi, rdx, false) else {
-                return ERROR;
-            };
-            if fd != 1 && fd != 2 {
-                return ERROR;
-            }
             let Some(index) = process::current_index() else {
                 return ERROR;
             };
-            if !process::fd_open(index, fd) {
-                return ERROR;
+            let fd = rdi;
+            match pipes::fd_type(index, fd) {
+                Some(pipes::FdType::PipeWrite(_)) => {
+                    return pipes::pipe_write(root, index, fd, rsi, rdx) as u64;
+                }
+                Some(pipes::FdType::Stdout) | Some(pipes::FdType::Stderr) => {
+                    let Some(bytes) = copy_user_bytes(root, rsi, rdx, false) else {
+                        return EFAULT;
+                    };
+                    paging::user_access_begin();
+                    let written = write_serial(bytes);
+                    paging::user_access_end();
+                    return written;
+                }
+                _ => return EBADF,
             }
-            paging::user_access_begin();
-            let written = write_serial(bytes);
-            paging::user_access_end();
-            written
         }
         SYS_READ => {
             let Some(root) = current_root() else {
                 return ERROR;
             };
-            let fd = rdi;
-            let Some(buffer) = copy_user_bytes_mut(root, rsi, rdx) else {
-                return ERROR;
-            };
-            if fd != 0 {
-                return ERROR;
-            }
             let Some(index) = process::current_index() else {
                 return ERROR;
             };
-            if !process::fd_open(index, fd) {
-                return ERROR;
-            }
-            let mut count = 0usize;
-            paging::user_access_begin();
-            while count < buffer.len() {
-                match serial::try_read() {
-                    Some(byte) => {
-                        buffer[count] = byte;
-                        count += 1;
-                    }
-                    None => break,
+            let fd = rdi;
+            match pipes::fd_type(index, fd) {
+                Some(pipes::FdType::PipeRead(_)) => {
+                    return pipes::pipe_read(root, index, fd, rsi, rdx) as u64;
                 }
-            }
-            paging::user_access_end();
-            if count == 0 {
-                ERROR
-            } else {
-                count as u64
+                Some(pipes::FdType::Stdin) => {
+                    let Some(buffer) = copy_user_bytes_mut(root, rsi, rdx) else {
+                        return EFAULT;
+                    };
+                    let mut count = 0usize;
+                    paging::user_access_begin();
+                    while count < buffer.len() {
+                        match serial::try_read() {
+                            Some(byte) => {
+                                buffer[count] = byte;
+                                count += 1;
+                            }
+                            None => break,
+                        }
+                    }
+                    paging::user_access_end();
+                    return if count == 0 {
+                        ERROR
+                    } else {
+                        count as u64
+                    };
+                }
+                _ => return EBADF,
             }
         }
         SYS_EXIT => {
@@ -494,12 +525,79 @@ pub extern "C" fn angel_syscall_dispatch(frame: *mut SyscallFrame) -> u64 {
             let Some(index) = process::current_index() else {
                 return ERROR;
             };
-            if process::close_fd(index, rdi) {
+            if pipes::close_fd(index, rdi) {
                 0
             } else {
-                ERROR
+                EBADF
             }
         }
+        SYS_PIPE | LINUX_PIPE => {
+            let Some(root) = current_root() else {
+                return ERROR;
+            };
+            let Some(index) = process::current_index() else {
+                return ERROR;
+            };
+            if rdi == 0 || !paging::user_range_ok(root, rdi, 8, true, false) {
+                return EFAULT;
+            }
+            match pipes::create(index) {
+                Ok((read_fd, write_fd)) => {
+                    let Some(destination) = copy_user_bytes_mut(root, rdi, 8) else {
+                        return EFAULT;
+                    };
+                    paging::user_access_begin();
+                    destination[0..4].copy_from_slice(&read_fd.to_le_bytes());
+                    destination[4..8].copy_from_slice(&write_fd.to_le_bytes());
+                    paging::user_access_end();
+                    0
+                }
+                Err(error) => error as u64,
+            }
+        }
+        SYS_DUP | LINUX_DUP => {
+            let Some(index) = process::current_index() else {
+                return ERROR;
+            };
+            pipes::dup(index, rdi) as u64
+        }
+        SYS_DUP2 | LINUX_DUP2 => {
+            let Some(index) = process::current_index() else {
+                return ERROR;
+            };
+            pipes::dup2(index, rdi, rsi) as u64
+        }
+        SYS_KILL | LINUX_KILL => {
+            let (uid, _) = process::current_credentials();
+            if rdi == 0 || rdi > u32::MAX as u64 {
+                return (-3i64) as u64;
+            }
+            signals::send_signal(uid, rdi as u32, rsi as i64) as u64
+        }
+        SYS_WAIT4 | LINUX_WAIT4 => {
+            let Some(root) = current_root() else {
+                return ERROR;
+            };
+            let parent_pid = process::current_pid();
+            if rdx & !1 != 0 {
+                return EINVAL;
+            }
+            if rsi != 0 && !paging::user_range_ok(root, rsi, 4, true, false) {
+                return EFAULT;
+            }
+            let (result, status) = process::wait4_call(parent_pid, rdi as i64, rdx);
+            if result > 0 && rsi != 0 {
+                let Some(destination) = copy_user_bytes_mut(root, rsi, 4) else {
+                    return EFAULT;
+                };
+                paging::user_access_begin();
+                destination.copy_from_slice(&status.to_le_bytes());
+                paging::user_access_end();
+            }
+            result as u64
+        }
+        SYS_SIGMASK => signals::set_blocked_mask(rdi) as u64,
+        SYS_SIGNAL => signals::set_ignore(rdi as i64, rsi != 0) as u64,
         _ => ERROR,
     }
 }
