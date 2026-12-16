@@ -76,38 +76,41 @@ with QEMU, OVMF, ffmpeg and Pillow installed; the clip lands in
 
 ## Screens
 
-These four pictures are frames of one boot in QEMU, taken from the framebuffer
-by the `screenshots` workflow. The run types the shell commands over the serial
-console, waits for the screen to settle, then dumps it. Each frame is checked
-before it is kept: it must not be blank, must not be one colour, and must show
-the word that belongs on that screen. `scripts/check-screen.py` reads the glyphs
-back from the bitmap font to find that word, so a black or half-drawn frame
-fails the job instead of landing here.
+These four pictures are real frames of a QEMU UEFI boot at 1280x800, taken on
+the capture boot by the `screenshots` workflow. The run builds a fresh disk
+image, sets the root password through the first-boot serial prompt in a
+provisioning boot, then boots the image without a serial port so the kernel
+draws the glass login card. The QEMU monitor sends the keys over PS/2 and dumps
+every frame with `screendump`. Each frame is checked before it is kept: it must
+not be blank, must not be one colour, and must show the words that belong on
+that screen. `scripts/check-screen.py` reads the glyphs back from the bitmap
+fonts to find those words, so a black or half-drawn frame fails the job instead
+of landing here.
 
-![The boot console below the AngelOS! banner](docs/media/screens/boot.png)
+![The glass login card on the AngelOS desktop](docs/media/screens/login.png)
 
-The boot console under the banner, three lines into the kernel log. The log
-keeps printing below this point and the console scrolls each new line in.
+The glass login card over the darkened wallpaper: the AngelOS! title, the
+Username and Password fields, and the Unlock block in the centre of the frame.
 
-![The Files window on the AngelFS root](docs/media/screens/files.png)
+![The glass desktop and shell prompt after login](docs/media/screens/desktop.png)
 
-The Files window opens by itself before the shell starts. This run has no
-AngelData partition, so the volume is not mounted and the window says so. The
-first key the window does not use returns the display to the shell.
+After login the card fades into the glass desktop: the topbar with the workspace
+numbers and the glass terminal window with the shell prompt.
 
-![The shell prompt and the sysinfo output](docs/media/screens/shell-sysinfo.png)
+![The glass terminal window with the sysinfo output](docs/media/screens/terminal.png)
 
-`sysinfo` prints the profile and its tick rate, the boot time, the uptime, the
-CPU, the usable memory and the interrupt setup.
+`sysinfo` in the glass terminal window prints the profile and tick rate, the
+boot time, the uptime, the CPU and the memory of this boot.
 
-![The command list at the AngelOS shell](docs/media/screens/shell-help.png)
+![The terminal and Files windows tiled side by side](docs/media/screens/tiling.png)
 
-`help` prints every command the shell accepts. The terminal keeps the rows that
-fit and scrolls the rest off the top.
+On login the tiling window manager opens the terminal and the Files window side
+by side. This boot has no AngelFS volume, so the Files window says that no
+volume is mounted.
 
-To take the set yourself, run `bash scripts/screenshots.sh` with QEMU, OVMF and
-Pillow installed, or start the `screenshots` workflow. That workflow keeps the
-four checked pictures in `docs/media/screens`. The settings window and the
-editor are not on this branch, so a run skips those screens and says so.
+To take the set yourself, run `bash scripts/screenshots.sh` with QEMU, OVMF,
+Pillow, parted, dosfstools and mtools installed, or start the `screenshots`
+workflow. That workflow keeps the four checked pictures in
+`docs/media/screens`.
 
 AngelOS is released under the MIT license. See [LICENSE](LICENSE).

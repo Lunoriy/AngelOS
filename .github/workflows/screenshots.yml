@@ -1,14 +1,13 @@
 name: screenshots
 
-# Boots the system once in QEMU, takes one picture of each named screen from the
-# real framebuffer and uploads the set as the `screenshots` artifact. Every
-# picture goes through scripts/check-screen.py: it must not be blank, must not
-# be one colour and must show the word that screen has to contain. A picture
-# that fails the check fails the job, so a black frame cannot be published.
-#
-# The settings screens and the editor screen need the window that shows them.
-# They sit behind a flag and are skipped, with a message, when the branch does
-# not have that window.
+# Boots a fresh disk image in QEMU, takes one picture of each glass screen
+# from the real framebuffer and uploads the set as the `screenshots` artifact.
+# The first boot sets the root password from the serial console; the capture
+# boot has no serial port, so the kernel draws the glass login card and the
+# QEMU monitor sends the keys. Every picture goes through
+# scripts/check-screen.py: it must not be blank, must not be one colour and
+# must show the words that screen has to contain. A picture that fails the
+# check fails the job, so a black frame cannot be published.
 #
 # A run on a branch also keeps the four checked pictures in docs/media/screens
 # and commits them there, so the pictures the README shows come from the same
@@ -17,15 +16,6 @@ name: screenshots
 
 on:
   workflow_dispatch:
-    inputs:
-      settings:
-        description: "also take the two settings screens (needs the settings window)"
-        type: boolean
-        default: false
-      editor:
-        description: "also take the editor screen (needs the editor)"
-        type: boolean
-        default: false
   schedule:
     - cron: '47 3 * * *'
 
@@ -42,7 +32,7 @@ env:
 
 jobs:
   screens:
-    name: one boot, one picture per screen
+    name: one capture boot, one picture per screen
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -84,19 +74,19 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            python3-pil gcc g++ qemu-system-x86 ovmf
+            python3-pil gcc g++ qemu-system-x86 ovmf \
+            parted dosfstools mtools
 
-      - name: build
+      - name: build and disk image
         timeout-minutes: 30
-        run: bash scripts/build.sh
+        run: bash scripts/make-image.sh
 
       - name: capture the screens from one boot
         id: capture
         timeout-minutes: 20
         env:
           ANGEL_SCREENS_SKIP_BUILD: "1"
-          ANGEL_SCREENS_SETTINGS: ${{ inputs.settings && '1' || '0' }}
-          ANGEL_SCREENS_EDITOR: ${{ inputs.editor && '1' || '0' }}
+          ANGEL_SCREENS_SKIP_IMAGE: "1"
         run: |
           set -euo pipefail
           bash scripts/screenshots.sh
@@ -106,7 +96,7 @@ jobs:
         run: |
           set -euo pipefail
           cd build/screenshots
-          for name in 01-boot 02-files 03-shell-sysinfo 04-shell-help; do
+          for name in login desktop terminal tiling; do
             test -s "$name.png" || { echo "missing $name.png"; exit 1; }
           done
           big="$(find . -maxdepth 1 -name '*.png' -size +1024k -print)"
@@ -134,11 +124,10 @@ jobs:
           git config user.name "Lunoriy"
           git config user.email "297418407+Lunoriy@users.noreply.github.com"
           mkdir -p docs/media/screens
-          names=(01-boot 02-files 03-shell-sysinfo 04-shell-help \
-                 05-settings-appearance 06-settings-network 07-editor)
+          names=(login desktop terminal tiling)
           for name in "${names[@]}"; do
             if [ -f "build/screenshots/$name.png" ]; then
-              cp "build/screenshots/$name.png" "docs/media/screens/${name#??-}.png"
+              cp "build/screenshots/$name.png" "docs/media/screens/$name.png"
             fi
           done
           git add docs/media/screens
