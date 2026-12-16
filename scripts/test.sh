@@ -521,6 +521,20 @@ else
     FAILED_HOST=1
 fi
 
+for name in login_screen shell_config; do
+    HOST_LOG="$ROOT/build/$name-host.log"
+    echo "[test] $name host test"
+    if "$RUSTC" --edition 2021 --test "$ROOT/tests/$name.rs" -o "$ROOT/build/$name-test" \
+        >"$HOST_LOG" 2>&1 && "$ROOT/build/$name-test" >>"$HOST_LOG" 2>&1; then
+        if ! host_result "$name host test" "$HOST_LOG" "$ROOT/tests/$name.rs"; then
+            FAILED_HOST=1
+        fi
+    else
+        echo "  FAIL  $name host test did not build or run, see build/$name-host.log"
+        FAILED_HOST=1
+    fi
+done
+
 # Host test for the terminal widget: the text grid, wrapping at the right edge,
 # the scroll at the last row, the scrollback ring, the rounded-corner coverage,
 # the background blend over a known colour, the opaque text rule, the cursor

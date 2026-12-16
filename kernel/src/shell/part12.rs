@@ -596,6 +596,11 @@ fn command_tone(args: &[&str]) {
 }
 
 fn execute(text: &str) {
+    let expanded = match config::expand_alias(&shell_ref().config.as_ref().cloned().unwrap_or_default(), text) {
+        Ok(expanded) => expanded,
+        Err(error) => { crate::kprintln!("angel: {}", error); return; }
+    };
+    let text = expanded.as_str();
     let mut args = [""; 8];
     let mut count = 0usize;
     let mut words = text.split_whitespace();
@@ -642,6 +647,12 @@ fn execute(text: &str) {
             }
             _ => crate::kprintln!("{}", Ink(ERROR, "usage: banner [on|off]")),
         },
+        "reload" => {
+            if reload_config(false) { crate::kprintln!("[shell] config    reloaded"); }
+        }
+        "config" if args == ["reload"] => {
+            if reload_config(false) { crate::kprintln!("[shell] config    reloaded"); }
+        }
         "sysinfo" | "info" => print_sysinfo(),
         "hw" | "cpu" => print_hardware(),
         "arch" => print_arch(),
@@ -743,8 +754,19 @@ fn execute(text: &str) {
 
 pub fn run() -> ! {
     let _ = crate::keymap::restore();
+    reload_config(true);
     if shell_ref().show_banner {
         print_welcome();
+    }
+    if let Some(greeting) = shell_ref().config.as_ref().map(|config| config.greeting.clone()) {
+        if !greeting.is_empty() { crate::kprintln!("{}", greeting); }
+    }
+    if !users::shell_is_root() {
+        let lines = shell_ref().config.as_ref().map(|config| config.startup.clone()).unwrap_or_default();
+        for line in lines {
+            let command = line.split_whitespace().next().unwrap_or("");
+            if matches!(command, "help" | "pwd" | "ls" | "date" | "echo") { execute(&line); }
+        }
     }
     loop {
         print_prompt();

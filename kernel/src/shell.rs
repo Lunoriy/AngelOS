@@ -10,6 +10,7 @@
 //! every command is dispatched from.
 
 mod ui;
+mod config;
 use crate::terminal::palette::*;
 use ui::{Ink, status};
 

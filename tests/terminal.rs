@@ -82,6 +82,17 @@ fn the_grid_follows_the_surface_size() {
     assert!(Terminal::new(0, 4, 0, Style::DEFAULT).is_none());
 }
 
+#[test]
+fn tile_resize_keeps_visible_text() {
+    let mut original = widget(8, 4);
+    original.write_str("first\r\nsecond\r\nthird");
+    let narrower = original.resized(6 * 8 + 16, 3 * 16 + 16).unwrap();
+    assert_eq!(narrower.columns(), 6);
+    assert_eq!(narrower.rows(), 3);
+    assert!((0..narrower.rows()).any(|row| narrower.row_text(row).starts_with("third")));
+    assert_eq!(original.columns(), 8);
+}
+
 /// The right edge: a character in the last column stays in that column, and the
 /// next character wraps to the following row. A row that is exactly full does
 /// not spill a blank line.

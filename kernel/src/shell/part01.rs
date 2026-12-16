@@ -14,6 +14,7 @@ static mut LINE: [u8; LINE_MAX] = [0; LINE_MAX];
 
 struct Shell {
     show_banner: bool,
+    config: Option<config::Config>,
     history: [[u8; HISTORY_LEN]; HISTORY_MAX],
     history_len: [usize; HISTORY_MAX],
     history_count: usize,
@@ -24,6 +25,7 @@ impl Shell {
     const fn new() -> Shell {
         Shell {
             show_banner: true,
+            config: None,
             history: [[0; HISTORY_LEN]; HISTORY_MAX],
             history_len: [0; HISTORY_MAX],
             history_count: 0,
@@ -343,7 +345,49 @@ fn prompt<'a>(account: &'a users::Account, cwd: &'a mut [u8; vfs::PATH_MAX], ush
 }
 
 fn print_prompt() {
-    crate::kprint!("{}", prompt(&users::shell_account(), &mut [0; vfs::PATH_MAX], false));
+    let account = users::shell_account();
+    let mut cwd = [0; vfs::PATH_MAX];
+    let path = vfs::cwd_into(&mut cwd)
+        .and_then(|len| core::str::from_utf8(&cwd[..len]).ok()).unwrap_or("/");
+    let config = shell_ref().config.as_ref().cloned().unwrap_or_default();
+    if config.theme == config::Theme::Classic && !config.custom_prompt {
+        crate::kprint!("{}", prompt(&account, &mut cwd, false));
+        return;
+    }
+    let text = config::render_prompt(&config, "US", account.name(), "angelos", path, account.is_root());
+    crate::kprint!("{}", Ink(ACCENT, text));
+}
+
+fn reload_config(initial: bool) -> bool {
+    let account = users::shell_account();
+    let creds = users::shell_credentials();
+    let mut next = config::Config::default();
+    for path in [String::from("/etc/shell.conf"), alloc::format!("{}/.angelrc", account.home())] {
+        let bytes = match vfs::read_file_as(&path, creds) {
+            Ok(bytes) => bytes,
+            Err(_) => continue,
+        };
+        match config::parse(&next, &bytes) {
+            Ok(parsed) => next = parsed,
+            Err(error) => {
+                crate::kprintln!("[shell] config    {}:{}: {}", path, error.line, error.reason);
+                if initial { next = config::Config::default(); break; }
+                return false;
+            }
+        }
+    }
+    shell().show_banner = next.banner;
+    if let Some(terminal) = crate::terminal::platform::terminal() {
+        let mut style = terminal.style();
+        let neutral = next.accent as u32;
+        style.accent = neutral << 16 | neutral << 8 | neutral;
+        terminal.set_style(style);
+    }
+    shell().config = Some(next);
+    if shell_ref().config.as_ref().is_some_and(|config| !config.env.is_empty()) {
+        crate::kprintln!("[shell] config    child process environment is not available in the recovery shell");
+    }
+    true
 }
 
 fn ask_secret(label: &str) -> Option<usize> {

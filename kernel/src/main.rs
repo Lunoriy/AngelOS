@@ -954,12 +954,19 @@ fn kernel_main() -> usize {
     // of opening the shell.
     let mut console = login::TerminalConsole::new();
     let mut accounts = users::Session;
-    while !login::run(
-        &mut console,
-        &mut accounts,
-        users::now_secs,
-        |seconds| sched::sleep_ms(seconds.saturating_mul(1000)),
-    ) {
+    loop {
+        if !serial::present() {
+            if let login_screen::paint::Outcome::Signed =
+                login_screen::paint::run(VERSION, &mut accounts, users::now_secs) {
+                break;
+            }
+        }
+        if login::run(
+            &mut console,
+            &mut accounts,
+            users::now_secs,
+            |seconds| sched::sleep_ms(seconds.saturating_mul(1000)),
+        ) { break; }
         kprintln!("[login] cancelled; the shell stays closed");
     }
     // Only a successful login opens user files and desktop surfaces.
@@ -976,8 +983,8 @@ fn kernel_main() -> usize {
     // once when there is no framebuffer. It starts after login because it shows
     // user files and creates a desktop surface, both of which the login gate
     // refuses before authentication.
-    if auth_gate::desktop_surface(|| files_ui::start()).is_err() {
-        kprintln!("[login] gate closed: Files window not started");
+    if !gfx::desktop::start() {
+        kprintln!("[desktop] compositor unavailable; shell stays on the text console");
     }
 
     // Create the shell surface after Files releases the screen, before the

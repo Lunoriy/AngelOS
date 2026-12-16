@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 #[path = "../kernel/src/gfx/mod.rs"]
 mod gfx;
 
-use gfx::wm::{Axis, Direction, Gaps, InputEvent, MinSize, OutputUi, SplitTree,
+use gfx::wm::{AppHost, AppKind, Axis, Direction, Gaps, InputEvent, MinSize, OutputUi, SplitTree,
     WindowId, WindowManager, WmError, MAX_WINDOWS, MAX_VISIBLE, WORKSPACES, MIN_FLOAT};
 use gfx::Rect;
 
@@ -296,4 +296,58 @@ fn output_ui_paints_bar_and_focused_tile_boundary() {
             assert_eq!((pixel >> 8) & 255, pixel & 255);
         }
     }
+}
+
+#[test]
+fn app_surfaces_follow_tiles_focus_workspaces_and_float_order() {
+    let mut compositor = gfx::Compositor::new(1280, 800, gfx::BACKGROUND).unwrap();
+    let mut host = AppHost::new(&mut compositor).unwrap();
+    let terminal = host.open_tiled(&mut compositor, AppKind::Terminal, tile_min(), None).unwrap();
+    let files = host.open_tiled(&mut compositor, AppKind::Files, tile_min(), None).unwrap();
+    host.draw(&mut compositor, |kind, _, rect, _, surface| {
+        let ink = if kind == AppKind::Terminal { 0xFF20_2020 } else { 0xFF40_4040 };
+        surface.fill_rect(Rect::new(0, 0, rect.width, rect.height), ink);
+    });
+    compositor.compose();
+    assert_eq!(compositor.back_pixel(100, 200), Some(0xFF20_2020));
+    assert_eq!(compositor.back_pixel(1000, 200), Some(0xFF40_4040));
+    let terminal_surface = compositor.surface(host.app(terminal).unwrap().surface).unwrap();
+    assert_eq!(terminal_surface.clip, Rect::new(0, 32, 640, 768));
+    assert_eq!(host.route(&mut compositor, InputEvent::PointerPress { x: 100, y: 200 })
+        .unwrap().unwrap().id, terminal);
+    let float = host.open_float(&mut compositor, AppKind::Settings,
+        Rect::new(400, 216, 480, 400), MIN_FLOAT).unwrap();
+    host.draw(&mut compositor, |kind, _, rect, _, surface| {
+        if kind == AppKind::Settings {
+            surface.fill_rect(Rect::new(0, 0, rect.width, rect.height), 0xFF80_8080);
+        }
+    });
+    compositor.compose();
+    assert_eq!(compositor.back_pixel(500, 300), Some(0xFF80_8080));
+    assert_eq!(host.route(&mut compositor, InputEvent::PointerPress { x: 500, y: 300 })
+        .unwrap().unwrap().id, float);
+    host.switch_workspace(&mut compositor, 2).unwrap();
+    assert!(host.route(&mut compositor, InputEvent::Key).unwrap().is_none());
+    compositor.compose();
+    assert_eq!(compositor.back_pixel(500, 300), Some(gfx::BACKGROUND));
+    host.switch_workspace(&mut compositor, 1).unwrap();
+    assert_eq!(host.route(&mut compositor, InputEvent::Key).unwrap().unwrap().id, float);
+    host.close(&mut compositor, files).unwrap();
+    assert_eq!(host.wm.layout().unwrap().rect(terminal), Some(Rect::new(0, 32, 1280, 768)));
+}
+
+#[test]
+fn floating_terminal_keeps_work_area_margins_and_glass_layer() {
+    let mut compositor = gfx::Compositor::new(1280, 800, gfx::BACKGROUND).unwrap();
+    let mut host = AppHost::new(&mut compositor).unwrap();
+    let terminal = host.open_tiled(&mut compositor, AppKind::Terminal, tile_min(), None).unwrap();
+    host.wm.toggle_float(terminal).unwrap();
+    host.wm.move_float(terminal, Rect::new(24, 56, 1232, 720)).unwrap();
+    assert!(host.sync(&mut compositor));
+    let layer = compositor.surface(host.app(terminal).unwrap().surface).unwrap();
+    assert_eq!(layer.bounds(), Rect::new(24, 56, 1232, 720));
+    assert_eq!(layer.clip, layer.bounds());
+    assert!(layer.shadow);
+    assert_eq!(layer.blur_radius, 24);
+    assert_eq!(host.route(&mut compositor, InputEvent::Key).unwrap().unwrap().id, terminal);
 }

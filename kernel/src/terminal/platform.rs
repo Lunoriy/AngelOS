@@ -234,6 +234,57 @@ pub fn init() -> bool {
     true
 }
 
+/// Bind the shell terminal to a WM tile surface.
+pub fn bind_tile(compositor: &mut gfx::Compositor, id: u32, rect: Rect) -> bool {
+    if terminal().is_some() { return false; }
+    let style = Style { accent: ACCENT, opacity: (gfx::tokens::GLASS_TINT >> 24) as u8,
+        radius: 0, ..Style::DEFAULT };
+    let Some(mut widget) = Terminal::for_surface(rect.width, rect.height,
+        DEFAULT_SCROLLBACK_LINES, style) else { return false; };
+    let Some(surface) = compositor.surface_mut(id) else { return false; };
+    surface.set_blur_radius(BLUR_RADIUS);
+    surface.x = rect.x;
+    surface.y = rect.y;
+    surface.z = 10;
+    widget.redraw(surface);
+    widget.take_damage();
+    *state() = Some(widget);
+    *surface_id() = Some(id);
+    unsafe { WINDOW = rect; }
+    true
+}
+
+/// Rebuild the grid after a tile resize, retaining the visible cells.
+pub fn relayout_tile(compositor: &mut gfx::Compositor, id: u32, rect: Rect,
+    floating: bool) -> bool {
+    if *surface_id() != Some(id) { return false; }
+    let Some(old) = terminal() else { return false; };
+    if window() == rect && (old.style().radius > 0) == floating {
+        return true;
+    }
+    let Some(mut next) = old.resized(rect.width, rect.height) else { return false; };
+    let mut style = next.style();
+    style.radius = if floating { WINDOW_RADIUS } else { 0 };
+    next.set_style(style);
+    let Some(surface) = compositor.surface_mut(id) else { return false; };
+    surface.x = rect.x;
+    surface.y = rect.y;
+    surface.shadow = floating;
+    next.redraw(surface);
+    if floating {
+        for edge in [Rect::new(0, 0, rect.width, 1),
+            Rect::new(0, rect.height - 1, rect.width, 1),
+            Rect::new(0, 0, 1, rect.height),
+            Rect::new(rect.width - 1, 0, 1, rect.height)] {
+            surface.fill_rect(edge, gfx::tokens::FOCUS);
+        }
+    }
+    next.take_damage();
+    *state() = Some(next);
+    unsafe { WINDOW = rect; }
+    true
+}
+
 /// Fill the border, the body and the title bar, then draw the title.
 ///
 /// Every layer is a rounded rectangle: the outer one is the border, the inset

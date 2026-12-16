@@ -73,18 +73,17 @@ pub fn run<V: login::Verifier>(version: &str, verifier: &mut V, now: fn() -> u64
             surface.z = z;
             surface.x = x;
             surface.y = y;
+            if id == overlay { surface.set_blur_radius(24); }
         }
     }
     paint_veil(compositor, veil, &layout);
     crate::kprintln!(
-        "[login] screen     card {}x{} at {},{} | scale {} % | wallpaper blur {} px, -{} %",
+        "[login] screen     card {}x{} at {},{} | blur {} px",
         layout.card.width,
         layout.card.height,
         layout.card.x,
         layout.card.y,
-        layout.scale,
         VEIL_BLUR,
-        palette::DARKEN_PERCENT
     );
 
     let mut form = Form::new();
@@ -169,25 +168,10 @@ fn compose_and_present(compositor: &mut Compositor) {
 /// picture the operator was looking at, which is the wallpaper this machine
 /// actually has. One surface does both halves of the brief, because its pixels
 /// darken and its blur radius blurs.
-fn paint_veil(compositor: &mut Compositor, id: u32, layout: &Layout) {
-    let Some(surface) = compositor.surface_mut(id) else {
-        return;
-    };
-    surface.set_blur_radius(VEIL_BLUR);
-    surface.fill_rect(
-        Rect::new(0, 0, surface.width, surface.height),
-        card::VEIL_COLOR,
-    );
-    let hint = card::CONSOLE_HINT;
-    draw_text(
-        surface,
-        card::centre_x(0, surface.width, card::text_width(hint, 1)),
-        layout.hint_y,
-        hint,
-        1,
-        palette::MUTED,
-    );
-    surface.invalidate_all();
+fn paint_veil(compositor: &mut Compositor, id: u32, _layout: &Layout) {
+    if let Some(surface) = compositor.surface_mut(id) {
+        surface.fill_rect(Rect::new(0, 0, surface.width, surface.height), 0xFF00_0000);
+    }
 }
 
 fn paint_card(
@@ -195,112 +179,37 @@ fn paint_card(
     layout: &Layout,
     form: &Form,
     error: ErrorLine,
-    version: &str,
+    _version: &str,
     pulse: Option<u8>,
 ) {
-    for pixel in surface.pixels.iter_mut() {
-        *pixel = 0;
+    surface.pixels.fill(0);
+    let border = Rect::new(0, 0, surface.width, surface.height);
+    surface.fill_round_rect(border, layout.radius, 0xFF40_4040);
+    surface.clear_rect(Rect::new(1, 1, surface.width - 2, surface.height - 2));
+    surface.fill_round_rect(Rect::new(1, 1, surface.width - 2, surface.height - 2),
+        layout.radius - 1, card::CARD_COLOR);
+    draw_text(surface, centred(surface.width, card::text_width(card::TITLE, 1)),
+        layout.title_y, card::TITLE, 1, palette::TEXT);
+    draw_text(surface, 24, layout.user_label_y, card::LABEL_USER, 1, palette::MUTED);
+    draw_text(surface, 24, layout.password_label_y, card::LABEL_PASSWORD, 1, palette::MUTED);
+    for field in [Field::User, Field::Password, Field::Unlock] {
+        let rect = card::underline(layout, field);
+        let focused = form.focus() == field;
+        let edge = if focused {
+            ((pulse.unwrap_or(255) as u32) << 24) | palette::ACCENT
+        } else { 0xFF40_4040 };
+        surface.fill_rect(rect, edge);
+        surface.fill_rect(Rect::new(rect.x + 1, rect.y + 1,
+            rect.width - 2, rect.height - 2), 0xFF24_2424);
     }
-    let border = layout.border;
-    // The accent is the whole rounded rectangle first, then the body replaces
-    // the inside of it. The border is therefore a ring and not a layer under a
-    // translucent body, so the accent cannot shine through the card.
-    surface.fill_round_rect(
-        Rect::new(0, 0, surface.width, surface.height),
-        layout.radius,
-        0xFF00_0000 | palette::ACCENT,
-    );
-    for y in border..(surface.height - border).max(border) {
-        let row = y as usize * surface.width as usize;
-        for x in border..(surface.width - border).max(border) {
-            surface.pixels[row + x as usize] = card::CARD_COLOR;
-        }
-    }
-    let title = card::TITLE;
-    draw_text(
-        surface,
-        centred(surface.width, card::text_width(title, 2)),
-        layout.title_y,
-        title,
-        2,
-        palette::TEXT,
-    );
-    let subtitle = card::subtitle(version);
-    draw_text(
-        surface,
-        centred(surface.width, card::text_width(&subtitle, 1)),
-        layout.subtitle_y,
-        &subtitle,
-        1,
-        palette::MUTED,
-    );
-
-    let label = card::LABEL_USER;
-    draw_text(
-        surface,
-        centred(surface.width, card::text_width(label, 1)),
-        layout.user_label_y,
-        label,
-        1,
-        palette::MUTED,
-    );
-    let user = form.user();
-    if !user.is_empty() {
-        draw_text(
-            surface,
-            centred(surface.width, card::text_width(user, 1)),
-            layout.user_value_y,
-            user,
-            1,
-            palette::TEXT,
-        );
-    }
-    let label = card::LABEL_PASSWORD;
-    draw_text(
-        surface,
-        centred(surface.width, card::text_width(label, 1)),
-        layout.password_label_y,
-        label,
-        1,
-        palette::MUTED,
-    );
+    draw_text(surface, 32, layout.user_value_y, form.user(), 1, palette::TEXT);
     draw_dots(surface, layout, form.dots());
-
-    let active = |field: Field| -> u32 {
-        if form.focus() != field {
-            return 0xFF00_0000 | palette::MUTED;
-        }
-        match pulse {
-            Some(alpha) => ((alpha as u32) << 24) | palette::ACCENT,
-            None => 0xFF00_0000 | palette::ACCENT,
-        }
-    };
-    surface.fill_rect(card::underline(layout, Field::User), active(Field::User));
-    surface.fill_rect(
-        card::underline(layout, Field::Password),
-        active(Field::Password),
-    );
-
+    draw_text(surface, centred(surface.width, card::text_width(card::FOOTER, 1)),
+        layout.footer_y + 10, card::FOOTER, 1, palette::TEXT);
     let message = error.text();
     if !message.is_empty() {
-        draw_text(
-            surface,
-            centred(surface.width, card::text_width(&message, 1)),
-            layout.error_y,
-            &message,
-            1,
-            palette::ERROR,
-        );
+        draw_small_text(surface, 24, layout.error_y, &message, palette::ERROR);
     }
-    let footer = card::FOOTER;
-    draw_text(
-        surface,
-        centred(surface.width, card::text_width(footer, 1)),
-        layout.footer_y,
-        footer,
-        1,
-        palette::MUTED,
-    );
     surface.invalidate_all();
 }
 
@@ -308,29 +217,19 @@ fn centred(width: i32, text_width: i32) -> i32 {
     card::centre_x(0, width, text_width)
 }
 
-/// Draw the password as dots: one round mark per typed character, never a glyph
-/// and never the character itself.
 fn draw_dots(surface: &mut Surface, layout: &Layout, count: usize) {
-    if count == 0 {
-        return;
+    let shown = count.min(20);
+    for index in 0..shown {
+        let x = 32 + index as i32 * 12;
+        surface.fill_round_rect(Rect::new(x, layout.password_value_y + 4, 6, 6),
+            3, 0xFF_F2F2F2);
     }
-    let spacing = card::scaled_by(palette::DOT_SPACING, layout.scale);
-    let radius = card::scaled_by(palette::DOT_RADIUS, layout.scale).max(1);
-    let group = count as i32 * spacing;
-    let mut x = centred(surface.width, group);
-    let y = layout.password_value_y + card::GLYPH_HEIGHT / 2;
-    for _ in 0..count {
-        let centre = x + spacing / 2;
-        surface.fill_round_rect(
-            Rect::new(centre - radius, y - radius, 2 * radius, 2 * radius),
-            radius,
-            0xFF00_0000 | palette::TEXT,
-        );
-        x += spacing;
+    if count > 20 {
+        draw_text(surface, 32 + 20 * 12, layout.password_value_y,
+            "...", 1, palette::TEXT);
     }
 }
 
-/// Draw one string with the 13x15 font. `coverage` in the font is the alpha.
 fn draw_text(surface: &mut Surface, x: i32, y: i32, text: &str, scale: i32, colour: u32) {
     let scale = scale.max(1);
     let mut pen = x;
@@ -355,6 +254,20 @@ fn draw_text(surface: &mut Surface, x: i32, y: i32, text: &str, scale: i32, colo
             }
         }
         pen += (card::GLYPH_WIDTH + card::GLYPH_GAP) * scale;
+    }
+}
+
+fn draw_small_text(surface: &mut Surface, x: i32, y: i32, text: &str, colour: u32) {
+    for (index, byte) in text.bytes().enumerate() {
+        let glyph = crate::terminal::font8x16::glyph(byte);
+        for (row, bits) in glyph.iter().enumerate() {
+            for column in 0..8 {
+                if bits & (0x80 >> column) != 0 {
+                    surface.put(x + index as i32 * 8 + column, y + row as i32,
+                        0xFF00_0000 | colour);
+                }
+            }
+        }
     }
 }
 

@@ -373,6 +373,32 @@ impl Terminal {
         Terminal::new(columns as u16, rows as u16, scrollback_lines, style)
     }
 
+    /// Reflow the visible grid to a new tile, retaining cells that still fit.
+    pub fn resized(&self, width: i32, height: i32) -> Option<Terminal> {
+        let mut next = Terminal::for_surface(width, height,
+            self.scrollback.capacity.min(u16::MAX as usize) as u16, self.style)?;
+        let rows = self.rows.min(next.rows) as usize;
+        let columns = self.columns.min(next.columns) as usize;
+        for row in 0..rows {
+            let old_row = self.rows as usize - rows + row;
+            let new_row = next.rows as usize - rows + row;
+            next.cells[new_row * next.columns as usize..new_row * next.columns as usize + columns]
+                .copy_from_slice(&self.cells[old_row * self.columns as usize
+                    ..old_row * self.columns as usize + columns]);
+        }
+        for back in (0..self.scrollback.len()).rev() {
+            if let Some(line) = self.scrollback.line(back) { next.scrollback.push(line); }
+        }
+        let shift = next.rows as i32 - self.rows as i32;
+        next.row = (self.row as i32 + shift).clamp(0, next.rows as i32 - 1) as u16;
+        next.column = self.column.min(next.columns - 1);
+        next.ink = self.ink;
+        next.cursor_visible = self.cursor_visible;
+        next.wraps = self.wraps;
+        next.scrolls = self.scrolls;
+        Some(next)
+    }
+
     // -- geometry -----------------------------------------------------------
 
     pub fn columns(&self) -> u16 {

@@ -599,6 +599,31 @@ impl Compositor {
         self.surfaces.iter_mut().find(|surface| surface.id == id)
     }
 
+    /// Resize one app surface while keeping the pixels that still fit.
+    pub fn resize_surface(&mut self, id: u32, width: i32, height: i32) -> bool {
+        let Some(surface) = self.surface_mut(id) else { return false; };
+        if width <= 0 || height <= 0 || width as i64 * height as i64 > MAX_PIXELS {
+            return false;
+        }
+        if surface.width == width && surface.height == height { return true; }
+        let mut pixels = Vec::new();
+        if pixels.try_reserve_exact(width as usize * height as usize).is_err() { return false; }
+        pixels.resize(width as usize * height as usize, 0);
+        let copy_width = width.min(surface.width) as usize;
+        for y in 0..height.min(surface.height) as usize {
+            pixels[y * width as usize..y * width as usize + copy_width]
+                .copy_from_slice(&surface.pixels[y * surface.width as usize
+                    ..y * surface.width as usize + copy_width]);
+        }
+        let old = surface.last_rect;
+        surface.pixels = pixels;
+        surface.width = width;
+        surface.height = height;
+        surface.invalidate_all();
+        self.removed_damage = self.removed_damage.union(&old);
+        true
+    }
+
     /// Sort the surface list by z-order, back to front. Equal z keeps the order
     /// the surfaces were added in, so a composition is reproducible.
     pub fn sort_surfaces(&mut self) {
@@ -1042,6 +1067,9 @@ pub fn decode_pixel(format: u32, raw: u32) -> u32 {
 
 pub mod wm;
 pub mod windows;
+
+#[cfg(any(target_os = "none", target_os = "uefi"))]
+pub mod desktop;
 
 #[cfg(any(target_os = "none", target_os = "uefi"))]
 pub mod platform;
