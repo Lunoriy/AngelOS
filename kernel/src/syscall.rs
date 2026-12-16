@@ -336,11 +336,11 @@ impl LinuxServices {
             size: entry.size as i64,
             blksize: 4096,
             blocks,
-            atime_sec: entry.atime,
+            atime_sec: entry.accessed as i64,
             atime_nsec: 0,
-            mtime_sec: entry.mtime,
+            mtime_sec: entry.modified as i64,
             mtime_nsec: 0,
-            ctime_sec: entry.ctime,
+            ctime_sec: entry.created as i64,
             ctime_nsec: 0,
         }
     }
