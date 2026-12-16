@@ -59,6 +59,7 @@ pub const BAD: &[u8] = include_bytes!("../../build/user/bad.elf");
 pub const BAD_MAGIC: &[u8] = include_bytes!("../../build/user/badmagic.elf");
 pub const BAD_WX: &[u8] = include_bytes!("../../build/user/badwx.elf");
 pub const LINUX_PROBE: &[u8] = include_bytes!("../../build/user/linux-probe.elf");
+pub const LINUX_PROBE_CHILD: &[u8] = include_bytes!("../../build/user/linux-probe-child.elf");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {

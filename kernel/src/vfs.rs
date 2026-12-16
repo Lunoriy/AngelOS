@@ -924,7 +924,6 @@ pub fn write_file(path: &str, content: &[u8], uid: u32, gid: u32) -> Result<Entr
         return Err("file content exceeds 262144 bytes");
     }
     let mut mirrored = false;
-    let stamp = now_seconds();
     let result = {
         let mut state = TREE.lock();
         let index = resolve_in(&state, path).ok_or("file does not exist")?;

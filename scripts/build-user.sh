@@ -39,6 +39,9 @@ gcc -c "$ROOT/user/linux-probe/start.S" -o "$OUT/linux-probe-start.o"
 gcc "${CFLAGS[@]}" -c "$ROOT/user/linux-probe/probe.c" -o "$OUT/linux-probe-probe.o"
 gcc "${LDFLAGS[@]}" "$OUT/linux-probe-start.o" "$OUT/linux-probe-probe.o" -o "$OUT/linux-probe.elf"
 printf '\003' | dd of="$OUT/linux-probe.elf" bs=1 seek=7 conv=notrunc status=none
+gcc "${CFLAGS[@]}" -c "$ROOT/user/linux-probe/child.c" -o "$OUT/linux-probe-child.o"
+gcc "${LDFLAGS[@]}" "$OUT/linux-probe-start.o" "$OUT/linux-probe-child.o" -o "$OUT/linux-probe-child.elf"
+printf '\003' | dd of="$OUT/linux-probe-child.elf" bs=1 seek=7 conv=notrunc status=none
 
 # C++17 without libstdc++: same ELF64 loader, same C runtime, no exceptions/RTTI.
 # The supervised test service reads its attempt number from argv. Only this

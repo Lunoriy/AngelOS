@@ -12,7 +12,11 @@
 //!   return -ENOSYS;
 //! * files: open(2), close(3), fstat(5), lseek(8), pread64(17), pwrite64(18),
 //!   mkdir(83), unlink(87), getdents64(217), newfstatat(262);
-//! * time: nanosleep(35), clock_gettime(228).
+//! * time: nanosleep(35), clock_gettime(228);
+//! * process start: execve(59), closing close-on-exec descriptors;
+//! * console control: ioctl(16) TCGETS and TCSETS;
+//! * network: socket(41), connect(42), accept(43), sendto(44), recvfrom(45),
+//!   bind(49) and listen(50) for AF_INET SOCK_STREAM.
 //!
 //! Every other number returns -ENOSYS.
 //!
@@ -32,10 +36,19 @@ pub const SYS_MMAP: u64 = 9;
 pub const SYS_MPROTECT: u64 = 10;
 pub const SYS_MUNMAP: u64 = 11;
 pub const SYS_BRK: u64 = 12;
+pub const SYS_IOCTL: u64 = 16;
 pub const SYS_PREAD64: u64 = 17;
 pub const SYS_PWRITE64: u64 = 18;
 pub const SYS_NANOSLEEP: u64 = 35;
 pub const SYS_GETPID: u64 = 39;
+pub const SYS_SOCKET: u64 = 41;
+pub const SYS_CONNECT: u64 = 42;
+pub const SYS_ACCEPT: u64 = 43;
+pub const SYS_SENDTO: u64 = 44;
+pub const SYS_RECVFROM: u64 = 45;
+pub const SYS_BIND: u64 = 49;
+pub const SYS_LISTEN: u64 = 50;
+pub const SYS_EXECVE: u64 = 59;
 pub const SYS_EXIT: u64 = 60;
 pub const SYS_MKDIR: u64 = 83;
 pub const SYS_UNLINK: u64 = 87;
@@ -49,7 +62,10 @@ pub const SYS_NEWFSTATAT: u64 = 262;
 pub const EPERM: i64 = 1;
 pub const ENOENT: i64 = 2;
 pub const EIO: i64 = 5;
+pub const E2BIG: i64 = 7;
+pub const ENOEXEC: i64 = 8;
 pub const EBADF: i64 = 9;
+pub const ECHILD: i64 = 10;
 pub const EAGAIN: i64 = 11;
 pub const ENOMEM: i64 = 12;
 pub const EACCES: i64 = 13;
@@ -59,6 +75,7 @@ pub const EEXIST: i64 = 17;
 pub const ENOTDIR: i64 = 20;
 pub const EISDIR: i64 = 21;
 pub const EINVAL: i64 = 22;
+pub const ENOTTY: i64 = 25;
 pub const EMFILE: i64 = 24;
 pub const EFBIG: i64 = 27;
 pub const ENOSPC: i64 = 28;
@@ -68,6 +85,19 @@ pub const ENAMETOOLONG: i64 = 36;
 pub const ENOSYS: i64 = 38;
 pub const ENOTEMPTY: i64 = 39;
 pub const EOVERFLOW: i64 = 75;
+pub const ENOTSOCK: i64 = 88;
+pub const EDESTADDRREQ: i64 = 89;
+pub const EPROTONOSUPPORT: i64 = 93;
+pub const EOPNOTSUPP: i64 = 95;
+pub const EAFNOSUPPORT: i64 = 97;
+pub const EADDRINUSE: i64 = 98;
+pub const EADDRNOTAVAIL: i64 = 99;
+pub const ECONNRESET: i64 = 104;
+pub const EISCONN: i64 = 106;
+pub const ENOTCONN: i64 = 107;
+pub const ETIMEDOUT: i64 = 110;
+pub const ECONNREFUSED: i64 = 111;
+pub const EINPROGRESS: i64 = 115;
 
 /// The Linux error window: a signed return in -4095..-1 is an error.
 pub const MAX_ERRNO: i64 = 4095;
@@ -87,6 +117,7 @@ const FD_CLOSED: u8 = 0;
 pub const FD_CONSOLE_IN: u8 = 1;
 pub const FD_CONSOLE_OUT: u8 = 2;
 pub const FD_FILE: u8 = 3;
+pub const FD_SOCKET: u8 = 4;
 
 /// Linux x86-64 open flags accepted by open(2).
 pub const O_RDONLY: u32 = 0;
@@ -94,8 +125,35 @@ pub const O_WRONLY: u32 = 1;
 pub const O_CREAT: u32 = 0o100;
 pub const O_TRUNC: u32 = 0o1000;
 pub const O_APPEND: u32 = 0o2000;
-/// Everything open(2) accepts. O_RDWR (2) and every other flag is -EINVAL.
-pub const O_ALLOWED: u32 = O_WRONLY | O_CREAT | O_TRUNC | O_APPEND;
+pub const O_NONBLOCK: u32 = 0o4000;
+pub const O_CLOEXEC: u32 = 0o2000000;
+/// Everything open(2) accepts. O_RDWR (2) and every other flag is -EINVAL;
+/// O_NONBLOCK is only accepted by socket(2), not by open(2).
+pub const O_ALLOWED: u32 = O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC;
+
+/// Linux socket constants for the AF_INET SOCK_STREAM subset.
+pub const AF_UNIX: u16 = 1;
+pub const AF_INET: u16 = 2;
+pub const AF_INET6: u16 = 10;
+pub const SOCK_STREAM: u32 = 1;
+pub const SOCK_DGRAM: u32 = 2;
+pub const SOCK_NONBLOCK: u32 = 0o4000;
+pub const SOCK_CLOEXEC: u32 = 0o2000000;
+pub const IPPROTO_TCP: u16 = 6;
+pub const SOCKADDR_IN_SIZE: usize = 16;
+
+/// Linux ioctl requests for the console termios state and flags.
+pub const TCGETS: u64 = 0x5401;
+pub const TCSETS: u64 = 0x5402;
+pub const TCSETSW: u64 = 0x5403;
+pub const TCSETSF: u64 = 0x5404;
+pub const OPOST: u32 = 0o1;
+pub const ONLCR: u32 = 0o4;
+pub const TERMIOS_SIZE: usize = 36;
+
+/// Largest argv/envp copied by execve, and the longest single string.
+pub const MAX_EXEC_ARGS: usize = 16;
+pub const MAX_EXEC_ARG_BYTES: usize = 256;
 
 pub const SEEK_SET: u32 = 0;
 pub const SEEK_CUR: u32 = 1;
@@ -180,6 +238,7 @@ pub enum FdKind {
     ConsoleIn,
     ConsoleOut,
     File,
+    Socket,
 }
 
 impl FdKind {
@@ -188,6 +247,7 @@ impl FdKind {
             FD_CONSOLE_IN => FdKind::ConsoleIn,
             FD_CONSOLE_OUT => FdKind::ConsoleOut,
             FD_FILE => FdKind::File,
+            FD_SOCKET => FdKind::Socket,
             _ => FdKind::Closed,
         }
     }
@@ -276,18 +336,55 @@ impl FdTable {
 
     /// Allocate the lowest closed descriptor to a file with `flags`.
     pub fn allocate(&self, flags: u32) -> Option<u64> {
+        self.allocate_kind(FD_FILE, flags, 0)
+    }
+
+    /// Allocate the lowest closed descriptor to a socket whose kernel socket
+    /// id is stored in the descriptor's offset field.
+    pub fn allocate_socket(&self, flags: u32, socket_id: usize) -> Option<u64> {
+        self.allocate_kind(FD_SOCKET, flags, socket_id as u64)
+    }
+
+    fn allocate_kind(&self, kind: u8, flags: u32, offset: u64) -> Option<u64> {
         for (index, slot) in self.slots.iter().enumerate() {
             if slot
                 .kind
-                .compare_exchange(FD_CLOSED, FD_FILE, Ordering::AcqRel, Ordering::Acquire)
+                .compare_exchange(FD_CLOSED, kind, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
                 slot.flags.store(flags, Ordering::Release);
-                slot.offset.store(0, Ordering::Release);
+                slot.offset.store(offset, Ordering::Release);
                 return Some(index as u64);
             }
         }
         None
+    }
+
+    /// Kernel socket id behind a socket descriptor, if it is open.
+    pub fn socket_id(&self, fd: u64) -> Option<usize> {
+        if fd >= MAX_FDS as u64 || self.kind(fd) != FdKind::Socket {
+            return None;
+        }
+        usize::try_from(self.slots[fd as usize].offset.load(Ordering::Acquire)).ok()
+    }
+
+    /// Close every descriptor marked close-on-exec and return a bitmask of the
+    /// closed slots. Called only after a successful execve.
+    pub fn close_cloexec(&self) -> u32 {
+        let mut closed = 0u32;
+        for (index, slot) in self.slots.iter().enumerate() {
+            if slot.kind.load(Ordering::Acquire) == FD_CLOSED {
+                continue;
+            }
+            if slot.flags.load(Ordering::Acquire) & O_CLOEXEC == 0 {
+                continue;
+            }
+            slot.kind.store(FD_CLOSED, Ordering::Release);
+            slot.flags.store(0, Ordering::Release);
+            slot.offset.store(0, Ordering::Release);
+            closed |= 1 << index;
+        }
+        closed
     }
 
     /// Close one descriptor. Returns false for a closed or out-of-range slot.
@@ -335,6 +432,8 @@ pub enum Outcome {
     Return(i64),
     /// Terminate the process with this status through the scheduler.
     Exit(i32),
+    /// Replace the user context with the new image (execve succeeded).
+    Exec(ExecImage),
 }
 
 impl Outcome {
@@ -342,7 +441,97 @@ impl Outcome {
         match self {
             Outcome::Return(value) => value,
             Outcome::Exit(_) => 0,
+            Outcome::Exec(_) => 0,
         }
+    }
+}
+
+/// Result of a successful execve: the new ELF entry point and initial stack.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ExecImage {
+    pub entry: u64,
+    pub stack: u64,
+}
+
+/// Linux `struct termios` on x86-64: four flag words, the line discipline and
+/// 19 control bytes (36 bytes total).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Termios {
+    pub iflag: u32,
+    pub oflag: u32,
+    pub cflag: u32,
+    pub lflag: u32,
+    pub line: u8,
+    pub cc: [u8; 19],
+}
+
+impl Termios {
+    pub const fn console() -> Self {
+        Self {
+            iflag: 0,
+            oflag: OPOST | ONLCR,
+            cflag: 0,
+            lflag: 0,
+            line: 0,
+            cc: [0; 19],
+        }
+    }
+
+    pub fn onlcr(&self) -> bool {
+        self.oflag & OPOST != 0 && self.oflag & ONLCR != 0
+    }
+
+    pub fn encode(&self) -> [u8; TERMIOS_SIZE] {
+        let mut out = [0u8; TERMIOS_SIZE];
+        put_u32(&mut out, 0, self.iflag);
+        put_u32(&mut out, 4, self.oflag);
+        put_u32(&mut out, 8, self.cflag);
+        put_u32(&mut out, 12, self.lflag);
+        out[16] = self.line;
+        out[17..36].copy_from_slice(&self.cc);
+        out
+    }
+
+    pub fn decode(bytes: &[u8; TERMIOS_SIZE]) -> Self {
+        let mut cc = [0u8; 19];
+        cc.copy_from_slice(&bytes[17..36]);
+        Self {
+            iflag: u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+            oflag: u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+            cflag: u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
+            lflag: u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]),
+            line: bytes[16],
+            cc,
+        }
+    }
+}
+
+/// IPv4 socket address in the Linux `sockaddr_in` layout: little-endian
+/// family, big-endian port and four address bytes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SockAddrIn {
+    pub port: u16,
+    pub address: [u8; 4],
+}
+
+impl SockAddrIn {
+    pub fn encode(&self) -> [u8; SOCKADDR_IN_SIZE] {
+        let mut out = [0u8; SOCKADDR_IN_SIZE];
+        out[0..2].copy_from_slice(&AF_INET.to_le_bytes());
+        out[2..4].copy_from_slice(&self.port.to_be_bytes());
+        out[4..8].copy_from_slice(&self.address);
+        out
+    }
+
+    pub fn decode(bytes: &[u8; SOCKADDR_IN_SIZE]) -> Result<Self, i64> {
+        let family = u16::from_le_bytes([bytes[0], bytes[1]]);
+        if family != AF_INET {
+            return Err(EAFNOSUPPORT);
+        }
+        Ok(Self {
+            port: u16::from_be_bytes([bytes[2], bytes[3]]),
+            address: [bytes[4], bytes[5], bytes[6], bytes[7]],
+        })
     }
 }
 
@@ -534,6 +723,68 @@ pub trait Services {
     /// Set the process break. Returns the new break, or the old break when the
     /// request is out of range or memory is exhausted (Linux brk convention).
     fn brk(&mut self, requested: u64) -> u64;
+    /// Current console termios state for ioctl(TCGETS).
+    fn termios(&mut self) -> Result<Termios, i64> {
+        Err(ENOTTY)
+    }
+    /// Install new console termios flags for ioctl(TCSETS).
+    fn set_termios(&mut self, _termios: Termios) -> Result<(), i64> {
+        Err(ENOTTY)
+    }
+    /// Close every close-on-exec descriptor after a successful execve.
+    fn close_cloexec_fds(&mut self) -> usize {
+        0
+    }
+    /// Validate and load a Linux ELF, replace the address space and build the
+    /// Linux argc/argv/envp stack. On error the old program stays in place.
+    fn execve(
+        &mut self,
+        _path: &str,
+        _argv: &[&[u8]],
+        _envp: &[&[u8]],
+    ) -> Result<ExecImage, i64> {
+        Err(ENOSYS)
+    }
+    /// Allocate a new AF_INET SOCK_STREAM socket and return its descriptor.
+    fn socket(&mut self, _nonblocking: bool, _cloexec: bool) -> Result<u64, i64> {
+        Err(ENOSYS)
+    }
+    fn socket_bind(&mut self, _fd: u64, _address: [u8; 4], _port: u16) -> Result<(), i64> {
+        Err(ENOSYS)
+    }
+    fn socket_listen(&mut self, _fd: u64, _backlog: u32) -> Result<(), i64> {
+        Err(ENOSYS)
+    }
+    fn socket_connect(
+        &mut self,
+        _fd: u64,
+        _address: [u8; 4],
+        _port: u16,
+    ) -> Result<(), i64> {
+        Err(ENOSYS)
+    }
+    fn socket_accept(&mut self, _fd: u64) -> Result<(u64, Option<SockAddrIn>), i64> {
+        Err(ENOSYS)
+    }
+    fn socket_sendto(
+        &mut self,
+        _fd: u64,
+        _address: u64,
+        _count: u64,
+        _flags: u32,
+        _destination: Option<SockAddrIn>,
+    ) -> Result<u64, i64> {
+        Err(ENOSYS)
+    }
+    fn socket_recvfrom(
+        &mut self,
+        _fd: u64,
+        _address: u64,
+        _count: u64,
+        _flags: u32,
+    ) -> Result<(u64, Option<SockAddrIn>), i64> {
+        Err(ENOSYS)
+    }
 }
 
 fn buffer_ok(
@@ -572,6 +823,80 @@ fn copy_user_path(
         out[index] = byte[0];
     }
     Err(ENAMETOOLONG)
+}
+
+/// Copy a Linux argv/envp pointer table and every NUL-terminated string. A
+/// zero table pointer or a NULL entry ends the list. Every pointer and byte is
+/// checked against `bounds` and the page tables before it is read.
+fn copy_user_string_table(
+    bounds: UserBounds,
+    services: &mut impl Services,
+    table: u64,
+    buffers: &mut [[u8; MAX_EXEC_ARG_BYTES]; MAX_EXEC_ARGS],
+    lengths: &mut [usize; MAX_EXEC_ARGS],
+) -> Result<usize, i64> {
+    if table == 0 {
+        return Ok(0);
+    }
+    for index in 0..MAX_EXEC_ARGS {
+        let Some(entry_address) = table.checked_add((index * 8) as u64) else {
+            return Err(EFAULT);
+        };
+        if !buffer_ok(bounds, services, entry_address, 8, false) {
+            return Err(EFAULT);
+        }
+        let mut raw = [0u8; 8];
+        if !services.read_user_bytes(entry_address, &mut raw) {
+            return Err(EFAULT);
+        }
+        let pointer = u64::from_le_bytes(raw);
+        if pointer == 0 {
+            return Ok(index);
+        }
+        let mut length = 0usize;
+        loop {
+            if length >= MAX_EXEC_ARG_BYTES {
+                return Err(E2BIG);
+            }
+            let Some(byte_address) = pointer.checked_add(length as u64) else {
+                return Err(EFAULT);
+            };
+            if !buffer_ok(bounds, services, byte_address, 1, false) {
+                return Err(EFAULT);
+            }
+            let mut byte = [0u8; 1];
+            if !services.read_user_bytes(byte_address, &mut byte) {
+                return Err(EFAULT);
+            }
+            if byte[0] == 0 {
+                lengths[index] = length;
+                break;
+            }
+            buffers[index][length] = byte[0];
+            length += 1;
+        }
+    }
+    // No NULL terminator was found within the argument limit.
+    Err(E2BIG)
+}
+
+fn copy_user_sockaddr(
+    bounds: UserBounds,
+    services: &mut impl Services,
+    address: u64,
+    length: u64,
+) -> Result<SockAddrIn, i64> {
+    if length < SOCKADDR_IN_SIZE as u64 {
+        return Err(EINVAL);
+    }
+    if !buffer_ok(bounds, services, address, SOCKADDR_IN_SIZE as u64, false) {
+        return Err(EFAULT);
+    }
+    let mut raw = [0u8; SOCKADDR_IN_SIZE];
+    if !services.read_user_bytes(address, &mut raw) {
+        return Err(EFAULT);
+    }
+    SockAddrIn::decode(&raw)
 }
 
 fn copy_user_timespec(
@@ -674,6 +999,21 @@ pub fn dispatch(
                         Err(errno) => error(errno),
                     }
                 }
+                FdKind::Socket => {
+                    if count > MAX_IO_BYTES {
+                        return error(EINVAL);
+                    }
+                    if count == 0 {
+                        return Outcome::Return(0);
+                    }
+                    if !buffer_ok(bounds, services, address, count, true) {
+                        return error(EFAULT);
+                    }
+                    match services.socket_recvfrom(fd, address, count, 0) {
+                        Ok((bytes, _)) => Outcome::Return(bytes as i64),
+                        Err(errno) => error(errno),
+                    }
+                }
             }
         }
         SYS_WRITE => {
@@ -729,6 +1069,21 @@ pub fn dispatch(
                         return error(EBADF);
                     }
                     Outcome::Return(written as i64)
+                }
+                FdKind::Socket => {
+                    if count > MAX_IO_BYTES {
+                        return error(EINVAL);
+                    }
+                    if count == 0 {
+                        return Outcome::Return(0);
+                    }
+                    if !buffer_ok(bounds, services, address, count, false) {
+                        return error(EFAULT);
+                    }
+                    match services.socket_sendto(fd, address, count, 0, None) {
+                        Ok(written) => Outcome::Return(written as i64),
+                        Err(errno) => error(errno),
+                    }
                 }
             }
         }
@@ -792,7 +1147,9 @@ pub fn dispatch(
             let whence = args[2];
             let base = match services.fd_kind(fd) {
                 FdKind::Closed => return error(EBADF),
-                FdKind::ConsoleIn | FdKind::ConsoleOut => return error(ESPIPE),
+                FdKind::ConsoleIn | FdKind::ConsoleOut | FdKind::Socket => {
+                    return error(ESPIPE)
+                }
                 FdKind::File => match whence {
                     w if w == SEEK_SET as u64 => 0i128,
                     w if w == SEEK_CUR as u64 => services.fd_offset(fd) as i128,
@@ -887,7 +1244,9 @@ pub fn dispatch(
             let count = args[2];
             match services.fd_kind(fd) {
                 FdKind::Closed => return error(EBADF),
-                FdKind::ConsoleIn | FdKind::ConsoleOut => return error(ENOTDIR),
+                FdKind::ConsoleIn | FdKind::ConsoleOut | FdKind::Socket => {
+                    return error(ENOTDIR)
+                }
                 FdKind::File => {}
             }
             if count == 0 {
@@ -993,6 +1352,262 @@ pub fn dispatch(
                 }
                 Err(errno) => error(errno),
             }
+        }
+        SYS_IOCTL => {
+            let fd = args[0];
+            let request = args[1];
+            let argument = args[2];
+            match services.fd_kind(fd) {
+                FdKind::Closed => return error(EBADF),
+                FdKind::Socket => return error(ENOTTY),
+                FdKind::File => return error(ENOTTY),
+                FdKind::ConsoleIn | FdKind::ConsoleOut => {}
+            }
+            match request {
+                TCGETS => {
+                    let termios = match services.termios() {
+                        Ok(termios) => termios,
+                        Err(errno) => return error(errno),
+                    };
+                    if !buffer_ok(bounds, services, argument, TERMIOS_SIZE as u64, true) {
+                        return error(EFAULT);
+                    }
+                    let bytes = termios.encode();
+                    if !services.write_user_bytes(argument, &bytes) {
+                        return error(EFAULT);
+                    }
+                    Outcome::Return(0)
+                }
+                TCSETS | TCSETSW | TCSETSF => {
+                    if !buffer_ok(bounds, services, argument, TERMIOS_SIZE as u64, false) {
+                        return error(EFAULT);
+                    }
+                    let mut bytes = [0u8; TERMIOS_SIZE];
+                    if !services.read_user_bytes(argument, &mut bytes) {
+                        return error(EFAULT);
+                    }
+                    match services.set_termios(Termios::decode(&bytes)) {
+                        Ok(()) => Outcome::Return(0),
+                        Err(errno) => error(errno),
+                    }
+                }
+                _ => error(ENOTTY),
+            }
+        }
+        SYS_EXECVE => {
+            let mut path_buffer = [0u8; PATH_MAX + 1];
+            let length = match copy_user_path(bounds, services, args[0], &mut path_buffer) {
+                Ok(length) => length,
+                Err(errno) => return error(errno),
+            };
+            let Ok(path) = core::str::from_utf8(&path_buffer[..length]) else {
+                return error(EINVAL);
+            };
+            let mut arg_buffers = [[0u8; MAX_EXEC_ARG_BYTES]; MAX_EXEC_ARGS];
+            let mut arg_lengths = [0usize; MAX_EXEC_ARGS];
+            let mut env_buffers = [[0u8; MAX_EXEC_ARG_BYTES]; MAX_EXEC_ARGS];
+            let mut env_lengths = [0usize; MAX_EXEC_ARGS];
+            let argc = match copy_user_string_table(
+                bounds,
+                services,
+                args[1],
+                &mut arg_buffers,
+                &mut arg_lengths,
+            ) {
+                Ok(count) => count,
+                Err(errno) => return error(errno),
+            };
+            let envc = match copy_user_string_table(
+                bounds,
+                services,
+                args[2],
+                &mut env_buffers,
+                &mut env_lengths,
+            ) {
+                Ok(count) => count,
+                Err(errno) => return error(errno),
+            };
+            let mut argv: [&[u8]; MAX_EXEC_ARGS] = [&[]; MAX_EXEC_ARGS];
+            let mut envp: [&[u8]; MAX_EXEC_ARGS] = [&[]; MAX_EXEC_ARGS];
+            for index in 0..argc {
+                argv[index] = &arg_buffers[index][..arg_lengths[index]];
+            }
+            for index in 0..envc {
+                envp[index] = &env_buffers[index][..env_lengths[index]];
+            }
+            match services.execve(path, &argv[..argc], &envp[..envc]) {
+                Ok(image) => {
+                    let _ = services.close_cloexec_fds();
+                    Outcome::Exec(image)
+                }
+                Err(errno) => error(errno),
+            }
+        }
+        SYS_SOCKET => {
+            let domain = args[0];
+            let kind = args[1];
+            let protocol = args[2];
+            if domain != AF_INET as u64 || kind > u32::MAX as u64 {
+                return error(EAFNOSUPPORT);
+            }
+            let kind = kind as u32;
+            // AF_UNIX, AF_INET6 and SOCK_DGRAM are explicitly unsupported.
+            if kind & 0xFF != SOCK_STREAM {
+                return error(EAFNOSUPPORT);
+            }
+            if kind & !(SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC) != 0 {
+                return error(EINVAL);
+            }
+            if protocol != 0 && protocol != IPPROTO_TCP as u64 {
+                return error(EPROTONOSUPPORT);
+            }
+            let nonblocking = kind & SOCK_NONBLOCK != 0;
+            let cloexec = kind & SOCK_CLOEXEC != 0;
+            match services.socket(nonblocking, cloexec) {
+                Ok(fd) => Outcome::Return(fd as i64),
+                Err(errno) => error(errno),
+            }
+        }
+        SYS_BIND => {
+            let fd = args[0];
+            if services.fd_kind(fd) != FdKind::Socket {
+                return error(if services.fd_kind(fd) == FdKind::Closed { EBADF } else { ENOTSOCK });
+            }
+            let address = match copy_user_sockaddr(bounds, services, args[1], args[2]) {
+                Ok(address) => address,
+                Err(errno) => return error(errno),
+            };
+            match services.socket_bind(fd, address.address, address.port) {
+                Ok(()) => Outcome::Return(0),
+                Err(errno) => error(errno),
+            }
+        }
+        SYS_LISTEN => {
+            let fd = args[0];
+            if services.fd_kind(fd) != FdKind::Socket {
+                return error(if services.fd_kind(fd) == FdKind::Closed { EBADF } else { ENOTSOCK });
+            }
+            match services.socket_listen(fd, args[1] as u32) {
+                Ok(()) => Outcome::Return(0),
+                Err(errno) => error(errno),
+            }
+        }
+        SYS_CONNECT => {
+            let fd = args[0];
+            if services.fd_kind(fd) != FdKind::Socket {
+                return error(if services.fd_kind(fd) == FdKind::Closed { EBADF } else { ENOTSOCK });
+            }
+            let address = match copy_user_sockaddr(bounds, services, args[1], args[2]) {
+                Ok(address) => address,
+                Err(errno) => return error(errno),
+            };
+            match services.socket_connect(fd, address.address, address.port) {
+                Ok(()) => Outcome::Return(0),
+                Err(errno) => error(errno),
+            }
+        }
+        SYS_ACCEPT => {
+            let fd = args[0];
+            if services.fd_kind(fd) != FdKind::Socket {
+                return error(if services.fd_kind(fd) == FdKind::Closed { EBADF } else { ENOTSOCK });
+            }
+            let result = match services.socket_accept(fd) {
+                Ok(result) => result,
+                Err(errno) => return error(errno),
+            };
+            let (new_fd, peer) = result;
+            if args[1] != 0 {
+                if let Some(peer) = peer {
+                    let raw = peer.encode();
+                    if !buffer_ok(bounds, services, args[1], SOCKADDR_IN_SIZE as u64, true) {
+                        return error(EFAULT);
+                    }
+                    if !services.write_user_bytes(args[1], &raw) {
+                        return error(EFAULT);
+                    }
+                }
+            }
+            if args[2] != 0 {
+                if !buffer_ok(bounds, services, args[2], 4, true) {
+                    return error(EFAULT);
+                }
+                if !services.write_user_bytes(args[2], &(SOCKADDR_IN_SIZE as u32).to_le_bytes()) {
+                    return error(EFAULT);
+                }
+            }
+            Outcome::Return(new_fd as i64)
+        }
+        SYS_SENDTO => {
+            let fd = args[0];
+            let address = args[1];
+            let count = args[2];
+            let flags = args[3];
+            if services.fd_kind(fd) != FdKind::Socket {
+                return error(if services.fd_kind(fd) == FdKind::Closed { EBADF } else { ENOTSOCK });
+            }
+            if flags != 0 {
+                return error(EINVAL);
+            }
+            if count > MAX_IO_BYTES {
+                return error(EINVAL);
+            }
+            if count > 0 && !buffer_ok(bounds, services, address, count, false) {
+                return error(EFAULT);
+            }
+            let destination = if args[4] != 0 {
+                match copy_user_sockaddr(bounds, services, args[4], args[5]) {
+                    Ok(address) => Some(address),
+                    Err(errno) => return error(errno),
+                }
+            } else {
+                None
+            };
+            match services.socket_sendto(fd, address, count, flags as u32, destination) {
+                Ok(bytes) => Outcome::Return(bytes as i64),
+                Err(errno) => error(errno),
+            }
+        }
+        SYS_RECVFROM => {
+            let fd = args[0];
+            let address = args[1];
+            let count = args[2];
+            let flags = args[3];
+            if services.fd_kind(fd) != FdKind::Socket {
+                return error(if services.fd_kind(fd) == FdKind::Closed { EBADF } else { ENOTSOCK });
+            }
+            if flags != 0 {
+                return error(EINVAL);
+            }
+            if count > MAX_IO_BYTES {
+                return error(EINVAL);
+            }
+            if count > 0 && !buffer_ok(bounds, services, address, count, true) {
+                return error(EFAULT);
+            }
+            let (bytes, source) = match services.socket_recvfrom(fd, address, count, flags as u32) {
+                Ok(result) => result,
+                Err(errno) => return error(errno),
+            };
+            if args[4] != 0 {
+                if let Some(source) = source {
+                    let raw = source.encode();
+                    if !buffer_ok(bounds, services, args[4], SOCKADDR_IN_SIZE as u64, true) {
+                        return error(EFAULT);
+                    }
+                    if !services.write_user_bytes(args[4], &raw) {
+                        return error(EFAULT);
+                    }
+                }
+            }
+            if args[5] != 0 {
+                if !buffer_ok(bounds, services, args[5], 4, true) {
+                    return error(EFAULT);
+                }
+                if !services.write_user_bytes(args[5], &(SOCKADDR_IN_SIZE as u32).to_le_bytes()) {
+                    return error(EFAULT);
+                }
+            }
+            Outcome::Return(bytes as i64)
         }
         SYS_BRK => Outcome::Return(services.brk(args[0]) as i64),
         SYS_GETPID => Outcome::Return(services.getpid() as i64),

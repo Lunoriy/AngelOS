@@ -538,6 +538,21 @@ else
     FAILED_HOST=1
 fi
 
+# Host test for part 4 Linux work: execve argument copying and close-on-exec,
+# ioctl termios and fstat isatty, AF_INET SOCK_STREAM syscalls with non-blocking
+# EAGAIN, and the pure TCP state machine transitions.
+LINUX_PART4_HOST_LOG="$ROOT/build/linux-part4-host.log"
+echo "[test] linux exec/socket host test"
+if "$RUSTC" --edition 2021 --test "$ROOT/tests/linux_syscall_part4.rs" -o "$ROOT/build/linux_part4_test" \
+    >"$LINUX_PART4_HOST_LOG" 2>&1 && "$ROOT/build/linux_part4_test" >>"$LINUX_PART4_HOST_LOG" 2>&1; then
+    if ! host_result "linux exec/socket host test" "$LINUX_PART4_HOST_LOG" "$ROOT/tests/linux_syscall_part4.rs"; then
+        FAILED_HOST=1
+    fi
+else
+    echo "  FAIL  linux exec/socket host test did not build or run, see build/linux-part4-host.log"
+    FAILED_HOST=1
+fi
+
 # Independent host-side proof that the guest's NVMe Write/Flush reached the
 # backing image, not just a RAM buffer. LBA 1 carries the documented pattern.
 echo "[test] NVMe host readback"
