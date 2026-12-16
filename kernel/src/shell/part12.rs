@@ -537,6 +537,45 @@ pub fn password_prompt() {
     command_passwd(&[]);
 }
 
+fn command_tone(args: &[&str]) {
+    if args.len() != 2 {
+        crate::kprintln!("[audio] usage      tone <hz> <ms>  (20..20000 Hz, 1..10000 ms)");
+        return;
+    }
+    let hz = match args[0].parse::<u32>() {
+        Ok(value) => value,
+        Err(_) => {
+            crate::kprintln!("[audio] error      invalid frequency '{}'", args[0]);
+            return;
+        }
+    };
+    let ms = match args[1].parse::<u32>() {
+        Ok(value) => value,
+        Err(_) => {
+            crate::kprintln!("[audio] error      invalid duration '{}'", args[1]);
+            return;
+        }
+    };
+    match crate::audio::play_tone(hz, ms) {
+        Ok(tone) => crate::kprintln!(
+            "[audio] tone       {} Hz {} ms | frames {} | refills {} | codec {} dac {} pin {} ({}) | {} ms | ok",
+            tone.hz,
+            tone.ms,
+            tone.frames,
+            tone.refills,
+            tone.codec_address,
+            tone.dac_nid,
+            tone.pin_nid,
+            tone.pin_name,
+            tone.elapsed_ms
+        ),
+        Err(error) => crate::kprintln!(
+            "[audio] tone       {} Hz {} ms | error: {}",
+            hz, ms, error
+        ),
+    }
+}
+
 fn execute(text: &str) {
     let mut args = [""; 8];
     let mut count = 0usize;
@@ -591,6 +630,7 @@ fn execute(text: &str) {
         "acpi" => print_acpi(),
         "bootinfo" => print_bootinfo(),
         "bluetooth" => command_bluetooth(args),
+        "tone" => command_tone(args),
         "manager" | "ports" => command_manager(args),
         "block" => command_block(args),
         "usb" => command_usb(args),

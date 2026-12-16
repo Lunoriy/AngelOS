@@ -14,6 +14,7 @@ const COMMANDS: &[CommandHelp] = &[
     CommandHelp { name: "vm", argument: Some("[info|test|fault]"), description: "paging state, map/unmap self-test" },
     CommandHelp { name: "acpi", argument: None, description: "RSDP, MADT topology, MCFG ECAM, table list" },
     CommandHelp { name: "bootinfo", argument: None, description: "versioned BootInfo handoff and validation" },
+    CommandHelp { name: "tone", argument: Some("<hz> <ms>"), description: "play a sine tone through Intel HD Audio" },
     CommandHelp { name: "bluetooth", argument: Some("[info|init|test]"), description: "HCI over COM2 (H4), controller bring-up" },
     CommandHelp { name: "manager", argument: Some("[info|network|bluetooth|disk|nvme|usb|display|hdmi|displayport]"), description: "port/device inventory and driver boundaries" },
     CommandHelp { name: "block", argument: Some("[info|stats|queue|test]"), description: "synchronous AHCI/NVMe sector layer, DMA cache and diagnostics" },

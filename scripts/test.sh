@@ -56,6 +56,18 @@ rustc --edition 2021 --test "$ROOT/tests/tls13.rs" -o "$ROOT/build/tls13-test" |
 "$ROOT/build/tls13-test" || exit 1
 
 "$ROOT/scripts/build.sh" >/dev/null || exit 1
+
+# Audio probe: host tests for the HDA driver, then one QEMU run with a WAV
+# capture device and the guest shell command `tone 440 300`. Bounded to 30 s.
+echo "[test] audio probe"
+if timeout -k 2 30 "$ROOT/scripts/test-audio.sh" >"$ROOT/build/audio-probe-test.log" 2>&1; then
+    sed -n '/^\[audio\]/p' "$ROOT/build/audio-probe-test.log" | tail -n 8
+else
+    echo "  FAIL  audio probe, see build/audio-probe-test.log"
+    tail -n 30 "$ROOT/build/audio-probe-test.log" >&2
+    exit 1
+fi
+
 # Boot from the real GPT/FAT image so AHCI and the GPT parser run against the
 # same block device that a USB stick would expose.
 "$ROOT/scripts/make-image.sh" >/dev/null || exit 1

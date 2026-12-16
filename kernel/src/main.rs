@@ -38,6 +38,7 @@ mod acpi;
 mod ahci;
 mod apic;
 mod arch;
+mod audio;
 mod auth_gate;
 mod bench;
 mod block;
@@ -878,6 +879,46 @@ fn kernel_main() -> usize {
                 net::BOOT_PING_COUNT
             );
         }
+    }
+
+    // Intel HD Audio output: find the controller, probe the codec and play a
+    // short boot beep when an analog output path came up. A missing controller
+    // or codec logs one line and leaves the rest of the boot untouched.
+    let audio = audio::init();
+    if audio.found {
+        kprintln!(
+            "[audio] controller  Intel HDA {:04x}:{:04x} at {:02x}:{:02x}.{} | BAR0 {:#x} | GCAP {:#06x}",
+            audio.vendor,
+            audio.device_id,
+            audio.bus,
+            audio.device,
+            audio.function,
+            audio.bar,
+            audio.gcap
+        );
+    } else {
+        kprintln!("[audio] controller  none | {}", audio.error);
+    }
+    if audio.ready {
+        kprintln!(
+            "[audio] codec       cad {} | afg {} dac {} pin {} ({}) | path {} | gain {} | 48000 Hz 16-bit stereo | interrupts masked, LPIB polled",
+            audio.codec_address,
+            audio.function_nid,
+            audio.dac_nid,
+            audio.pin_nid,
+            audio.pin_name,
+            audio.path_len,
+            audio.gain
+        );
+        match audio::play_tone(audio::BOOT_BEEP_HZ, audio::BOOT_BEEP_MS) {
+            Ok(beep) => kprintln!(
+                "[audio] boot beep   {} Hz {} ms | frames {} | refills {} | {} ms | ok",
+                beep.hz, beep.ms, beep.frames, beep.refills, beep.elapsed_ms
+            ),
+            Err(error) => kprintln!("[audio] boot beep   failed: {}", error),
+        }
+    } else if audio.found {
+        kprintln!("[audio] output      unavailable: {}", audio.error);
     }
 
     // M7e: the browser, stage 1, with HTTPS. Its pure parts run as a self-test on
