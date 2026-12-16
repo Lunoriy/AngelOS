@@ -129,6 +129,45 @@ pub fn register_window_bytes(
 }
 
 // ---------------------------------------------------------------------------
+// Command and event TRB helpers
+// ---------------------------------------------------------------------------
+
+/// Bit 0 of CRCR is the Ring Cycle State (RCS), which starts as one.
+pub const COMMAND_RING_RCS: u64 = 1;
+/// TRB cycle bit and type field in the control dword.
+pub const TRB_CYCLE_BIT: u32 = 1;
+pub const TRB_TYPE_SHIFT: u32 = 10;
+pub const TRB_TYPE_MASK: u32 = 0x3F;
+/// Command Completion Event type, from the xHCI event TRB types.
+pub const EVENT_COMMAND_COMPLETION: u32 = 33;
+
+/// Build the value written to CRCR: the command ring pointer in bits 63:4
+/// (the low four bits are reserved) plus RCS=1.
+pub fn command_ring_crcr(base: u64) -> u64 {
+    (base & !0xF) | COMMAND_RING_RCS
+}
+
+/// Build the control dword of a command TRB: TRB type in bits 15:10, Slot ID
+/// in bits 31:24, and no reserved flags. The producer adds the cycle bit.
+pub fn command_trb_control(trb_type: u32, slot: u8) -> u32 {
+    ((trb_type & TRB_TYPE_MASK) << TRB_TYPE_SHIFT) | ((slot as u32) << 24)
+}
+
+/// True when an event ring TRB belongs to the consumer's current cycle state.
+pub fn event_trb_ready(control: u32, consumer_cycle: bool) -> bool {
+    (control & TRB_CYCLE_BIT != 0) == consumer_cycle
+}
+
+/// Decode a Command Completion Event. `Some((code, slot))` only for an event
+/// whose type is Command Completion; other event types return `None`.
+pub fn command_completion(status: u32, control: u32) -> Option<(u32, u8)> {
+    if ((control >> TRB_TYPE_SHIFT) & TRB_TYPE_MASK) != EVENT_COMMAND_COMPLETION {
+        return None;
+    }
+    Some((status >> 24, (control >> 24) as u8))
+}
+
+// ---------------------------------------------------------------------------
 // Ring pointers
 // ---------------------------------------------------------------------------
 
@@ -321,11 +360,9 @@ pub fn usage_to_make(usage: u8) -> Option<u8> {
 pub struct Decoder {
     shift: bool,
     control: bool,
-    alt: bool,
-    altgr: bool,
     caps: bool,
     previous: [u8; 6],
-    queue: [u8; 32],
+    queue: [u8; 8],
     head: u8,
     len: u8,
     rollovers: u32,
@@ -337,11 +374,9 @@ impl Decoder {
         Decoder {
             shift: false,
             control: false,
-            alt: false,
-            altgr: false,
             caps: false,
             previous: [0; 6],
-            queue: [0; 32],
+            queue: [0; 8],
             head: 0,
             len: 0,
             rollovers: 0,
@@ -355,10 +390,6 @@ impl Decoder {
 
     pub fn control(&self) -> bool {
         self.control
-    }
-
-    pub fn altgr(&self) -> bool {
-        self.altgr
     }
 
     pub fn caps(&self) -> bool {
@@ -405,9 +436,6 @@ impl Decoder {
         let modifiers = report[0];
         self.shift = modifiers & 0x22 != 0;
         self.control = modifiers & 0x11 != 0;
-        // HID modifier bit 2 is left Alt; bit 6 is right Alt (AltGr).
-        self.alt = modifiers & 0x04 != 0;
-        self.altgr = modifiers & 0x40 != 0;
 
         let mut keys = [0u8; 6];
         keys.copy_from_slice(&report[2..8]);
@@ -456,26 +484,14 @@ impl Decoder {
                 }
                 _ => {
                     if let Some(make) = usage_to_make(key) {
-                        if keymap::is_switch_combo(make, self.control, self.alt, self.altgr) {
-                            keymap::toggle_and_save();
-                            continue;
-                        }
                         if let Some(sequence) = keymap::sequence_for_make(make) {
                             for byte in sequence {
                                 self.push(*byte);
                             }
-                        } else {
-                            let mods = keymap::Mods {
-                                shift: self.shift,
-                                caps: self.caps,
-                                control: self.control,
-                                altgr: self.altgr,
-                            };
-                            let mut encoded = [0u8; 4];
-                            let count = keymap::encode_key(keymap::current(), make, mods, &mut encoded);
-                            for byte in &encoded[..count] {
-                                self.push(*byte);
-                            }
+                        } else if let Some(byte) =
+                            keymap::byte_for_make(make, self.shift, self.caps, self.control)
+                        {
+                            self.push(byte);
                         }
                     }
                 }

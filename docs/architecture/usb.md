@@ -50,7 +50,14 @@ prints one line per state it reaches:
 2. `reset` — `USBSTS.CNR` cleared after `USBCMD.HCRST`, and `USBSTS.HCH` reads 1
    again. A controller that never clears `CNR` stops here.
 3. `memory` — command ring, event ring, event ring segment table, device context
-   base address array and, when requested, the scratchpad array.
+   base address array and, when requested, the scratchpad array. `DCBAAP`,
+   `CRCR` (command ring pointer plus `RCS=1`) and the runtime interrupter 0
+   registers are programmed here. Interrupter 0 starts at `RTSOFF + 0x20`, not
+   at `RTSOFF`: `IMAN=0x20`, `ERSTSZ=0x28`, `ERSTBA=0x30`, `ERDP=0x38`. The
+   controller ignores writes before the `+0x20` base, which would leave the
+   event ring segment size at zero and drop every Command Completion Event.
+   The event ring is polled with a bounded deadline; `IMAN` stays zero and
+   `USBCMD.INTE` is clear, so no interrupt is trusted as the completion path.
 4. `running` — `USBCMD.RS` was set and `USBSTS.HCH` cleared within the deadline.
 5. `port N` — a root port reported a device, and its reset produced
    `PORTSC.PRC` and `PORTSC.PED` with a speed. The configuration descriptor
@@ -73,6 +80,10 @@ Then, on the first input poll, the scan prints:
 6. `port N` — a root port reported a device, and its reset produced
    `PORTSC.PRC` and `PORTSC.PED` with a speed.
 7. `slot` — Enable Slot returned a slot and Address Device produced the address.
+   A USB 2 device then gets Reset Device; the Reset Device command returns the
+   slot to the Default state, so the driver issues Address Device again before
+   Configure Endpoint. Configure Endpoint otherwise fails with a Context State
+   Error.
 8. `config` / `endpoint` — a HID boot interface was selected, set to boot
    protocol, and its interrupt IN endpoint was configured.
 9. `keyboard` or `mouse` — the endpoint is armed on its first report buffer.
@@ -84,6 +95,16 @@ USB is off and the boot continues with PS/2 and the console. The BAR0 register
 window is computed from the offsets in the capability block and capped at
 1 MiB; a bad offset block can never make the page-table walker map a huge
 range.
+`kernel/src/xhci.rs`). A wait timeout prints which register did not change, the
+value that was expected and the bound that expired. A command timeout prints
+the command name and type, the command ring base and TRB address, the doorbell
+0 write (`doorbell0 0x0`) and register address, the `CRCR` readback, and the
+last consumed event TRB (index, parameter, status, control, type, completion
+code) or `none consumed since reset`. The driver then clears `USBCMD.RS` with a
+bounded wait for `USBSTS.HCH` and prints `disabled`: USB is off and the boot
+continues with PS/2 and the console. The BAR0 register window is computed from
+the offsets in the capability block and capped at 1 MiB; a bad offset block can
+never make the page-table walker map a huge range.
 
 The port scan does not stop at the first device. It walks every root port and
 keeps each device that fits the table: a keyboard, a mouse and up to two sticks
@@ -183,6 +204,13 @@ a plug or a pull without a reboot:
 
 `usb info` prints the same device list before the stick details.
 
+The endpoint 0 control ring page is reused by each enumeration, so the driver
+zeroes it before writing the new Link TRB and resets the producer index to slot
+0 with cycle 1. Without that clear the controller continues from the new
+device's control TRBs into the old device's stale TRBs, which overwrite the
+shared descriptor buffer. Descriptor bytes are copied from the DMA page with
+volatile loads, for the same reason: the device writes that buffer asynchronously.
+
 ## The boot mouse report
 
 The mouse is put into boot protocol with `SET_PROTOCOL (0x0B)` and an indefinite
@@ -247,6 +275,11 @@ rollover report, a held key and arrow keys; the enqueue and dequeue pointer wrap
 including the Link TRB cycle; that both wait helpers stop at their bound; that a
 timed-out bounded wait disables the controller; and that the BAR0 register
 window is relative to the BAR and rejects oversized capability offsets.
+timed-out bounded wait disables the controller; that the BAR0 register window is
+relative to the BAR and rejects oversized capability offsets; and the command
+ring/event ring path: `CRCR` pointer plus `RCS`, command TRB type/slot/cycle
+layout, producer wrap with the Link TRB, event consumer cycle matching across a
+wrap, and Command Completion Event decoding of completion code and slot id.
 
 Proven on a host (`tests/xhci_mouse.rs`): the three-byte report for a positive
 move, a negative move and the extreme steps `0x7F` and `0x80`; the three button
@@ -284,6 +317,26 @@ path: no port status event from a real plug or pull has been handled, Disable
 Slot has never run against hardware, and no device has been enumerated after the
 shell started. Expect the first real boot to need fixes in the TRB flags, the
 port power sequence and the report length of the mouse.
+Proven under QEMU + OVMF without a disk:
+
+* `-device qemu-xhci -device usb-kbd` — the keyboard is addressed, its device
+  and configuration descriptors are read, boot protocol is set, the interrupt
+  IN endpoint is configured and armed, a key press is logged by the USB HID
+  path, and the shell prompt accepts a command typed through the USB keyboard.
+* `-device qemu-xhci -device usb-mouse` — the mouse is addressed, its
+  descriptors are read, boot protocol is set, a monitor-driven move and click
+  arrive as a three-byte report and print `[mouse] click`, and the shell prompt
+  is reached.
+* `-device qemu-xhci` with no device — the controller runs, reports no device on
+  any root port, and the shell prompt is still reached.
+* `-device qemu-xhci -device usb-kbd -device usb-mouse` — both devices are
+  enumerated on separate slots, the keyboard types a shell command and the
+  mouse report and click arrive.
+
+Still not proven: real xHCI silicon, firmware handoff quirks, SuperSpeed ports,
+USB 3 hubs, port power timing, physical HID devices and interrupt delivery. The
+QEMU proof uses polling with interrupts masked; a real controller's interrupt
+route and hardware timing still need a test on real hardware.
 
 ## Limits
 

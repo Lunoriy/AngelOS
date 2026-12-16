@@ -20,8 +20,10 @@ mod xhci_core;
 
 use keymap::byte_for_make;
 use xhci_core::{
-    register_window_bytes, wait_until, Deadline, Decoder, Ring, SpinBudget, MAX_REGISTER_BYTES,
-    REPORT_BYTES,
+    command_completion, command_ring_crcr, command_trb_control, event_trb_ready,
+    register_window_bytes, wait_until, Consumer, Deadline, Decoder, Ring, SpinBudget,
+    EVENT_COMMAND_COMPLETION, MAX_REGISTER_BYTES, REPORT_BYTES, TRB_CYCLE_BIT, TRB_TYPE_MASK,
+    TRB_TYPE_SHIFT,
 };
 
 /// Build the eight-byte boot report the decoder expects.
@@ -211,6 +213,76 @@ fn dequeue_pointer_wraps_and_flips_the_consumer_cycle() {
     assert!(!consumer.advance());
     assert!(consumer.advance());
     assert_eq!(consumer.slot(), (0, true));
+}
+
+#[test]
+fn command_ring_and_event_ring_complete_a_command() {
+    // The command ring pointer in CRCR keeps RCS=1 in bit 0 and clears the
+    // reserved low four bits; the controller needs both before doorbell 0.
+    let base = 0x4b0c000u64;
+    assert_eq!(command_ring_crcr(base), 0x4b0c001);
+    assert_eq!(command_ring_crcr(base | 0xF), 0x4b0c001);
+
+    // Enable Slot: command TRB type 9, slot 0, interrupt-on-completion clear,
+    // cycle bit 1. The slot id field is bits 31:24 and the type is bits 15:10.
+    let enable = command_trb_control(9, 0) | TRB_CYCLE_BIT;
+    assert_eq!(enable, 0x0000_2401);
+    // Configure Endpoint: command TRB type 12, slot 1.
+    assert_eq!(command_trb_control(12, 1), 0x0100_3000);
+    assert_eq!(command_trb_control(0, 0) & !0x3F, 0);
+
+    // Producer publishes on the command ring with its current cycle state. On
+    // the wrap the Link TRB is written with the finished cycle and the next
+    // command carries the flipped producer cycle.
+    let mut producer = Ring::new(4);
+    let mut commands = [0u32; 4];
+    let (index, cycle) = producer.slot();
+    commands[index as usize] = command_trb_control(9, 0) | (cycle as u32);
+    assert_eq!(commands[0] & TRB_CYCLE_BIT, 1);
+    assert_eq!(producer.advance(), None);
+    assert_eq!(producer.advance(), None);
+    let link = producer.advance().expect("slot 2 advances to the Link TRB");
+    assert_eq!(link, (3, true));
+    assert_eq!(producer.slot(), (0, false));
+    commands[3] = (1 << 2) | (6 << 16) | (link.1 as u32); // TC and Link type
+    let (index, cycle) = producer.slot();
+    commands[index as usize] = command_trb_control(12, 1) | (cycle as u32);
+    assert_eq!(commands[3] & TRB_CYCLE_BIT, 1);
+    assert_eq!(commands[0] & TRB_CYCLE_BIT, 0);
+
+    // The event ring has no Link TRB; the consumer cycle flips on wrap. A
+    // Command Completion Event (type 33) at the current consumer slot is ready,
+    // and the decoder returns its completion code and slot id.
+    let mut consumer = Consumer::new(4);
+    let mut events = [0u32; 4];
+    let (index, cycle) = consumer.slot();
+    let completion = ((EVENT_COMMAND_COMPLETION & TRB_TYPE_MASK) << TRB_TYPE_SHIFT)
+        | (1u32 << 24)
+        | (cycle as u32);
+    events[index as usize] = completion;
+    assert!(event_trb_ready(events[0], cycle));
+    assert!(!event_trb_ready(events[0], !cycle));
+    assert_eq!(command_completion(0x0100_0000, events[0]), Some((1, 1)));
+    assert_eq!(command_completion(0x1300_0000, events[0]), Some((0x13, 1)));
+    // A Transfer Event (type 32) on the event ring is not a command completion.
+    let transfer = ((32u32 & TRB_TYPE_MASK) << TRB_TYPE_SHIFT) | (3u32 << 16) | 1;
+    assert_eq!(command_completion(0x0100_0000, transfer), None);
+
+    // Four events wrap the consumer: stale cycle entries are skipped and the
+    // next event written with the flipped cycle state is consumed.
+    assert!(!consumer.advance());
+    assert!(!consumer.advance());
+    assert!(!consumer.advance());
+    assert!(consumer.advance());
+    let (index, cycle) = consumer.slot();
+    assert_eq!((index, cycle), (0, false));
+    assert!(!event_trb_ready(events[0], cycle));
+    let next = ((EVENT_COMMAND_COMPLETION & TRB_TYPE_MASK) << TRB_TYPE_SHIFT)
+        | (1u32 << 24)
+        | (cycle as u32);
+    events[index as usize] = next;
+    assert!(event_trb_ready(events[0], cycle));
+    assert_eq!(command_completion(0x0100_0000, next), Some((1, 1)));
 }
 
 #[test]
