@@ -9,6 +9,21 @@ struct Transfer {
     residual: u32,
 }
 
+/// Disable the controller after a bounded wait expired or the register window
+/// could not be mapped. USB is then unavailable, but the machine keeps booting
+/// to the login prompt and the shell.
+fn disable(ctl: &mut Controller, state: &'static str, error: &'static str) -> Info {
+    ctl.ready = false;
+    ctl.enumerated = true;
+    unsafe {
+        INFO.running = false;
+    }
+    set_state(state);
+    fail(error);
+    kprintln!("[ xhci ] disabled   controller off; USB is unavailable and the boot continues");
+    info()
+}
+
 struct Controller {
     base: u64,
     op: u64,
@@ -47,6 +62,8 @@ struct Controller {
     /// set in PORTSC and is picked up by `poll_port_changes` afterwards.
     in_port_handler: bool,
     ready: bool,
+    /// True once the root-port scan has run (or the controller was disabled).
+    enumerated: bool,
     live: bool,
     mouse_live: bool,
     command_code: u32,
@@ -82,6 +99,7 @@ impl Controller {
             scan_done: false,
             in_port_handler: false,
             ready: false,
+            enumerated: false,
             live: false,
             mouse_live: false,
             command_code: 0,
@@ -133,14 +151,15 @@ impl Controller {
     fn wait_bits(&self, base: u64, offset: u64, mask: u32, set: bool, micros: u64) -> Option<u64> {
         let start = tsc();
         let deadline = Deadline::after(start, cpu::info().tsc_hz, micros);
-        loop {
-            if (self.read32(base, offset) & mask != 0) == set {
-                return Some(elapsed_us(start));
-            }
-            if deadline.reached(tsc()) {
-                return None;
-            }
-            core::hint::spin_loop();
+        let ready = wait_until(
+            deadline,
+            || (self.read32(base, offset) & mask != 0) == set,
+            tsc,
+        );
+        if ready {
+            Some(elapsed_us(start))
+        } else {
+            None
         }
     }
 

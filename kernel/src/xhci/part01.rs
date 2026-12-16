@@ -30,7 +30,8 @@ use self::usb_hotplug::{
 };
 use self::usb_msc::{Exchange, Link};
 use crate::xhci_core::{
-    decode_mouse_report, Consumer, Deadline, Decoder, MouseEvent, MouseQueue, Ring, REPORT_BYTES,
+    decode_mouse_report, register_window_bytes, wait_until, Consumer, Deadline, Decoder, MouseEvent,
+    MouseQueue, Ring, PORT_BASE, PORT_STRIDE, REPORT_BYTES,
 };
 
 
@@ -50,8 +51,6 @@ const DNCTRL: u64 = 0x14;
 const CRCR: u64 = 0x18;
 const DCBAAP: u64 = 0x30;
 const CONFIG: u64 = 0x38;
-const PORT_BASE: u64 = 0x400;
-const PORT_STRIDE: u64 = 0x10;
 
 const IMAN: u64 = 0x00;
 const ERSTSZ: u64 = 0x08;

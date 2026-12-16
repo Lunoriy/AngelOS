@@ -1,27 +1,22 @@
-branch=k-useradmin
-base=651009df40ec2387ca1175cce1e489bf4c4b2667
+branch=k-xhci-boot
+base=df1c1fc8cc8190e4789d8ac0f259f1316c945e2a
 reapply=false
-Switched to a new branch 'integrate/k-useradmin'
+Switched to a new branch 'integrate/k-xhci-boot'
 M	build/gates.txt
-branch 'integrate/k-useradmin' set up to track 'origin/main'.
+branch 'integrate/k-xhci-boot' set up to track 'origin/main'.
 checkout code=0
-Auto-merging docs/LOGIN.md
-CONFLICT (content): Merge conflict in docs/LOGIN.md
-Auto-merging docs/README.md
-Auto-merging kernel/src/shell.rs
-CONFLICT (content): Merge conflict in kernel/src/shell.rs
-Auto-merging kernel/src/users.rs
-Auto-merging scripts/test.sh
+Auto-merging docs/architecture/usb.md
+CONFLICT (content): Merge conflict in docs/architecture/usb.md
+Auto-merging kernel/src/xhci.rs
+CONFLICT (content): Merge conflict in kernel/src/xhci.rs
+Auto-merging kernel/src/xhci_core.rs
 Automatic merge failed; fix conflicts and then commit the result.
 merge code=1
-unmerged: docs/LOGIN.md kernel/src/shell.rs
+unmerged: docs/architecture/usb.md kernel/src/xhci.rs
 main.rs: no conflict
-md union docs/LOGIN.md code=0
+md union docs/architecture/usb.md code=0
 Updated 1 path from the index
-theirs kernel/src/shell.rs code=0
+theirs kernel/src/xhci.rs code=0
 commit code=0
-head is now 3b93126
-3b93126 feat: add, remove and password accounts from the shell
-stage gates
-gate check=0 build=0 docs=0 smoke=0
-stage record
+head is now 8225dc1
+8225dc1 Fix the xHCI boot hang with a QEMU xHCI controller

@@ -27,17 +27,17 @@ pub fn init() -> Info {
         INFO.bar = bar;
     }
     if device.bar_io[0] || bar == 0 {
-        set_state("no register window");
-        fail("xHCI BAR0 is not a memory BAR");
-        return info();
+        return disable(ctl, "no register window", "xHCI BAR0 is not a memory BAR");
     }
     enable_bus_master(&device);
     // The capability block is the first page; the rest is mapped after the
     // controller has told us how large it is.
     if !paging::map_mmio(bar, CONFIG_BYTES as usize) {
-        set_state("not mapped");
-        fail("xHCI register window could not be mapped uncached");
-        return info();
+        return disable(
+            ctl,
+            "not mapped",
+            "xHCI register window could not be mapped uncached",
+        );
     }
 
     let base = bar;
@@ -45,27 +45,40 @@ pub fn init() -> Info {
     let hcsparams1 = ctl.read32(base, HCSPARAMS1);
     let max_slots = (hcsparams1 & 0xFF) as u8;
     let max_intrs = ((hcsparams1 >> 8) & 0xFF) as u8;
-    let ports = ((hcsparams1 >> 16) & 0xFF) as u8;
+    // xHCI HCSPARAMS1: MaxSlots [7:0], MaxIntrs [15:8], MaxPorts [31:24].
+    let ports = ((hcsparams1 >> 24) & 0xFF) as u8;
     let hcsparams2 = ctl.read32(base, HCSPARAMS2);
     let scratchpad = (hcsparams2 >> 16) & 0x1F | (((hcsparams2 >> 21) & 0x1F) << 5);
-    let dboff = ctl.read32(base, DBOFF) as u64;
-    let rtsoff = ctl.read32(base, RTSOFF) as u64;
+    let dboff_raw = ctl.read32(base, DBOFF);
+    let rtsoff_raw = ctl.read32(base, RTSOFF);
+    let dboff = dboff_raw as u64;
+    let rtsoff = rtsoff_raw as u64;
     let version = ctl.read32(base, HCIVERSION) as u16;
     let op = base + caplength;
     let rt = base + rtsoff;
     let db = base + dboff;
 
-    let needed = core::cmp::max(
-        core::cmp::max(rt + 0x40, db + (max_slots as u64 + 1) * 4),
-        PORT_BASE + ports as u64 * PORT_STRIDE + 0x10,
-    );
-    let needed = (needed + 0xFFF) & !0xFFF;
+    // `rtsoff` and `dboff` are offsets from BAR0, not addresses. Keep the
+    // calculation in BAR-relative bytes and reject an offset block outside
+    // the bounded window.
+    let needed = match register_window_bytes(caplength as u8, rtsoff_raw, dboff_raw, max_slots, ports) {
+        Some(needed) => needed,
+        None => {
+            return disable(
+                ctl,
+                "bad register window",
+                "xHCI capability block reports offsets outside the bounded MMIO window",
+            )
+        }
+    };
     if needed > CONFIG_BYTES
         && !paging::map_mmio(base + CONFIG_BYTES, (needed - CONFIG_BYTES) as usize)
     {
-        set_state("not mapped");
-        fail("xHCI register window above the first page could not be mapped");
-        return info();
+        return disable(
+            ctl,
+            "not mapped",
+            "xHCI register window above the first page could not be mapped",
+        );
     }
 
     ctl.base = base;
@@ -97,11 +110,7 @@ pub fn init() -> Info {
 
     let status = match reset_controller(ctl) {
         Ok(status) => status,
-        Err(error) => {
-            set_state("reset failed");
-            fail(error);
-            return info();
-        }
+        Err(error) => return disable(ctl, "reset failed", error),
     };
     let halted = status & USBSTS_HCH != 0;
     unsafe {
@@ -119,9 +128,7 @@ pub fn init() -> Info {
     );
 
     if let Err(error) = program_structures(ctl, scratchpad) {
-        set_state("structures failed");
-        fail(error);
-        return info();
+        return disable(ctl, "structures failed", error);
     }
     kprintln!(
         "[ xhci ] memory      command ring {:#x} | event ring {:#x} | ERST {:#x} | DCBAA {:#x}",
@@ -133,11 +140,7 @@ pub fn init() -> Info {
 
     let elapsed = match start_controller(ctl) {
         Ok(elapsed) => elapsed,
-        Err(error) => {
-            set_state("not running");
-            fail(error);
-            return info();
-        }
+        Err(error) => return disable(ctl, "not running", error),
     };
     ctl.ready = true;
     unsafe {
@@ -149,8 +152,19 @@ pub fn init() -> Info {
         ctl.status()
     );
 
-    set_state("running");
+    set_state("running, enumerate deferred");
+    // Root-port enumeration is deliberately off the boot path: a controller
+    // that answers reset but stalls on a port can only delay the first input
+    // poll after boot, never the boot log, the login prompt or the scheduler.
+    // Every wait inside the scan has a deadline; a timeout disables the
+    // controller and returns, so the shell still starts.
+    kprintln!("[ xhci ] deferred    root-port enumeration runs on the first input poll");
+    info()
+}
 
+/// Walk the root ports once, after boot, and arm at most one keyboard and one
+/// mouse. A timeout disables the controller and returns; boot continues.
+fn scan_ports(ctl: &mut Controller) -> Info {
     let mut port = 1u8;
     let mut connected = 0u8;
     while port <= ctl.ports {
@@ -173,7 +187,7 @@ pub fn init() -> Info {
                     );
                 }
                 Err(error) => {
-                    fail(error);
+                    return disable(ctl, "disabled", error);
                 }
             }
         }
@@ -224,6 +238,18 @@ pub fn init() -> Info {
     // stick was found: its geometry is already in the `storage` line above.
     usb_storage::init();
     info()
+}
+
+/// Run the deferred root-port scan on the first input poll after boot. The
+/// boot path only resets and starts the controller; nothing here can hold the
+/// login prompt or the scheduler, and a controller that fails during the scan
+/// is disabled by `disable`.
+fn ensure_enumerated(ctl: &mut Controller) {
+    if !ctl.ready || ctl.enumerated {
+        return;
+    }
+    ctl.enumerated = true;
+    scan_ports(ctl);
 }
 
 /// What one attached root port turned out to be, plus the device index the
@@ -587,6 +613,10 @@ pub fn try_read() -> Option<u8> {
     if !ctl.ready {
         return None;
     }
+    ensure_enumerated(ctl);
+    if !ctl.ready {
+        return None;
+    }
     if let Some(byte) = ctl.decoder.pop() {
         ctl.live = true;
         unsafe {
@@ -612,6 +642,10 @@ pub fn try_read() -> Option<u8> {
 /// calls. Reports shorter than three bytes are counted and dropped.
 pub fn try_mouse() -> Option<MouseEvent> {
     let ctl = controller();
+    if !ctl.ready {
+        return None;
+    }
+    ensure_enumerated(ctl);
     if !ctl.ready || ctl.mouse_device == NO_DEVICE {
         return None;
     }
