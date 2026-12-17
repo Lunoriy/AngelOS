@@ -1,33 +1,18 @@
-branch=p7-browser
-base=64957fd99588266258795a36af56210e78bdf82c
+branch=p7-browser-b1
+base=c65cbf7be84c3ffa6938e45c7d7e7679e0771730
 reapply=false
-Switched to a new branch 'integrate/p7-browser'
+Switched to a new branch 'integrate/p7-browser-b1'
 M	build/gates.txt
-branch 'integrate/p7-browser' set up to track 'origin/main'.
+branch 'integrate/p7-browser-b1' set up to track 'origin/main'.
 checkout code=0
-Auto-merging kernel/src/gfx/mod.rs
-Auto-merging kernel/src/input.rs
-Auto-merging kernel/src/main.rs
-Auto-merging kernel/src/shell/part02.rs
-Auto-merging kernel/src/shell/part12.rs
-Auto-merging kernel/src/syscall.rs
-CONFLICT (content): Merge conflict in kernel/src/syscall.rs
-Auto-merging kernel/src/user.rs
-Auto-merging scripts/build-user.sh
-Auto-merging scripts/smoke.sh
-CONFLICT (content): Merge conflict in scripts/smoke.sh
-Auto-merging scripts/test.sh
-Automatic merge failed; fix conflicts and then commit the result.
-merge code=1
-unmerged: kernel/src/syscall.rs scripts/smoke.sh
+Auto-merging tests/browser_local.rs
+Automatic merge went well; stopped before committing as requested
+merge code=0
+unmerged: 
 main.rs: no conflict
-Updated 1 path from the index
-theirs kernel/src/syscall.rs code=0
-Updated 1 path from the index
-theirs scripts/smoke.sh code=0
 commit code=0
-head is now 624f426
-624f426 feat(browser): merge p7-browser
+head is now 8e93d83
+8e93d83 feat(browser): merge p7-browser-b1 into main
 stage gates
 gate check=0 build=0 docs=0 smoke=0
 stage record
