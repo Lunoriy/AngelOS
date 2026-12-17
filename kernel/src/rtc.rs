@@ -798,7 +798,12 @@ pub mod settings {
             zone,
             minutes
         );
-        write_text(&text)?;
+        let merged = match read_text() {
+            Some(existing) => crate::settings::merge_preserving(&existing,
+                &["timezone", "timezone_offset_minutes"], &text),
+            None => text,
+        };
+        write_text(&merged)?;
         super::set_offset_minutes(minutes);
         LOADED.store(true, Ordering::Relaxed);
         Ok(minutes)

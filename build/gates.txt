@@ -1,17 +1,14 @@
-branch=p7-browser-b2
-base=cf45fde30c4f14e8120be20065872d11b43a8c73
+branch=ui-hyprland
+base=97a1cff12e3f32f8194ab0ef39ffd1fed31cca69
 reapply=false
-Switched to a new branch 'integrate/p7-browser-b2'
+Switched to a new branch 'integrate/ui-hyprland'
 M	build/gates.txt
-branch 'integrate/p7-browser-b2' set up to track 'origin/main'.
+branch 'integrate/ui-hyprland' set up to track 'origin/main'.
 checkout code=0
 Automatic merge went well; stopped before committing as requested
 merge code=0
 unmerged: 
 main.rs: no conflict
 commit code=0
-head is now 1c23c84
-1c23c84 feat(browser): merge p7-browser-b2 (OCSP revocation and TLS coverage B2)
-stage gates
-gate check=0 build=0 docs=0 smoke=0
-stage record
+head is now e6d8970
+e6d8970 feat(desktop): glass polish pass for terminals, tiling and top bar

@@ -805,6 +805,9 @@ pub fn run() -> ! {
         }
     }
     loop {
+        if crate::gfx::desktop::take_logout_request() {
+            logout_session();
+        }
         print_prompt();
         let len = match shell().read_line() {
             Some(len) => len,
@@ -816,4 +819,48 @@ pub fn run() -> ! {
         shell().history_add(len);
         execute(line_text(len));
     }
+}
+
+fn logout_session() {
+    let uid = users::shell_uid();
+    crate::gfx::desktop::stop();
+    if let Some(compositor) = crate::gfx::platform::compositor() {
+        crate::terminal::platform::unbind(compositor);
+    }
+    crate::auth_gate::lock_after_logout();
+    crate::notifications::reset();
+    let blank = crate::settings::Settings { wallpaper: crate::settings::Wallpaper::Solid,
+        ..crate::settings::DEFAULT };
+    crate::wallpaper::boot::apply(&blank);
+    if uid != 0 {
+        for index in 0..process::MAX_PROCESSES {
+            if process::state(index) != process::FREE
+                && process::effective_credentials(index).is_some_and(|creds| creds.uid == uid) {
+                sched::kill_process(index, 143);
+            }
+        }
+    }
+    shell().history = [[0; HISTORY_LEN]; HISTORY_MAX];
+    shell().history_len = [0; HISTORY_MAX];
+    shell().history_count = 0;
+    shell().history_pos = 0;
+    shell().config = None;
+    line_slice().fill(0);
+    let _ = vfs::chdir("/", 0, 0);
+    let _ = users::switch_shell("root");
+    let mut console = login::TerminalConsole::new();
+    let mut accounts = users::Session;
+    loop {
+        if !serial::present() {
+            if let crate::login_screen::paint::Outcome::Signed =
+                crate::login_screen::paint::run(crate::VERSION, &mut accounts, users::now_secs) {
+                break;
+            }
+        }
+        if login::run(&mut console, &mut accounts, users::now_secs,
+            |seconds| sched::sleep_ms(seconds.saturating_mul(1000))) { break; }
+    }
+    crate::auth_gate::unlock_after_login();
+    if !crate::gfx::desktop::start() { let _ = crate::terminal::platform::init(); }
+    reload_config(true);
 }

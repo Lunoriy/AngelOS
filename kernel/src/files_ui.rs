@@ -77,7 +77,8 @@ impl Canvas for TileCanvas<'_> {
         self.surface.set_blur_radius(gfx::tokens::BLUR_RADIUS);
         let area = Rect::new(0, 0, self.rect.width, self.rect.height);
         if self.surface.shadow {
-            self.surface.fill_round_rect(area, gfx::tokens::FLOAT_RADIUS,
+            let corners = crate::gfx::desktop::corner_setting();
+            self.surface.fill_round_rect(area, corners.radius(),
                 gfx::tokens::GLASS_TINT);
         } else {
             self.surface.fill_rect(area, gfx::tokens::GLASS_TINT);

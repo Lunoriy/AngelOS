@@ -389,6 +389,14 @@ fn reload_config(initial: bool) -> bool {
         style.accent = neutral << 16 | neutral << 8 | neutral;
         terminal.set_style(style);
     }
+    let choice = next.corners.map(|corners| match corners {
+        config::CornerStyle::Rounded => crate::settings::Corners::Rounded,
+        config::CornerStyle::Square => crate::settings::Corners::Square,
+    });
+    crate::gfx::desktop::set_corner_override(choice);
+    crate::terminal::platform::apply_corners(choice.unwrap_or_else(||
+        crate::settings::load(&mut crate::settings::FileStore).corners));
+    crate::gfx::desktop::repaint_files();
     shell().config = Some(next);
     if shell_ref().config.as_ref().is_some_and(|config| !config.env.is_empty()) {
         crate::kprintln!("[shell] config    child process environment is not available in the recovery shell");

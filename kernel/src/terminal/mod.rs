@@ -195,32 +195,7 @@ pub fn corner_coverage(
     bottom: i32,
     radius: i32,
 ) -> u32 {
-    if x < left || x >= right || y < top || y >= bottom {
-        return 0;
-    }
-    let inner_left = left + radius;
-    let inner_right = right - radius;
-    let inner_top = top + radius;
-    let inner_bottom = bottom - radius;
-    if (x >= inner_left && x < inner_right) || (y >= inner_top && y < inner_bottom) {
-        return 255;
-    }
-    let centre_x = if x < inner_left { inner_left } else { inner_right };
-    let centre_y = if y < inner_top { inner_top } else { inner_bottom };
-    let radius_squared = (radius * radius) as i64;
-    let mut hits = 0u32;
-    for sample_y in 0..4 {
-        for sample_x in 0..4 {
-            // Sample positions relative to the corner centre, scaled by 8 so a
-            // quarter-pixel grid stays integer.
-            let dx = (x * 8 + sample_x * 2 + 1) - centre_x * 8;
-            let dy = (y * 8 + sample_y * 2 + 1) - centre_y * 8;
-            if (dx * dx + dy * dy) as i64 <= radius_squared * 64 {
-                hits += 1;
-            }
-        }
-    }
-    hits * 255 / 16
+    gfx::round_rect_coverage(x, y, left, top, right, bottom, radius, gfx::CORNER_ALL)
 }
 
 // ---------------------------------------------------------------------------

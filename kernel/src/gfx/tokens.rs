@@ -17,6 +17,8 @@ pub const TOPBAR_HEIGHT: i32 = 32;
 pub const FLOAT_TITLE_HEIGHT: i32 = 28;
 pub const FOCUS_WIDTH: i32 = 1;
 pub const TERMINAL_PADDING: i32 = 8;
+pub const LOGICAL_DPI: i32 = 96;
+pub const fn millimetres_to_px(mm: i32) -> i32 { (mm * LOGICAL_DPI * 10 + 127) / 254 }
 pub const SHADOW_ALPHA: u8 = 96;
 pub const SHADOW_OFFSET_Y: i32 = 8;
 pub const SHADOW_RADIUS: i32 = 16;

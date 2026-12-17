@@ -1,6 +1,11 @@
 use super::{platform, Compositor, Rect};
-use super::wm::{AppHost, AppKind, Axis, Direction, InputEvent, MinSize, Mode, WindowId};
+use super::wm::{AppHost, AppKind, Axis, Direction, InputEvent, MinSize, Mode, PanelAction, WindowId};
 use crate::{auth_gate, files_ui, terminal};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+static LOGOUT_REQUESTED: AtomicBool = AtomicBool::new(false);
+static CORNER_OVERRIDE: AtomicU8 = AtomicU8::new(0);
+static BASE_CORNERS: AtomicU8 = AtomicU8::new(0);
 
 struct Desktop {
     host: AppHost,
@@ -8,6 +13,7 @@ struct Desktop {
     files: Option<(WindowId, files_ui::Session)>,
     files_rect: Option<Rect>,
     files_dirty: bool,
+    power_armed: Option<PanelAction>,
 }
 
 static mut DESKTOP: Option<Desktop> = None;
@@ -20,8 +26,15 @@ pub fn active() -> bool { state().is_some() }
 
 pub fn start() -> bool {
     if auth_gate::authorize(auth_gate::Scope::DesktopSurface).is_err() { return false; }
+    // The desktop is the pointer owner now, so bring the PS/2 mouse up here;
+    // the pre-desktop Files path is no longer the one that runs at login.
+    crate::input::init_mouse();
+    let settings = crate::settings::load(&mut crate::settings::FileStore);
+    set_base_corners(settings.corners);
+    crate::wallpaper::boot::apply(&settings);
     let Some(compositor) = platform::compositor() else { return false; };
     let Some(mut host) = AppHost::new(compositor) else { return false; };
+    if host.wm.set_gaps(settings.inner_gap_px as i32, 0).is_err() { return false; }
     let Ok(terminal_id) = host.open_tiled(compositor, AppKind::Terminal,
         MinSize::new(320, 240), None) else { return false; };
     let terminal_surface = host.app(terminal_id).unwrap().surface;
@@ -33,7 +46,7 @@ pub fn start() -> bool {
     } else { None };
     let _ = host.wm.focus(terminal_id);
     let mut desktop = Desktop { host, terminal: terminal_id, files,
-        files_rect: None, files_dirty: true };
+        files_rect: None, files_dirty: true, power_armed: None };
     desktop.refresh(compositor);
     *state() = Some(desktop);
     true
@@ -41,6 +54,7 @@ pub fn start() -> bool {
 
 impl Desktop {
     fn refresh(&mut self, compositor: &mut Compositor) {
+        self.update_bar();
         if !self.host.sync(compositor) { return; }
         let Ok(layout) = self.host.wm.layout() else { return; };
         if let Some(rect) = layout.rect(self.terminal) {
@@ -64,6 +78,22 @@ impl Desktop {
             }
         }
         compositor.frame();
+    }
+
+    fn update_bar(&mut self) {
+        let mut time = *b"--:--";
+        if crate::clock::anchored() {
+            let formatted = crate::clock::format(crate::clock::now());
+            time.copy_from_slice(&formatted[11..16]);
+        }
+        self.host.ui.set_clock(time);
+        self.host.ui.set_quick_state(crate::profile::current().short(),
+            crate::audio::volume(), crate::notifications::enabled());
+        self.host.ui.set_notification(crate::notifications::latest());
+        self.host.ui.set_power_armed(self.power_armed);
+        self.host.ui.set_popup_radius(if corner_setting() == crate::settings::Corners::Square {
+            0
+        } else { super::tokens::POPUP_RADIUS });
     }
 
     fn close_focused(&mut self, compositor: &mut Compositor) {
@@ -106,6 +136,55 @@ pub fn route_key(byte: u8) -> Option<u8> {
 pub fn pointer_click(x: i32, y: i32) -> bool {
     let Some(desktop) = state().as_mut() else { return false; };
     let Some(compositor) = platform::compositor() else { return false; };
+    if let Some(action) = desktop.host.ui.action_at(x, y) {
+        match action {
+            PanelAction::Toggle => desktop.host.ui.toggle_panel(),
+            PanelAction::Dismiss => desktop.host.ui.close_panel(),
+            PanelAction::Profile => {
+                let all = crate::profile::Profile::ALL;
+                let index = all.iter().position(|item| *item == crate::profile::current()).unwrap_or(0);
+                crate::profile::apply(all[(index + 1) % all.len()]);
+                crate::notifications::post("Performance profile changed");
+            }
+            PanelAction::VolumeDown | PanelAction::VolumeUp => {
+                if let Some(current) = crate::audio::volume() {
+                    let next = if action == PanelAction::VolumeDown {
+                        current.saturating_sub(10)
+                    } else { current.saturating_add(10).min(100) };
+                    if crate::audio::set_volume(next).is_ok() { crate::notifications::post("Volume changed"); }
+                }
+            }
+            PanelAction::Notifications => {
+                crate::notifications::set_enabled(!crate::notifications::enabled());
+            }
+            PanelAction::Shutdown | PanelAction::Reboot => {
+                if desktop.power_armed == Some(action) {
+                    if action == PanelAction::Shutdown {
+                        crate::syscall::request_init_shutdown();
+                        let mut waited = 0;
+                        while !crate::syscall::init_shutdown_done() && waited < 4000 {
+                            crate::sched::sleep_ms(50); waited += 50;
+                        }
+                        crate::power::init();
+                        crate::power::shutdown();
+                    } else {
+                        crate::power::init();
+                        crate::power::reboot();
+                    }
+                }
+                desktop.power_armed = Some(action);
+            }
+            PanelAction::Logout => {
+                LOGOUT_REQUESTED.store(true, Ordering::Release);
+                desktop.host.ui.close_panel();
+            }
+        }
+        if !matches!(action, PanelAction::Shutdown | PanelAction::Reboot) {
+            desktop.power_armed = None;
+        }
+        desktop.refresh(compositor);
+        return true;
+    }
     let owner = desktop.host.route(compositor, InputEvent::PointerPress { x, y }).ok().flatten();
     if let Some(app) = owner {
         if app.kind == AppKind::Files {
@@ -120,6 +199,78 @@ pub fn pointer_click(x: i32, y: i32) -> bool {
     }
     desktop.refresh(compositor);
     true
+}
+
+pub fn tick() {
+    let Some(desktop) = state().as_mut() else { return; };
+    let Some(compositor) = platform::compositor() else { return; };
+    desktop.update_bar();
+    desktop.host.ui.paint(&desktop.host.wm, compositor);
+    compositor.frame();
+}
+
+pub fn take_logout_request() -> bool { LOGOUT_REQUESTED.swap(false, Ordering::AcqRel) }
+pub fn logout_pending() -> bool { LOGOUT_REQUESTED.load(Ordering::Acquire) }
+
+pub fn stop() {
+    let Some(desktop) = state().take() else { return; };
+    let Some(compositor) = platform::compositor() else { return; };
+    terminal::platform::unbind(compositor);
+    CORNER_OVERRIDE.store(0, Ordering::Release);
+    BASE_CORNERS.store(0, Ordering::Release);
+    for app in desktop.host.apps() { compositor.remove_surface(app.surface); }
+    desktop.host.ui.remove(compositor);
+    compositor.invalidate_all();
+    compositor.frame();
+}
+
+pub fn corner_setting() -> crate::settings::Corners {
+    let override_value = CORNER_OVERRIDE.load(Ordering::Acquire);
+    let value = if override_value == 0 { BASE_CORNERS.load(Ordering::Acquire) }
+        else { override_value };
+    match value {
+        1 => crate::settings::Corners::Rounded,
+        2 => crate::settings::Corners::Square,
+        _ => {
+            let corners = crate::settings::load(&mut crate::settings::FileStore).corners;
+            set_base_corners(corners);
+            corners
+        }
+    }
+}
+
+pub fn set_base_corners(corners: crate::settings::Corners) {
+    BASE_CORNERS.store(if corners == crate::settings::Corners::Rounded { 1 } else { 2 }, Ordering::Release);
+}
+
+pub fn set_corner_override(corners: Option<crate::settings::Corners>) {
+    let value = match corners {
+        Some(crate::settings::Corners::Rounded) => 1,
+        Some(crate::settings::Corners::Square) => 2,
+        None => 0,
+    };
+    CORNER_OVERRIDE.store(value, Ordering::Release);
+}
+
+pub fn terminal_floating() -> bool {
+    state().as_ref().is_some_and(|desktop| desktop.host.wm.window(desktop.terminal)
+        .is_some_and(|window| matches!(window.mode, Mode::Floating(_))))
+}
+
+pub fn apply_gap(gap: u8) -> bool {
+    let Some(desktop) = state().as_mut() else { return false; };
+    let Some(compositor) = platform::compositor() else { return false; };
+    if desktop.host.wm.set_gaps(gap as i32, 0).is_err() { return false; }
+    desktop.files_dirty = true;
+    desktop.refresh(compositor);
+    true
+}
+
+pub fn repaint_files() {
+    let Some(desktop) = state().as_mut() else { return; };
+    let Some(compositor) = platform::compositor() else { return; };
+    desktop.files_dirty = true;
+    desktop.refresh(compositor);
 }
 
 pub fn alt_tab(backwards: bool) -> bool {
@@ -202,7 +353,8 @@ pub fn toggle_float() -> bool {
         if desktop.host.wm.toggle_float(id).is_ok() && id == desktop.terminal {
             if desktop.host.wm.window(id).is_some_and(|window| matches!(window.mode, Mode::Floating(_))) {
                 let work = desktop.host.wm.work_area();
-                let margin = terminal::platform::MARGIN;
+                let margin = terminal::platform::MARGIN.min((work.width - 240) / 2)
+                    .min((work.height - 160) / 2).max(0);
                 let rect = Rect::new(work.x + margin, work.y + margin,
                     work.width - 2 * margin, work.height - 2 * margin);
                 let _ = desktop.host.wm.move_float(id, rect);

@@ -9,9 +9,11 @@
 //! store `/etc/network.conf` uses. It is plain `key=value` text:
 //!
 //! ```text
-//! wallpaper=boot
+//! wallpaper=gradient
 //! accent=dark
 //! transparency=12
+//! inner_gap_px=12
+//! corners=rounded
 //! ```
 //!
 //! A missing file, an unknown key or an unusable value keeps the default for
@@ -33,8 +35,8 @@ pub use report::{
     Snapshot, DISPLAY_NOTE,
 };
 pub use values::{
-    load, save, Accent, Settings, Store, Wallpaper, DEFAULT, DEFAULT_TRANSPARENCY,
-    MAX_TRANSPARENCY, MIN_TRANSPARENCY, PATH, TRANSPARENCY_STEP, WALLPAPERS,
+    load, save, merge_preserving, Accent, Corners, ImagePath, Settings, Store, Wallpaper, DEFAULT, DEFAULT_TRANSPARENCY,
+    DEFAULT_INNER_GAP_PX, MAX_TRANSPARENCY, MIN_TRANSPARENCY, PATH, TRANSPARENCY_STEP, WALLPAPERS,
 };
 
 #[cfg(any(target_os = "none", target_os = "uefi"))]

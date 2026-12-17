@@ -1441,20 +1441,12 @@ fn reap_zombies() {
 
 extern "C" fn idle_entry(_argument: u64) -> ! {
     loop {
-        // The timer handler switches straight from this context to a ready
-        // thread. Keep interrupts off while the zombie queue and the run queue
-        // are touched, or a lock taken here stays held across that switch and
-        // an exiting thread on the same CPU spins on it forever.
+        // Keep interrupts off while the zombie queue is touched. Only the
+        // timer interrupt switches away from idle: that path saves idle's
+        // current timer frame, while a direct jump here would leave the
+        // stale initial frame to be overwritten by normal stack use.
         interrupts::disable();
         reap_zombies();
-        let cpu = smp::current_index();
-        // A wake IPI wakes hlt, but the interrupted idle context must be able
-        // to pick the runnable thread immediately rather than waiting for the
-        // next periodic timer tick.
-        if let Some(next) = pop_best(cpu) {
-            let context = switch_to(cpu, next);
-            unsafe { angel_jump_context(context) }
-        }
         interrupts::idle();
     }
 }

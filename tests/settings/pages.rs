@@ -36,7 +36,8 @@ fn every_row_belongs_to_its_page() {
         settings::controls(Page::Appearance).iter().map(|c| c.label).collect();
     assert_eq!(
         labels,
-        alloc::vec!["Wallpaper", "Card accent", "Terminal transparency"]
+        alloc::vec!["Wallpaper", "Image path", "Gradient start", "Gradient end",
+            "Gradient direction", "Terminal transparency", "Tiling gap", "Window corners", "Card accent"]
     );
     let network: Vec<&str> =
         settings::controls(Page::Network).iter().map(|c| c.label).collect();
@@ -52,7 +53,8 @@ fn every_row_belongs_to_its_page() {
 #[test]
 fn every_control_maps_to_a_real_setting_or_action() {
     let state = snapshot(DEFAULT);
-    let keys = ["wallpaper", "accent", "transparency"];
+    let keys = ["wallpaper", "accent", "transparency", "inner_gap_px", "corners",
+        "gradient_start", "gradient_end", "gradient_vertical", "image_path"];
     let mut stored = 0usize;
     let mut buttons = 0usize;
     let mut infos = 0usize;
@@ -80,13 +82,13 @@ fn every_control_maps_to_a_real_setting_or_action() {
                 }
                 Kind::Button => {
                     assert!(
-                        matches!(control.action, Action::RenewLease | Action::PasswordPrompt),
+                        matches!(control.action, Action::RenewLease | Action::PasswordPrompt | Action::SetImagePath),
                         "{} is a real button",
                         control.label
                     );
                     assert!(
-                        !control.action.persists(),
-                        "{} changes no stored value",
+                        !control.action.persists() || control.action == Action::SetImagePath,
+                        "{} is a path editor or changes no stored value",
                         control.label
                     );
                     buttons += 1;
@@ -99,8 +101,8 @@ fn every_control_maps_to_a_real_setting_or_action() {
             );
         }
     }
-    assert_eq!(stored, 3, "three stored settings");
-    assert_eq!(buttons, 2, "two buttons");
+    assert_eq!(stored, 8, "eight direct settings");
+    assert_eq!(buttons, 3, "three buttons");
     assert_eq!(infos, 14, "fourteen reported values");
 }
 
@@ -141,15 +143,19 @@ fn enter_changes_the_selected_value() {
     assert_eq!(cursor.activate(&mut state), Some(Action::SetWallpaper));
     assert_eq!(state.wallpaper, Wallpaper::Solid);
     assert_eq!(cursor.activate(&mut state), Some(Action::SetWallpaper));
-    assert_eq!(state.wallpaper, Wallpaper::BootImage, "the choice wraps");
+    assert_eq!(state.wallpaper, Wallpaper::Image);
+    assert_eq!(cursor.activate(&mut state), Some(Action::SetWallpaper));
+    assert_eq!(state.wallpaper, Wallpaper::BootImage);
+    assert_eq!(cursor.activate(&mut state), Some(Action::SetWallpaper));
+    assert_eq!(state.wallpaper, Wallpaper::Gradient, "the choice wraps");
 
-    cursor.row = 1;
+    cursor.row = 8;
     assert_eq!(cursor.activate(&mut state), Some(Action::SetAccent));
     assert_eq!(state.accent, settings::Accent::Light);
     assert_eq!(cursor.activate(&mut state), Some(Action::SetAccent));
     assert_eq!(state.accent, settings::Accent::Dark);
 
-    cursor.row = 2;
+    cursor.row = 5;
     assert_eq!(cursor.activate(&mut state), Some(Action::SetTransparency));
     assert_eq!(state.transparency, DEFAULT.transparency + TRANSPARENCY_STEP);
     for _ in 0..12 {

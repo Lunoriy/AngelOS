@@ -14,7 +14,7 @@ mod paint;
 use alloc::string::String;
 
 use crate::gfx;
-use crate::settings::{self, Action, Accent, Cursor, FileStore, Snapshot};
+use crate::settings::{self, Action, Accent, Cursor, FileStore, ImagePath, Snapshot};
 
 use keys::{read_key, Key};
 use paint::draw;
@@ -24,7 +24,7 @@ pub const MARGIN: i32 = 32;
 /// Width of the window, capped by the screen.
 pub const WINDOW_WIDTH: i32 = 620;
 /// Height of the window, capped by the screen.
-pub const WINDOW_HEIGHT: i32 = 380;
+pub const WINDOW_HEIGHT: i32 = 560;
 /// Width of the border, in pixels.
 pub const BORDER: i32 = 2;
 /// Height of the title bar, in pixels.
@@ -37,8 +37,9 @@ pub const ROW_HEIGHT: i32 = 34;
 pub const PAD: i32 = 10;
 /// Corner radius of the window, in pixels.
 pub const RADIUS: i32 = 12;
-/// Z-order: above the terminal window and the desktop.
-pub const Z: i32 = 60;
+/// Z-order: above tiled windows, floating windows and the desktop, below the
+/// top bar, its quick-settings panel and the cursor.
+pub const Z: i32 = 1000;
 /// Title drawn in the title bar.
 pub const TITLE: &str = "Settings";
 
@@ -110,6 +111,12 @@ pub fn open() -> Result<Summary, &'static str> {
             }
             Key::Enter => {
                 let control = cursor.control();
+                if control.action == Action::SetImagePath {
+                    note = edit_image_path(compositor, id, &cursor, &mut current, &mut store);
+                    if note == "image path saved" { actions += 1; }
+                    draw(compositor, id, &cursor, &current, note);
+                    continue;
+                }
                 match cursor.activate(&mut current) {
                     Some(action) => {
                         actions += 1;
@@ -124,7 +131,7 @@ pub fn open() -> Result<Summary, &'static str> {
                 draw(compositor, id, &cursor, &current, note);
             }
             Key::Close => break,
-            Key::Other => {}
+            Key::Other | Key::Backspace | Key::Byte(_) => {}
         }
     }
 
@@ -132,6 +139,38 @@ pub fn open() -> Result<Summary, &'static str> {
     compositor.invalidate_all();
     compositor.frame();
     Ok(Summary { actions })
+}
+
+fn edit_image_path(compositor: &mut gfx::Compositor, id: u32, cursor: &Cursor,
+    current: &mut settings::Settings, store: &mut FileStore) -> &'static str {
+    let previous = current.image_path;
+    let mut bytes = alloc::vec::Vec::from(previous.as_str().as_bytes());
+    loop {
+        draw(compositor, id, cursor, current, "Type absolute BMP path; Enter saves, Escape cancels");
+        match read_key() {
+            Key::Byte(byte) if bytes.len() < 240 => bytes.push(byte),
+            Key::Backspace => { bytes.pop(); },
+            Key::Enter => {
+                let Ok(path) = core::str::from_utf8(&bytes) else {
+                    current.image_path = previous;
+                    return "path is not UTF-8";
+                };
+                let Some(parsed) = ImagePath::parse(path) else {
+                    current.image_path = previous;
+                    return "path must be absolute and stay inside VFS";
+                };
+                current.image_path = parsed;
+                if !settings::save(current, store) { current.image_path = previous; return "path could not be saved"; }
+                if current.wallpaper == settings::Wallpaper::Image { crate::wallpaper::boot::apply(current); }
+                return "image path saved";
+            }
+            Key::Close => { current.image_path = previous; return "image path unchanged"; }
+            _ => {}
+        }
+        if let Ok(path) = core::str::from_utf8(&bytes) {
+            if let Some(parsed) = ImagePath::parse(path) { current.image_path = parsed; }
+        }
+    }
 }
 
 /// Save and apply one action, and say in one line what happened.
@@ -143,6 +182,21 @@ fn apply(action: Action, current: &settings::Settings, store: &mut FileStore) ->
         Action::SetWallpaper => apply_wallpaper(current),
         Action::SetAccent => accent_note(current.accent),
         Action::SetTransparency => apply_transparency(current.transparency),
+        Action::SetGap => if crate::gfx::desktop::apply_gap(current.inner_gap_px) {
+            "tiling gap applied"
+        } else { "gap saved; desktop has no room for this layout" },
+        Action::SetCorners => {
+            crate::gfx::desktop::set_base_corners(current.corners);
+            crate::gfx::desktop::set_corner_override(Some(current.corners));
+            crate::terminal::platform::apply_corners(current.corners);
+            crate::gfx::desktop::repaint_files();
+            "window corners applied"
+        }
+        Action::SetGradientStart | Action::SetGradientEnd | Action::SetGradientAxis => {
+            if current.wallpaper == settings::Wallpaper::Gradient { apply_wallpaper(current) }
+            else { "gradient saved" }
+        }
+        Action::SetImagePath => "image path saved",
         Action::RenewLease => apply_renew(),
         Action::PasswordPrompt => apply_password(),
         Action::Show(_) => "nothing to apply",
@@ -150,7 +204,7 @@ fn apply(action: Action, current: &settings::Settings, store: &mut FileStore) ->
 }
 
 fn apply_wallpaper(current: &settings::Settings) -> &'static str {
-    let note = crate::wallpaper::boot::apply(current.wallpaper);
+    let note = crate::wallpaper::boot::apply(current);
     // The wallpaper frame is the whole screen, so the terminal window has to be
     // painted again on top of it, and then this window on top of that.
     crate::terminal::platform::repaint();

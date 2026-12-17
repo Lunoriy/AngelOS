@@ -306,6 +306,7 @@ struct State {
     rings: CmdRings,
     plays: u64,
     frames: u64,
+    volume_pct: u8,
 }
 
 static STATE: SpinLock<State> = SpinLock::new(State {
@@ -317,6 +318,7 @@ static STATE: SpinLock<State> = SpinLock::new(State {
     rings: EMPTY_RINGS,
     plays: 0,
     frames: 0,
+    volume_pct: 100,
 });
 
 static PLAYING: AtomicBool = AtomicBool::new(false);
@@ -405,6 +407,25 @@ pub fn report() -> Report {
 
 pub fn ready() -> bool {
     STATE.lock().ready
+}
+
+pub fn volume() -> Option<u8> {
+    let state = STATE.lock();
+    if state.ready && state.output.is_some_and(|path| path.gain_nid != 0) {
+        Some(state.volume_pct)
+    } else { None }
+}
+
+pub fn set_volume(percent: u8) -> Result<u8, &'static str> {
+    let percent = percent.min(100);
+    let mut state = STATE.lock();
+    let path = state.output.ok_or("no audio output")?;
+    if !state.ready || path.gain_nid == 0 { return Err("output has no volume amplifier"); }
+    let gain = ((path.gain as u16 * percent as u16 + 50) / 100) as u8;
+    let payload = amp_payload(gain, true, false, 0, true, true, percent == 0);
+    state.rings.command(path.codec_address, path.gain_nid, VERB_SET_AMP_GAIN_MUTE, payload)?;
+    state.volume_pct = percent;
+    Ok(percent)
 }
 
 pub fn stats() -> (u64, u64) {
@@ -569,6 +590,7 @@ pub fn init() -> Report {
         state.rings = rings;
         state.plays = 0;
         state.frames = 0;
+        state.volume_pct = 100;
     }
     report.ready = true;
     report.codec_address = output.codec_address;

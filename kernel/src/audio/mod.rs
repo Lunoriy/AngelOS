@@ -27,6 +27,10 @@ pub fn ready() -> bool {
     hda::ready()
 }
 
+pub fn volume() -> Option<u8> { hda::volume() }
+
+pub fn set_volume(percent: u8) -> Result<u8, &'static str> { hda::set_volume(percent) }
+
 pub fn play_tone(hz: u32, ms: u32) -> Result<ToneReport, &'static str> {
     hda::play_tone(hz, ms)
 }

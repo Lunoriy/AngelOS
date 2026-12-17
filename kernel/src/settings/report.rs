@@ -98,6 +98,14 @@ pub fn value(control: &Control, snapshot: &Snapshot) -> String {
             let _ = write!(text, "{} %", snapshot.settings.transparency);
             text
         }
+        Action::SetGap => alloc::format!("{} px", snapshot.settings.inner_gap_px),
+        Action::SetCorners => String::from(snapshot.settings.corners.token()),
+        Action::SetGradientStart => alloc::format!("#{0:02X}{0:02X}{0:02X}", snapshot.settings.gradient_start),
+        Action::SetGradientEnd => alloc::format!("#{0:02X}{0:02X}{0:02X}", snapshot.settings.gradient_end),
+        Action::SetGradientAxis => String::from(if snapshot.settings.gradient_vertical { "vertical" } else { "horizontal" }),
+        Action::SetImagePath => String::from(if snapshot.settings.image_path.as_str().is_empty() {
+            "Enter a BMP path"
+        } else { snapshot.settings.image_path.as_str() }),
         Action::RenewLease => String::from("Enter to renew"),
         Action::PasswordPrompt => String::from("Enter to open"),
         Action::Show(info) => info_text(info, snapshot),

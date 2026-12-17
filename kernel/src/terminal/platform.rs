@@ -28,7 +28,7 @@ use crate::gfx;
 use crate::gfx::{Rect, Surface};
 
 /// Margin between the framebuffer edge and the window, in pixels.
-pub const MARGIN: i32 = 24;
+pub const MARGIN: i32 = gfx::tokens::millimetres_to_px(50);
 
 /// Width of the window border, in pixels.
 pub const BORDER: i32 = gfx::tokens::FOCUS_WIDTH;
@@ -63,13 +63,11 @@ pub const WINDOW_RADIUS: i32 = gfx::tokens::FLOAT_RADIUS;
 /// the radius, so 8 px costs what 2 px would.
 pub const BLUR_RADIUS: i32 = gfx::tokens::BLUR_RADIUS;
 
-/// Alpha of the border, the title bar and the body, in that order: the frame is
-/// the most solid, the body the most transparent. The grid paints its own
-/// background at the widget opacity on top of the body, so the body is kept
-/// light and the see-through look comes from the widget, not from this layer.
+/// The grid owns the glass tint. The frame body stays transparent so the tint
+/// is applied once over the blurred wallpaper.
 pub const FRAME_ALPHA: u8 = 255;
 pub const TITLE_ALPHA: u8 = 224;
-pub const BODY_ALPHA: u8 = 224;
+pub const BODY_ALPHA: u8 = 0;
 
 /// Add an alpha byte to an `0xRRGGBB` colour.
 pub const fn with_alpha(color: u32, alpha: u8) -> u32 {
@@ -131,6 +129,13 @@ pub fn terminal() -> Option<&'static mut Terminal> {
     state().as_mut()
 }
 
+pub fn unbind(compositor: &mut gfx::Compositor) {
+    if let Some(frame) = frame_id().take() { compositor.remove_surface(frame); }
+    *state() = None;
+    *surface_id() = None;
+    unsafe { WINDOW = Rect::EMPTY; }
+}
+
 /// Window rectangle in screen space, empty before [`init`].
 pub fn window() -> Rect {
     // SAFETY: a plain `Copy` read of a value written during boot.
@@ -177,7 +182,8 @@ pub fn init() -> bool {
     // widget and the chrome cannot drift apart.
     // Keep the glass body transparent while honoring the user's stored opacity.
     let stored = crate::settings::load(&mut crate::settings::FileStore);
-    let style = Style { accent: ACCENT, opacity: stored.terminal_opacity(), radius: 0, ..Style::DEFAULT };
+    let style = Style { accent: ACCENT, opacity: stored.terminal_opacity(),
+        radius: (stored.corners.radius() - BORDER).max(0), ..Style::DEFAULT };
     let Some(mut widget) = Terminal::for_surface(
         content_width,
         content_height,
@@ -237,7 +243,8 @@ pub fn init() -> bool {
 /// Bind the shell terminal to a WM tile surface.
 pub fn bind_tile(compositor: &mut gfx::Compositor, id: u32, rect: Rect) -> bool {
     if terminal().is_some() { return false; }
-    let style = Style { accent: ACCENT, opacity: (gfx::tokens::GLASS_TINT >> 24) as u8,
+    let stored = crate::settings::load(&mut crate::settings::FileStore);
+    let style = Style { accent: ACCENT, opacity: stored.terminal_opacity(),
         radius: 0, ..Style::DEFAULT };
     let Some(mut widget) = Terminal::for_surface(rect.width, rect.height,
         DEFAULT_SCROLLBACK_LINES, style) else { return false; };
@@ -259,19 +266,20 @@ pub fn relayout_tile(compositor: &mut gfx::Compositor, id: u32, rect: Rect,
     floating: bool) -> bool {
     if *surface_id() != Some(id) { return false; }
     let Some(old) = terminal() else { return false; };
-    if window() == rect && (old.style().radius > 0) == floating {
+    let radius = if floating { crate::gfx::desktop::corner_setting().radius() } else { 0 };
+    if window() == rect && old.style().radius == radius {
         return true;
     }
     let Some(mut next) = old.resized(rect.width, rect.height) else { return false; };
     let mut style = next.style();
-    style.radius = if floating { WINDOW_RADIUS } else { 0 };
+    style.radius = radius;
     next.set_style(style);
     let Some(surface) = compositor.surface_mut(id) else { return false; };
     surface.x = rect.x;
     surface.y = rect.y;
     surface.shadow = floating;
     next.redraw(surface);
-    if floating {
+    if floating && radius == 0 {
         for edge in [Rect::new(0, 0, rect.width, 1),
             Rect::new(0, rect.height - 1, rect.width, 1),
             Rect::new(0, 0, 1, rect.height),
@@ -285,6 +293,24 @@ pub fn relayout_tile(compositor: &mut gfx::Compositor, id: u32, rect: Rect,
     true
 }
 
+pub fn apply_corners(corners: crate::settings::Corners) -> bool {
+    let Some(widget) = terminal() else { return false; };
+    let mut style = widget.style();
+    let floating = crate::gfx::desktop::terminal_floating();
+    style.radius = if frame_id().is_some() { (corners.radius() - BORDER).max(0) }
+        else if floating { corners.radius() } else { 0 };
+    widget.set_style(style);
+    if frame_id().is_some() { repaint() } else { repaint_tile() }
+}
+
+fn repaint_tile() -> bool {
+    let Some(id) = *surface_id() else { return false; };
+    let Some(compositor) = gfx::platform::compositor() else { return false; };
+    let Some(widget) = terminal() else { return false; };
+    if let Some(surface) = compositor.surface_mut(id) { widget.redraw(surface); }
+    compositor.frame() > 0
+}
+
 /// Fill the border, the body and the title bar, then draw the title.
 ///
 /// Every layer is a rounded rectangle: the outer one is the border, the inset
@@ -294,7 +320,8 @@ pub fn relayout_tile(compositor: &mut gfx::Compositor, id: u32, rect: Rect,
 fn paint_chrome(surface: &mut Surface) {
     let width = surface.width;
     let height = surface.height;
-    let radius = WINDOW_RADIUS.max(0).min(width / 2).min(height / 2);
+    surface.pixels.fill(0);
+    let radius = crate::gfx::desktop::corner_setting().radius().min(width / 2).min(height / 2);
     let inner_radius = (radius - BORDER).max(0);
     surface.fill_round_rect(Rect::new(0, 0, width, height), radius, FRAME_COLOR);
     surface.clear_rect(Rect::new(BORDER, BORDER, width - 2 * BORDER, height - 2 * BORDER));
@@ -474,10 +501,8 @@ pub fn apply_transparency(percent: u8) -> bool {
     let Some(widget) = terminal() else {
         return false;
     };
-    let percent = percent
-        .clamp(crate::settings::MIN_TRANSPARENCY, crate::settings::MAX_TRANSPARENCY)
-        as u32;
-    let opacity = (255 - percent * 255 / 100) as u8;
+    let opacity = crate::settings::Settings { transparency: percent,
+        ..crate::settings::DEFAULT }.terminal_opacity();
     let mut style = widget.style();
     if style.opacity == opacity {
         return true;

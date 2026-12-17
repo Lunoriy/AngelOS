@@ -336,6 +336,8 @@ pub(crate) fn read_byte_with_idle(mut idle_work: impl FnMut()) -> u8 {
     loop {
         crate::wallpaper::runtime::poll();
         pump_pointer();
+        crate::gfx::desktop::tick();
+        if crate::gfx::desktop::logout_pending() { return 0x03; }
         idle_work();
         if let Some(byte) = try_read() {
             if let Some(owner_byte) = crate::gfx::desktop::route_key(byte) {

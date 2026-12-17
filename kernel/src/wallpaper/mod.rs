@@ -21,7 +21,7 @@ pub fn grayscale(pixel: u32) -> u32 {
     let red = (pixel >> 16) & 255;
     let green = (pixel >> 8) & 255;
     let blue = pixel & 255;
-    let value = (77 * red + 150 * green + 29 * blue + 128) >> 8;
+    let value = (54 * red + 183 * green + 19 * blue + 128) >> 8;
     (pixel & 0xFF00_0000) | (value << 16) | (value << 8) | value
 }
 

@@ -9,6 +9,9 @@ const MAX_VALUE: usize = 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Theme { Classic, Compact, Diagnostic }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CornerStyle { Rounded, Square }
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
     pub theme: Theme,
@@ -17,6 +20,7 @@ pub struct Config {
     pub prompt: String,
     pub custom_prompt: bool,
     pub accent: u8,
+    pub corners: Option<CornerStyle>,
     pub aliases: Vec<(String, String)>,
     pub env: Vec<(String, String)>,
     pub startup: Vec<String>,
@@ -26,7 +30,7 @@ impl Default for Config {
     fn default() -> Self {
         Self { theme: Theme::Classic, banner: true, greeting: String::new(),
             prompt: String::from("{layout} {user}@{host}:{path}{priv} "),
-            custom_prompt: false, accent: 255,
+            custom_prompt: false, accent: 255, corners: None,
             aliases: Vec::new(), env: Vec::new(), startup: Vec::new() }
     }
 }
@@ -127,7 +131,7 @@ pub fn parse(base: &Config, source: &[u8]) -> Result<Config, ParseError> {
     if source.len() > MAX_BYTES { return Err(error(0, "file too large")); }
     let text = core::str::from_utf8(source).map_err(|_| error(0, "invalid UTF-8"))?;
     let mut next = base.clone();
-    let mut seen = [false; 6];
+    let mut seen = [false; 7];
     for (index, raw) in text.lines().enumerate() {
         let line = index + 1;
         if line > MAX_LINES { return Err(error(line, "too many lines")); }
@@ -159,7 +163,7 @@ pub fn parse(base: &Config, source: &[u8]) -> Result<Config, ParseError> {
         }
         let slot = match key {
             "version" => 0, "theme" => 1, "banner" => 2, "greeting" => 3,
-            "prompt" => 4, "accent" => 5,
+            "prompt" => 4, "accent" => 5, "corners" => 6,
             "startup" => {
                 if next.startup.len() >= 8 { return Err(error(line, "too many startup lines")); }
                 next.startup.push(value(raw_value, line)?);
@@ -195,6 +199,11 @@ pub fn parse(base: &Config, source: &[u8]) -> Result<Config, ParseError> {
                 if red != green || green != blue { return Err(error(line, "accent must be grayscale")); }
                 next.accent = red;
             }
+            "corners" => next.corners = Some(match value(raw_value, line)?.as_str() {
+                "rounded" => CornerStyle::Rounded,
+                "square" => CornerStyle::Square,
+                _ => return Err(error(line, "expected rounded or square")),
+            }),
             _ => unreachable!(),
         }
     }

@@ -30,7 +30,7 @@ fn terminal_opacity_matches_the_value_in_percent() {
     let solid = Settings { transparency: MIN_TRANSPARENCY, ..DEFAULT };
     assert_eq!(solid.terminal_opacity(), 255);
     let clear = Settings { transparency: MAX_TRANSPARENCY, ..DEFAULT };
-    assert_eq!(clear.terminal_opacity(), 51);
+    assert_eq!(clear.terminal_opacity(), 204);
 }
 
 /// What the window writes is what the next boot reads, byte for byte.
@@ -40,14 +40,28 @@ fn settings_survive_the_store_round_trip() {
     let chosen = Settings {
         wallpaper: Wallpaper::Solid,
         accent: Accent::Light,
-        transparency: 30,
+        transparency: 20,
+        ..DEFAULT
     };
     assert_eq!(load(&mut store), DEFAULT, "a missing file keeps the default");
     assert!(save(&chosen, &mut store), "the store takes the file");
     assert_eq!(store.writes, 1);
     assert_eq!(load(&mut store), chosen, "the same values come back");
     let text = String::from_utf8(store.text.clone().expect("the file exists")).expect("utf-8");
-    assert_eq!(text, "wallpaper=solid\naccent=light\ntransparency=30\n");
+    assert_eq!(text, "wallpaper=solid\naccent=light\ntransparency=20\ninner_gap_px=12\ncorners=rounded\ngradient_start=8\ngradient_end=208\ngradient_vertical=false\nimage_path=\n");
+}
+
+#[test]
+fn desktop_save_keeps_clock_values_in_shared_file() {
+    let mut store = Memory {
+        text: Some(b"timezone=Europe/Berlin\ntimezone_offset_minutes=60\nwallpaper=boot\n".to_vec()),
+        writes: 0,
+    };
+    assert!(save(&DEFAULT, &mut store));
+    let text = String::from_utf8(store.text.unwrap()).unwrap();
+    assert!(text.contains("timezone=Europe/Berlin\n"));
+    assert!(text.contains("timezone_offset_minutes=60\n"));
+    assert_eq!(text.matches("wallpaper=").count(), 1);
 }
 
 /// A hand-edited file cannot leave the window with a value it cannot apply.

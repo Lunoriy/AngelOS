@@ -70,6 +70,7 @@ mod irq;
 mod log;
 mod memmap;
 mod net;
+mod notifications;
 mod nvme;
 mod paging;
 mod pci;

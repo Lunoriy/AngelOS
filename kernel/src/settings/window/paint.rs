@@ -8,7 +8,7 @@ use crate::gfx::{Rect, Surface};
 use crate::settings::{self, Cursor, Page, Snapshot, DISPLAY_NOTE};
 use crate::terminal::font8x16;
 
-use super::{snapshot, BORDER, LIST_WIDTH, PAD, RADIUS, ROW_HEIGHT, TITLE, TITLE_HEIGHT};
+use super::{snapshot, BORDER, LIST_WIDTH, PAD, ROW_HEIGHT, TITLE, TITLE_HEIGHT};
 
 /// Paint the window and present it.
 pub fn draw(
@@ -31,18 +31,24 @@ fn paint(surface: &mut Surface, cursor: &Cursor, live: &Snapshot, note: &str) {
     let width = surface.width;
     let height = surface.height;
     let accent = live.settings.accent;
+    let radius = crate::gfx::desktop::corner_setting().radius();
+    surface.pixels.fill(0);
+    surface.shadow = true;
+    surface.set_blur_radius(gfx::tokens::BLUR_RADIUS);
     // Frame, body and title bar.
-    surface.fill_round_rect(Rect::new(0, 0, width, height), RADIUS, 0xFF2F_3A46);
+    surface.fill_round_rect(Rect::new(0, 0, width, height), radius, gfx::tokens::FOCUS);
+    surface.clear_rect(Rect::new(BORDER, BORDER, width - 2 * BORDER, height - 2 * BORDER));
     surface.fill_round_rect(
         Rect::new(BORDER, BORDER, width - 2 * BORDER, height - 2 * BORDER),
-        RADIUS - BORDER,
-        0xFF14_191F,
+        (radius - BORDER).max(0),
+        gfx::tokens::GLASS_TINT,
     );
+    surface.clear_rect(Rect::new(BORDER, BORDER, width - 2 * BORDER, TITLE_HEIGHT));
     surface.fill_round_rect_corners(
         Rect::new(BORDER, BORDER, width - 2 * BORDER, TITLE_HEIGHT),
-        RADIUS - BORDER,
+        (radius - BORDER).max(0),
         gfx::CORNER_TOP_LEFT | gfx::CORNER_TOP_RIGHT,
-        0xFF3A_6EA5,
+        0xE030_3030,
     );
     let title_width = TITLE.len() as i32 * font8x16::WIDTH;
     text(
@@ -79,7 +85,7 @@ fn paint(surface: &mut Surface, cursor: &Cursor, live: &Snapshot, note: &str) {
     // Right page: the page title, then one two-line row per control.
     let left = BORDER + LIST_WIDTH + PAD;
     let right_width = width - left - PAD;
-    text(surface, left, top, settings::page_title(cursor.page()), 0xFFE6_EDF4);
+    text(surface, left, top, settings::page_title(cursor.page()), gfx::tokens::PRIMARY);
     let rows = settings::controls(cursor.page());
     for (index, control) in rows.iter().enumerate() {
         let row_y = top + font8x16::HEIGHT + 10 + index as i32 * ROW_HEIGHT;
@@ -91,8 +97,8 @@ fn paint(surface: &mut Surface, cursor: &Cursor, live: &Snapshot, note: &str) {
                 accent.card(),
             );
         }
-        let label_ink = if selected { accent.ink() } else { 0xFFB8_C4D0 };
-        let value_ink = if selected { accent.selection() } else { 0xFF9F_AFBF };
+        let label_ink = if selected { accent.ink() } else { gfx::tokens::SECONDARY };
+        let value_ink = if selected { accent.selection() } else { gfx::tokens::DISABLED };
         text(surface, left, row_y, control.label, label_ink);
         let value = settings::value(control, live);
         text(surface, left + PAD, row_y + font8x16::HEIGHT, &value, value_ink);
@@ -102,17 +108,17 @@ fn paint(surface: &mut Surface, cursor: &Cursor, live: &Snapshot, note: &str) {
     if cursor.page() == Page::Appearance {
         preview(surface, left, note_y, right_width, live);
     } else if cursor.page() == Page::Display {
-        text(surface, left, note_y, DISPLAY_NOTE, 0xFF9F_AFBF);
+        text(surface, left, note_y, DISPLAY_NOTE, gfx::tokens::SECONDARY);
     }
 
     let status_y = height - PAD - 2 * font8x16::HEIGHT;
-    text(surface, left, status_y, note, 0xFF9F_AFBF);
+    text(surface, left, status_y, note, gfx::tokens::SECONDARY);
     text(
         surface,
         left,
         status_y + font8x16::HEIGHT,
         "up/down rows, left/right pages, Enter acts, Escape closes",
-        0xFF6E_7F90,
+        gfx::tokens::DISABLED,
     );
 }
 

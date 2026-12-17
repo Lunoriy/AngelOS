@@ -50,11 +50,12 @@ impl Gate {
         }
     }
 
-    /// Open the gate after a successful login. There is no lock operation: the
-    /// gate stays open until the next boot.
+    /// Open the gate after a successful login.
     pub fn unlock(&self) {
         self.unlocked.store(true, Ordering::Release);
     }
+
+    pub fn lock(&self) { self.unlocked.store(false, Ordering::Release); }
 
     /// True after a successful login.
     pub fn is_unlocked(&self) -> bool {
@@ -91,6 +92,8 @@ static KERNEL_GATE: Gate = Gate::new();
 pub fn unlock_after_login() {
     KERNEL_GATE.unlock();
 }
+
+pub fn lock_after_logout() { KERNEL_GATE.lock(); }
 
 /// True after a successful login in this boot session.
 pub fn is_unlocked() -> bool {

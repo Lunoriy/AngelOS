@@ -12,6 +12,8 @@ pub enum Key {
     NextPage,
     PreviousPage,
     Enter,
+    Backspace,
+    Byte(u8),
     Close,
     Other,
 }
@@ -22,6 +24,7 @@ pub enum Key {
 pub fn read_key() -> Key {
     match crate::input::read_byte() {
         b'\r' | b'\n' => Key::Enter,
+        0x08 | 0x7F => Key::Backspace,
         0x03 => Key::Close,
         0x1B => match wait_byte() {
             None => Key::Close,
@@ -34,6 +37,7 @@ pub fn read_key() -> Key {
             },
             Some(_) => Key::Other,
         },
+        byte @ 0x20..=0xFF => Key::Byte(byte),
         _ => Key::Other,
     }
 }

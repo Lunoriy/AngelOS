@@ -332,7 +332,7 @@ impl Surface {
 /// The pixel is sampled on a 4x4 grid. A pixel in the straight part of an edge
 /// is fully covered without sampling; only the four corner squares are sampled.
 /// `corners` decides which of those squares is an arc and which stays square.
-fn round_rect_coverage(
+pub fn round_rect_coverage(
     x: i32,
     y: i32,
     left: i32,
@@ -345,6 +345,7 @@ fn round_rect_coverage(
     if x < left || x >= right || y < top || y >= bottom {
         return 0;
     }
+    if radius <= 0 { return 255; }
     let inner_left = left + radius;
     let inner_right = right - radius;
     let inner_top = top + radius;
@@ -367,20 +368,22 @@ fn round_rect_coverage(
     // Sample the corner circle.
     let centre_x = if left_side { inner_left } else { inner_right };
     let centre_y = if top_side { inner_top } else { inner_bottom };
-    let radius_squared = (radius * radius) as i64;
-    let mut hits = 0u32;
+    let radius_squared = (radius * radius) as i64 * 64;
+    let feather = radius as i64 * 64;
+    let mut coverage = 0u32;
     for sample_y in 0..4 {
         for sample_x in 0..4 {
             // Sample positions relative to the corner centre, scaled by 8 so a
             // quarter-pixel grid stays integer.
             let dx = (x * 8 + sample_x * 2 + 1) - centre_x * 8;
             let dy = (y * 8 + sample_y * 2 + 1) - centre_y * 8;
-            if (dx * dx + dy * dy) as i64 <= radius_squared * 64 {
-                hits += 1;
-            }
+            let inside = radius_squared - (dx * dx + dy * dy) as i64;
+            coverage += if radius < 4 {
+                if inside >= 0 { 255 } else { 0 }
+            } else { ((inside + feather) * 255 / (feather * 2)).clamp(0, 255) as u32 };
         }
     }
-    hits * 255 / 16
+    coverage / 16
 }
 
 // ---------------------------------------------------------------------------

@@ -63,6 +63,12 @@ pub enum Action {
     SetWallpaper,
     SetAccent,
     SetTransparency,
+    SetGap,
+    SetCorners,
+    SetGradientStart,
+    SetGradientEnd,
+    SetGradientAxis,
+    SetImagePath,
     RenewLease,
     PasswordPrompt,
     Show(Info),
@@ -75,6 +81,12 @@ impl Action {
             Action::SetWallpaper => Some("wallpaper"),
             Action::SetAccent => Some("accent"),
             Action::SetTransparency => Some("transparency"),
+            Action::SetGap => Some("inner_gap_px"),
+            Action::SetCorners => Some("corners"),
+            Action::SetGradientStart => Some("gradient_start"),
+            Action::SetGradientEnd => Some("gradient_end"),
+            Action::SetGradientAxis => Some("gradient_vertical"),
+            Action::SetImagePath => Some("image_path"),
             _ => None,
         }
     }
@@ -111,10 +123,16 @@ const fn row(page: Page, label: &'static str, kind: Kind, action: Action) -> Con
     Control { page, label, kind, action }
 }
 
-pub const APPEARANCE: [Control; 3] = [
+pub const APPEARANCE: [Control; 9] = [
     row(Page::Appearance, "Wallpaper", Kind::Choice, Action::SetWallpaper),
-    row(Page::Appearance, "Card accent", Kind::Toggle, Action::SetAccent),
+    row(Page::Appearance, "Image path", Kind::Button, Action::SetImagePath),
+    row(Page::Appearance, "Gradient start", Kind::Value, Action::SetGradientStart),
+    row(Page::Appearance, "Gradient end", Kind::Value, Action::SetGradientEnd),
+    row(Page::Appearance, "Gradient direction", Kind::Toggle, Action::SetGradientAxis),
     row(Page::Appearance, "Terminal transparency", Kind::Value, Action::SetTransparency),
+    row(Page::Appearance, "Tiling gap", Kind::Value, Action::SetGap),
+    row(Page::Appearance, "Window corners", Kind::Toggle, Action::SetCorners),
+    row(Page::Appearance, "Card accent", Kind::Toggle, Action::SetAccent),
 ];
 
 pub const DISPLAY: [Control; 3] = [
@@ -260,7 +278,24 @@ impl Cursor {
                 *settings = settings.clamped();
                 Some(control.action)
             }
-            Action::RenewLease | Action::PasswordPrompt => Some(control.action),
+            Action::SetGap => {
+                settings.inner_gap_px = if settings.inner_gap_px >= 16 { 0 } else { settings.inner_gap_px + 2 };
+                Some(control.action)
+            }
+            Action::SetCorners => { settings.corners = settings.corners.next(); Some(control.action) }
+            Action::SetGradientStart => {
+                settings.gradient_start = settings.gradient_start.wrapping_add(16);
+                Some(control.action)
+            }
+            Action::SetGradientEnd => {
+                settings.gradient_end = settings.gradient_end.wrapping_add(16);
+                Some(control.action)
+            }
+            Action::SetGradientAxis => {
+                settings.gradient_vertical = !settings.gradient_vertical;
+                Some(control.action)
+            }
+            Action::SetImagePath | Action::RenewLease | Action::PasswordPrompt => Some(control.action),
             Action::Show(_) => None,
         }
     }

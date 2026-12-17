@@ -18,7 +18,7 @@ use super::static_pixel;
 use crate::block;
 use crate::gfx::{self, OPAQUE};
 use crate::installer::plan::{self, SectorReader};
-use crate::settings::Wallpaper;
+use crate::settings::{Settings, Wallpaper};
 
 /// Bytes the desktop image may take on the boot volume. A 4096x2304 24-bit BMP
 /// is 28 MiB, so this covers every image the reader accepts.
@@ -240,12 +240,17 @@ pub fn load() -> Report {
         report.note = "not on the boot volume";
         return static_fallback(report, compositor);
     };
+    install_bytes(bytes, report, compositor, true)
+}
+
+fn install_bytes(bytes: Vec<u8>, mut report: Report, compositor: &mut gfx::Compositor,
+    fallback: bool) -> Report {
     report.bytes = bytes.len();
     let bitmap = match decode_bmp(&bytes) {
         Ok(bitmap) => bitmap,
         Err(error) => {
             report.note = error.message();
-            return static_fallback(report, compositor);
+            return if fallback { static_fallback(report, compositor) } else { report };
         }
     };
     report.width = bitmap.width;
@@ -253,7 +258,7 @@ pub fn load() -> Report {
     let (screen_width, screen_height) = (compositor.width(), compositor.height());
     let Some(screen) = fit_to_screen(&bitmap, screen_width, screen_height, gfx::platform::SHELL_BACKGROUND) else {
         report.note = "image could not be fitted to the screen";
-        return static_fallback(report, compositor);
+        return if fallback { static_fallback(report, compositor) } else { report };
     };
     let id = match desktop_id() {
         Some(id) => id,
@@ -289,13 +294,28 @@ pub fn load() -> Report {
     report
 }
 
+fn load_path(path: &str) -> Report {
+    let mut report = Report { loaded: false, width: 0, height: 0, bytes: 0, note: "image path missing" };
+    let Some(compositor) = gfx::platform::compositor() else { report.note = "no compositor"; return report; };
+    if path.is_empty() { return report; }
+    let Ok(bytes) = crate::vfs::read_file_as(path, crate::users::shell_credentials()) else {
+        report.note = "image could not be read";
+        return report;
+    };
+    if bytes.is_empty() || bytes.len() > MAX_WALLPAPER_BYTES {
+        report.note = "image size unsupported";
+        return report;
+    }
+    install_bytes(bytes, report, compositor, false)
+}
+
 /// Apply the wallpaper the settings window chose.
 ///
 /// `BootImage` reads `WALL.BMP` again, so a wallpaper that failed at boot has a
 /// second chance; `Solid` fills the desktop layer with the compositor
 /// background and presents it, so the change is visible at once.
-pub fn apply(choice: Wallpaper) -> &'static str {
-    match choice {
+pub fn apply(settings: &Settings) -> &'static str {
+    match settings.wallpaper {
         Wallpaper::BootImage => {
             let report = load();
             if report.note == "ok" {
@@ -305,7 +325,39 @@ pub fn apply(choice: Wallpaper) -> &'static str {
             }
         }
         Wallpaper::Solid => solid(),
+        Wallpaper::Gradient => gradient(settings.gradient_start, settings.gradient_end, settings.gradient_vertical),
+        Wallpaper::Image => {
+            let report = load_path(settings.image_path.as_str());
+            if report.loaded { "custom BMP image" } else { report.note }
+        }
     }
+}
+
+fn gradient(start: u8, end: u8, vertical: bool) -> &'static str {
+    let Some(compositor) = gfx::platform::compositor() else { return "no compositor"; };
+    let (width, height) = (compositor.width(), compositor.height());
+    let id = match desktop_id() {
+        Some(id) => id,
+        None => { let Some(id) = compositor.add_surface(width, height) else { return "desktop surface refused"; }; set_desktop(id); id }
+    };
+    let Some(surface) = compositor.surface_mut(id) else { return "desktop surface missing"; };
+    if surface.pixels.len() != (width as usize).saturating_mul(height as usize) {
+        return "desktop surface has the wrong size";
+    }
+    let span = if vertical { height } else { width }.saturating_sub(1).max(1);
+    for y in 0..height {
+        for x in 0..width {
+            let pos = if vertical { y } else { x };
+            let gray = start as i32 + ((end as i32 - start as i32) * pos + span / 2) / span;
+            let gray = gray.clamp(0, 255) as u32;
+            surface.pixels[y as usize * width as usize + x as usize] =
+                0xFF00_0000 | gray << 16 | gray << 8 | gray;
+        }
+    }
+    surface.x = 0; surface.y = 0; surface.z = DESKTOP_Z; surface.opacity = OPAQUE;
+    surface.invalidate_all();
+    compositor.frame();
+    "gradient background"
 }
 
 /// Flat desktop: one opaque surface in the compositor background colour.

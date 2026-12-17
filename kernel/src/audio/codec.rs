@@ -49,6 +49,7 @@ pub struct OutputPath {
     pub pin_nid: u8,
     pub pin_name: &'static str,
     pub gain: u8,
+    pub gain_nid: u8,
     /// Widgets from the output converter to the pin, inclusive.
     pub path: [u8; MAX_PATH],
     pub path_len: usize,
@@ -431,6 +432,7 @@ pub fn configure<T: Transport>(transport: &mut T, cad: u8) -> Result<OutputPath,
     }
 
     let mut dac_gain = 0u8;
+    let mut gain_nid = 0u8;
     position = 0;
     while position < chosen_len {
         let widget = match find_widget(&widgets, widget_count, chosen[position]) {
@@ -452,8 +454,10 @@ pub fn configure<T: Transport>(transport: &mut T, cad: u8) -> Result<OutputPath,
             let value = apply_amp(transport, cad, widget.nid, false, 0)?;
             if widget.nid == dac_nid {
                 dac_gain = value;
+                gain_nid = widget.nid;
             } else if dac_gain == 0 && position == chosen_len - 1 {
                 dac_gain = value;
+                gain_nid = widget.nid;
             }
         }
         if widget.caps & WCAP_IN_AMP != 0 {
@@ -499,6 +503,7 @@ pub fn configure<T: Transport>(transport: &mut T, cad: u8) -> Result<OutputPath,
         pin_nid,
         pin_name,
         gain,
+        gain_nid,
         path,
         path_len: chosen_len,
     })
