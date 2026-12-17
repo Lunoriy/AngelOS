@@ -34,3 +34,6 @@ theirs kernel/src/input.rs code=0
 commit code=0
 head is now fe16c38
 fe16c38 feat(desktop): merge p8-display (native independent outputs and multi-touch)
+stage gates
+gate check=0 build=0 docs=0 smoke=0
+stage record
