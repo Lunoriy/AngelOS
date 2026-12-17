@@ -1,33 +1,32 @@
-branch=k-installer-useradd
-base=379ec900353cfbfe5b1935f8feddacee23f45773
+branch=k-p2-tiling-r23
+base=dd8b58c4c1d70c9dc862e47ce37d68eb5264490a
 reapply=false
-Switched to a new branch 'integrate/k-installer-useradd'
+Switched to a new branch 'integrate/k-p2-tiling-r23'
 M	build/gates.txt
-branch 'integrate/k-installer-useradd' set up to track 'origin/main'.
+branch 'integrate/k-p2-tiling-r23' set up to track 'origin/main..
 checkout code=0
 Automatic merge went well; stopped before committing as requested
 merge code=0
 unmerged: 
 main.rs: no conflict
 commit code=0
-head is now 3533a26
-3533a26 test(installer): supply the password prompts for useradd
+head is now 0ef9838
+0ef9838 feat(gfx): merge tiling window manager
 stage gates
 gate check=0 build=0 docs=0 smoke=0
 stage record
-round22=ipc-watchdog
-base=778301d19246c41fc5ce940c5d12b2dd811e1d56
-result=fix
-gate build=0 check=0 docs=0 smoke=0 ipc-proof=0
-
-round22=p1-glass
-base=6fbc92760695435e126066357bdeaf10b70edb8c
-result=merged
-gate build=0 check=0 docs=0 smoke=0
-
-round23=p7-browser
-base=dd8b58c4c1d70c9dc862e47ce37d68eb5264490a
-gate build=0 cargo-check=0 docs=0 smoke=0 browser-host=0 xhci-hid=0
-qemu=1280x800 authenticated local article; grayscale screenshot captured
-public-web=blocked (B1-B3 incomplete; chain, hostname, expiry and reliable time missing)
-full-test=failed (ipc_test watchdog despite 9/9 IPC checks; smoke passed)
+stage gates
+gate check=0 build=0 docs=0 smoke=0
+stage record
+stage gates
+gate check=0 build=0 docs=0 smoke=0
+stage record
+stage gates
+gate check=0 build=0 docs=0 smoke=0
+stage record
+stage gates
+gate check=0 build=0 docs=0 smoke=0
+stage record
+stage gates
+gate check=0 build=0 docs=0 smoke=0
+stage record
