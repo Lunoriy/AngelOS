@@ -253,7 +253,7 @@ machine before the release.
 - Test tooling: `scripts/test.sh`, `scripts/smoke.sh`, `scripts/screenshot.sh`
   and `scripts/fetch-emulator.py` (QEMU + OVMF without root).
 - Packaging: a `Makefile` with `build`, `check`, `run`, `smoke`, `test`,
-  `release`, `screenshot` and `clean` and `scripts/release.sh` producing a
+  `release`, `screenshot` and `clean`, and `scripts/release.sh` producing a
   versioned GPT disk image with a checksum.
 
 ### Changed
