@@ -1,6 +1,24 @@
 # Userland
 
-Read from commit `e091c09`. Line numbers refer to that tree.
+> **Ring-3 userland note.** Each process has a private PML4: the kernel low half
+> is cloned supervisor-only, the user window (`0x80_0000_0000`..`0x80_4000_0000`)
+> is mapped on demand with U/S=1 and NX on data and stack pages, and
+> `destroy_user_root` frees the user frames on exit. Entry is `syscall`/`sysret`
+> with a full register frame and a per-thread kernel stack; ring-3 faults kill
+> only the faulting process. The shell command `run <name>` loads a static ELF64
+> image from the boot volume (FAT32 ESP, 8.3 name), then the built-in image
+> table, then the VFS; it waits for the child and always prints its exit status.
+> The boot-volume files `R3HELLO.ELF` (write syscall, exit 42), `R3FAULT.ELF`
+> (unmapped write, `#PF`) and `R3PRIV.ELF` (`cli` from ring 3, `#GP`) are copied
+> into `build/esp` by `scripts/build.sh` and into the ESP image by
+> `scripts/make-image.sh`; they are not embedded in the kernel.
+> `kernel/src/ring3.rs` holds the pure page-table flag, kernel-PDPT clone and
+> user-range rules used by `paging.rs`; `tests/ring3_userland.rs` checks them on
+> the host and `scripts/ring3-proof.sh` proves the exit status, fault kill and
+> shell recovery in QEMU (screenshot `docs/images/ring3-proof.png`).
+>
+> The line-by-line notes below read from commit `e091c09` and cover the older
+> embedded-image userland; they are kept as history.
 
 User programs are freestanding ELF64 executables. They are compiled separately
 from the kernel, embedded in the kernel image as byte arrays, and started by the
