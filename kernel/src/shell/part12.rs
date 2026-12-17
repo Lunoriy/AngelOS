@@ -690,9 +690,36 @@ fn execute(text: &str) {
                     crate::kprintln!("[video] decoder     unavailable");
                 }
             }
+            ["mp4"] => {
+                crate::kprintln!("[video] usage       video mp4 <path|boot> | video stop");
+            }
+            ["mp4", "boot"] => match crate::wallpaper::player::start_boot() {
+                Ok(()) => crate::kprintln!(
+                    "[video] mp4         {} playing",
+                    crate::wallpaper::WALLPAPER_MP4_FILE
+                ),
+                Err(error) => crate::kprintln!("[video] mp4         failed: {}", error),
+            },
+            ["mp4", path] => match crate::wallpaper::player::start_path(path) {
+                Ok(()) => crate::kprintln!("[video] mp4         {} playing", path),
+                Err(error) => crate::kprintln!("[video] mp4         failed: {}", error),
+            },
+            ["stop"] => {
+                if crate::wallpaper::player::stop() {
+                    let _ = crate::wallpaper::boot::restore_static();
+                    crate::kprintln!("[video] playback    stopped (static wallpaper restored)");
+                } else {
+                    crate::kprintln!("[video] playback    no MP4 wallpaper is playing");
+                }
+            }
             ["pause"] => {
                 crate::wallpaper::runtime::pause();
-                crate::kprintln!("[video] playback    paused");
+                let mp4 = crate::wallpaper::player::pause();
+                if mp4 {
+                    crate::kprintln!("[video] playback    paused (MP4)");
+                } else {
+                    crate::kprintln!("[video] playback    paused");
+                }
             }
             ["attack"] => {
                 if crate::user::spawn("video_attacker", crate::process::current_pid()).is_none() {
@@ -701,7 +728,12 @@ fn execute(text: &str) {
             }
             ["resume"] => {
                 crate::wallpaper::runtime::resume();
-                crate::kprintln!("[video] playback    resumed");
+                let mp4 = crate::wallpaper::player::resume();
+                if mp4 {
+                    crate::kprintln!("[video] playback    resumed (MP4)");
+                } else {
+                    crate::kprintln!("[video] playback    resumed");
+                }
             }
             ["stat"] => {
                 let (stats, paused, failure) = crate::wallpaper::runtime::stats();
@@ -709,7 +741,7 @@ fn execute(text: &str) {
                     stats.accepted, stats.presented, stats.dropped, stats.rejected,
                     stats.buffered_bytes, paused, failure.unwrap_or("none"));
             }
-            _ => crate::kprintln!("[video] usage       video [demo|bad|malformed|drop|lowmem|crash|attack|pause|resume|stat]"),
+            _ => crate::kprintln!("[video] usage       video [demo|bad|malformed|drop|lowmem|crash|attack|pause|resume|stat|mp4 <path|boot>|stop]"),
         },
         "linux-run" => command_linux_run(args),
         "users" => command_users(args),

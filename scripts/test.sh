@@ -474,7 +474,7 @@ host_result() {
     shift 2
     local declared=0 passed source
     for source in "$@"; do
-        declared=$((declared + $(grep -c '^#\[test\]' "$source")))
+        declared=$((declared + $(grep -cE '^[[:space:]]*#\[test\]' "$source")))
     done
     passed="$(sed -n 's/^test result: ok\. \([0-9]\+\) passed; 0 failed;.*/\1/p' "$log" | tail -n 1)"
     if [ -z "$passed" ]; then
@@ -600,6 +600,21 @@ if "$RUSTC" --edition 2021 --crate-name angeldns --crate-type rlib \
     fi
 else
     echo "  FAIL  dns host test did not build or run, see build/dns-host.log"
+    FAILED_HOST=1
+fi
+
+# Host tests for the from-scratch H.264 baseline decoder and MP4 reader:
+# synthetic box/bitstream unit tests plus byte-exact comparison of checked-in
+# ffmpeg clips against their raw yuv420p reference output.
+echo "[test] h264 host test"
+H264_HOST_LOG="$ROOT/build/h264-host.log"
+if "$RUSTC" --edition 2021 --test "$ROOT/tests/h264.rs" -o "$ROOT/build/h264_test" \
+    >"$H264_HOST_LOG" 2>&1 && "$ROOT/build/h264_test" >>"$H264_HOST_LOG" 2>&1; then
+    if ! host_result "h264 host test" "$H264_HOST_LOG" "$ROOT/tests/h264.rs" "$ROOT"/kernel/src/wallpaper/h264/*.rs; then
+        FAILED_HOST=1
+    fi
+else
+    echo "  FAIL  h264 host test did not build or run, see build/h264-host.log"
     FAILED_HOST=1
 fi
 

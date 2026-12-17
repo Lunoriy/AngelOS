@@ -2,15 +2,21 @@
 
 use alloc::vec::Vec;
 
+pub mod h264;
 pub mod video;
 #[cfg(any(target_os = "none", target_os = "uefi"))]
 pub mod runtime;
+#[cfg(any(target_os = "none", target_os = "uefi"))]
+pub mod player;
 
 /// The desktop image on the boot volume.
 ///
 /// The name is 8.3 on purpose: the boot-volume reader resolves short FAT names
 /// only, so a long name would never be found.
 pub const WALLPAPER_FILE: &str = "WALL.BMP";
+
+/// The H.264/MP4 wallpaper on the boot volume (8.3 name).
+pub const WALLPAPER_MP4_FILE: &str = "WALL.MP4";
 
 /// Largest source bitmap accepted, in pixels. Equal to the compositor's own
 /// limit, so an image that fits here fits the screen surface too.
