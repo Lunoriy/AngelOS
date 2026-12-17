@@ -17,6 +17,8 @@ use alloc::vec::Vec;
 pub const MAX_BODY: usize = 512 * 1024;
 /// Upper bound for one header block.
 pub const MAX_HEAD: usize = 32 * 1024;
+/// Redirects followed for one request before giving up.
+pub const MAX_REDIRECTS: usize = 5;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Header {
@@ -109,7 +111,7 @@ pub fn parse(bytes: &[u8]) -> Result<Response, ParseError> {
     let status_line = lines.next().ok_or(ParseError::BadStatusLine)?;
     let (status, reason) = parse_status_line(status_line)?;
     let mut headers = Vec::new();
-    let mut framed = false;
+    let mut seen_content_length = false;
     for line in lines {
         if line.is_empty() {
             continue;
@@ -121,16 +123,31 @@ pub fn parse(bytes: &[u8]) -> Result<Response, ParseError> {
         }
         let value = line[colon + 1..].trim_matches([' ', '\t']);
         if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
-            || value.bytes().any(|b| b.is_ascii_control() && b != b'\t') {
+            || value.bytes().any(|b| b.is_ascii_control() && b != b'\t')
+        {
             return Err(ParseError::BadHeader);
         }
-        let length = name.eq_ignore_ascii_case("content-length");
-        if length || name.eq_ignore_ascii_case("transfer-encoding") {
-            if framed || (length && !value.bytes().all(|b| b.is_ascii_digit()))
-                || (!length && !value.eq_ignore_ascii_case("chunked")) {
+        if name.eq_ignore_ascii_case("content-length") {
+            if seen_content_length
+                || value.is_empty()
+                || !value.bytes().all(|b| b.is_ascii_digit())
+            {
                 return Err(ParseError::BadHeader);
             }
-            framed = true;
+            seen_content_length = true;
+        }
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            let tokens: Vec<&str> = value.split(',').map(|part| part.trim()).collect();
+            if tokens.is_empty()
+                || !tokens
+                    .iter()
+                    .all(|token| token.eq_ignore_ascii_case("chunked") || token.eq_ignore_ascii_case("identity"))
+                || !tokens
+                    .iter()
+                    .any(|token| token.eq_ignore_ascii_case("chunked"))
+            {
+                return Err(ParseError::BadHeader);
+            }
         }
         headers.push(Header {
             name: name.to_string(),
@@ -145,6 +162,11 @@ pub fn parse(bytes: &[u8]) -> Result<Response, ParseError> {
         truncated: false,
         chunked: false,
     };
+    if response.header("transfer-encoding").is_some()
+        && response.header("content-length").is_some()
+    {
+        return Err(ParseError::BadHeader);
+    }
     let rest = &bytes[body_start..];
     if response.header("transfer-encoding").is_some() {
         response.chunked = true;
@@ -213,7 +235,7 @@ fn parse_status_line(line: &str) -> Result<(u16, String), ParseError> {
 }
 
 /// Decode a chunked body. Returns the bytes decoded so far and whether the
-/// terminating zero-size chunk was seen.
+/// terminating zero-size chunk (and its trailers) was seen.
 fn decode_chunked(bytes: &[u8]) -> Result<(Vec<u8>, bool), ParseError> {
     let mut body = Vec::new();
     let mut index = 0usize;
@@ -221,42 +243,150 @@ fn decode_chunked(bytes: &[u8]) -> Result<(Vec<u8>, bool), ParseError> {
         if index >= bytes.len() {
             return Ok((body, false));
         }
-        let Some(line_end) = find_line_end(&bytes[index..]) else {
+        let Some((line, next)) = read_line(bytes, index) else {
             return Ok((body, false));
         };
-        let line = &bytes[index..index + line_end];
         let text = core::str::from_utf8(line).map_err(|_| ParseError::BadChunk)?;
-        let size_text = text.split(';').next().unwrap_or("");
-        if !size_text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let size_text = text.split(';').next().unwrap_or("").trim();
+        if size_text.is_empty() || !size_text.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(ParseError::BadChunk);
         }
         let size = usize::from_str_radix(size_text, 16).map_err(|_| ParseError::BadChunk)?;
-        index += line_end;
-        if bytes.len() - index < 2 { return Ok((body, false)); }
-        if !bytes[index..].starts_with(b"\r\n") { return Err(ParseError::BadChunk); }
-        index += 2;
-        if size > MAX_BODY - body.len() { return Err(ParseError::BadChunk); }
-        if size > bytes.len() - index { return Ok((body, false)); }
+        index = next;
+        if size == 0 {
+            // Trailer headers end with an empty line.
+            loop {
+                if index >= bytes.len() {
+                    return Ok((body, false));
+                }
+                let Some((trailer, after)) = read_line(bytes, index) else {
+                    return Ok((body, false));
+                };
+                index = after;
+                if trailer.is_empty() {
+                    return Ok((body, true));
+                }
+            }
+        }
+        if size > MAX_BODY - body.len() {
+            return Err(ParseError::BadChunk);
+        }
+        if size > bytes.len() - index {
+            return Ok((body, false));
+        }
         body.extend_from_slice(&bytes[index..index + size]);
         index += size;
-        if bytes.len() - index < 2 { return Ok((body, false)); }
-        if !bytes[index..].starts_with(b"\r\n") { return Err(ParseError::BadChunk); }
-        if size == 0 { return Ok((body, true)); }
+        if bytes.len() - index < 2 {
+            return Ok((body, false));
+        }
+        if !bytes[index..].starts_with(b"\r\n") {
+            return Err(ParseError::BadChunk);
+        }
         index += 2;
     }
 }
 
-/// Offset of the CRLF that ends the line at the start of `bytes`.
-fn find_line_end(bytes: &[u8]) -> Option<usize> {
-    let mut index = 0usize;
+/// Read one CRLF- or LF-terminated line. Returns `(line, next_index)`.
+fn read_line(bytes: &[u8], start: usize) -> Option<(&[u8], usize)> {
+    let mut index = start;
     while index < bytes.len() {
         if bytes[index] == b'\r' {
-            return Some(index);
+            if index + 1 < bytes.len() && bytes[index + 1] == b'\n' {
+                return Some((&bytes[start..index], index + 2));
+            }
+            return None;
         }
         if bytes[index] == b'\n' {
-            return Some(index);
+            return Some((&bytes[start..index], index + 1));
         }
         index += 1;
     }
     None
+}
+
+pub fn is_redirect(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+fn normalize_path_segments(path: &str) -> String {
+    let (path_part, suffix) = match path.find(['?', '#']) {
+        Some(index) => (&path[..index], &path[index..]),
+        None => (path, ""),
+    };
+    let trailing_slash = path_part.ends_with('/') && path_part.len() > 1;
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in path_part.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            other => segments.push(other),
+        }
+    }
+    let mut out = String::from("/");
+    for (index, segment) in segments.iter().enumerate() {
+        if index > 0 {
+            out.push('/');
+        }
+        out.push_str(segment);
+    }
+    if trailing_slash && !out.ends_with('/') {
+        out.push('/');
+    }
+    out.push_str(suffix);
+    out
+}
+
+/// Resolve a `Location` header against the URL of the request that produced
+/// it. Fragments are removed because HTTP requests never send them.
+///
+/// Returns an absolute URL with its scheme. Callers still classify and accept
+/// only `https://` targets.
+pub fn resolve_redirect_url(base_url: &str, location: &str) -> Option<String> {
+    let location = location.trim();
+    if location.is_empty() {
+        return None;
+    }
+    let location = location.split('#').next().unwrap_or(location);
+    if location.starts_with("https://") || location.starts_with("http://") {
+        return Some(location.to_string());
+    }
+    let (scheme, rest) = base_url.split_once("://")?;
+    let (authority, base_path) = match rest.find('/') {
+        Some(index) => (&rest[..index], &rest[index..]),
+        None => (rest, "/"),
+    };
+    let base_path = base_path.split('#').next().unwrap_or(base_path);
+    if let Some(rest) = location.strip_prefix("//") {
+        return Some(alloc::format!("{}://{}", scheme, rest));
+    }
+    if location.starts_with('/') {
+        return Some(alloc::format!(
+            "{}://{}{}",
+            scheme,
+            authority,
+            normalize_path_segments(location)
+        ));
+    }
+    if location.starts_with('?') {
+        let path = base_path.split('?').next().unwrap_or("/");
+        return Some(alloc::format!(
+            "{}://{}{}{}",
+            scheme,
+            authority,
+            path,
+            location
+        ));
+    }
+    let directory = match base_path.split('?').next().unwrap_or("/").rfind('/') {
+        Some(index) => &base_path[..=index],
+        None => "/",
+    };
+    Some(alloc::format!(
+        "{}://{}{}",
+        scheme,
+        authority,
+        normalize_path_segments(&alloc::format!("{}{}", directory, location))
+    ))
 }
