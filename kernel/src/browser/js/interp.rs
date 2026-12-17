@@ -5,7 +5,7 @@ use super::ast::*;
 use super::parser;
 use super::regex;
 use super::value::*;
-use super::{JsError, Script, MAX_DEPTH, MAX_LOG_LINES, MAX_SCRIPT_BYTES, MAX_STEPS, MAX_TIMERS};
+use super::{FetchedResource, JsError, Script, MAX_DEPTH, MAX_LOG_LINES, MAX_SCRIPT_BYTES, MAX_STEPS, MAX_TIMERS};
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
@@ -23,6 +23,26 @@ struct FetchResource {
     body: String,
     status: f64,
     ok: bool,
+    status_text: String,
+    method: String,
+    request_body: Option<String>,
+    allow_origin: Option<String>,
+    content_type: String,
+}
+
+impl FetchResource {
+    fn from_fetched(resource: FetchedResource) -> Self {
+        FetchResource {
+            body: resource.body,
+            status: resource.status as f64,
+            ok: (200..300).contains(&resource.status),
+            status_text: resource.status_text,
+            method: resource.method.to_ascii_uppercase(),
+            request_body: resource.request_body,
+            allow_origin: resource.allow_origin,
+            content_type: resource.content_type,
+        }
+    }
 }
 
 struct Microtask {
@@ -106,16 +126,42 @@ impl Runtime {
         runtime
     }
 
-    /// Supply a fetchable resource for offline pages and tests.
+    /// Supply a fetchable GET resource for offline pages and tests.
     pub fn add_fetch_resource(&mut self, url: &str, body: &str, status: u16) {
-        self.fetch_map.push((
-            url.to_string(),
-            FetchResource {
-                body: body.to_string(),
-                status: status as f64,
-                ok: (200..300).contains(&status),
-            },
-        ));
+        self.add_fetched_resource(FetchedResource::get(url, body, status));
+    }
+
+    /// Supply one prefetched resource with method, body and CORS metadata.
+    pub fn add_fetched_resource(&mut self, resource: FetchedResource) {
+        self.fetch_map
+            .push((resource.url.clone(), FetchResource::from_fetched(resource)));
+    }
+
+    /// Find the nearest ancestor `<a href>` for a click target.
+    pub fn link_href(&self, node: usize) -> Option<String> {
+        let mut current = Some(node);
+        let mut guard = 0usize;
+        while let Some(index) = current {
+            guard += 1;
+            if guard > 512 {
+                break;
+            }
+            let entry = self.document.nodes.get(index)?;
+            if entry.is_element && entry.tag == "a" {
+                let href = self.document.attr(index, "href")?.trim();
+                if !href.is_empty()
+                    && !href.starts_with('#')
+                    && !href.to_ascii_lowercase().starts_with("javascript:")
+                    && !href.to_ascii_lowercase().starts_with("mailto:")
+                    && !href.to_ascii_lowercase().starts_with("tel:")
+                {
+                    return Some(href.to_string());
+                }
+                return None;
+            }
+            current = entry.parent;
+        }
+        None
     }
 
     pub fn set_viewport(&mut self, width: usize, height: usize) {
@@ -187,7 +233,6 @@ impl Runtime {
             let timer = self.timers.remove(0);
             ran += 1;
             self.steps_left = MAX_STEPS;
-            self.depth = 0;
             let result = match timer.callback {
                 TimerCallback::Function(function) => {
                     self.call_function(&function, Value::Undefined, timer.args)
@@ -1937,7 +1982,6 @@ impl Runtime {
             let task = self.microtasks.remove(0);
             ran += 1;
             self.steps_left = MAX_STEPS;
-            self.depth = 0;
             if let Some(handler) = task.handler {
                 match self.call_value(handler, Value::Undefined, vec![task.arg.clone()]) {
                     Ok(value) => self.resolve_promise(&task.next, value),
@@ -1962,7 +2006,65 @@ impl Runtime {
             return Ok(Value::Promise(promise));
         }
         let url = arg_at(&args, 0).to_display();
-        match self.fetch_resource(&url) {
+        let mut method = String::from("GET");
+        let mut body: Option<String> = None;
+        if args.len() >= 2 && !matches!(arg_at(&args, 1), Value::Undefined | Value::Null) {
+            let options = arg_at(&args, 1);
+            if !matches!(options, Value::Object(_) | Value::Instance { .. }) {
+                self.reject_promise(
+                    &promise,
+                    Value::Error("TypeError: fetch options must be an object".to_string()),
+                );
+                return Ok(Value::Promise(promise));
+            }
+            match self.get_property(&options, "method") {
+                Ok(Value::Undefined) | Ok(Value::Null) => {}
+                Ok(value) => method = value.to_display().to_ascii_uppercase(),
+                Err(error) => {
+                    self.reject_promise(&promise, Value::Error(error.message));
+                    return Ok(Value::Promise(promise));
+                }
+            }
+            match self.get_property(&options, "headers") {
+                Ok(Value::Object(_)) | Ok(Value::Instance { .. }) | Ok(Value::Undefined) | Ok(Value::Null) => {}
+                _ => {
+                    self.reject_promise(
+                        &promise,
+                        Value::Error("TypeError: fetch headers must be an object".to_string()),
+                    );
+                    return Ok(Value::Promise(promise));
+                }
+            }
+            match self.get_property(&options, "body") {
+                Ok(Value::Undefined) | Ok(Value::Null) => {}
+                Ok(Value::String(text)) => body = Some(text),
+                Ok(other) => {
+                    self.reject_promise(
+                        &promise,
+                        Value::Error(format!(
+                            "TypeError: fetch body is {}",
+                            other.type_name()
+                        )),
+                    );
+                    return Ok(Value::Promise(promise));
+                }
+                Err(error) => {
+                    self.reject_promise(&promise, Value::Error(error.message));
+                    return Ok(Value::Promise(promise));
+                }
+            }
+        }
+        if method != "GET" && method != "POST" {
+            self.reject_promise(
+                &promise,
+                Value::Error(format!("TypeError: fetch method {} is not supported", method)),
+            );
+            return Ok(Value::Promise(promise));
+        }
+        if method == "GET" {
+            body = None;
+        }
+        match self.fetch_resource(&url, &method, body.as_deref()) {
             Ok(resource) => {
                 let id = self.responses.len() as u32;
                 self.responses.push(resource.clone());
@@ -1971,11 +2073,7 @@ impl Runtime {
                     ("status".to_string(), Value::Number(resource.status)),
                     (
                         "statusText".to_string(),
-                        Value::String(if resource.ok {
-                            "OK".to_string()
-                        } else {
-                            "Error".to_string()
-                        }),
+                        Value::String(resource.status_text.clone()),
                     ),
                     ("json".to_string(), Value::Native(NativeId::ResponseJson(id))),
                     ("text".to_string(), Value::Native(NativeId::ResponseText(id))),
@@ -1989,9 +2087,17 @@ impl Runtime {
         Ok(Value::Promise(promise))
     }
 
-    fn fetch_resource(&self, url: &str) -> Result<FetchResource, JsError> {
+    fn fetch_resource(
+        &self,
+        url: &str,
+        method: &str,
+        body: Option<&str>,
+    ) -> Result<FetchResource, JsError> {
         let resolved = resolve_url(&self.url, url);
         if let Some(rest) = resolved.strip_prefix("data:") {
+            if method != "GET" {
+                return Err(JsError::new("TypeError: data URLs only support GET"));
+            }
             let Some((meta, payload)) = rest.split_once(',') else {
                 return Err(JsError::new("TypeError: malformed data URL"));
             };
@@ -2004,16 +2110,67 @@ impl Runtime {
                 body,
                 status: 200.0,
                 ok: true,
+                status_text: "OK".to_string(),
+                method: "GET".to_string(),
+                request_body: None,
+                allow_origin: None,
+                content_type: "text/plain".to_string(),
             });
         }
-        if let Some((_, resource)) = self
-            .fetch_map
-            .iter()
-            .find(|(key, _)| key == &resolved || key == url)
-        {
-            return Ok(resource.clone());
+        if resolved.starts_with("http://") || !resolved.starts_with("https://") {
+            return Err(JsError::new(format!(
+                "TypeError: only HTTPS fetch is allowed: {}",
+                resolved
+            )));
         }
-        Err(JsError::new(format!("Failed to fetch: {}", resolved)))
+        let origin = url_origin(&self.url).unwrap_or_default();
+        let target_origin = url_origin(&resolved).unwrap_or_default();
+        let cross_origin = origin.is_empty() || origin != target_origin;
+        if cross_origin && method != "GET" {
+            return Err(JsError::new(
+                "TypeError: CORS blocked cross-origin non-GET fetch".to_string(),
+            ));
+        }
+        let found = self.fetch_map.iter().rev().find(|(key, resource)| {
+            if key != &resolved && key != url {
+                return false;
+            }
+            if resource.method != method {
+                return false;
+            }
+            if method != "GET" {
+                match (&resource.request_body, body) {
+                    (Some(expected), Some(actual)) => {
+                        if expected != actual {
+                            return false;
+                        }
+                    }
+                    (Some(_), None) => return false,
+                    _ => {}
+                }
+            }
+            true
+        });
+        let Some((_, resource)) = found else {
+            return Err(JsError::new(format!("Failed to fetch: {}", resolved)));
+        };
+        if cross_origin {
+            let allowed = match &resource.allow_origin {
+                Some(value) if value == "*" => true,
+                Some(value) => {
+                    let trimmed = value.trim();
+                    trimmed.eq_ignore_ascii_case(&origin)
+                        || trimmed.eq_ignore_ascii_case(&origin.replace(":443", ""))
+                }
+                None => false,
+            };
+            if !allowed {
+                return Err(JsError::new(
+                    "TypeError: CORS blocked cross-origin response".to_string(),
+                ));
+            }
+        }
+        Ok(resource.clone())
     }
 
     fn call_native(
@@ -3619,6 +3776,27 @@ fn prototype_lookup(start: &ObjectRef, key: &str) -> Option<Value> {
             });
     }
     None
+}
+
+fn url_origin(url: &str) -> Option<String> {
+    let index = url.find("://")?;
+    let scheme = url[..index].to_ascii_lowercase();
+    let rest = &url[index + 3..];
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let authority = authority.trim_end_matches('/');
+    if authority.is_empty() {
+        return None;
+    }
+    let normalized = if let Some((host, port)) = authority.rsplit_once(':') {
+        if !host.contains(':') && port == "443" && scheme == "https" {
+            host.to_ascii_lowercase()
+        } else {
+            authority.to_ascii_lowercase()
+        }
+    } else {
+        authority.to_ascii_lowercase()
+    };
+    Some(format!("{}://{}", scheme, normalized))
 }
 
 fn resolve_url(base: &str, reference: &str) -> String {

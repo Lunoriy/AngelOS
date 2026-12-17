@@ -3,6 +3,8 @@
 //! request is recorded in the tab and fetched by this module.
 mod address;
 mod chrome;
+mod compress;
+mod cookies;
 mod css;
 pub(crate) mod crypto;
 pub(crate) mod dns;
@@ -156,10 +158,10 @@ pub fn run_session() {
             // the loop waits for the next key, so serial screenshots see it.
             if let Some((index, generation, request)) = browser.pending_request() {
                 crate::kprintln!("[web ] GET {}", request.url);
-                match web::fetch(&request) {
+                match web::fetch_with_jar(&request, browser.cookie_jar_mut()) {
                     Ok(page) => {
-                        crate::kprintln!("[web ] HTTPS OK {} | {}", request.url, page.summary);
-                        browser.finish_page_with_scripts_and_fetches(
+                        crate::kprintln!("[web ] HTTPS OK {} | {}", page.final_url, page.summary);
+                        browser.finish_page_with_scripts_and_fetches_at(
                             index,
                             generation,
                             page.title,
@@ -169,6 +171,7 @@ pub fn run_session() {
                             w,
                             page.scripts,
                             page.fetch_resources,
+                            page.final_url,
                         );
                         for line in browser.take_js_log() {
                             crate::kprintln!("[js ] {}", line);

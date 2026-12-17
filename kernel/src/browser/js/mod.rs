@@ -47,6 +47,39 @@ impl JsError {
     }
 }
 
+/// One prefetched network resource available to `fetch()`. The browser fills
+/// these from network requests; offline tests use `Runtime::add_fetch_resource`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FetchedResource {
+    pub url: String,
+    pub body: String,
+    pub status: u16,
+    pub status_text: String,
+    pub method: String,
+    pub request_body: Option<String>,
+    pub allow_origin: Option<String>,
+    pub content_type: String,
+}
+
+impl FetchedResource {
+    pub fn get(url: impl Into<String>, body: impl Into<String>, status: u16) -> Self {
+        FetchedResource {
+            url: url.into(),
+            body: body.into(),
+            status,
+            status_text: if (200..300).contains(&status) {
+                "OK".into()
+            } else {
+                "Error".into()
+            },
+            method: "GET".into(),
+            request_body: None,
+            allow_origin: None,
+            content_type: String::new(),
+        }
+    }
+}
+
 /// One script in document order: inline, or fetched from an HTTPS `src`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Script {

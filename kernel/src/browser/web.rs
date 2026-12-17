@@ -1,25 +1,30 @@
-//! HTTPS page fetch for the native browser B1.
+//! HTTPS page fetch for the native browser.
 //!
 //! One request goes through the kernel's network stack: DNS A lookup, ARP for
 //! the next hop, TCP connect, TLS 1.3 with real certificate verification, one
-//! HTTP/1.0 GET and HTML-to-text. Every failure returns a sentence the browser
-//! puts on its error page; no failure falls back to plain HTTP and no invalid
-//! certificate is shown as a page.
+//! HTTP/1.1 request and HTML-to-text. Every failure returns a sentence the
+//! browser puts on its error page; no failure falls back to plain HTTP and no
+//! invalid certificate is shown as a page.
 //!
-//! Revocation policy (see `revocation.rs`): a stapled OCSP response is
-//! enforced during the handshake; revoked or invalid staples refuse the page.
-//! Without a staple, this module makes one bounded best-effort OCSP fetch over
-//! plain HTTP. An authentic revoked answer refuses the page; no URL, an https
-//! URL, a timeout and any unverifiable response are logged as `OCSP SOFT-FAIL`
-//! and the page proceeds, so public HTTPS stays usable when revocation data is
-//! unavailable. When OCSP gives no good answer, it then tries the leaf's first
-//! `http://` CRL Distribution Point with the same bounded soft-fail policy; a
-//! valid CRL that lists the leaf refuses the page.
+//! HTTP/1.1 responses handle chunked framing, gzip and deflate, redirects
+//! (301/302/303/307/308, bounded), in-memory cookies per host, and clean
+//! connection close per request. Revocation policy (see `revocation.rs`): a
+//! stapled OCSP response is enforced during the handshake; revoked or invalid
+//! staples refuse the page. Without a staple, this module makes one bounded
+//! best-effort OCSP fetch over plain HTTP. An authentic revoked answer refuses
+//! the page; no URL, an https URL, a timeout and any unverifiable response are
+//! logged as `OCSP SOFT-FAIL` and the page proceeds, so public HTTPS stays
+//! usable when revocation data is unavailable. When OCSP gives no good answer,
+//! it then tries the leaf's first `http://` CRL Distribution Point with the
+//! same bounded soft-fail policy; a valid CRL that lists the leaf refuses the
+//! page.
 
 use super::address::{self, Target};
+use super::cookies::CookieJar;
 use super::local::HttpRequest;
 use super::trust_store;
-use super::{html, http, image, js, netwire, pk, revocation, tcp, text, tls};
+use super::{compress, html, http, image, js, netwire, pk, revocation, tcp, text, tls};
+use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
@@ -33,6 +38,8 @@ pub const MAX_TEXT: usize = 16 * 1024;
 pub const MAX_IMAGES: usize = 4;
 pub const IMAGE_BUDGET_MS: u64 = 5_000;
 pub const MAX_SCRIPTS: usize = 6;
+pub const MAX_STYLESHEETS: usize = 4;
+pub const MAX_STYLESHEET_BYTES: usize = 128 * 1024;
 pub const MAX_FETCHES: usize = 8;
 pub const SCRIPT_BUDGET_MS: u64 = 5_000;
 
@@ -42,12 +49,54 @@ pub struct FetchedPage {
     pub summary: String,
     /// Raw HTML for the layout engine, when the response is HTML.
     pub html: Option<String>,
-    /// Decoded images keyed by the `src` string from the page.
+    /// Decoded images keyed by the `src` or CSS URL string from the page.
     pub images: Vec<(String, image::Image)>,
     /// Inline and HTTPS-fetched scripts in document order.
     pub scripts: Vec<js::Script>,
-    /// Relative/HTTPS `fetch('...')` JSON resources prefetched for the page.
-    pub fetch_resources: Vec<(String, String, u16)>,
+    /// Prefetched `fetch()` resources with method, body and CORS metadata.
+    pub fetch_resources: Vec<js::FetchedResource>,
+    /// URL after following redirects.
+    pub final_url: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct RequestSpec {
+    pub url: String,
+    pub host: String,
+    pub port: u16,
+    pub path: String,
+    pub method: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<Vec<u8>>,
+}
+
+impl RequestSpec {
+    pub fn get(url: &str) -> Option<Self> {
+        let Some(Target::SecureUrl { host, port, path }) = address::classify(url) else {
+            return None;
+        };
+        Some(RequestSpec {
+            url: url.to_string(),
+            host,
+            port,
+            path,
+            method: String::from("GET"),
+            headers: Vec::new(),
+            body: None,
+        })
+    }
+
+    fn from_http_request(request: &HttpRequest) -> Self {
+        RequestSpec {
+            url: request.url.clone(),
+            host: request.host.clone(),
+            port: request.port,
+            path: request.path.clone(),
+            method: String::from("GET"),
+            headers: Vec::new(),
+            body: None,
+        }
+    }
 }
 
 fn tcp_error(error: tcp::TcpError) -> &'static str {
@@ -180,11 +229,63 @@ fn fetch_crl_body(url: &str, local_port: u16) -> Result<Vec<u8>, &'static str> {
     Ok(parsed.body)
 }
 
-/// Fetch one HTTPS URL and return its parsed HTTP response. This is the shared
-/// path for the page and for each image resource; every connection runs the
-/// same DNS, ARP, TCP, TLS, certificate and OCSP checks.
-fn fetch_response(request: &HttpRequest, budget_ms: u64) -> Result<http::Response, String> {
-    if !request.url.starts_with("https://") {
+fn build_http_request(spec: &RequestSpec, jar: &CookieJar, now: u64) -> Vec<u8> {
+    let authority = if spec.port == 443 {
+        spec.host.clone()
+    } else {
+        format!("{}:{}", spec.host, spec.port)
+    };
+    let mut head = format!(
+        "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: AngelOS-Browser/0.2\r\nAccept: */*\r\nAccept-Encoding: gzip, deflate\r\nConnection: close\r\n",
+        spec.method, spec.path, authority
+    );
+    let mut has_content_type = spec
+        .headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("content-type"));
+    for (name, value) in &spec.headers {
+        if name.eq_ignore_ascii_case("host")
+            || name.eq_ignore_ascii_case("cookie")
+            || name.eq_ignore_ascii_case("connection")
+            || name.eq_ignore_ascii_case("content-length")
+            || name.eq_ignore_ascii_case("transfer-encoding")
+        {
+            continue;
+        }
+        if value.bytes().any(|b| b == b'\r' || b == b'\n')
+            || name.bytes().any(|b| b == b'\r' || b == b'\n' || b == b':')
+        {
+            continue;
+        }
+        has_content_type |= name.eq_ignore_ascii_case("content-type");
+        head.push_str(name);
+        head.push_str(": ");
+        head.push_str(value);
+        head.push_str("\r\n");
+    }
+    if let Some(body) = &spec.body {
+        if !has_content_type {
+            head.push_str("Content-Type: application/x-www-form-urlencoded\r\n");
+        }
+        head.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    if let Some(cookie) = jar.header(&spec.host, &spec.path, now) {
+        head.push_str("Cookie: ");
+        head.push_str(&cookie);
+        head.push_str("\r\n");
+    }
+    head.push_str("\r\n");
+    let mut out = head.into_bytes();
+    if let Some(body) = &spec.body {
+        out.extend_from_slice(body);
+    }
+    out
+}
+
+/// One HTTPS exchange: TCP connect, verified TLS 1.3, revocation checks, one
+/// HTTP/1.1 request with cookies, response parse, store `Set-Cookie`.
+fn fetch_once(spec: &RequestSpec, jar: &mut CookieJar, budget_ms: u64) -> Result<http::Response, String> {
+    if !spec.url.starts_with("https://") {
         return Err(String::from("Only HTTPS is allowed; plain HTTP is blocked"));
     }
     let Some(now) = crate::clock::trusted_now() else {
@@ -195,12 +296,12 @@ fn fetch_response(request: &HttpRequest, budget_ms: u64) -> Result<http::Respons
     if !crate::net::ready() {
         return Err(String::from("No network: the NIC is not configured"));
     }
-    let peer = netwire::resolve(&request.host).map_err(|error| {
-        alloc::format!("DNS: '{}': {}", request.host, error.as_str())
+    let peer = netwire::resolve(&spec.host).map_err(|error| {
+        format!("DNS: '{}': {}", spec.host, error.as_str())
     })?;
     let next_hop = crate::net::route(peer);
     let Some(mac) = crate::net::resolve(next_hop, ARP_BUDGET_MS) else {
-        return Err(alloc::format!(
+        return Err(format!(
             "ARP: next hop {} did not answer within {} ms",
             crate::net::ip_text(next_hop),
             ARP_BUDGET_MS
@@ -208,8 +309,8 @@ fn fetch_response(request: &HttpRequest, budget_ms: u64) -> Result<http::Respons
     };
     let wire = netwire::KernelWire::new(peer, mac);
     let local_port = 50000u16.wrapping_add((crate::net::now_ms() & 0x3FFF) as u16);
-    let mut connection = tcp::Connection::open(wire, peer, request.port, local_port, budget_ms)
-        .map_err(|error| alloc::format!("TCP: {}", tcp_error(error)))?;
+    let mut connection = tcp::Connection::open(wire, peer, spec.port, local_port, budget_ms)
+        .map_err(|error| format!("TCP: {}", tcp_error(error)))?;
     let mut random = [0u8; 32];
     let mut private = [0u8; 32];
     if !super::entropy(&mut random) || !super::entropy(&mut private) {
@@ -218,7 +319,7 @@ fn fetch_response(request: &HttpRequest, budget_ms: u64) -> Result<http::Respons
             "TLS: the CPU refused to produce random bytes for the handshake; nothing was sent",
         ));
     }
-    let mut client = tls::Client::new(&request.host, random, private);
+    let mut client = tls::Client::new(&spec.host, random, private);
     client
         .connect(&mut connection, Some(now.unix()), trust_store::ROOTS)
         .map_err(|error| String::from(error.text()))?;
@@ -318,190 +419,608 @@ fn fetch_response(request: &HttpRequest, budget_ms: u64) -> Result<http::Respons
             },
         }
     }
+    let now_unix = now.unix().max(0) as u64;
+    jar.prune(now_unix);
+    let request_bytes = build_http_request(spec, jar, now_unix);
     let max = http::MAX_HEAD + http::MAX_BODY + 1024;
     let stop = |bytes: &[u8]| http::is_complete(bytes) || bytes.len() >= max;
     let response = client
-        .get(&mut connection, &request.path, &stop, max)
+        .request(&mut connection, &request_bytes, &stop, max)
         .map_err(|error| String::from(error.text()))?;
     connection.close();
-    http::parse(&response).map_err(|error| alloc::format!("Not an HTTP answer ({:?})", error))
+    let mut parsed =
+        http::parse(&response).map_err(|error| format!("Not an HTTP answer ({:?})", error))?;
+    let set_cookies: Vec<String> = parsed
+        .headers
+        .iter()
+        .filter(|header| header.name.eq_ignore_ascii_case("set-cookie"))
+        .map(|header| header.value.clone())
+        .collect();
+    jar.store_response(&spec.host, &spec.path, now_unix, set_cookies.iter().map(|s| s.as_str()));
+    Ok(parsed)
 }
 
-fn normalize_path(path: &str) -> String {
-    let (path_part, query) = match path.find('?') {
-        Some(index) => (&path[..index], &path[index..]),
-        None => (path, ""),
-    };
-    let mut segments: Vec<&str> = Vec::new();
-    for segment in path_part.split('/') {
-        match segment {
-            "" | "." => {}
-            ".." => {
-                segments.pop();
+/// Fetch one HTTPS request, follow redirects up to the limit, decompress the
+/// final body according to `Content-Encoding`, and return the response and the
+/// request that produced it (the final URL after redirects).
+pub fn fetch_spec(
+    spec: &RequestSpec,
+    jar: &mut CookieJar,
+    budget_ms: u64,
+) -> Result<(http::Response, RequestSpec), String> {
+    if !spec.url.starts_with("https://") {
+        return Err(String::from("Only HTTPS is allowed; plain HTTP is blocked"));
+    }
+    if crate::clock::trusted_now().is_none() {
+        return Err(String::from(
+            "TLS: refusing HTTPS because the system clock is not trusted (RTC unavailable or outside 2020-2100)",
+        ));
+    }
+    if !crate::net::ready() {
+        return Err(String::from("No network: the NIC is not configured"));
+    }
+    let mut current = spec.clone();
+    let mut hops = 0usize;
+    loop {
+        let mut response = fetch_once(&current, jar, budget_ms)?;
+        if response.truncated
+            && (response.chunked || response.header("content-length").is_some())
+        {
+            return Err(format!(
+                "HTTP response body is incomplete ({} bytes decoded)",
+                response.body.len()
+            ));
+        }
+        if http::is_redirect(response.status) {
+            if hops >= http::MAX_REDIRECTS {
+                return Err(format!(
+                    "Too many redirects (limit {})",
+                    http::MAX_REDIRECTS
+                ));
             }
-            other => segments.push(other),
+            let Some(location) = response.header("location").map(|value| value.to_string()) else {
+                return Err(format!(
+                    "HTTP {} redirect without a Location header",
+                    response.status
+                ));
+            };
+            let Some(next_url) = http::resolve_redirect_url(&current.url, &location) else {
+                return Err(String::from("Redirect has an invalid Location"));
+            };
+            let Some(Target::SecureUrl { host, port, path }) = address::classify(&next_url) else {
+                return Err(format!(
+                    "Redirect to a non-HTTPS URL is blocked: {}",
+                    next_url
+                ));
+            };
+            crate::kprintln!(
+                "[web ] redirect {} {} -> {}",
+                response.status,
+                current.url,
+                next_url
+            );
+            let mut next = RequestSpec {
+                url: next_url,
+                host,
+                port,
+                path,
+                method: current.method.clone(),
+                headers: current.headers.clone(),
+                body: current.body.clone(),
+            };
+            if next.host != current.host {
+                next.headers
+                    .retain(|(name, _)| !name.eq_ignore_ascii_case("authorization"));
+            }
+            let make_get = response.status == 303
+                || ((response.status == 301 || response.status == 302) && current.method == "POST");
+            if make_get {
+                next.method = String::from("GET");
+                next.body = None;
+                next.headers.retain(|(name, _)| {
+                    !name.eq_ignore_ascii_case("content-type")
+                        && !name.eq_ignore_ascii_case("content-length")
+                });
+            }
+            hops += 1;
+            current = next;
+            continue;
         }
-    }
-    let mut out = String::from("/");
-    for (index, segment) in segments.iter().enumerate() {
-        if index > 0 {
-            out.push('/');
+        let encoding = response
+            .header("content-encoding")
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if !encoding.is_empty() && !response.body.is_empty() {
+            let decoded = compress::decode_content_encoding(
+                &response.body,
+                &encoding,
+                compress::MAX_DECOMPRESSED,
+            )
+            .map_err(|error| format!("Content decoding failed: {}", error.text()))?;
+            crate::kprintln!(
+                "[web ] decompressed {} {} B -> {} B",
+                encoding,
+                response.body.len(),
+                decoded.len()
+            );
+            response.body = decoded;
         }
-        out.push_str(segment);
+        response
+            .headers
+            .retain(|header| !header.name.eq_ignore_ascii_case("content-encoding"));
+        return Ok((response, current));
     }
-    out.push_str(query);
-    out
 }
 
-fn resolve_relative(base_path: &str, src: &str) -> String {
-    let base = base_path.split('?').next().unwrap_or(base_path);
-    let directory = match base.rfind('/') {
-        Some(index) => &base[..=index],
-        None => "/",
-    };
-    normalize_path(&alloc::format!("{}{}", directory, src))
-}
-
-fn resolve_image_request(base: &HttpRequest, src: &str) -> Option<HttpRequest> {
-    let src = src.trim();
-    if src.is_empty()
-        || src.starts_with("data:")
-        || src.starts_with("http://")
-        || src.starts_with("javascript:")
+fn resolve_resource_spec(base: &RequestSpec, reference: &str) -> Option<RequestSpec> {
+    let reference = reference.trim();
+    if reference.is_empty()
+        || reference.starts_with("data:")
+        || reference.starts_with('#')
+        || reference.starts_with("javascript:")
+        || reference.starts_with("mailto:")
     {
         return None;
     }
-    if src.starts_with("https://") {
-        if let Some(Target::SecureUrl { host, port, path }) = address::classify(src) {
-            return Some(HttpRequest {
-                url: src.to_string(),
-                host,
-                port,
-                path,
-            });
-        }
+    let joined = http::resolve_redirect_url(&base.url, reference)?;
+    if joined.starts_with("http://") {
         return None;
     }
-    if let Some(rest) = src.strip_prefix("//") {
-        let url = alloc::format!("https://{}", rest);
-        if let Some(Target::SecureUrl { host, port, path }) = address::classify(&url) {
-            return Some(HttpRequest {
-                url,
-                host,
-                port,
-                path,
-            });
-        }
+    if !joined.starts_with("https://") {
         return None;
     }
-    let path = if src.starts_with('/') {
-        normalize_path(src)
-    } else {
-        resolve_relative(&base.path, src)
-    };
-    let authority = if base.port == 443 {
-        base.host.clone()
-    } else {
-        alloc::format!("{}:{}", base.host, base.port)
-    };
-    let url = alloc::format!("https://{}{}", authority, path);
-    Some(HttpRequest {
-        url,
-        host: base.host.clone(),
-        port: base.port,
-        path,
-    })
+    RequestSpec::get(&joined)
 }
 
-fn extract_fetch_urls(source: &str) -> Vec<String> {
-    let bytes = source.as_bytes();
+struct FetchCall {
+    url: String,
+    method: String,
+    body: Option<String>,
+    headers: Vec<(String, String)>,
+}
+
+fn skip_space(bytes: &[u8], mut pos: usize) -> usize {
+    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    pos
+}
+
+fn parse_js_string(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    let bytes = trimmed.as_bytes();
+    let quote = *bytes.first()?;
+    if !matches!(quote, b'\'' | b'"' | b'`') || bytes.last() != Some(&quote) || bytes.len() < 2 {
+        return None;
+    }
+    let inner = &trimmed[1..trimmed.len() - 1];
+    let mut out = String::new();
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next()? {
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                other => out.push(other),
+            }
+        } else if ch == '$' {
+            if chars.clone().next() == Some('{') {
+                return None;
+            }
+            out.push(ch);
+        } else {
+            out.push(ch);
+        }
+    }
+    Some(out)
+}
+
+fn matching_brace(bytes: &[u8], open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut pos = open;
+    let mut quote: Option<u8> = None;
+    while pos < bytes.len() {
+        let byte = bytes[pos];
+        if let Some(q) = quote {
+            if byte == b'\\' {
+                pos += 2;
+                continue;
+            }
+            if byte == q {
+                quote = None;
+            }
+        } else if matches!(byte, b'\'' | b'"' | b'`') {
+            quote = Some(byte);
+        } else if byte == b'{' {
+            depth += 1;
+        } else if byte == b'}' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(pos);
+            }
+        }
+        pos += 1;
+    }
+    None
+}
+
+/// Find a top-level field in a JS object literal and return its raw value text.
+fn object_field<'a>(object: &'a str, key: &str) -> Option<&'a str> {
+    let bytes = object.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        if bytes[pos] == b'{' || bytes[pos] == b'}' || bytes[pos] == b',' || bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+            continue;
+        }
+        let name = if matches!(bytes[pos], b'\'' | b'"') {
+            let quote = bytes[pos];
+            let start = pos + 1;
+            let mut end = start;
+            while end < bytes.len() && bytes[end] != quote {
+                if bytes[end] == b'\\' {
+                    end += 1;
+                }
+                end += 1;
+            }
+            if end >= bytes.len() {
+                return None;
+            }
+            let name = &object[start..end];
+            pos = end + 1;
+            name
+        } else {
+            let start = pos;
+            while pos < bytes.len() && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_' || bytes[pos] == b'$') {
+                pos += 1;
+            }
+            &object[start..pos]
+        };
+        pos = skip_space(bytes, pos);
+        if bytes.get(pos) != Some(&b':') {
+            pos += 1;
+            continue;
+        }
+        pos += 1;
+        pos = skip_space(bytes, pos);
+        let value_start = pos;
+        let match_key = name == key;
+        let mut depth = 0usize;
+        let mut quote: Option<u8> = None;
+        while pos < bytes.len() {
+            let byte = bytes[pos];
+            if let Some(q) = quote {
+                if byte == b'\\' {
+                    pos += 2;
+                    continue;
+                }
+                if byte == q {
+                    quote = None;
+                }
+            } else if matches!(byte, b'\'' | b'"' | b'`') {
+                quote = Some(byte);
+            } else if byte == b'{' || byte == b'[' || byte == b'(' {
+                depth += 1;
+            } else if byte == b'}' || byte == b']' || byte == b')' {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+            } else if byte == b',' && depth == 0 {
+                break;
+            }
+            pos += 1;
+        }
+        if match_key {
+            let value = object[value_start..pos].trim();
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn parse_header_pairs(object: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
+    let mut pos = 0usize;
+    let bytes = object.as_bytes();
+    while pos < bytes.len() && out.len() < 16 {
+        pos = skip_space(bytes, pos);
+        if pos >= bytes.len() {
+            break;
+        }
+        if !matches!(bytes[pos], b'\'' | b'"') {
+            pos += 1;
+            continue;
+        }
+        let quote = bytes[pos];
+        let start = pos + 1;
+        let mut end = start;
+        while end < bytes.len() && bytes[end] != quote {
+            if bytes[end] == b'\\' {
+                end += 1;
+            }
+            end += 1;
+        }
+        if end >= bytes.len() {
+            break;
+        }
+        let key = object[start..end].to_string();
+        pos = skip_space(bytes, end + 1);
+        if bytes.get(pos) != Some(&b':') {
+            pos += 1;
+            continue;
+        }
+        pos = skip_space(bytes, pos + 1);
+        if !matches!(bytes.get(pos), Some(b'\'') | Some(b'"')) {
+            pos += 1;
+            continue;
+        }
+        let q = bytes[pos];
+        let vstart = pos + 1;
+        let mut vend = vstart;
+        while vend < bytes.len() && bytes[vend] != q {
+            if bytes[vend] == b'\\' {
+                vend += 1;
+            }
+            vend += 1;
+        }
+        if vend >= bytes.len() {
+            break;
+        }
+        if let Some(value) = parse_js_string(&object[pos..=vend]) {
+            out.push((key, value));
+        }
+        pos = vend + 1;
+    }
+    out
+}
+
+fn extract_fetch_requests(source: &str) -> Vec<FetchCall> {
+    let bytes = source.as_bytes();
+    let mut out: Vec<FetchCall> = Vec::new();
     let mut cursor = 0usize;
     while cursor < bytes.len() && out.len() < MAX_FETCHES {
         let Some(relative) = source[cursor..].find("fetch") else {
             break;
         };
         let mut pos = cursor + relative + 5;
-        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+        if let Some(before) = source[..cursor + relative].chars().last() {
+            if before.is_ascii_alphanumeric() || before == '_' || before == '$' || before == '.' {
+                cursor += relative + 5;
+                continue;
+            }
+        }
+        pos = skip_space(bytes, pos);
+        if bytes.get(pos) != Some(&b'(') {
+            cursor += relative + 5;
+            continue;
+        }
+        pos = skip_space(bytes, pos + 1);
+        if !matches!(bytes.get(pos), Some(b'\'') | Some(b'"') | Some(b'`')) {
+            cursor += relative + 5;
+            continue;
+        }
+        let quote = bytes[pos];
+        pos += 1;
+        let start = pos;
+        let mut invalid = false;
+        while pos < bytes.len() && bytes[pos] != quote {
+            if bytes[pos] == b'\n' || bytes[pos] == b'\\' {
+                invalid = true;
+                break;
+            }
+            if bytes[pos] == b'$' && bytes.get(pos + 1) == Some(&b'{') {
+                invalid = true;
+                break;
+            }
             pos += 1;
         }
-        if bytes.get(pos) == Some(&b'(') {
-            pos += 1;
-            while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-                pos += 1;
-            }
-            if matches!(bytes.get(pos), Some(b'\'') | Some(b'"') | Some(b'`')) {
-                let quote = bytes[pos];
-                pos += 1;
-                let start = pos;
-                let mut invalid = false;
-                while pos < bytes.len() && bytes[pos] != quote {
-                    if bytes[pos] == b'\n' || bytes[pos] == b'\\' {
-                        invalid = true;
-                        break;
+        if invalid || pos >= bytes.len() || pos == start {
+            cursor += relative + 5;
+            continue;
+        }
+        let url = source[start..pos].to_string();
+        if url.len() > 256
+            || url.starts_with("data:")
+            || url.starts_with("http://")
+            || url.starts_with("javascript:")
+        {
+            cursor += relative + 5;
+            continue;
+        }
+        let mut method = String::from("GET");
+        let mut body: Option<String> = None;
+        let mut headers: Vec<(String, String)> = Vec::new();
+        let mut next = skip_space(bytes, pos + 1);
+        if bytes.get(next) == Some(&b',') {
+            next = skip_space(bytes, next + 1);
+            if bytes.get(next) == Some(&b'{') {
+                if let Some(close) = matching_brace(bytes, next) {
+                    let options = &source[next..=close];
+                    if let Some(raw) = object_field(options, "method") {
+                        if let Some(value) = parse_js_string(raw) {
+                            method = value.to_ascii_uppercase();
+                        }
                     }
-                    if bytes[pos] == b'$' && bytes.get(pos + 1) == Some(&b'{') {
-                        invalid = true;
-                        break;
+                    if let Some(raw) = object_field(options, "body") {
+                        if let Some(value) = parse_js_string(raw) {
+                            body = Some(value);
+                        }
                     }
-                    pos += 1;
+                    if let Some(raw) = object_field(options, "headers") {
+                        if raw.starts_with('{') {
+                            headers = parse_header_pairs(raw);
+                        }
+                    }
                 }
-                if !invalid && pos < bytes.len() && pos > start {
-                    let url = &source[start..pos];
-                    if url.len() <= 256
-                        && !url.starts_with("data:")
-                        && !url.starts_with("http://")
-                        && !url.starts_with("javascript:")
-                        && !out.iter().any(|existing| existing == url)
-                    {
-                        out.push(url.to_string());
-                    }
-                }
             }
+        }
+        if method != "GET" && method != "POST" {
+            cursor += relative + 5;
+            continue;
+        }
+        if method == "GET" {
+            body = None;
+        }
+        if !out.iter().any(|existing| {
+            existing.url == url && existing.method == method && existing.body == body
+        }) {
+            out.push(FetchCall {
+                url,
+                method,
+                body,
+                headers,
+            });
         }
         cursor += relative + 5;
     }
     out
 }
 
-/// Fetch one HTTPS URL and return its rendered text, raw HTML and images.
-///
-/// The trusted clock is read from the kernel RTC layer; without it this returns
-/// an error before any packet is sent. Certificate and host name failures come
-/// from `tls::Client::connect` and are returned verbatim so the error page can
-/// name the reason. Revocation follows the policy at the top of this file.
-pub fn fetch(request: &HttpRequest) -> Result<FetchedPage, String> {
-    let parsed = fetch_response(request, FETCH_BUDGET_MS)?;
+fn extract_css_urls(css: &str, out: &mut Vec<String>) {
+    let lower = css.to_ascii_lowercase();
+    let bytes = css.as_bytes();
+    let mut cursor = 0usize;
+    while cursor + 4 <= lower.len() {
+        let Some(relative) = lower[cursor..].find("url(") else {
+            break;
+        };
+        let start = cursor + relative + 4;
+        let Some(close_rel) = css[start..].find(')') else {
+            break;
+        };
+        let raw = css[start..start + close_rel].trim();
+        let url = raw.trim_matches(['\'', '"']).trim().to_string();
+        if !url.is_empty()
+            && !url.starts_with("data:")
+            && !url.starts_with("http://")
+            && !url.starts_with("javascript:")
+            && !out.iter().any(|existing| existing == &url)
+        {
+            out.push(url);
+        }
+        cursor = start + close_rel + 1;
+        let _ = bytes.len();
+    }
+}
+
+fn inject_html_style(body: &mut String, css: &str) {
+    let sanitized = css
+        .replace("</style", "<\\/style")
+        .replace("</STYLE", "<\\/STYLE");
+    let block = format!("<style>{}</style>", sanitized);
+    let lower = body.to_ascii_lowercase();
+    if let Some(index) = lower.find("</head>") {
+        body.insert_str(index, &block);
+    } else {
+        let mut combined = block;
+        combined.push_str(body);
+        *body = combined;
+    }
+}
+
+/// Fetch one HTTPS URL with a caller-owned cookie jar and return rendered
+/// text, raw HTML, images, scripts, styles, background images and prefetched
+/// fetch resources.
+pub fn fetch_with_jar(request: &HttpRequest, jar: &mut CookieJar) -> Result<FetchedPage, String> {
+    let initial = RequestSpec::from_http_request(request);
+    let (parsed, base) = fetch_spec(&initial, jar, FETCH_BUDGET_MS)?;
     if !(200..300).contains(&parsed.status) {
-        let location = parsed
-            .header("location")
-            .map(|value| alloc::format!(" -> {}", value))
-            .unwrap_or_default();
-        return Err(alloc::format!(
+        return Err(format!(
             "HTTP {} {}{} (not a successful page)",
-            parsed.status, parsed.reason, location
+            parsed.status,
+            parsed.reason,
+            parsed
+                .header("location")
+                .map(|value| format!(" -> {}", value))
+                .unwrap_or_default()
         ));
     }
     if !parsed.is_textual() {
-        return Err(alloc::format!(
+        return Err(format!(
             "Not text: {} ({} bytes)",
             parsed.media_type(),
             parsed.body.len()
         ));
     }
     let media = parsed.media_type();
-    let body = parsed.body_text();
+    let mut body = parsed.body_text();
     let is_html = media == "text/html" || media == "application/xhtml+xml";
     let (raw, title) = if is_html {
-        let title = extract_title(&body).unwrap_or_else(|| request.host.clone());
+        let title = extract_title(&body).unwrap_or_else(|| base.host.clone());
         (text::html_to_text(&body), title)
     } else {
-        (body.clone(), request.host.clone())
+        (body.clone(), base.host.clone())
     };
     let mut images: Vec<(String, image::Image)> = Vec::new();
     let mut scripts: Vec<js::Script> = Vec::new();
+    let mut fetch_resources: Vec<js::FetchedResource> = Vec::new();
+    let final_url = base.url.clone();
     if is_html {
-        let document = html::parse(&body);
+        let mut document = html::parse(&body);
+        // External stylesheets: fetch, keep as text, inject into the HTML so
+        // the layout and JS style engine sees them in document order.
+        let mut external_css: Vec<String> = Vec::new();
+        let mut links: Vec<String> = Vec::new();
+        for (index, node) in document.nodes.iter().enumerate() {
+            if !node.is_element || node.tag != "link" {
+                continue;
+            }
+            let rel = document.attr(index, "rel").unwrap_or("").to_ascii_lowercase();
+            if !rel.split_whitespace().any(|token| token == "stylesheet") {
+                continue;
+            }
+            let Some(href) = document
+                .attr(index, "href")
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+            else {
+                continue;
+            };
+            if links.len() >= MAX_STYLESHEETS {
+                break;
+            }
+            links.push(href);
+        }
+        let mut total_css = 0usize;
+        for href in links {
+            let Some(spec) = resolve_resource_spec(&base, &href) else {
+                crate::kprintln!("[web ] stylesheet {} skipped (not HTTPS)", href);
+                continue;
+            };
+            match fetch_spec(&spec, jar, SCRIPT_BUDGET_MS) {
+                Ok((response, _)) if (200..300).contains(&response.status) => {
+                    if !response.is_textual() {
+                        crate::kprintln!(
+                            "[web ] stylesheet {} failed: not text ({})",
+                            href,
+                            response.media_type()
+                        );
+                    } else if total_css + response.body.len() > MAX_STYLESHEET_BYTES * MAX_STYLESHEETS {
+                        crate::kprintln!("[web ] stylesheet {} skipped: total CSS limit", href);
+                    } else {
+                        let css = response.body_text();
+                        total_css += css.len();
+                        crate::kprintln!("[web ] stylesheet {} {} B", href, css.len());
+                        inject_html_style(&mut body, &css);
+                        extract_css_urls(&css, &mut external_css);
+                    }
+                }
+                Ok((response, _)) => crate::kprintln!(
+                    "[web ] stylesheet {} failed: HTTP {} {}",
+                    href,
+                    response.status,
+                    response.media_type()
+                ),
+                Err(error) => crate::kprintln!("[web ] stylesheet {} failed: {}", href, error),
+            }
+        }
+        if total_css > 0 {
+            document = html::parse(&body);
+        }
+        // Scripts.
         for (index, node) in document.nodes.iter().enumerate() {
             if !node.is_element || node.tag != "script" {
                 continue;
@@ -515,12 +1034,12 @@ pub fn fetch(request: &HttpRequest) -> Result<FetchedPage, String> {
                 .map(|value| value.trim().to_string())
                 .filter(|value| !value.is_empty());
             if let Some(src) = src {
-                let Some(script_request) = resolve_image_request(request, &src) else {
+                let Some(script_request) = resolve_resource_spec(&base, &src) else {
                     crate::kprintln!("[web ] script {} skipped (not HTTPS)", src);
                     continue;
                 };
-                match fetch_response(&script_request, SCRIPT_BUDGET_MS) {
-                    Ok(response) if (200..300).contains(&response.status) => {
+                match fetch_spec(&script_request, jar, SCRIPT_BUDGET_MS) {
+                    Ok((response, _)) if (200..300).contains(&response.status) => {
                         if !response.is_textual() {
                             crate::kprintln!(
                                 "[web ] script {} failed: not text ({})",
@@ -540,7 +1059,7 @@ pub fn fetch(request: &HttpRequest) -> Result<FetchedPage, String> {
                             scripts.push(js::Script::external(src, code));
                         }
                     }
-                    Ok(response) => crate::kprintln!(
+                    Ok((response, _)) => crate::kprintln!(
                         "[web ] script {} failed: HTTP {} {}",
                         src,
                         response.status,
@@ -561,16 +1080,38 @@ pub fn fetch(request: &HttpRequest) -> Result<FetchedPage, String> {
                 }
             }
         }
-        for (src, _alt) in document.image_sources().into_iter().take(MAX_IMAGES) {
+        // Images and CSS background images.
+        let mut image_sources: Vec<String> = document
+            .image_sources()
+            .into_iter()
+            .map(|(src, _alt)| src)
+            .collect();
+        for url in external_css {
+            if !image_sources.iter().any(|existing| existing == &url) {
+                image_sources.push(url);
+            }
+        }
+        for (index, node) in document.nodes.iter().enumerate() {
+            if !node.is_element {
+                continue;
+            }
+            if node.tag == "style" {
+                extract_css_urls(&document.text_content(index), &mut image_sources);
+            }
+            if let Some(style) = document.attr(index, "style") {
+                extract_css_urls(style, &mut image_sources);
+            }
+        }
+        for src in image_sources.into_iter().take(MAX_IMAGES) {
             if images.iter().any(|(key, _)| key == &src) {
                 continue;
             }
-            let Some(image_request) = resolve_image_request(request, &src) else {
+            let Some(image_request) = resolve_resource_spec(&base, &src) else {
                 crate::kprintln!("[web ] image {} skipped (not HTTPS)", src);
                 continue;
             };
-            match fetch_response(&image_request, IMAGE_BUDGET_MS) {
-                Ok(response) if (200..300).contains(&response.status) => {
+            match fetch_spec(&image_request, jar, IMAGE_BUDGET_MS) {
+                Ok((response, _)) if (200..300).contains(&response.status) => {
                     match image::decode(&response.body) {
                         Ok(decoded) => {
                             crate::kprintln!(
@@ -588,7 +1129,7 @@ pub fn fetch(request: &HttpRequest) -> Result<FetchedPage, String> {
                         ),
                     }
                 }
-                Ok(response) => crate::kprintln!(
+                Ok((response, _)) => crate::kprintln!(
                     "[web ] image {} failed: HTTP {} {}",
                     src,
                     response.status,
@@ -597,54 +1138,78 @@ pub fn fetch(request: &HttpRequest) -> Result<FetchedPage, String> {
                 Err(error) => crate::kprintln!("[web ] image {} failed: {}", src, error),
             }
         }
-    }
-    let mut fetch_resources: Vec<(String, String, u16)> = Vec::new();
-    if is_html {
-        let mut urls = Vec::new();
+        // Prefetch fetch() calls from all scripts (inline and external).
+        let mut calls: Vec<FetchCall> = Vec::new();
         for script in &scripts {
-            for url in extract_fetch_urls(&script.source) {
-                if urls.len() >= MAX_FETCHES {
+            for call in extract_fetch_requests(&script.source) {
+                if calls.len() >= MAX_FETCHES {
                     break;
                 }
-                if !urls.iter().any(|existing: &String| existing == &url) {
-                    urls.push(url);
+                if !calls.iter().any(|existing| {
+                    existing.url == call.url
+                        && existing.method == call.method
+                        && existing.body == call.body
+                }) {
+                    calls.push(call);
                 }
             }
         }
-        for src in urls {
-            let Some(fetch_request) = resolve_image_request(request, &src) else {
-                crate::kprintln!("[web ] fetch {} skipped (not HTTPS)", src);
+        for call in calls {
+            let Some(mut fetch_request) = resolve_resource_spec(&base, &call.url) else {
+                crate::kprintln!("[web ] fetch {} skipped (not HTTPS)", call.url);
                 continue;
             };
-            match fetch_response(&fetch_request, SCRIPT_BUDGET_MS) {
-                Ok(response) if (200..300).contains(&response.status) => {
+            fetch_request.method = call.method.clone();
+            fetch_request.headers = call.headers.clone();
+            fetch_request.body = call.body.as_ref().map(|body| body.as_bytes().to_vec());
+            if call.method == "POST"
+                && !fetch_request
+                    .headers
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+            {
+                fetch_request
+                    .headers
+                    .push(("Content-Type".to_string(), "application/x-www-form-urlencoded".to_string()));
+            }
+            match fetch_spec(&fetch_request, jar, SCRIPT_BUDGET_MS) {
+                Ok((response, final_spec)) => {
                     if response.body.len() <= js::MAX_SCRIPT_BYTES {
                         crate::kprintln!(
-                            "[web ] fetch {} HTTP {} {} B",
-                            src,
+                            "[web ] fetch {} {} HTTP {} {} B",
+                            call.method,
+                            call.url,
                             response.status,
                             response.body.len()
                         );
-                        fetch_resources.push((
-                            fetch_request.url,
-                            response.body_text(),
-                            response.status as u16,
-                        ));
+                        let allow_origin = response
+                            .header("access-control-allow-origin")
+                            .map(|value| value.to_string());
+                        let mut resource = js::FetchedResource {
+                            url: final_spec.url,
+                            body: response.body_text(),
+                            status: response.status,
+                            status_text: response.reason.clone(),
+                            method: call.method.clone(),
+                            request_body: call.body.clone(),
+                            allow_origin,
+                            content_type: response.media_type(),
+                        };
+                        if resource.url != fetch_request.url && call.method == "GET" {
+                            let mut alias = resource.clone();
+                            alias.url = fetch_request.url.clone();
+                            fetch_resources.push(alias);
+                        }
+                        fetch_resources.push(resource);
                     } else {
                         crate::kprintln!(
                             "[web ] fetch {} skipped: {} bytes exceeds limit",
-                            src,
+                            call.url,
                             response.body.len()
                         );
                     }
                 }
-                Ok(response) => crate::kprintln!(
-                    "[web ] fetch {} failed: HTTP {} {}",
-                    src,
-                    response.status,
-                    response.media_type()
-                ),
-                Err(error) => crate::kprintln!("[web ] fetch {} failed: {}", src, error),
+                Err(error) => crate::kprintln!("[web ] fetch {} failed: {}", call.url, error),
             }
         }
     }
@@ -656,7 +1221,14 @@ pub fn fetch(request: &HttpRequest) -> Result<FetchedPage, String> {
         images,
         scripts,
         fetch_resources,
+        final_url,
     })
+}
+
+/// Fetch one HTTPS URL with a fresh cookie jar.
+pub fn fetch(request: &HttpRequest) -> Result<FetchedPage, String> {
+    let mut jar = CookieJar::new();
+    fetch_with_jar(request, &mut jar)
 }
 
 #[cfg(test)]
