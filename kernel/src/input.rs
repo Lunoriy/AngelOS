@@ -133,7 +133,7 @@ fn pop_pending() -> Option<u8> {
     }
 }
 
-fn translate(code: u8) -> Option<u8> {
+fn translate(code: u8, browser: bool) -> Option<u8> {
     if code == 0xE0 {
         // SAFETY: only the shell thread calls the input driver.
         unsafe {
@@ -262,7 +262,10 @@ fn translate(code: u8) -> Option<u8> {
         // Window-layer keys. The layer is told about the event here, from the
         // keyboard driver that owns the scancodes; it never polls the keyboard
         // itself. A consumed chord is not passed on to the console reader.
-        if ALT {
+        if browser && CONTROL && make == 0x0F {
+            return Some(b'\t');
+        }
+        if ALT && !browser {
             match make {
                 0x0F => {
                     if !crate::gfx::desktop::alt_tab(SHIFT) {
@@ -302,12 +305,12 @@ fn translate(code: u8) -> Option<u8> {
     }
 }
 
-fn poll_keyboard() -> Option<u8> {
+fn poll_keyboard(browser: bool) -> Option<u8> {
     // A controller can deliver a make and a release byte back to back; consume
     // both without blocking so the shell never loses the printable key.
     for _ in 0..8 {
         let code = poll_scancode()?;
-        if let Some(byte) = translate(code) {
+        if let Some(byte) = translate(code, browser) {
             return Some(byte);
         }
     }
@@ -321,30 +324,32 @@ fn poll_keyboard() -> Option<u8> {
 /// machine whose USB controller has no keyboard attached exactly as it was, and
 /// the USB path is still polled last so the first USB key can start it.
 pub fn try_read() -> Option<u8> {
+    read_event(false).map(|e| e.0)
+}
+
+pub fn read_event(browser: bool) -> Option<(u8, bool, bool, bool)> {
+    crate::browser::worker::reap_detached();
     // SAFETY: only the shell thread writes this flag.
     unsafe { FROM_SERIAL = false; }
+    // SAFETY: the input thread owns the PS/2 decoder and pending bytes.
+    let ps2 = |byte| unsafe { (byte, SHIFT, CONTROL, LEFT_ALT) };
     if let Some(byte) = pop_unread() {
-        return Some(byte);
+        return Some((byte, false, false, false));
     }
     if let Some(byte) = pop_pending() {
-        return Some(byte);
+        return Some(ps2(byte));
     }
     if let Some(byte) = serial::try_read() {
         // SAFETY: only the shell thread writes this flag.
         unsafe { FROM_SERIAL = true; }
-        return Some(byte);
+        return Some((byte, false, false, false));
     }
     crate::net::background_tick();
     if crate::xhci::keyboard_live() {
-        if let Some(byte) = crate::xhci::try_read() {
-            return Some(byte);
-        }
-        return poll_keyboard();
+        crate::xhci::try_event().or_else(|| poll_keyboard(browser).map(ps2))
+    } else {
+        poll_keyboard(browser).map(ps2).or_else(crate::xhci::try_event)
     }
-    if let Some(byte) = poll_keyboard() {
-        return Some(byte);
-    }
-    crate::xhci::try_read()
 }
 
 /// Blocking read used by the shell. `hlt` keeps the machine idle between polls;
@@ -354,10 +359,17 @@ pub fn try_read() -> Option<u8> {
 /// between keys. A mouse that moves on its own therefore needs no key press: the
 /// move is composed and presented before the machine goes back to sleep.
 pub fn read_byte() -> u8 {
+    read_byte_with_idle(|| {})
+}
+
+pub(crate) fn read_byte_with_idle(mut idle_work: impl FnMut()) -> u8 {
     loop {
         crate::wallpaper::runtime::poll();
         pump_pointer();
         crate::gfx::desktop::poll_outputs();
+        crate::gfx::desktop::tick();
+        if crate::gfx::desktop::logout_pending() { return 0x03; }
+        idle_work();
         if let Some(byte) = try_read() {
             if let Some(owner_byte) = crate::gfx::desktop::route_key(byte) {
                 return owner_byte;

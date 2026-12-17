@@ -1,17 +1,36 @@
-branch=p7-browser-b3
-base=81e0e39772723555de01fa0d677986d939e88459
+branch=p8-display-merge
+base=84d2845aab4d62f7fdb9e2fac4ca47d1f7ff10f2
 reapply=false
-Switched to a new branch 'integrate/p7-browser-b3'
+Switched to a new branch 'integrate/p8-display-merge'
 M	build/gates.txt
-branch 'integrate/p7-browser-b3' set up to track 'origin/main'.
+branch 'integrate/p8-display-merge' set up to track 'origin/main'.
 checkout code=0
-Automatic merge went well; stopped before committing as requested
-merge code=0
-unmerged: 
+Auto-merging CHANGELOG.md
+CONFLICT (content): Merge conflict in CHANGELOG.md
+Auto-merging kernel/src/gfx/desktop.rs
+CONFLICT (content): Merge conflict in kernel/src/gfx/desktop.rs
+Auto-merging kernel/src/gfx/mod.rs
+Auto-merging kernel/src/gfx/wm/mod.rs
+Auto-merging kernel/src/gfx/wm/ui.rs
+CONFLICT (content): Merge conflict in kernel/src/gfx/wm/ui.rs
+Auto-merging kernel/src/input.rs
+CONFLICT (content): Merge conflict in kernel/src/input.rs
+Auto-merging kernel/src/main.rs
+Auto-merging kernel/src/shell/part12.rs
+Auto-merging kernel/src/xhci/part04.rs
+Auto-merging kernel/src/xhci_core.rs
+Auto-merging scripts/test.sh
+Automatic merge failed; fix conflicts and then commit the result.
+merge code=1
+unmerged: CHANGELOG.md kernel/src/gfx/desktop.rs kernel/src/gfx/wm/ui.rs kernel/src/input.rs
 main.rs: no conflict
+md union CHANGELOG.md code=0
+Updated 1 path from the index
+theirs kernel/src/gfx/desktop.rs code=0
+Updated 1 path from the index
+theirs kernel/src/gfx/wm/ui.rs code=0
+Updated 1 path from the index
+theirs kernel/src/input.rs code=0
 commit code=0
-head is now b82e14a
-b82e14a feat(browser): merge p7-browser-b3 (B3 part 1 CSS, layout and PNG/BMP images)
-stage gates
-gate check=0 build=0 docs=0 smoke=0
-stage record
+head is now fe16c38
+fe16c38 feat(desktop): merge p8-display (native independent outputs and multi-touch)
