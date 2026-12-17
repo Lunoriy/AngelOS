@@ -19,3 +19,5 @@ head is now 31ce831
 stage gates
 gate check=0 build=0 docs=0 smoke=0
 stage record
+stage gates
+gate check=0 build=0 docs=0 smoke=0
