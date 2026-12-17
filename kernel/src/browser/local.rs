@@ -1,6 +1,28 @@
-//! Trusted, compiled-in pages. No URL dispatch to a transport or the VFS.
-use super::address::looks_like_host;
-use alloc::{vec, vec::Vec};
+//! Browser tabs, local pages and the state for one HTTPS page.
+//!
+//! Local pages are compiled in. Public targets are allowed only as HTTPS: the
+//! browser records a pending request, the kernel fetch path runs DNS, TCP and
+//! verified TLS, then `finish_request` stores either rendered text or a clear
+//! failure. Non-HTTPS targets fail immediately and never fall back.
+use super::address::{self, looks_like_host, Target};
+use alloc::string::{String, ToString};
+use alloc::{format, vec, vec::Vec};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RemotePhase {
+    None,
+    Pending,
+    Ready,
+    Failed,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct HttpRequest {
+    pub url: String,
+    pub host: String,
+    pub port: u16,
+    pub path: String,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Page {
@@ -13,6 +35,7 @@ pub enum Page {
     Menu,
     SearchDenied,
     WebDenied,
+    Remote,
     Missing,
 }
 
@@ -26,7 +49,7 @@ impl Page {
             "about:bookmarks" => Self::Bookmarks,
             "about:downloads" => Self::Downloads,
             s if s.starts_with("about:") => Self::Missing,
-            s if !s.contains(':') && !looks_like_host(s) => Self::SearchDenied,
+            s if s.starts_with("https://") => Self::Remote,
             _ => Self::WebDenied,
         }
     }
@@ -41,7 +64,8 @@ impl Page {
             Self::Downloads => "Downloads",
             Self::Menu => "Menu",
             Self::SearchDenied => "HTTPS search unavailable",
-            Self::WebDenied => "Public web unavailable",
+            Self::WebDenied => "HTTPS required",
+            Self::Remote => "Remote page",
             Self::Missing => "Local page unavailable",
         }
     }
@@ -56,6 +80,7 @@ impl Page {
             Self::Menu => "about:menu",
             Self::SearchDenied => "https://html.duckduckgo.com",
             Self::WebDenied => "about:blocked",
+            Self::Remote => "",
             Self::Missing => "about:missing",
         }
     }
@@ -128,6 +153,15 @@ pub struct Tab {
     pub selected: bool,
     pub row: usize,
     pub scroll: usize,
+    pub remote_phase: RemotePhase,
+    pub request: Option<HttpRequest>,
+    pub remote_url: String,
+    remote_host: String,
+    remote_port: u16,
+    remote_path: String,
+    pub remote_title: String,
+    pub remote_error: String,
+    pub remote_text: Vec<u8>,
 }
 impl Tab {
     fn new(private: bool) -> Self {
@@ -143,6 +177,36 @@ impl Tab {
             selected: false,
             row: 0,
             scroll: 0,
+            remote_phase: RemotePhase::None,
+            request: None,
+            remote_url: String::new(),
+            remote_host: String::new(),
+            remote_port: 0,
+            remote_path: String::new(),
+            remote_title: String::new(),
+            remote_error: String::new(),
+            remote_text: Vec::new(),
+        }
+    }
+
+    pub fn is_error(&self) -> bool {
+        self.page().error()
+            || (self.page() == Page::Remote && self.remote_phase == RemotePhase::Failed)
+    }
+
+    pub fn display_title(&self) -> &str {
+        if self.page() == Page::Remote && !self.remote_title.is_empty() {
+            &self.remote_title
+        } else {
+            self.page().title()
+        }
+    }
+
+    pub fn display_url(&self) -> &str {
+        if self.page() == Page::Remote {
+            &self.remote_url
+        } else {
+            self.page().url()
         }
     }
     pub fn page(&self) -> Page {
@@ -173,6 +237,15 @@ impl Tab {
         };
         self.row = 0;
         self.scroll = 0;
+        self.remote_phase = RemotePhase::None;
+        self.request = None;
+        self.remote_url.clear();
+        self.remote_host.clear();
+        self.remote_port = 0;
+        self.remote_path.clear();
+        self.remote_title.clear();
+        self.remote_error.clear();
+        self.remote_text.clear();
     }
     pub fn back(&mut self) {
         if !self.can_back() {
@@ -290,6 +363,198 @@ impl Browser {
             self.visits.push(page);
         }
     }
+
+    fn arm_remote(&mut self, host: String, port: u16, path: String, url: String) {
+        let tab = self.tab();
+        tab.reset();
+        tab.remote_phase = RemotePhase::Pending;
+        tab.remote_url = url.clone();
+        tab.remote_host = host.clone();
+        tab.remote_port = port;
+        tab.remote_path = path.clone();
+        tab.remote_title = host.clone();
+        tab.request = Some(HttpRequest {
+            url,
+            host,
+            port,
+            path,
+        });
+        tab.focus = Focus::Page;
+    }
+
+    fn start_https(&mut self, host: String, port: u16, path: String, url: String) {
+        if self.current().page() != Page::Remote {
+            let tab = self.tab();
+            tab.history.truncate(tab.position + 1);
+            if tab.history.len() == 64 {
+                tab.history.remove(0);
+            }
+            tab.history.push(Page::Remote);
+            tab.position = tab.history.len() - 1;
+        }
+        self.arm_remote(host, port, path, url);
+    }
+
+    fn show_remote_failure(&mut self, url: String, title: &str, detail: String) {
+        if self.current().page() != Page::Remote {
+            let tab = self.tab();
+            tab.history.truncate(tab.position + 1);
+            if tab.history.len() == 64 {
+                tab.history.remove(0);
+            }
+            tab.history.push(Page::Remote);
+            tab.position = tab.history.len() - 1;
+        }
+        let tab = self.tab();
+        tab.reset();
+        tab.remote_phase = RemotePhase::Failed;
+        tab.remote_url = url;
+        tab.remote_title = title.to_string();
+        tab.remote_error = detail;
+        tab.focus = Focus::Page;
+    }
+
+    fn submit(&mut self, input: &str) {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if trimmed.starts_with("about:") {
+            let page = Page::resolve(trimmed);
+            self.navigate(page);
+            return;
+        }
+        if !trimmed.contains("://") && !looks_like_host(trimmed) {
+            if let Some(colon) = trimmed.find(':') {
+                let scheme = &trimmed[..colon];
+                if !scheme.is_empty()
+                    && scheme.as_bytes()[0].is_ascii_alphabetic()
+                    && scheme
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'-' || b == b'.')
+                {
+                    self.show_remote_failure(
+                        trimmed.to_string(),
+                        "Unsupported address",
+                        format!(
+                            "The '{}' scheme is blocked; only https:// is allowed",
+                            scheme.to_ascii_lowercase()
+                        ),
+                    );
+                    return;
+                }
+            }
+        }
+        let Some(target) = address::classify(input) else {
+            return;
+        };
+        match target {
+            Target::SecureUrl { host, port, path } => {
+                let authority = if port == 443 {
+                    host.clone()
+                } else {
+                    format!("{}:{}", host, port)
+                };
+                let url = format!("https://{}{}", authority, path);
+                self.start_https(host, port, path, url);
+            }
+            Target::Url { .. } => {
+                let shown = input.trim().to_string();
+                self.show_remote_failure(
+                    shown,
+                    "HTTPS required",
+                    String::from(
+                        "Plain HTTP is blocked; use https:// so the certificate can be verified. No insecure fallback is made.",
+                    ),
+                );
+            }
+            Target::Search { query } => {
+                let url = address::search_url(&query);
+                match address::classify(&url) {
+                    Some(Target::SecureUrl { host, port, path }) => {
+                        self.start_https(host, port, path, url);
+                    }
+                    _ => self.show_remote_failure(
+                        url,
+                        "Search unavailable",
+                        String::from("The search page could not be formed as an HTTPS address"),
+                    ),
+                }
+            }
+            Target::Unsupported { scheme } => {
+                let shown = input.trim().to_string();
+                self.show_remote_failure(
+                    shown,
+                    "Unsupported address",
+                    format!("The '{}' scheme is blocked; only https:// is allowed", scheme),
+                );
+            }
+        }
+    }
+
+    /// Take the next pending HTTPS request for the kernel fetch path.
+    pub fn pending_request(&mut self) -> Option<(usize, u64, HttpRequest)> {
+        for (index, tab) in self.tabs.iter_mut().enumerate() {
+            if tab.page() == Page::Remote && tab.remote_phase == RemotePhase::Pending {
+                if let Some(request) = tab.request.take() {
+                    return Some((index, tab.generation, request));
+                }
+            }
+        }
+        None
+    }
+
+    /// Store the fetch result. Stale generations are ignored, so a cancelled or
+    /// closed tab can never receive a late page.
+    pub fn finish_request(
+        &mut self,
+        index: usize,
+        generation: u64,
+        result: Result<(String, Vec<u8>), (String, String)>,
+    ) {
+        let Some(tab) = self.tabs.get_mut(index) else {
+            return;
+        };
+        if tab.generation != generation
+            || tab.page() != Page::Remote
+            || tab.remote_phase != RemotePhase::Pending
+        {
+            return;
+        }
+        match result {
+            Ok((title, text)) => {
+                tab.remote_title = title;
+                tab.remote_text = text;
+                tab.remote_error.clear();
+                tab.remote_phase = RemotePhase::Ready;
+                tab.scroll = 0;
+            }
+            Err((title, detail)) => {
+                tab.remote_title = title;
+                tab.remote_error = detail;
+                tab.remote_text.clear();
+                tab.remote_phase = RemotePhase::Failed;
+            }
+        }
+    }
+
+    fn reload_remote(&mut self) {
+        let (host, port, path, url) = {
+            let tab = self.current();
+            (
+                tab.remote_host.clone(),
+                tab.remote_port,
+                tab.remote_path.clone(),
+                tab.remote_url.clone(),
+            )
+        };
+        if host.is_empty() || port == 0 || !url.starts_with("https://") {
+            // An immediately blocked address has no request to retry; keep
+            // its error visible instead of blanking the tab.
+            return;
+        }
+        self.arm_remote(host, port, path, url);
+    }
     pub fn items(&self) -> &[Page] {
         match self.current().page() {
             Page::History if !self.current().private => &self.visits,
@@ -334,18 +599,30 @@ impl Browser {
                 self.active = (self.active + if shift { n - 1 } else { 1 }) % n;
             }
             12 => {
+                let current_url = {
+                    let t = self.current();
+                    if page == Page::Remote {
+                        t.remote_url.clone()
+                    } else {
+                        page.url().to_string()
+                    }
+                };
                 let t = self.tab();
                 t.erase();
                 t.focus = Focus::Address;
                 if t.edit.try_reserve_exact(512).is_ok() {
-                    t.edit.extend_from_slice(page.url().as_bytes());
+                    t.edit.extend_from_slice(current_url.as_bytes());
                     t.selected = true;
                 }
             }
             18 => {
-                self.tab().reset();
-                if page.error() {
-                    self.status = page.title();
+                if page == Page::Remote {
+                    self.reload_remote();
+                } else {
+                    self.tab().reset();
+                    if page.error() {
+                        self.status = page.title();
+                    }
                 }
             }
             4 if private => self.status = "Private tab: no saved bookmarks",
@@ -383,10 +660,10 @@ impl Browser {
                 }
             }
             13 if matches!(focus, Focus::Search | Focus::Address) => {
-                let target = Page::resolve(self.current().input());
-                self.navigate(target);
+                let input = self.current().input().to_string();
+                self.submit(&input);
             }
-            13 if page.error() => self.status = page.title(),
+            13 if self.current().is_error() => self.status = "Error details shown above",
             b'l' if page == Page::Menu && focus == Focus::Page => self.light = !self.light,
             13 => self.select(self.current().row),
             b'c' if page == Page::History && focus == Focus::Page && !private => {
@@ -400,6 +677,13 @@ impl Browser {
                 if matches!(page, Page::Reader | Page::Article) {
                     t.scroll = if key == b'j' {
                         (t.scroll + 1).min(ARTICLE.len() - 1)
+                    } else {
+                        t.scroll.saturating_sub(1)
+                    };
+                } else if page == Page::Remote {
+                    let lines = t.remote_text.iter().filter(|b| **b == b'\n').count();
+                    t.scroll = if key == b'j' {
+                        (t.scroll + 1).min(lines.saturating_sub(1))
                     } else {
                         t.scroll.saturating_sub(1)
                     };

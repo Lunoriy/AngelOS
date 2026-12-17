@@ -110,6 +110,20 @@ correct it:
 to the written value. `date rtc` prints the chip next to the tick clock. The
 offset, the commands and the drift measurement are in `docs/CLOCK.md`.
 
+## Trusted time for HTTPS
+
+The clock is also the source for certificate validity checks. `clock::init` and
+`clock::set_rtc` set a trust flag based on the new anchor, and
+`clock::trusted_now()` returns `Some(timestamp)` only when that flag is set. The
+accepted range is 2020-01-01 00:00:00 UTC through the end of 2099
+(`TRUSTED_FROM_UNIX..TRUSTED_UNTIL_UNIX`). An epoch fallback, a dead RTC, or a
+firmware date outside that range yields `None`.
+
+The browser and package fetcher call `clock::trusted_now()` before starting a
+TLS handshake. If it is `None`, HTTPS is refused with `ClockUntrusted` before a
+ClientHello is sent. Correcting the RTC with `date set` re-anchors the clock and
+recomputes the trust flag.
+
 ## Testing
 
 `tests/rtc.rs` compiles this module on the host with `rustc --test` and covers

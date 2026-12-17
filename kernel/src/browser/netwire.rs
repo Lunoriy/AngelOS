@@ -8,8 +8,9 @@
 //!
 //! The cost of going around the dispatcher is honest and small: while a fetch is
 //! running, unrelated frames are dropped, including ARP replies. The ARP entry
-//! for the peer is resolved before the first byte is sent, so a page transfer
-//! does not need another one.
+//! for the next hop is resolved before the first byte is sent, so a page
+//! transfer does not need another one. `peer_mac` is the Ethernet destination:
+//! the peer itself on the local subnet, or the gateway for a remote peer.
 
 use super::tcp::Wire;
 use crate::net::{e1000, ethernet, ipv4, packet::Packet};

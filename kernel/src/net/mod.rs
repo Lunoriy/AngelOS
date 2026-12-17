@@ -595,6 +595,14 @@ fn next_hop(destination: Ipv4, config: &Config) -> Ipv4 {
     }
 }
 
+/// Next hop for an off-subnet destination: the gateway, or the destination
+/// itself on the local subnet. The caller resolves this address over ARP and
+/// still puts `destination` in the IPv4 header.
+pub fn route(destination: Ipv4) -> Ipv4 {
+    let config = *CONFIG.lock();
+    next_hop(destination, &config)
+}
+
 /// Send one already-built TCP segment over the Ethernet/IPv4 path. The next
 /// hop must already be cached; a missing entry sends an ARP request and returns
 /// false so the socket layer can retry without blocking inside `poll`.

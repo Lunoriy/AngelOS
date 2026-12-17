@@ -9,18 +9,16 @@
 //! resumption, no 0-RTT, no HRR, no client certificate and no cipher suite
 //! negotiation beyond "the server must pick the one suite offered".
 //!
-//! # Certificates: pinned, not a trust store
+//! # Certificates: real chain validation
 //!
-//! There is no trust store in this kernel and no reliable clock, so this client
-//! does not build a chain and does not check expiry. It pins the SHA-256 of the
-//! complete leaf certificate that a host may present (`PINS`), and it fails
-//! closed for every other certificate. The pin list is small and incomplete: a
-//! host that is not listed cannot be loaded, and a host whose certificate is
-//! renewed stops working until its pin is updated. That is deliberate. It is
-//! certificate pinning, not public-key infrastructure.
-//!
-//! Only pinned Ed25519 leaves are supported. CertificateVerify binds the
-//! transcript through Certificate to the pinned leaf's public key.
+//! The server's certificate chain is validated by `x509`: signatures up to a
+//! root in the compiled trust store, basic constraints, extended key usage
+//! serverAuth, SAN host name matching with strict wildcard rules, and validity
+//! dates against a caller-supplied trusted clock. There is no clock fallback
+//! and no accept-all path; an untrusted clock refuses the handshake before a
+//! single byte is sent. `CertificateVerify` is checked against the public key
+//! in the validated leaf for ECDSA P-256 (SHA-256), RSA-PSS (SHA-256) or
+//! Ed25519, whichever scheme the server chose from the ClientHello list.
 //!
 //! # Records and keys
 //!
@@ -32,6 +30,8 @@
 use super::crypto::{
     constant_time_eq, hkdf_expand_label, hkdf_extract, sha256, Aes128Gcm, Sha256, X25519_BASE,
 };
+use super::pk::{self, PublicKey};
+use super::x509::{self, VerifyError};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
@@ -60,6 +60,9 @@ pub const HANDSHAKE_FINISHED: u8 = 20;
 pub const TLS_AES_128_GCM_SHA256: u16 = 0x1301;
 /// X25519, the one key exchange group this client offers.
 pub const GROUP_X25519: u16 = 0x001d;
+/// Signature schemes offered for CertificateVerify: ECDSA P-256/SHA-256,
+/// RSA-PSS/SHA-256, Ed25519.
+pub const OFFERED_SIGNATURE_SCHEMES: [u16; 3] = [0x0403, 0x0804, 0x0807];
 
 /// The ServerHello random value that marks a HelloRetryRequest.
 const HRR_RANDOM: [u8; 32] = [
@@ -84,9 +87,12 @@ pub enum TlsError {
     MissingKeyShare,
     /// The server sent an alert. The byte is the alert description.
     Alert(u8),
-    /// The host has no pin, so the connection cannot be trusted.
-    NoPin,
-    /// The presented certificate does not match the pin for this host.
+    /// The certificate chain or host name failed validation.
+    Certificate(VerifyError),
+    /// The system clock is unavailable or outside a sane range, so expiry
+    /// cannot be checked honestly.
+    ClockUntrusted,
+    /// The CertificateVerify signature does not match the validated leaf key.
     CertificateRejected,
     /// The Finished MAC does not match the transcript.
     BadFinished,
@@ -115,8 +121,13 @@ impl TlsError {
             TlsError::Alert(48) => "TLS: the peer does not know this certificate authority",
             TlsError::Alert(70) => "TLS: the peer rejected the certificate",
             TlsError::Alert(_) => "TLS: the peer sent an alert",
-            TlsError::NoPin => "TLS: no pinned certificate for this host, so nothing is trusted",
-            TlsError::CertificateRejected => "TLS: the certificate does not match the pin for this host",
+            TlsError::Certificate(error) => error.text(),
+            TlsError::ClockUntrusted => {
+                "TLS: refusing HTTPS because the system clock is not trusted (RTC unavailable or outside 2020-2100)"
+            }
+            TlsError::CertificateRejected => {
+                "TLS: the server could not prove possession of the certificate key (CertificateVerify failed)"
+            }
             TlsError::BadFinished => "TLS: the peer's Finished value does not match the transcript",
             TlsError::TooLarge => "TLS: a handshake message is larger than this client keeps",
             TlsError::BadCertificate => "TLS: the certificate message is malformed",
@@ -136,102 +147,22 @@ pub trait Transport {
 }
 
 // ---------------------------------------------------------------------------
-// Pinned certificates.
+// Certificate validation entry point.
 // ---------------------------------------------------------------------------
 
-/// One pinned leaf certificate.
+/// Validate a server chain against `roots` for `host` at `now_unix`.
 ///
-/// The pin is over the DER encoding of the whole certificate, which is what the
-/// server sends in its Certificate message. `subject` and `not_after` are here
-/// for the reader, not for the check: without a clock this client cannot enforce
-/// `not_after`, and it does not pretend to.
-#[derive(Clone, Copy)]
-pub struct Pin {
-    pub host: &'static str,
-    pub sha256: [u8; 32],
-    pub subject: &'static str,
-    pub not_after: &'static str,
-}
-
-impl Pin {
-    /// Build a pin from a hex SHA-256 string. A typo in the string produces a
-    /// pin that matches nothing, which fails closed.
-    pub const fn from_hex(
-        host: &'static str,
-        sha256_hex: &'static str,
-        subject: &'static str,
-        not_after: &'static str,
-    ) -> Pin {
-        let bytes = sha256_hex.as_bytes();
-        let mut digest = [0u8; 32];
-        let mut index = 0usize;
-        while index < 32 {
-            let high = hex_value(bytes[index * 2]);
-            let low = hex_value(bytes[index * 2 + 1]);
-            digest[index] = (high << 4) | low;
-            index += 1;
-        }
-        Pin {
-            host,
-            sha256: digest,
-            subject,
-            not_after,
-        }
-    }
-}
-
-const fn hex_value(byte: u8) -> u8 {
-    match byte {
-        b'0'..=b'9' => byte - b'0',
-        b'a'..=b'f' => byte - b'a' + 10,
-        b'A'..=b'F' => byte - b'A' + 10,
-        _ => 0xff,
-    }
-}
-
-/// The pinned certificates this build trusts. This list is **pinned and not
-/// complete**: it holds the leaf certificates the project has checked by hand,
-/// nothing more. A host that is not here is refused; a certificate that was
-/// renewed is refused until its pin is replaced. `docs/architecture/browser.md`
-/// explains how a pin is added.
-pub const PINS: &[Pin] = &[Pin::from_hex(
-    "example.com",
-    "56986996436e5efd8e9355479c92c97ac3a5c1d25699783239674cb44d0c5220",
-    "CN=example.com",
-    "2027-02-22",
-)];
-
-/// Find the pin for `host`. Host names are compared case-insensitively; there
-/// are no wildcards, because a wildcard pin would trust more than was checked.
-fn pin_for<'a>(pins: &'a [Pin], host: &str) -> Option<&'a Pin> {
-    pins.iter().find(|pin| pin.host.eq_ignore_ascii_case(host))
-}
-
-/// Check a leaf certificate against the pin for `host`.
-///
-/// Every failure is a refusal: an unknown host, an empty pin list, a malformed
-/// certificate or a hash that does not match. There is no "accept anyway" path.
-pub fn verify_certificate(pins: &[Pin], host: &str, leaf_der: &[u8]) -> Result<(), TlsError> {
-    let pin = match pin_for(pins, host) {
-        Some(pin) => pin,
-        None => return Err(TlsError::NoPin),
-    };
-    if leaf_der.len() < 64 {
-        return Err(TlsError::BadCertificate);
-    }
-    // A DER certificate is a SEQUENCE. A record that begins with anything else
-    // is not a certificate, and a pin over it would prove nothing.
-    if leaf_der[0] != 0x30 || leaf_der.len() < 4 {
-        return Err(TlsError::BadCertificate);
-    }
-    let declared = ((leaf_der[2] as usize) << 8) | leaf_der[3] as usize;
-    if leaf_der[1] == 0x82 && declared + 4 > leaf_der.len() {
-        return Err(TlsError::BadCertificate);
-    }
-    if sha256(leaf_der) != pin.sha256 {
-        return Err(TlsError::CertificateRejected);
-    }
-    Ok(())
+/// This wrapper maps every validation refusal into a `TlsError`; it is used by
+/// tests and keeps the same checks as `Client::connect`. There is no accept-all
+/// behavior and an untrusted clock is refused before any certificate is read.
+pub fn verify_certificate(
+    roots: &[&[u8]],
+    host: &str,
+    chain: &[&[u8]],
+    now_unix: Option<i64>,
+) -> Result<x509::VerifiedServer, TlsError> {
+    let now = now_unix.ok_or(TlsError::ClockUntrusted)?;
+    x509::verify_server_chain(chain, roots, host, now).map_err(TlsError::Certificate)
 }
 
 // ---------------------------------------------------------------------------
@@ -487,11 +418,13 @@ pub fn client_hello(host: &str, random: &[u8; 32], public: &[u8; 32]) -> Vec<u8>
     push_u16(&mut extensions, 2);
     push_u16(&mut extensions, GROUP_X25519 as usize);
 
-    // signature_algorithms (13): what the server may use for CertificateVerify.
+    // signature_algorithms (13): ECDSA P-256/SHA-256, RSA-PSS/SHA-256, Ed25519.
     push_u16(&mut extensions, 13);
-    push_u16(&mut extensions, 4);
-    push_u16(&mut extensions, 2);
-    push_u16(&mut extensions, 0x0807);
+    push_u16(&mut extensions, 8);
+    push_u16(&mut extensions, 6);
+    for scheme in OFFERED_SIGNATURE_SCHEMES {
+        push_u16(&mut extensions, scheme as usize);
+    }
 
     // supported_versions (43): TLS 1.3
     push_u16(&mut extensions, 43);
@@ -663,7 +596,12 @@ impl Client {
 
     /// Run the handshake. On success the client holds application keys and the
     /// transport is ready for one request.
-    pub fn connect<T: Transport>(&mut self, transport: &mut T, pins: &[Pin]) -> Result<(), TlsError> {
+    pub fn connect<T: Transport>(
+        &mut self,
+        transport: &mut T,
+        now_unix: Option<i64>,
+        roots: &[&[u8]],
+    ) -> Result<(), TlsError> {
         if self.write_keys.is_some() || self.closed {
             self.certificate_sha256 = None;
             return Err(TlsError::BadHandshake);
@@ -674,6 +612,10 @@ impl Client {
         }
         if zero {
             return Err(TlsError::BadKeyShare);
+        }
+        let now = now_unix.ok_or(TlsError::ClockUntrusted)?;
+        if !x509::clock_sane(now) {
+            return Err(TlsError::ClockUntrusted);
         }
         let public = super::crypto::x25519(&self.private_key, &X25519_BASE);
         let hello = client_hello(&self.host.clone(), &self.random, &public);
@@ -718,10 +660,11 @@ impl Client {
             return Err(TlsError::BadHandshake);
         }
         self.transcript.update(&body);
-        let leaf = self.parse_certificate(&body[4..])?;
-        verify_certificate(pins, &self.server_name, leaf)?;
-        let digest = sha256(leaf);
-        let public_key = pinned_ed25519_key(leaf).ok_or(TlsError::Unsupported)?;
+        let certificates = self.parse_certificate(&body[4..])?;
+        let verified = x509::verify_server_chain(&certificates, roots, &self.server_name, now)
+            .map_err(TlsError::Certificate)?;
+        let digest = verified.leaf_sha256;
+        let public_key = verified.public_key;
 
         let (kind, body) = self.read_handshake_message(transport, Some(TlsError::BadHandshake))?;
         if kind != HANDSHAKE_CERTIFICATE_VERIFY {
@@ -963,8 +906,10 @@ impl Client {
         Ok(())
     }
 
-    /// Parse the Certificate message and return the leaf DER.
-    fn parse_certificate<'a>(&self, body: &'a [u8]) -> Result<&'a [u8], TlsError> {
+    /// Parse the Certificate message and return every DER certificate, leaf
+    /// first. The list may hold a leaf and intermediates; the trust anchor is
+    /// looked up in the trust store, not trusted because the server sent it.
+    fn parse_certificate<'a>(&self, body: &'a [u8]) -> Result<Vec<&'a [u8]>, TlsError> {
         let mut reader = Reader::new(body);
         let context = reader.vec8()?;
         if !context.is_empty() {
@@ -974,65 +919,45 @@ impl Client {
         if reader.remaining() != 0 {
             return Err(TlsError::BadCertificate);
         }
-        let mut chain = Reader::new(list);
-        let length = chain.u24()?;
-        if length == 0 || length > MAX_CERTIFICATE {
+        let mut entries = Reader::new(list);
+        let mut chain = Vec::new();
+        while entries.remaining() > 0 {
+            let length = entries.u24()?;
+            if length == 0 || length > MAX_CERTIFICATE {
+                return Err(TlsError::BadCertificate);
+            }
+            let der = entries.bytes(length)?;
+            let _extensions = entries.vec16()?;
+            chain.push(der);
+            if chain.len() > x509::MAX_CHAIN {
+                return Err(TlsError::BadCertificate);
+            }
+        }
+        if chain.is_empty() {
             return Err(TlsError::BadCertificate);
         }
-        let leaf = chain.bytes(length)?;
-        // A non-empty extensions block inside the entry is fine; the pin does
-        // not read it, but a truncated one is not.
-        let extensions = chain.vec16()?;
-        let _ = extensions;
-        Ok(leaf)
+        Ok(chain)
     }
 
-    fn parse_certificate_verify(&self, body: &[u8], key: &[u8; 32]) -> Result<(), TlsError> {
+    fn parse_certificate_verify(&self, body: &[u8], key: &PublicKey) -> Result<(), TlsError> {
         let mut reader = Reader::new(body);
         let scheme = reader.u16()?;
         let signature = reader.vec16()?;
         if signature.is_empty() || reader.remaining() != 0 {
             return Err(TlsError::BadHandshake);
         }
-        if scheme != 0x0807 {
+        if !OFFERED_SIGNATURE_SCHEMES.contains(&scheme) {
             return Err(TlsError::Unsupported);
         }
-        let sig = signature.try_into().map_err(|_| TlsError::BadHandshake)?;
-        // RFC 8446 section 4.4.3, including the zero separator.
-        let mut signed = [0x20; 130];
-        signed[64..98].copy_from_slice(b"TLS 1.3, server CertificateVerify\0");
-        signed[98..].copy_from_slice(&self.transcript.clone().finish());
-        if !crate::pkg_sig::ed25519_verify(key, &signed, sig) {
+        // RFC 8446 section 4.4.3: 64 spaces, the label with its zero
+        // separator, and the transcript hash through Certificate.
+        let mut signed = Vec::with_capacity(130);
+        signed.extend_from_slice(&[0x20; 64]);
+        signed.extend_from_slice(b"TLS 1.3, server CertificateVerify\0");
+        signed.extend_from_slice(&self.transcript.clone().finish());
+        if !pk::verify_tls(key, scheme, &signed, signature) {
             return Err(TlsError::CertificateRejected);
         }
         Ok(())
     }
-}
-
-// Read a definite-length DER field only after the complete leaf matched a pin.
-fn field<'a>(input: &mut &'a [u8], tag: u8) -> Option<&'a [u8]> {
-    let [kind, length, rest @ ..] = *input else { return None };
-    if *kind != tag { return None; }
-    let (size, data) = match *length {
-        n @ 0..=127 => (n as usize, rest),
-        0x81 if *rest.first()? >= 128 => (rest[0] as usize, &rest[1..]),
-        0x82 if *rest.first()? != 0 => (u16::from_be_bytes(rest.get(..2)?.try_into().ok()?) as usize, &rest[2..]),
-        _ => return None,
-    };
-    *input = data.get(size..)?;
-    data.get(..size)
-}
-
-fn pinned_ed25519_key(mut leaf: &[u8]) -> Option<[u8; 32]> {
-    let mut cert = field(&mut leaf, 0x30)?;
-    if !leaf.is_empty() { return None; }
-    let mut tbs = field(&mut cert, 0x30)?;
-    if tbs.first() == Some(&0xa0) { field(&mut tbs, 0xa0)?; }
-    // serial, signature, issuer, validity, subject
-    for tag in [2, 0x30, 0x30, 0x30, 0x30] { field(&mut tbs, tag)?; }
-    let mut spki = field(&mut tbs, 0x30)?;
-    if field(&mut spki, 0x30)? != [6, 3, 0x2b, 0x65, 0x70] { return None; }
-    let bits = field(&mut spki, 3)?;
-    if !spki.is_empty() || bits.first() != Some(&0) { return None; }
-    bits[1..].try_into().ok()
 }
