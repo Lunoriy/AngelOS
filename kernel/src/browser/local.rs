@@ -344,7 +344,34 @@ impl Tab {
             let Some(runtime) = self.remote_runtime.as_mut() else {
                 return;
             };
-            let errors = runtime.dispatch_click(node);
+            let errors = runtime.activate_focus(node);
+            let logs = runtime.take_logs();
+            (errors, logs)
+        };
+        self.remote_js_log.extend(logs);
+        self.remote_script_error = errors
+            .first()
+            .map(|error| error.message.clone())
+            .unwrap_or_default();
+        self.rebuild_layout();
+    }
+
+    pub fn focus_node_is_editable(&self) -> bool {
+        match (self.remote_runtime.as_ref(), self.focus_node) {
+            (Some(runtime), Some(node)) => runtime.node_is_editable(node),
+            _ => false,
+        }
+    }
+
+    pub fn page_press_key(&mut self, key: u8, shift: bool) {
+        let Some(node) = self.focus_node else {
+            return;
+        };
+        let (errors, logs) = {
+            let Some(runtime) = self.remote_runtime.as_mut() else {
+                return;
+            };
+            let errors = runtime.press_key(node, key, shift);
             let logs = runtime.take_logs();
             (errors, logs)
         };
@@ -658,6 +685,25 @@ impl Browser {
         width: i32,
         scripts: Vec<js::Script>,
     ) {
+        self.finish_page_with_scripts_and_fetches(
+            index, generation, title, text, html, images, width, scripts, Vec::new(),
+        );
+    }
+
+    /// Store a fetched HTML page with prefetched `fetch()` resources, run its
+    /// scripts with a hard budget, then lay out the resulting DOM.
+    pub fn finish_page_with_scripts_and_fetches(
+        &mut self,
+        index: usize,
+        generation: u64,
+        title: String,
+        text: Vec<u8>,
+        html: Option<String>,
+        images: Vec<(String, Image)>,
+        width: i32,
+        scripts: Vec<js::Script>,
+        fetches: Vec<(String, String, u16)>,
+    ) {
         let Some(tab) = self.tabs.get_mut(index) else {
             return;
         };
@@ -675,6 +721,9 @@ impl Browser {
         let mut script_error = String::new();
         let mut logs = Vec::new();
         if let Some(runtime) = runtime.as_mut() {
+            for (url, body, status) in fetches {
+                runtime.add_fetch_resource(&url, &body, status);
+            }
             let errors = runtime.run_scripts(&scripts);
             if let Some(error) = errors.first() {
                 script_error = error.message.clone();
@@ -708,6 +757,11 @@ impl Browser {
     /// Activate the focused DOM node through the existing Enter key path.
     pub fn activate_focus_node(&mut self) {
         self.tab().activate_focus_node();
+    }
+
+    /// Feed a printable or editing key to the focused DOM form field.
+    pub fn page_press_key(&mut self, key: u8, shift: bool) {
+        self.tab().page_press_key(key, shift);
     }
 
     pub fn take_js_log(&mut self) -> Vec<String> {
@@ -817,7 +871,9 @@ impl Browser {
                     self.status = "Bookmarked for this session";
                 }
             }
-            8 if focus == Focus::Page => self.navigate(Page::History),
+            8 if focus == Focus::Page && !self.current().focus_node_is_editable() => {
+                self.navigate(Page::History)
+            }
             10 => self.navigate(Page::Downloads),
             6 if page == Page::Reader => {
                 let t = self.tab();
@@ -850,6 +906,13 @@ impl Browser {
                 self.activate_focus_node();
             }
             13 if self.current().is_error() => self.status = "Error details shown above",
+            b if page == Page::Remote
+                && focus == Focus::Page
+                && self.current().focus_node_is_editable()
+                && (b == 8 || b == 127 || (32..=126).contains(&b)) =>
+            {
+                self.page_press_key(b, shift);
+            }
             b'l' if page == Page::Menu && focus == Focus::Page => self.light = !self.light,
             13 => self.select(self.current().row),
             b'c' if page == Page::History && focus == Focus::Page && !private => {

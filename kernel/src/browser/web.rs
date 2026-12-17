@@ -33,6 +33,7 @@ pub const MAX_TEXT: usize = 16 * 1024;
 pub const MAX_IMAGES: usize = 4;
 pub const IMAGE_BUDGET_MS: u64 = 5_000;
 pub const MAX_SCRIPTS: usize = 6;
+pub const MAX_FETCHES: usize = 8;
 pub const SCRIPT_BUDGET_MS: u64 = 5_000;
 
 pub struct FetchedPage {
@@ -45,6 +46,8 @@ pub struct FetchedPage {
     pub images: Vec<(String, image::Image)>,
     /// Inline and HTTPS-fetched scripts in document order.
     pub scripts: Vec<js::Script>,
+    /// Relative/HTTPS `fetch('...')` JSON resources prefetched for the page.
+    pub fetch_resources: Vec<(String, String, u16)>,
 }
 
 fn tcp_error(error: tcp::TcpError) -> &'static str {
@@ -410,6 +413,57 @@ fn resolve_image_request(base: &HttpRequest, src: &str) -> Option<HttpRequest> {
     })
 }
 
+fn extract_fetch_urls(source: &str) -> Vec<String> {
+    let bytes = source.as_bytes();
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    while cursor < bytes.len() && out.len() < MAX_FETCHES {
+        let Some(relative) = source[cursor..].find("fetch") else {
+            break;
+        };
+        let mut pos = cursor + relative + 5;
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if bytes.get(pos) == Some(&b'(') {
+            pos += 1;
+            while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            if matches!(bytes.get(pos), Some(b'\'') | Some(b'"') | Some(b'`')) {
+                let quote = bytes[pos];
+                pos += 1;
+                let start = pos;
+                let mut invalid = false;
+                while pos < bytes.len() && bytes[pos] != quote {
+                    if bytes[pos] == b'\n' || bytes[pos] == b'\\' {
+                        invalid = true;
+                        break;
+                    }
+                    if bytes[pos] == b'$' && bytes.get(pos + 1) == Some(&b'{') {
+                        invalid = true;
+                        break;
+                    }
+                    pos += 1;
+                }
+                if !invalid && pos < bytes.len() && pos > start {
+                    let url = &source[start..pos];
+                    if url.len() <= 256
+                        && !url.starts_with("data:")
+                        && !url.starts_with("http://")
+                        && !url.starts_with("javascript:")
+                        && !out.iter().any(|existing| existing == url)
+                    {
+                        out.push(url.to_string());
+                    }
+                }
+            }
+        }
+        cursor += relative + 5;
+    }
+    out
+}
+
 /// Fetch one HTTPS URL and return its rendered text, raw HTML and images.
 ///
 /// The trusted clock is read from the kernel RTC layer; without it this returns
@@ -544,6 +598,56 @@ pub fn fetch(request: &HttpRequest) -> Result<FetchedPage, String> {
             }
         }
     }
+    let mut fetch_resources: Vec<(String, String, u16)> = Vec::new();
+    if is_html {
+        let mut urls = Vec::new();
+        for script in &scripts {
+            for url in extract_fetch_urls(&script.source) {
+                if urls.len() >= MAX_FETCHES {
+                    break;
+                }
+                if !urls.iter().any(|existing: &String| existing == &url) {
+                    urls.push(url);
+                }
+            }
+        }
+        for src in urls {
+            let Some(fetch_request) = resolve_image_request(request, &src) else {
+                crate::kprintln!("[web ] fetch {} skipped (not HTTPS)", src);
+                continue;
+            };
+            match fetch_response(&fetch_request, SCRIPT_BUDGET_MS) {
+                Ok(response) if (200..300).contains(&response.status) => {
+                    if response.body.len() <= js::MAX_SCRIPT_BYTES {
+                        crate::kprintln!(
+                            "[web ] fetch {} HTTP {} {} B",
+                            src,
+                            response.status,
+                            response.body.len()
+                        );
+                        fetch_resources.push((
+                            fetch_request.url,
+                            response.body_text(),
+                            response.status as u16,
+                        ));
+                    } else {
+                        crate::kprintln!(
+                            "[web ] fetch {} skipped: {} bytes exceeds limit",
+                            src,
+                            response.body.len()
+                        );
+                    }
+                }
+                Ok(response) => crate::kprintln!(
+                    "[web ] fetch {} failed: HTTP {} {}",
+                    src,
+                    response.status,
+                    response.media_type()
+                ),
+                Err(error) => crate::kprintln!("[web ] fetch {} failed: {}", src, error),
+            }
+        }
+    }
     Ok(FetchedPage {
         title,
         text: clean_text(&raw),
@@ -551,6 +655,7 @@ pub fn fetch(request: &HttpRequest) -> Result<FetchedPage, String> {
         html: if is_html { Some(body) } else { None },
         images,
         scripts,
+        fetch_resources,
     })
 }
 
