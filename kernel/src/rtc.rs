@@ -19,7 +19,7 @@
 //! the kernel never guesses a zone from the firmware. `/etc/settings.conf`
 //! holds the offset and the `settings` module at the end of this file loads it.
 
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 /// CMOS index port: write the register number, read or write the data port.
 pub const CMOS_INDEX: u16 = 0x70;
@@ -399,17 +399,146 @@ pub fn may_set_clock(uid: u32) -> bool {
     uid == 0
 }
 
-/// Local offset in minutes, applied by `format` only. Starts at zero; the
-/// settings file sets it after the VFS is up.
-static OFFSET_MINUTES: AtomicI32 = AtomicI32::new(0);
-
-/// Set the local offset. The value is clamped to one day either way.
-pub fn set_offset_minutes(minutes: i32) {
-    OFFSET_MINUTES.store(minutes.clamp(-24 * 60, 24 * 60), Ordering::Relaxed);
+/// The time-zone rule the formatter applies. The settings file names the rule;
+/// a fixed offset stays available for zones the build has no table for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Zone {
+    /// A fixed offset from `/etc/settings.conf`.
+    Fixed,
+    /// UTC, offset zero.
+    Utc,
+    /// Europe/Berlin: Central European Time (+60) with European summer time
+    /// (+120) from the last Sunday of March to the last Sunday of October.
+    EuropeBerlin,
 }
 
+impl Zone {
+    /// The zone names this build knows. `None` means the caller uses the
+    /// stored fixed offset.
+    pub fn parse(name: &str) -> Option<Zone> {
+        let name = name.trim();
+        if name.eq_ignore_ascii_case("Europe/Berlin") {
+            Some(Zone::EuropeBerlin)
+        } else if name.eq_ignore_ascii_case("UTC")
+            || name.eq_ignore_ascii_case("Etc/UTC")
+            || name.eq_ignore_ascii_case("GMT")
+        {
+            Some(Zone::Utc)
+        } else {
+            None
+        }
+    }
+}
+
+/// Resolve a configured zone label and fallback offset into a rule and a fixed
+/// offset. Unknown labels keep working as a fixed offset.
+pub fn zone_for_name(name: &str, fixed_minutes: i32) -> (Zone, i32) {
+    let fixed = fixed_minutes.clamp(-24 * 60, 24 * 60);
+    match Zone::parse(name) {
+        Some(Zone::EuropeBerlin) => (Zone::EuropeBerlin, fixed),
+        Some(Zone::Utc) => (Zone::Utc, 0),
+        _ => (Zone::Fixed, fixed),
+    }
+}
+
+/// Day of month of the last Sunday in `month`.
+pub fn last_sunday(year: i32, month: u8) -> u8 {
+    let last = days_in_month(year, month);
+    let weekday = (days_from_civil(year as i64, month as i64, last as i64) + 4).rem_euclid(7);
+    (last - weekday as u8).max(1)
+}
+
+/// UTC instant of the March and October switch for Europe/Berlin. European
+/// summer time starts at 01:00 UTC on the last Sunday of March and ends at
+/// 01:00 UTC on the last Sunday of October.
+fn berlin_dst_bounds(year: i32) -> (Timestamp, Timestamp) {
+    let start = fields_to_unix(Fields {
+        year,
+        month: 3,
+        day: last_sunday(year, 3),
+        hour: 1,
+        minute: 0,
+        second: 0,
+    });
+    let end = fields_to_unix(Fields {
+        year,
+        month: 10,
+        day: last_sunday(year, 10),
+        hour: 1,
+        minute: 0,
+        second: 0,
+    });
+    (start, end)
+}
+
+/// Offset in minutes east of UTC for Europe/Berlin at `timestamp`: +120 during
+/// summer time and +60 otherwise.
+pub fn europe_berlin_offset_minutes(timestamp: Timestamp) -> i32 {
+    let year = unix_to_fields(timestamp).year;
+    let (start, end) = berlin_dst_bounds(year);
+    if timestamp.unix >= start.unix && timestamp.unix < end.unix {
+        120
+    } else {
+        60
+    }
+}
+
+/// Offset in minutes east of UTC for a zone rule at `timestamp`.
+pub fn zone_offset_minutes(zone: Zone, fixed_minutes: i32, timestamp: Timestamp) -> i32 {
+    match zone {
+        Zone::Fixed => fixed_minutes.clamp(-24 * 60, 24 * 60),
+        Zone::Utc => 0,
+        Zone::EuropeBerlin => europe_berlin_offset_minutes(timestamp),
+    }
+}
+
+/// Local offset in minutes, applied by `format` only. Starts at zero; the
+/// settings file sets the zone rule and fallback after the VFS is up.
+static OFFSET_MINUTES: AtomicI32 = AtomicI32::new(0);
+static ZONE_RULE: AtomicU8 = AtomicU8::new(0);
+
+fn zone_code(zone: Zone) -> u8 {
+    match zone {
+        Zone::Fixed => 0,
+        Zone::Utc => 1,
+        Zone::EuropeBerlin => 2,
+    }
+}
+
+fn zone_from_code(code: u8) -> Zone {
+    match code {
+        1 => Zone::Utc,
+        2 => Zone::EuropeBerlin,
+        _ => Zone::Fixed,
+    }
+}
+
+/// Set the zone rule and its fixed-offset fallback. The offset is clamped to
+/// one day either way.
+pub fn set_zone(zone: Zone, fixed_minutes: i32) {
+    OFFSET_MINUTES.store(fixed_minutes.clamp(-24 * 60, 24 * 60), Ordering::Relaxed);
+    ZONE_RULE.store(zone_code(zone), Ordering::Relaxed);
+}
+
+/// Set a fixed local offset in minutes. Used by the host tests and by a manual
+/// `date offset` override; the value is clamped to one day either way.
+pub fn set_offset_minutes(minutes: i32) {
+    set_zone(Zone::Fixed, minutes);
+}
+
+pub fn zone() -> Zone {
+    zone_from_code(ZONE_RULE.load(Ordering::Relaxed))
+}
+
+/// The stored fixed offset, in minutes.
 pub fn offset_minutes() -> i32 {
     OFFSET_MINUTES.load(Ordering::Relaxed)
+}
+
+/// The local offset for `timestamp`, including daylight saving time when the
+/// current zone rule has it.
+pub fn offset_minutes_at(timestamp: Timestamp) -> i32 {
+    zone_offset_minutes(zone(), OFFSET_MINUTES.load(Ordering::Relaxed), timestamp)
 }
 
 /// `YYYY-MM-DD HH:MM:SS` in UTC plus `offset_minutes`, always 19 bytes.
@@ -437,9 +566,23 @@ pub fn format_with_offset(timestamp: Timestamp, offset_minutes: i32) -> [u8; 19]
     text
 }
 
+/// `YYYY-MM-DD HH:MM:SS` in local time for an explicit zone rule, always 19
+/// bytes.
+pub fn format_with_zone(timestamp: Timestamp, zone: Zone, fixed_minutes: i32) -> [u8; 19] {
+    format_with_offset(
+        timestamp,
+        zone_offset_minutes(zone, fixed_minutes, timestamp),
+    )
+}
+
 /// `YYYY-MM-DD HH:MM:SS` in local time, always 19 bytes.
 pub fn format(timestamp: Timestamp) -> [u8; 19] {
-    format_with_offset(timestamp, offset_minutes())
+    // The VFS is not up when the boot clock anchors, so the settings file is
+    // loaded lazily on the first local time format. A failed load keeps the
+    // fixed offset until /etc exists.
+    #[cfg(any(target_os = "none", target_os = "uefi"))]
+    settings::load();
+    format_with_offset(timestamp, offset_minutes_at(timestamp))
 }
 
 fn put_two(text: &mut [u8; 19], at: usize, value: u8) {
@@ -653,12 +796,13 @@ pub fn trusted_now() -> Option<Timestamp> {
 /// The clock settings file, `/etc/settings.conf`.
 ///
 /// One key per line, `key=value`, `#` starts a comment. The clock reads two
-/// keys: `timezone` is the label printed next to the time and
-/// `timezone_offset_minutes` is the number the formatter adds. The file is read
-/// on the first command that needs the local time, because the VFS is not
-/// mounted yet when the clock takes its boot reading. A missing file is created
-/// with the defaults: Europe/Berlin at +60 minutes, Central European Time in
-/// winter. Summer time is not applied automatically.
+/// keys: `timezone` selects the zone rule and is the label printed next to the
+/// time, and `timezone_offset_minutes` is the fixed offset for a manual or
+/// unknown zone. The file is read on the first command that needs the local
+/// time, because the VFS is not mounted yet when the clock takes its boot
+/// reading. A missing file is created with the defaults: Europe/Berlin, which
+/// uses CET (+60) in winter and CEST (+120) from the last Sunday of March to
+/// the last Sunday of October.
 /// Wall clock as `(seconds, nanoseconds)` for clock_gettime(CLOCK_REALTIME).
 /// Seconds come from the anchored RTC value; the fraction comes from the timer
 /// ticks since that anchor.
@@ -694,10 +838,12 @@ pub mod settings {
     use crate::vfs;
 
     pub const PATH: &str = "/etc/settings.conf";
-    /// The zone the default offset belongs to.
+    /// The zone the default settings name.
     pub const DEFAULT_ZONE: &str = "Europe/Berlin";
     /// Central European Time in minutes east of UTC.
     pub const DEFAULT_OFFSET_MINUTES: i32 = 60;
+    /// Label stored by `date offset` for a manual fixed offset.
+    pub const MANUAL_ZONE: &str = "Manual";
 
     static LOADED: AtomicBool = AtomicBool::new(false);
 
@@ -764,11 +910,16 @@ pub mod settings {
         LOADED.store(true, Ordering::Relaxed);
         let Some(text) = read_text() else {
             let _ = write_text(&default_text());
-            super::set_offset_minutes(DEFAULT_OFFSET_MINUTES);
+            let (zone, fixed) = super::zone_for_name(DEFAULT_ZONE, DEFAULT_OFFSET_MINUTES);
+            super::set_zone(zone, fixed);
             return false;
         };
         let parsed = parse(&text);
-        super::set_offset_minutes(parsed.offset.unwrap_or(DEFAULT_OFFSET_MINUTES));
+        let (zone, fixed) = super::zone_for_name(
+            parsed.zone.as_deref().unwrap_or(DEFAULT_ZONE),
+            parsed.offset.unwrap_or(DEFAULT_OFFSET_MINUTES),
+        );
+        super::set_zone(zone, fixed);
         true
     }
 
@@ -783,19 +934,21 @@ pub mod settings {
         }
     }
 
-    /// The offset the formatter applies, in minutes east of UTC.
-    pub fn offset_minutes() -> i32 {
+    /// The offset the formatter applies at `timestamp`, in minutes east of
+    /// UTC. Europe/Berlin follows its summer-time rule.
+    pub fn offset_minutes_at(timestamp: super::Timestamp) -> i32 {
         load();
-        super::offset_minutes()
+        super::offset_minutes_at(timestamp)
     }
 
-    /// Change the offset, write it back to the file and apply it now.
+    /// Store a manual fixed offset, write it back to the file and apply it now.
+    /// The zone label becomes `Manual` so the daylight-saving rule stops
+    /// overriding the value.
     pub fn set_offset_minutes(minutes: i32) -> Result<i32, &'static str> {
         let minutes = minutes.clamp(-24 * 60, 24 * 60);
-        let zone = zone_name();
         let text = alloc::format!(
             "# AngelOS settings\ntimezone={}\ntimezone_offset_minutes={}\n",
-            zone,
+            MANUAL_ZONE,
             minutes
         );
         let merged = match read_text() {
@@ -804,7 +957,7 @@ pub mod settings {
             None => text,
         };
         write_text(&merged)?;
-        super::set_offset_minutes(minutes);
+        super::set_zone(super::Zone::Fixed, minutes);
         LOADED.store(true, Ordering::Relaxed);
         Ok(minutes)
     }

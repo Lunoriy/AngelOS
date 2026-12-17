@@ -153,54 +153,34 @@ impl Shell {
         }
     }
 
-    /// Read a credential without recording it in history. `echo` false shows
-    /// nothing at all: no character and no mask, so the length of the password
-    /// stays off the glass. The caller must consume the returned bytes before
-    /// the next shell command.
-    ///
-    /// Input is UTF-8 bytes and the line keeps the exact code points the
-    /// keyboard produced; with `echo` true each code point is masked by one
-    /// `*` and removed as a whole character on Backspace.
-    fn read_secret(&mut self, echo: bool) -> Option<usize> {
-        let mut len = 0usize;
-        let mut utf8 = crate::keymap::text::Utf8Decoder::new();
+    /// Read a credential without recording it in history. Every prompt uses
+    /// the same mask: one `*` per accepted code point and a Backspace removes
+    /// one whole character and one `*`. The caller must consume the returned
+    /// bytes before the next shell command.
+    fn read_secret(&mut self) -> Option<usize> {
+        use crate::mask::{MaskedEditor, MaskResult, ERASE, MASK};
+
+        let mut editor = MaskedEditor::<LINE_MAX>::new();
         loop {
             #[cfg(feature = "desktop-pet")]
             let byte = input::read_byte_with_idle(crate::gfx::desktop_pet::tick);
             #[cfg(not(feature = "desktop-pet"))]
             let byte = input::read_byte();
-            if utf8.is_pending() || byte >= 0x80 {
-                if let Some(ch) = utf8.feed(byte) {
-                    if !ch.is_control() && push_line_char(&mut len, ch) {
-                        if echo {
-                            serial::write_byte(b'*');
-                        }
-                    }
-                }
-                continue;
-            }
-            match byte {
-                b'\r' | b'\n' => {
+            match editor.handle_byte(byte) {
+                MaskResult::Mask => serial::write_str(MASK),
+                MaskResult::Erase => serial::write_str(ERASE),
+                MaskResult::Submit => {
                     serial::write_str("\n");
+                    let line = editor.line();
+                    let len = line.len();
+                    line_slice()[..len].copy_from_slice(line);
                     return Some(len);
                 }
-                0x7F | 0x08 => {
-                    if pop_line_char(&mut len).is_some() {
-                        serial::write_str("\x08 \x08");
-                    }
-                }
-                0x03 => {
+                MaskResult::Cancel => {
                     serial::write_str("^C\n");
                     return None;
                 }
-                0x20..=0x7E => {
-                    if push_line_char(&mut len, byte as char) {
-                        if echo {
-                            serial::write_byte(b'*');
-                        }
-                    }
-                }
-                _ => {}
+                MaskResult::None => {}
             }
         }
     }
@@ -406,12 +386,12 @@ fn reload_config(initial: bool) -> bool {
 
 fn ask_secret(label: &str) -> Option<usize> {
     serial::write_str(label);
-    shell().read_secret(true)
+    shell().read_secret()
 }
 
 /// The shell as `login::Console`, so the account commands read and write with
-/// the same console the login prompt uses. A password read here has no echo at
-/// all (`docs/USERS.md`).
+/// the same console the login prompt uses. A password read here uses the same
+/// masked editor as the other prompts (`docs/USERS.md`).
 struct ShellConsole;
 
 impl login::Console for ShellConsole {
@@ -419,8 +399,8 @@ impl login::Console for ShellConsole {
         serial::write_str(text);
     }
 
-    fn read_line(&mut self, echo: bool) -> Option<usize> {
-        shell().read_secret(echo)
+    fn read_line(&mut self, _echo: bool) -> Option<usize> {
+        shell().read_secret()
     }
 
     fn line(&self, length: usize) -> &str {

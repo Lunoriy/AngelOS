@@ -69,6 +69,7 @@ mod installer;
 mod interrupts;
 mod irq;
 mod log;
+mod mask;
 mod memmap;
 mod multitouch;
 mod net;

@@ -18,9 +18,9 @@ mod rtc;
 use rtc::{
     is_trusted_time,
     bcd_to_binary, binary_to_bcd, days_in_month, decode, encode, fields_to_unix, format,
-    format_with_offset, is_leap_year, may_set_clock, offset_minutes, parse_date_time, read_with,
-    set_offset_minutes, unix_to_fields, Clock, Fields, RawFields, RegisterSource, Timestamp,
-    UIP_POLL_LIMIT,
+    format_with_offset, format_with_zone, is_leap_year, last_sunday, may_set_clock,
+    offset_minutes, parse_date_time, read_with, set_offset_minutes, unix_to_fields,
+    zone_for_name, Clock, Fields, RawFields, RegisterSource, Timestamp, Zone, UIP_POLL_LIMIT,
 };
 
 fn fields(year: i32, month: u8, day: u8, hour: u8, minute: u8, second: u8) -> Fields {
@@ -176,6 +176,112 @@ fn offset_setter_starts_at_zero_and_clamps() {
     assert_eq!(offset_minutes(), -24 * 60);
     set_offset_minutes(0);
     assert_eq!(offset_minutes(), 0);
+}
+
+// --- Europe/Berlin daylight saving time -------------------------------------
+
+#[test]
+fn berlin_switches_forward_on_the_last_sunday_of_march() {
+    // 2024: last Sunday of March is the 31st. 01:00 UTC is 02:00 CET -> 03:00 CEST.
+    assert_eq!(last_sunday(2024, 3), 31);
+    let before = fields_to_unix(fields(2024, 3, 31, 0, 59, 59));
+    let at_switch = fields_to_unix(fields(2024, 3, 31, 1, 0, 0));
+    assert_eq!(
+        &format_with_zone(before, Zone::EuropeBerlin, 60)[..],
+        b"2024-03-31 01:59:59"
+    );
+    assert_eq!(
+        &format_with_zone(at_switch, Zone::EuropeBerlin, 60)[..],
+        b"2024-03-31 03:00:00"
+    );
+    assert_eq!(
+        &format_with_zone(before.add_seconds(1), Zone::EuropeBerlin, 60)[..],
+        b"2024-03-31 03:00:00"
+    );
+    assert_eq!(
+        &format_with_zone(before, Zone::EuropeBerlin, 0)[..],
+        b"2024-03-31 01:59:59"
+    );
+}
+
+#[test]
+fn berlin_switches_back_on_the_last_sunday_of_october() {
+    // 2024: last Sunday of October is the 27th. 01:00 UTC is 03:00 CEST -> 02:00 CET.
+    assert_eq!(last_sunday(2024, 10), 27);
+    let before = fields_to_unix(fields(2024, 10, 27, 0, 59, 59));
+    let at_switch = fields_to_unix(fields(2024, 10, 27, 1, 0, 0));
+    assert_eq!(
+        &format_with_zone(before, Zone::EuropeBerlin, 60)[..],
+        b"2024-10-27 02:59:59"
+    );
+    assert_eq!(
+        &format_with_zone(at_switch, Zone::EuropeBerlin, 60)[..],
+        b"2024-10-27 02:00:00"
+    );
+    assert_eq!(
+        &format_with_zone(at_switch.add_seconds(59), Zone::EuropeBerlin, 60)[..],
+        b"2024-10-27 02:00:59"
+    );
+    assert_eq!(
+        &format_with_zone(at_switch, Zone::EuropeBerlin, 0)[..],
+        b"2024-10-27 02:00:00"
+    );
+}
+
+#[test]
+fn berlin_offsets_follow_the_rule_in_winter_and_summer() {
+    let winter = fields_to_unix(fields(2026, 1, 15, 12, 0, 0));
+    let summer = fields_to_unix(fields(2026, 7, 15, 12, 0, 0));
+    assert_eq!(
+        &format_with_zone(winter, Zone::EuropeBerlin, 60)[..],
+        b"2026-01-15 13:00:00"
+    );
+    assert_eq!(
+        &format_with_zone(summer, Zone::EuropeBerlin, 60)[..],
+        b"2026-07-15 14:00:00"
+    );
+    // 2026 switch days: 29 March and 25 October.
+    assert_eq!(last_sunday(2026, 3), 29);
+    assert_eq!(last_sunday(2026, 10), 25);
+    let just_before_spring = fields_to_unix(fields(2026, 3, 29, 0, 59, 59));
+    let spring = fields_to_unix(fields(2026, 3, 29, 1, 0, 0));
+    assert_eq!(
+        &format_with_zone(just_before_spring, Zone::EuropeBerlin, 60)[..],
+        b"2026-03-29 01:59:59"
+    );
+    assert_eq!(
+        &format_with_zone(spring, Zone::EuropeBerlin, 60)[..],
+        b"2026-03-29 03:00:00"
+    );
+    let just_before_autumn = fields_to_unix(fields(2026, 10, 25, 0, 59, 59));
+    let autumn = fields_to_unix(fields(2026, 10, 25, 1, 0, 0));
+    assert_eq!(
+        &format_with_zone(just_before_autumn, Zone::EuropeBerlin, 60)[..],
+        b"2026-10-25 02:59:59"
+    );
+    assert_eq!(
+        &format_with_zone(autumn, Zone::EuropeBerlin, 60)[..],
+        b"2026-10-25 02:00:00"
+    );
+}
+
+#[test]
+fn zone_labels_select_dst_or_a_fixed_offset() {
+    assert_eq!(
+        zone_for_name("Europe/Berlin", 60),
+        (Zone::EuropeBerlin, 60)
+    );
+    assert_eq!(zone_for_name("UTC", 60), (Zone::Utc, 0));
+    assert_eq!(zone_for_name("Manual", 90), (Zone::Fixed, 90));
+    assert_eq!(zone_for_name("Mars/Olympus", 45), (Zone::Fixed, 45));
+    assert_eq!(
+        &format_with_zone(Timestamp::ZERO, Zone::EuropeBerlin, 60)[..],
+        b"1970-01-01 01:00:00"
+    );
+    assert_eq!(
+        &format_with_zone(Timestamp::ZERO, Zone::Fixed, 90)[..],
+        b"1970-01-01 01:30:00"
+    );
 }
 
 // --- CMOS register dumps ----------------------------------------------------

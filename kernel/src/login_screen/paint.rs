@@ -221,8 +221,7 @@ fn draw_dots(surface: &mut Surface, layout: &Layout, count: usize) {
     let shown = count.min(20);
     for index in 0..shown {
         let x = 32 + index as i32 * 12;
-        surface.fill_round_rect(Rect::new(x, layout.password_value_y + 4, 6, 6),
-            3, 0xFF_F2F2F2);
+        draw_text(surface, x, layout.password_value_y, "*", 1, palette::TEXT);
     }
     if count > 20 {
         draw_text(surface, 32 + 20 * 12, layout.password_value_y,

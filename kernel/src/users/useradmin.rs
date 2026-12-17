@@ -136,8 +136,8 @@ fn refuse<C: Console>(console: &mut C, prefix: &str, refusal: Refusal) -> Refusa
     refusal
 }
 
-/// Read one line with no echo. The bytes are copied out of the console's own
-/// buffer at once, because the next read overwrites it.
+/// Read one masked password line (one `*` per character). The bytes are copied
+/// out of the console's own buffer at once, because the next read overwrites it.
 fn read_password<C: Console>(console: &mut C, prompt: &str) -> Result<Vec<u8>, Refusal> {
     console.write(prompt);
     let length = console.read_line(false).ok_or(Refusal::Cancelled)?;
@@ -148,9 +148,9 @@ fn read_password<C: Console>(console: &mut C, prompt: &str) -> Result<Vec<u8>, R
     Ok(text.as_bytes().to_vec())
 }
 
-/// Ask for a new password twice. No echo on either read, so the screen never
-/// shows the password or how long it is. An empty password and a mismatch are
-/// retried up to [`PASSWORD_TRIES`] times and then refused.
+/// Ask for a new password twice. Both reads are masked, so the screen never
+/// shows the password characters. An empty password and a mismatch are retried
+/// up to [`PASSWORD_TRIES`] times and then refused.
 fn ask_new_password<C: Console>(console: &mut C) -> Result<Vec<u8>, Refusal> {
     let mut last = Refusal::PasswordMismatch;
     for _ in 0..PASSWORD_TRIES {

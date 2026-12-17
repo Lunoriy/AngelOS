@@ -78,12 +78,18 @@ otherwise the seconds advance at the old rate.
 
 ## The offset
 
-The stored clock and `clock::now()` are always UTC. The local offset is a signed
-number of minutes from `/etc/settings.conf` (Europe/Berlin, +60 by default),
-and only the formatter applies it:
+The stored clock and `clock::now()` are always UTC. `/etc/settings.conf` selects
+the zone rule, and only the formatter applies the offset. The default is
+`Europe/Berlin`: +60 minutes in winter and +120 minutes from the last Sunday of
+March at 01:00 UTC to the last Sunday of October at 01:00 UTC. A manual or
+unknown zone label keeps a fixed `timezone_offset_minutes` value.
 
-    clock::set_offset_minutes(60);                  // UTC+1
+    clock::set_offset_minutes(60);                  // fixed UTC+1 for tests
     let text = clock::format(clock::now());         // YYYY-MM-DD HH:MM:SS
+
+`clock::format_with_zone` takes an explicit `Zone` rule and is what the host
+tests use for the March and October switch dates. The settings loader applies
+the saved rule with `clock::set_zone`.
 
 `clock::format` returns exactly 19 bytes, `YYYY-MM-DD HH:MM:SS`, with two digits
 for every field except the four-digit year. It has no separator and no zone

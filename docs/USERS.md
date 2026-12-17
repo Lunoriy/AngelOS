@@ -15,9 +15,9 @@ commands and the console they use).
 
 | Command | Who may run it | What it does |
 | --- | --- | --- |
-| `useradd <name>` | root only | Asks for a password twice with no echo, creates the account, its hash and `/home/<name>` with the default files |
+| `useradd <name>` | root only | Asks for a masked password twice, creates the account, its hash and `/home/<name>` with the default files |
 | `userdel <name>` | root only | Removes the account and its home if the home is empty. Refuses root and refuses an account that has a session |
-| `passwd [name]` | own password: the caller, after the old password. Another account: root only | Asks for the new password twice with no echo |
+| `passwd [name]` | own password: the caller, after the old password. Another account: root only | Asks for the new password twice, masked |
 | `users` | anybody | Lists name, uid, gid, home, shell, state and whether a password is set |
 
 `passwd -l <name>`, `passwd -u <name>` and `passwd -s [name]` still lock, unlock
@@ -33,8 +33,9 @@ Retype new password:
 [users] home-dir  /home/ada owner=1001:1001 mode=0o755 entries=1
 ```
 
-Nothing is echoed while the password is typed, not even a mask, so the length
-stays off the glass. The account works at the login prompt as soon as the
+Each typed password character is masked with one `*`, and Backspace erases one.
+The password characters themselves never appear, so the password stays off the
+glass. The account works at the login prompt as soon as the
 command returns. A name is 1 to 15 characters of `a-z`, `0-9`, `_` and `-`, and
 may not start with `-`, so it can never be read as an option.
 
@@ -147,7 +148,7 @@ and a fake account table. Sixteen tests cover:
 
 | Test | Covers |
 | --- | --- |
-| `useradd_creates_the_account_with_the_typed_password` | the account, the uid, the home, both reads silent, the password verifies, the password never reaches the screen |
+| `useradd_creates_the_account_with_the_typed_password` | the account, the uid, the home, both reads masked, the password verifies, the password never reaches the screen |
 | `useradd_refuses_a_duplicate_name` | a duplicate adds nothing and asks for no password |
 | `useradd_refuses_an_invalid_name` | empty, upper case, punctuation, a space, a leading `-`, too long |
 | `useradd_refuses_a_mismatch_and_gives_up` | three tries, then a refusal and no account |
@@ -158,7 +159,7 @@ and a fake account table. Sixteen tests cover:
 | `userdel_refuses_an_account_with_a_session` | the account stays |
 | `userdel_requires_root` | a non-root caller is refused |
 | `userdel_refuses_an_unknown_account` | "no such account" |
-| `passwd_on_your_own_account_needs_the_old_password` | a wrong old password changes nothing; the right one changes everything; all three reads are silent |
+| `passwd_on_your_own_account_needs_the_old_password` | a wrong old password changes nothing; the right one changes everything; all three reads are masked |
 | `passwd_on_another_account_needs_root` | a non-root caller is refused, root succeeds without the old password |
 | `passwd_refuses_a_mismatch_and_keeps_the_old_password` | three tries, then the old password still works |
 | `users_lists_name_id_home_and_whether_a_password_is_set` | the table lines |

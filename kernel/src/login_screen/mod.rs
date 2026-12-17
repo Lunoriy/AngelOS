@@ -202,8 +202,8 @@ impl Form {
         &self.user
     }
 
-    /// How many dots the password field shows. That is the only thing about the
-    /// password the screen ever draws.
+    /// How many `*` marks the password field shows, one per character. That is
+    /// the only thing about the password the screen ever draws.
     pub fn dots(&self) -> usize {
         self.password.len()
     }

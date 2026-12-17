@@ -76,7 +76,7 @@ fn print_clock_now() {
         "[clock] date       {} {} ({:+} min) | {} UTC",
         core::str::from_utf8(&local).unwrap_or("?"),
         clock::settings::zone_name(),
-        clock::settings::offset_minutes(),
+        clock::settings::offset_minutes_at(stamp),
         core::str::from_utf8(&utc).unwrap_or("?")
     );
 }
@@ -169,9 +169,8 @@ fn command_date_offset(args: &[&str]) {
     }
     let Some(text) = args.first().copied() else {
         crate::kprintln!(
-            "[clock] usage      date offset <minutes>   ({} is {:+} min in winter)",
-            clock::settings::DEFAULT_ZONE,
-            clock::settings::DEFAULT_OFFSET_MINUTES
+            "[clock] usage      date offset <minutes>   (manual fixed offset; {} applies DST automatically)",
+            clock::settings::DEFAULT_ZONE
         );
         return;
     };
@@ -205,7 +204,7 @@ fn command_time() {
         "[clock] time       {} {} ({:+} min)",
         &text[11..19],
         clock::settings::zone_name(),
-        clock::settings::offset_minutes()
+        clock::settings::offset_minutes_at(stamp)
     );
 }
 

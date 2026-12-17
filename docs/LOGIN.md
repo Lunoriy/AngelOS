@@ -27,13 +27,14 @@ for the user name, then for the password:
 
 ```
 angelos login: root
-Password:
+Password: ****
 Welcome, root.
 ```
 
-The password is not echoed. No asterisk, no dot, no character count is printed;
-the cursor stays where it is and the screen shows the newline only after the
-line ends. A wrong password prints `Login incorrect.` and the prompt asks again.
+The password is masked: each typed character shows as one `*`, and Backspace
+removes one character and erases one `*`. The real characters never reach the
+screen. `su`, `sudo`, `fly`, `useradd`, `passwd` and the graphical card use the
+same rule. A wrong password prints `Login incorrect.` and the prompt asks again.
 An unknown user prints exactly the same line, so the screen does not tell a
 stranger which accounts exist.
 
@@ -54,8 +55,8 @@ footer `Enter to sign in` are drawn from one palette and one set of numbers in
 `kernel/src/login_screen/mod.rs`.
 
 - Tab moves between the two fields; Enter signs in from either one.
-- The password is drawn as one round dot per character. The characters never
-  reach the framebuffer.
+- The password is drawn as one `*` per character. The characters never reach
+  the framebuffer.
 - A wrong password clears the password field and shows `wrong user or password`
   under it. The line never says which part was wrong.
 - Three wrong passwords close the account for 30 seconds; the error line counts
@@ -169,8 +170,8 @@ never stores the previous password, and an empty new password is refused.
 
 The account commands on top of this check are in [the accounts page](USERS.md):
 `useradd`, `userdel`, `passwd` and `users`. They live in `kernel/src/useradmin.rs`
-and read the password with no echo at all, so `useradd` and `passwd` do not show
-even the mask the `su` prompt still shows.
+and use the same masked editor as `su`: one `*` per character and Backspace
+erases one mark.
 
 ## Tests
 
@@ -178,8 +179,8 @@ even the mask the `su` prompt still shows.
 | --- | --- |
 | `tests/crypto.rs` (host, 16 tests) | SHA-256 against the NIST examples (empty, one block, two blocks, one million `a`, every streaming split), HMAC-SHA-256 against RFC 4231 cases 1, 2, 3, 6 and 7, PBKDF2-HMAC-SHA256 against RFC 7914 section 11 and the `password`/`salt` vectors at 1, 2 and 4096 iterations |
 | `tests/login.rs` (host, 13 tests) | correct and wrong password, empty password refused, unknown user, the lockout counter and its expiry, the prompt never showing a password, the first-boot screen, and that the stored credential is a hash |
-| `tests/login_screen.rs` (host, 23 tests) | the card at 1024x768 and at 800x600 (width, centring, radius, border, the stack from title to footer), the focus order, Enter from either field, dot masking, the length cap, the error line for every refusal, the lockout line and its seconds, disabled fields, the fallback decision for each missing device, the veil that darkens the wallpaper by 40 %, the fade and the pulse |
-| `tests/useradmin.rs` (host, 16 tests) | `useradd`, `userdel` and `passwd`: who may call them, the twice-asked password with no echo, duplicate and invalid names, root refused, an account with a session refused, the old password for your own account, and the `users` table |
+| `tests/login_screen.rs` (host, 23 tests) | the card at 1024x768 and at 800x600 (width, centring, radius, border, the stack from title to footer), the focus order, Enter from either field, star masking, the length cap, the error line for every refusal, the lockout line and its seconds, disabled fields, the fallback decision for each missing device, the veil that darkens the wallpaper by 40 %, the fade and the pulse |
+| `tests/useradmin.rs` (host, 16 tests) | `useradd`, `userdel` and `passwd`: who may call them, the twice-asked masked password, duplicate and invalid names, root refused, an account with a session refused, the old password for your own account, and the `users` table |
 | `users test` (in the kernel) | 27 checks, including an unknown user and the gate closing on the third failure |
 
 Run the host tests directly:
@@ -222,11 +223,6 @@ rustc --edition 2021 --test tests/useradmin.rs -o build/useradmin_test && ./buil
 - **The lockout is per boot.** The counter is not stored, so a reboot clears it
   and an attacker with console access can reboot between guesses. It slows a
   person typing, not a script with a reset button.
-- **`su`, `sudo` and `fly` still show a `*` per typed character.** They use the
-  shell's older secret reader, which is not the one the boot prompt uses. The
-  login prompt, `useradd` and `passwd` are fully silent; these three prompts
-  still reveal the length of a password. Wiring them to the no-echo read that
-  `useradmin` uses is a small change and belongs with the shell refactor.
 - **No password rules.** Only an empty password is refused. Length, a minimum
   length, a dictionary check and a reuse check do not exist.
 - **A demo account ships with a known password.** `angel` has the password

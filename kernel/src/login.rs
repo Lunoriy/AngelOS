@@ -210,8 +210,9 @@ pub fn authenticate(
 pub trait Console {
     /// Write text to the terminal. Newlines are the caller's business.
     fn write(&mut self, text: &str);
-    /// Read one line. `echo` false means the bytes must not appear on screen.
-    /// Returns the number of bytes, or `None` when the read was cancelled.
+    /// Read one line. `echo` true shows the typed characters; `echo` false is
+    /// the masked password read: one `*` per character and Backspace erases
+    /// one. Returns the number of bytes, or `None` when the read was cancelled.
     fn read_line(&mut self, echo: bool) -> Option<usize>;
     /// The bytes of the last line that `read_line` returned.
     fn line(&self, length: usize) -> &str;
@@ -233,8 +234,8 @@ const TERMINAL_LINE: usize = 96;
 /// The kernel console under the prompt: the same `input` path the shell uses
 /// (serial first, then the PS/2 and USB keyboards) and the same serial/terminal
 /// sink for output. The user name is echoed with a backspace editor. The password
-/// is not echoed at all, not even as a mask: the screen shows the prompt and then
-/// the newline, so the length of the password stays off the glass too.
+/// uses the shared masked editor: one `*` per character and Backspace erases
+/// one mark, the same as the shell prompts.
 #[cfg(any(target_os = "none", target_os = "uefi"))]
 pub struct TerminalConsole {
     line: [u8; TERMINAL_LINE],
@@ -264,12 +265,36 @@ impl Console for TerminalConsole {
         crate::serial::write_str(text);
     }
 
-    // Only ASCII 0x20..=0x7E is accepted here; every byte above 0x7E is
-    // dropped, so a user name or password with German characters cannot be
-    // typed. `feat/keymap` carries `text::Utf8Decoder`; once it is in `main`,
-    // this loop must decode UTF-8 through it instead of taking single bytes.
+    // The user name path accepts ASCII 0x20..=0x7E; every byte above 0x7E is
+    // dropped, so a user name with German characters cannot be typed there.
+    // The password path uses `MaskedEditor`, which decodes UTF-8 and masks
+    // each code point with one `*`.
     fn read_line(&mut self, echo: bool) -> Option<usize> {
         self.len = 0;
+        if !echo {
+            use crate::mask::{MaskedEditor, MaskResult, ERASE, MASK};
+
+            let mut editor = MaskedEditor::<TERMINAL_LINE>::new();
+            loop {
+                let byte = crate::input::read_byte();
+                match editor.handle_byte(byte) {
+                    MaskResult::Mask => crate::serial::write_str(MASK),
+                    MaskResult::Erase => crate::serial::write_str(ERASE),
+                    MaskResult::Submit => {
+                        crate::serial::write_str("\n");
+                        let line = editor.line();
+                        self.len = line.len();
+                        self.line[..self.len].copy_from_slice(line);
+                        return Some(self.len);
+                    }
+                    MaskResult::Cancel => {
+                        crate::serial::write_str("^C\n");
+                        return None;
+                    }
+                    MaskResult::None => {}
+                }
+            }
+        }
         loop {
             let byte = crate::input::read_byte();
             match byte {
@@ -280,9 +305,7 @@ impl Console for TerminalConsole {
                 0x7F | 0x08 => {
                     if self.len > 0 {
                         self.len -= 1;
-                        if echo {
-                            crate::serial::write_str("\x08 \x08");
-                        }
+                        crate::serial::write_str("\x08 \x08");
                     }
                 }
                 0x03 => {
@@ -293,9 +316,7 @@ impl Console for TerminalConsole {
                     if self.len < TERMINAL_LINE {
                         self.line[self.len] = byte;
                         self.len += 1;
-                        if echo {
-                            crate::serial::write_byte(byte);
-                        }
+                        crate::serial::write_byte(byte);
                     }
                 }
                 _ => {}

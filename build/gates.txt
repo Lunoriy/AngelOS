@@ -1,18 +1,14 @@
-branch=p7-browser-b3-js
-base=409ba0f38b1d4a574b92aa3aac5c9f679aced6df
+branch=fix/release-hardening
+base=829004241799efad9d1d44def86643d78a2e25eb
 reapply=false
-Switched to a new branch 'integrate/p7-browser-b3-js'
+Switched to a new branch 'integrate/fix/release-hardening'
 M	build/gates.txt
-branch 'integrate/p7-browser-b3-js' set up to track 'origin/main'.
+branch 'integrate/fix/release-hardening' set up to track 'origin/main'.
 checkout code=0
-Auto-merging CHANGELOG.md
 Automatic merge went well; stopped before committing as requested
 merge code=0
 unmerged: 
 main.rs: no conflict
 commit code=0
-head is now 42cc4ca
-42cc4ca Browser B3 part 2: JavaScript subset, DOM bridge and events
-stage gates
-gate check=0 build=0 docs=0 smoke=0
-stage record
+head is now b3cc35d
+b3cc35d fix: mask password prompts and apply Europe/Berlin DST

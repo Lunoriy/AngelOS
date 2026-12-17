@@ -550,7 +550,7 @@ for name in output multitouch usb_hotplug; do
     fi
 done
 
-for name in login_screen shell_config; do
+for name in login_screen shell_config masking; do
     HOST_LOG="$ROOT/build/$name-host.log"
     echo "[test] $name host test"
     if "$RUSTC" --edition 2021 --test "$ROOT/tests/$name.rs" -o "$ROOT/build/$name-test" \

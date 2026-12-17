@@ -62,8 +62,7 @@ drift directly.
 ## Time zone
 
 Stored time is always UTC: `clock::now()`, the RTC and every timestamp the
-kernel keeps. The local offset is one signed number of minutes in
-`/etc/settings.conf`:
+kernel keeps. `/etc/settings.conf` selects the local rule:
 
 ```
 # AngelOS settings
@@ -71,16 +70,17 @@ timezone=Europe/Berlin
 timezone_offset_minutes=60
 ```
 
-- `timezone` is the label printed next to the time.
-- `timezone_offset_minutes` is the number the formatter adds. It is clamped to
-  one day either way.
-- The default is Europe/Berlin at +60 minutes, which is Central European Time
-  in winter. The file is created with these values on the first command that
-  needs the local time. There is no settings window yet, so the file is changed
-  with `date offset <minutes>` (root only), which writes it back and applies it
-  at once.
-- Summer time is not applied automatically. In summer Europe/Berlin is +120, so
-  `date offset 120` is needed twice a year until a zone table exists.
+- `timezone=Europe/Berlin` applies Central European Time (+60) in winter and
+  Central European Summer Time (+120) from the last Sunday of March at 01:00
+  UTC to the last Sunday of October at 01:00 UTC. The switch dates are
+  computed from the calendar, so the clock changes twice a year on its own.
+- `timezone=UTC` uses offset zero. Any other label, including `Manual`, keeps
+  a fixed offset from `timezone_offset_minutes`, clamped to one day either way.
+- The default is Europe/Berlin. The file is created with these values on the
+  first command that needs the local time.
+- `date offset <minutes>` (root only) stores a manual fixed offset, writes the
+  file back and applies it at once. It changes the label to `Manual` so the
+  daylight-saving rule does not override the fixed value.
 
 `date` prints the local time, the zone label and the offset, then the same
 timestamp in UTC. `sysinfo` prints the same pair on its `date` line. The boot
@@ -95,7 +95,7 @@ not mounted when the clock is anchored.
 | `time` | anyone | local clock time only |
 | `date rtc` | anyone | fresh CMOS reading and its difference to the tick clock |
 | `date set <yyyy-mm-dd> <hh:mm:ss>` | root | write UTC to the RTC, re-anchor the tick clock |
-| `date offset <minutes>` | root | write the offset to `/etc/settings.conf`, apply it now |
+| `date offset <minutes>` | root | write a manual fixed offset to `/etc/settings.conf`, apply it now |
 
 A non-root account gets `permission denied` for `date set` and `date offset`;
 `fly date set ...` is the elevation path, like for the other root commands.
@@ -132,8 +132,9 @@ rustc --edition 2021 --test tests/rtc.rs -o build/rtc_test
 ./build/rtc_test
 ```
 
-It covers the recorded register dumps (BCD and binary, 12- and 24-hour,
-afternoon flag, update-in-progress wait and stuck flag, torn read, equal reads,
-invalid values), the encode round trip, the calendar arithmetic and leap years,
-the offset across month and year changes, `date set` parsing, the root check
-for `date set`, and the 24-hour drift check.
+It covers the Europe/Berlin March and October switch dates, the recorded
+register dumps (BCD and binary, 12- and 24-hour, afternoon flag,
+update-in-progress wait and stuck flag, torn read, equal reads, invalid values),
+the encode round trip, the calendar arithmetic and leap years, the offset
+across month and year changes, `date set` parsing, the root check for `date
+set`, and the 24-hour drift check.
