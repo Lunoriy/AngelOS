@@ -6,7 +6,9 @@
 //! boxes that host tests can inspect, and paints that tree into the existing
 //! `gfx::Surface` with the fixed 8x16 font.
 
-use super::css::{self, BorderStyle, Display, ListStyle, Size, Style, TextAlign, WhiteSpace};
+use super::css::{
+    self, BorderStyle, Clear, Display, Float, ListStyle, Size, Style, TextAlign, WhiteSpace,
+};
 use super::html::{self, Document};
 use super::image::Image;
 use crate::gfx::{Rect, Surface};
@@ -60,6 +62,7 @@ pub struct Layout {
     pub width: i32,
     pub height: i32,
     pub page_background: u32,
+    pub images: Vec<(String, Image)>,
 }
 
 impl Layout {
@@ -102,6 +105,7 @@ impl Layout {
             width,
             height,
             page_background,
+            images: images.to_vec(),
         }
     }
 
@@ -197,7 +201,23 @@ impl Layout {
             origin_x,
             origin_y - scroll_y,
             clip,
+            &self.images,
         );
+        if self.height > viewport_h && viewport_h > 0 && viewport_w > 12 {
+            let track = Rect::new(origin_x + viewport_w - 8, origin_y, 8, viewport_h);
+            surface.fill_rect(track, 0xffe6_e6e6);
+            let track_h = viewport_h as i64;
+            let content_h = self.height.max(1) as i64;
+            let thumb_h = (track_h * track_h / content_h).clamp(24, track_h) as i32;
+            let max_scroll = (self.height - viewport_h).max(1) as i64;
+            let scroll = scroll_y.clamp(0, (self.height - viewport_h).max(0)) as i64;
+            let thumb_y = origin_y
+                + ((scroll * (viewport_h - thumb_h).max(0) as i64) / max_scroll) as i32;
+            surface.fill_rect(
+                Rect::new(origin_x + viewport_w - 8, thumb_y, 8, thumb_h),
+                0xff80_8080,
+            );
+        }
     }
 }
 
@@ -746,6 +766,10 @@ impl<'a> Builder<'a> {
         let mut children: Vec<LayoutBox> = Vec::new();
         let mut cursor = content_y;
         let mut content_h: i32;
+        let mut float_left_w = 0i32;
+        let mut float_left_bottom = content_y;
+        let mut float_right_w = 0i32;
+        let mut float_right_bottom = content_y;
 
         if tag == "hr" {
             content_h = 0;
@@ -856,33 +880,128 @@ impl<'a> Builder<'a> {
                 if child_style.display == Display::None {
                     continue;
                 }
+                if cursor >= float_left_bottom {
+                    float_left_w = 0;
+                    float_left_bottom = content_y;
+                }
+                if cursor >= float_right_bottom {
+                    float_right_w = 0;
+                    float_right_bottom = content_y;
+                }
+                match child_style.clear {
+                    Clear::Left | Clear::Both if cursor < float_left_bottom => {
+                        cursor = float_left_bottom;
+                        float_left_w = 0;
+                    }
+                    Clear::Right | Clear::Both if cursor < float_right_bottom => {
+                        cursor = float_right_bottom;
+                        float_right_w = 0;
+                    }
+                    Clear::Both => {
+                        cursor = cursor.max(float_left_bottom).max(float_right_bottom);
+                        float_left_w = 0;
+                        float_right_w = 0;
+                    }
+                    _ => {}
+                }
+                if child_style.float != Float::None {
+                    if !inline_items.is_empty() {
+                        let taken = core::mem::take(&mut inline_items);
+                        let avail = (content_w - float_left_w - float_right_w).max(1);
+                        let (boxes, height) = self.layout_inline(
+                            taken,
+                            content_x + float_left_w,
+                            cursor,
+                            avail,
+                            &style,
+                        );
+                        children.extend(boxes);
+                        cursor += height;
+                    }
+                    let forced = if child_node.tag != "img" && matches!(child_style.width, Size::Auto) {
+                        Some((content_w * 40 / 100).clamp(40, content_w.max(1)))
+                    } else {
+                        None
+                    };
+                    let mut boxed = self.layout_block(child, content_w, content_x, cursor, None, forced);
+                    if child_style.float == Float::Right {
+                        let target_x = content_x + content_w - boxed.w;
+                        let shift = target_x - boxed.x;
+                        translate_box(&mut boxed, shift, 0);
+                    }
+                    let outer_w = boxed.w
+                        + boxed.style.margin_left.max(0)
+                        + boxed.style.margin_right.max(0);
+                    let bottom = boxed.y + boxed.h + boxed.style.margin_bottom;
+                    if child_style.float == Float::Left {
+                        float_left_w = float_left_w.max(outer_w);
+                        float_left_bottom = float_left_bottom.max(bottom);
+                    } else {
+                        float_right_w = float_right_w.max(outer_w);
+                        float_right_bottom = float_right_bottom.max(bottom);
+                    }
+                    children.push(boxed);
+                    continue;
+                }
                 if child_node.tag == "br" {
                     inline_items.push(InlineItem::Break);
                     continue;
                 }
+                if cursor >= float_left_bottom {
+                    float_left_w = 0;
+                    float_left_bottom = content_y;
+                }
+                if cursor >= float_right_bottom {
+                    float_right_w = 0;
+                    float_right_bottom = content_y;
+                }
                 if child_style.display == Display::Block {
                     if !inline_items.is_empty() {
                         let taken = core::mem::take(&mut inline_items);
-                        let (boxes, height) =
-                            self.layout_inline(taken, content_x, cursor, content_w, &style);
+                        let avail = (content_w - float_left_w - float_right_w).max(1);
+                        let (boxes, height) = self.layout_inline(
+                            taken,
+                            content_x + float_left_w,
+                            cursor,
+                            avail,
+                            &style,
+                        );
                         children.extend(boxes);
                         cursor += height;
                     }
-                    let child_box = self.layout_block(child, content_w, content_x, cursor, None, None);
+                    if cursor >= float_left_bottom {
+                        float_left_w = 0;
+                        float_left_bottom = content_y;
+                    }
+                    if cursor >= float_right_bottom {
+                        float_right_w = 0;
+                        float_right_bottom = content_y;
+                    }
+                    let avail = (content_w - float_left_w - float_right_w).max(1);
+                    let child_box =
+                        self.layout_block(child, avail, content_x + float_left_w, cursor, None, None);
                     cursor = child_box.y + child_box.h + child_box.style.margin_bottom;
                     children.push(child_box);
                 } else {
-                    self.flatten_inline(child, &child_style, content_w, &mut inline_items);
+                    let avail = (content_w - float_left_w - float_right_w).max(1);
+                    self.flatten_inline(child, &child_style, avail, &mut inline_items);
                 }
             }
             if !inline_items.is_empty() {
                 let taken = core::mem::take(&mut inline_items);
-                let (boxes, height) =
-                    self.layout_inline(taken, content_x, cursor, content_w, &style);
+                let avail = (content_w - float_left_w - float_right_w).max(1);
+                let (boxes, height) = self.layout_inline(
+                    taken,
+                    content_x + float_left_w,
+                    cursor,
+                    avail,
+                    &style,
+                );
                 children.extend(boxes);
                 cursor += height;
             }
-            content_h = (cursor - content_y).max(0);
+            let float_extra = (float_left_bottom.max(float_right_bottom) - content_y).max(0);
+            content_h = (cursor - content_y).max(0).max(float_extra);
         }
 
         if let Size::Px(value) = style.height {
@@ -1309,14 +1428,32 @@ fn fill_clipped(surface: &mut Surface, rect: Rect, color: u32, clip: Rect) {
     }
 }
 
-fn paint_box(surface: &mut Surface, b: &LayoutBox, origin_x: i32, origin_y: i32, clip: Rect) {
+fn paint_box(
+    surface: &mut Surface,
+    b: &LayoutBox,
+    origin_x: i32,
+    origin_y: i32,
+    clip: Rect,
+    images: &[(String, Image)],
+) {
     let bx = origin_x + b.x;
     let by = origin_y + b.y;
     if b.w <= 0 || b.h <= 0 {
         return;
     }
+    let box_rect = Rect::new(bx, by, b.w, b.h);
+    let content_clip = if b.style.overflow_hidden {
+        clip.intersect(&box_rect)
+    } else {
+        clip
+    };
     if let Some(background) = b.style.background {
-        fill_clipped(surface, Rect::new(bx, by, b.w, b.h), background, clip);
+        fill_clipped(surface, box_rect, background, clip);
+    }
+    if let Some(url) = &b.style.background_image {
+        if let Some((_, image)) = images.iter().find(|(key, _)| key == url) {
+            draw_image(surface, image, bx, by, b.w, b.h, content_clip);
+        }
     }
     let (bt, br, bb, bl) = border_widths(&b.style);
     if bt > 0 {
@@ -1368,11 +1505,11 @@ fn paint_box(surface: &mut Surface, b: &LayoutBox, origin_x: i32, origin_y: i32,
             *bold,
             *italic,
             *underline,
-            clip,
+            content_clip,
         ),
         BoxKind::Image { image, alt, .. } => {
             if let Some(image) = image {
-                draw_image(surface, image, bx, by, b.w, b.h, clip);
+                draw_image(surface, image, bx, by, b.w, b.h, content_clip);
             } else if !alt.is_empty() {
                 draw_text(
                     surface,
@@ -1384,7 +1521,7 @@ fn paint_box(surface: &mut Surface, b: &LayoutBox, origin_x: i32, origin_y: i32,
                     b.style.bold,
                     b.style.italic,
                     false,
-                    clip,
+                    content_clip,
                 );
             }
         }
@@ -1398,12 +1535,12 @@ fn paint_box(surface: &mut Surface, b: &LayoutBox, origin_x: i32, origin_y: i32,
             b.style.bold,
             b.style.italic,
             false,
-            clip,
+            content_clip,
         ),
         BoxKind::Block | BoxKind::Inline | BoxKind::Hr | BoxKind::TableRow | BoxKind::TableCell => {}
     }
     for child in &b.children {
-        paint_box(surface, child, origin_x, origin_y, clip);
+        paint_box(surface, child, origin_x, origin_y, content_clip, images);
     }
 }
 

@@ -61,11 +61,30 @@ pub enum LineHeight {
     Percent(i32),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Float {
+    None,
+    Left,
+    Right,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Clear {
+    None,
+    Left,
+    Right,
+    Both,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Style {
     pub display: Display,
     pub color: u32,
     pub background: Option<u32>,
+    pub background_image: Option<String>,
+    pub float: Float,
+    pub clear: Clear,
+    pub overflow_hidden: bool,
     pub font_size: i32,
     pub bold: bool,
     pub italic: bool,
@@ -101,6 +120,10 @@ impl Style {
             display: Display::Inline,
             color: 0xff00_0000,
             background: None,
+            background_image: None,
+            float: Float::None,
+            clear: Clear::None,
+            overflow_hidden: false,
             font_size: 16,
             bold: false,
             italic: false,
@@ -581,11 +604,8 @@ pub fn parse_stylesheet(css: &str, start_order: usize) -> Stylesheet {
         };
         let open = index + open_rel;
         let selector_text = clean[index..open].trim();
-        let Some(close_rel) = clean[open + 1..].find('}') else {
-            break;
-        };
-        let close = open + 1 + close_rel;
-        let body = &clean[open + 1..close];
+        let close = matching_brace(&clean, open).unwrap_or(clean.len().saturating_sub(1));
+        let body = if close > open { &clean[open + 1..close] } else { "" };
         index = close + 1;
         if selector_text.starts_with('@') {
             continue;
@@ -606,6 +626,50 @@ pub fn parse_stylesheet(css: &str, start_order: usize) -> Stylesheet {
         }
     }
     Stylesheet { rules }
+}
+
+fn matching_brace(text: &str, open: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut index = open;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if let Some(active) = quote {
+            if byte == b'\\' {
+                index += 2;
+                continue;
+            }
+            if byte == active {
+                quote = None;
+            }
+        } else if byte == b'"' || byte == b'\'' {
+            quote = Some(byte);
+        } else if byte == b'{' {
+            depth += 1;
+        } else if byte == b'}' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(index);
+            }
+        }
+        index += 1;
+    }
+    None
+}
+
+fn url_value(value: &str) -> Option<String> {
+    let lower = value.to_ascii_lowercase();
+    let start = lower.find("url(")?;
+    let after = &value[start + 4..];
+    let end = after.find(')')?;
+    let raw = after[..end].trim();
+    let cleaned = raw.trim_matches(['\'', '"']).trim();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned.to_string())
+    }
 }
 
 fn default_display(tag: &str) -> Display {
@@ -794,12 +858,46 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
     match property {
         "display" => {
             style.display = match value.to_ascii_lowercase().as_str() {
-                "block" => Display::Block,
+                "block" | "flex" | "grid" | "table" | "list-item" | "flow-root" => Display::Block,
                 "inline" => Display::Inline,
-                "inline-block" => Display::InlineBlock,
+                "inline-block" | "inline-flex" | "inline-grid" | "table-cell" => {
+                    Display::InlineBlock
+                }
                 "none" => Display::None,
                 _ => style.display,
             };
+        }
+        "float" => {
+            style.float = match value.to_ascii_lowercase().as_str() {
+                "left" => Float::Left,
+                "right" => Float::Right,
+                "none" => Float::None,
+                _ => style.float,
+            };
+        }
+        "clear" => {
+            style.clear = match value.to_ascii_lowercase().as_str() {
+                "left" => Clear::Left,
+                "right" => Clear::Right,
+                "both" => Clear::Both,
+                "none" => Clear::None,
+                _ => style.clear,
+            };
+        }
+        "overflow" | "overflow-x" | "overflow-y" => {
+            let lower = value.to_ascii_lowercase();
+            if lower == "hidden" || lower == "clip" || lower == "scroll" || lower == "auto" {
+                style.overflow_hidden = true;
+            } else if lower == "visible" || lower == "initial" {
+                style.overflow_hidden = false;
+            }
+        }
+        "background-image" => {
+            if value.eq_ignore_ascii_case("none") {
+                style.background_image = None;
+            } else if let Some(url) = url_value(value) {
+                style.background_image = Some(url);
+            }
         }
         "color" => {
             if let Some(color) = parse_color(value) {
@@ -814,6 +912,9 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
             }
         }
         "background" => {
+            if let Some(url) = url_value(value) {
+                style.background_image = Some(url);
+            }
             if value.eq_ignore_ascii_case("transparent") || value.eq_ignore_ascii_case("none") {
                 style.background = None;
             } else if let Some(color) = parse_color_token(value) {
@@ -1027,6 +1128,41 @@ fn parse_length_auto(value: &str) -> (i32, bool) {
     (parse_px(value).unwrap_or(0), false)
 }
 
+fn parse_scaled(number: &str, multiplier: i32) -> Option<i32> {
+    let number = number.trim();
+    if number.is_empty() {
+        return None;
+    }
+    let (sign, digits) = match number.strip_prefix('-') {
+        Some(rest) => (-1i64, rest),
+        None => (1i64, number.strip_prefix('+').unwrap_or(number)),
+    };
+    let (whole, fraction) = match digits.split_once('.') {
+        Some((whole, fraction)) => (whole, fraction),
+        None => (digits, ""),
+    };
+    if whole.is_empty() && fraction.is_empty() {
+        return None;
+    }
+    let mut value = 0i64;
+    if !whole.is_empty() {
+        if !whole.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        value = whole.parse::<i64>().ok()?;
+    }
+    let mut scale = 1i64;
+    for byte in fraction.bytes().take(3) {
+        if !byte.is_ascii_digit() {
+            break;
+        }
+        value = value.checked_mul(10)?.checked_add((byte - b'0') as i64)?;
+        scale *= 10;
+    }
+    let result = sign * value * multiplier as i64 / scale;
+    i32::try_from(result).ok()
+}
+
 fn parse_px(value: &str) -> Option<i32> {
     let value = value.trim();
     if value.is_empty() {
@@ -1034,30 +1170,18 @@ fn parse_px(value: &str) -> Option<i32> {
     }
     let lower = value.to_ascii_lowercase();
     if let Some(number) = lower.strip_suffix("px") {
-        return number.trim().parse::<i32>().ok();
+        return parse_scaled(number, 1);
     }
     if let Some(number) = lower.strip_suffix("pt") {
-        return number
-            .trim()
-            .parse::<i32>()
-            .ok()
-            .map(|points| points * 4 / 3);
-    }
-    if let Some(number) = lower.strip_suffix("em") {
-        return number
-            .trim()
-            .parse::<i32>()
-            .ok()
-            .map(|em| em * 16);
+        return parse_scaled(number, 4).map(|v| v / 3);
     }
     if let Some(number) = lower.strip_suffix("rem") {
-        return number
-            .trim()
-            .parse::<i32>()
-            .ok()
-            .map(|rem| rem * 16);
+        return parse_scaled(number, 16);
     }
-    lower.parse::<i32>().ok()
+    if let Some(number) = lower.strip_suffix("em") {
+        return parse_scaled(number, 16);
+    }
+    parse_scaled(&lower, 1)
 }
 
 fn parse_size(value: &str) -> Option<Size> {
@@ -1082,18 +1206,12 @@ fn parse_font_size(value: &str, parent_size: i32) -> Option<i32> {
         "x-large" => 24,
         "xx-large" => 32,
         _ => {
-            if let Some(number) = lower.strip_suffix("em") {
-                number
-                    .trim()
-                    .parse::<i32>()
-                    .ok()
-                    .map(|em| parent_size * em)?
+            if let Some(number) = lower.strip_suffix("rem") {
+                parse_scaled(number, 16)?
+            } else if let Some(number) = lower.strip_suffix("em") {
+                parse_scaled(number, parent_size)?
             } else if let Some(number) = lower.strip_suffix('%') {
-                number
-                    .trim()
-                    .parse::<i32>()
-                    .ok()
-                    .map(|percent| parent_size * percent / 100)?
+                parse_scaled(number, parent_size)? / 100
             } else {
                 parse_px(&lower)?
             }
