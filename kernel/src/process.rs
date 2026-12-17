@@ -11,7 +11,7 @@ use core::sync::atomic::{fence, AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ato
 use crate::interrupts;
 use crate::syscall::linux_mmap::{self, FileBacking, Memory, MmapTable};
 use crate::linux_syscall::{self, FdKind, FdTable, MAX_FDS};
-use crate::permissions::{Credentials, MAX_GROUPS, UMASK_DEFAULT};
+use crate::permissions::{self, Credentials, MAX_GROUPS, UMASK_DEFAULT};
 use crate::sync::SpinLock;
 use crate::{memmap, paging};
 
@@ -147,6 +147,54 @@ struct OpenFile {
 static LINUX_OPEN: SpinLock<[Option<OpenFile>; MAX_PROCESSES * MAX_FDS]> =
     SpinLock::new([const { None }; MAX_PROCESSES * MAX_FDS]);
 
+/// Native Ring-3 file descriptors: open flags, current offset and, for a
+/// directory, the sorted entry names captured at open time.
+pub const NATIVE_O_RDONLY: u32 = 0;
+pub const NATIVE_O_WRONLY: u32 = 1;
+pub const NATIVE_O_RDWR: u32 = 2;
+pub const NATIVE_O_CREAT: u32 = 0o100;
+pub const NATIVE_O_TRUNC: u32 = 0o1000;
+pub const NATIVE_O_APPEND: u32 = 0o2000;
+pub const NATIVE_O_DIRECTORY: u32 = 0o200000;
+const NATIVE_O_ALLOWED: u32 = 3
+    | NATIVE_O_CREAT
+    | NATIVE_O_TRUNC
+    | NATIVE_O_APPEND
+    | NATIVE_O_DIRECTORY;
+const NATIVE_FILE_MAX_READ: u64 = 1 << 16;
+const NATIVE_EFAULT: i64 = -14;
+
+struct NativeFile {
+    path: String,
+    flags: u32,
+    offset: usize,
+    is_dir: bool,
+    entries: alloc::vec::Vec<String>,
+    next_entry: usize,
+}
+
+static NATIVE_OPEN: SpinLock<[Option<NativeFile>; MAX_PROCESSES * MAX_FDS]> =
+    SpinLock::new([const { None }; MAX_PROCESSES * MAX_FDS]);
+
+fn native_slot(index: usize, fd: usize) -> Option<usize> {
+    if index < MAX_PROCESSES && fd < MAX_FDS {
+        Some(index * MAX_FDS + fd)
+    } else {
+        None
+    }
+}
+
+fn clear_native_open(index: usize) {
+    if index >= MAX_PROCESSES {
+        return;
+    }
+    let base = index * MAX_FDS;
+    let mut open = NATIVE_OPEN.lock();
+    for slot in &mut open[base..base + MAX_FDS] {
+        *slot = None;
+    }
+}
+
 /// Per-process console termios flags changed through ioctl(TCSETS).
 static LINUX_TERMIOS: SpinLock<[linux_syscall::Termios; MAX_PROCESSES]> =
     SpinLock::new([const { linux_syscall::Termios::console() }; MAX_PROCESSES]);
@@ -182,6 +230,7 @@ fn clear_linux_maps(index: usize) {
 
 fn clear_linux_state(index: usize) {
     clear_linux_open(index);
+    clear_native_open(index);
     clear_linux_maps(index);
     if index < MAX_PROCESSES {
         LINUX_TERMIOS.lock()[index] = linux_syscall::Termios::console();
@@ -428,6 +477,259 @@ pub fn linux_onlcr(index: usize) -> bool {
     } else {
         LINUX_TERMIOS.lock()[index].onlcr()
     }
+}
+
+/// Open a VFS file or directory for a native Ring-3 process. Permissions are
+/// checked against the process credentials before a descriptor is allocated;
+/// the shared descriptor table caps each process at `pipes::MAX_FDS` slots,
+/// including stdio.
+pub fn native_open(index: usize, path: &str, flags: u32, mode: u16) -> Result<u64, i64> {
+    if index >= MAX_PROCESSES {
+        return Err(permissions::EINVAL);
+    }
+    if flags & !NATIVE_O_ALLOWED != 0 || flags & 3 == 3 {
+        return Err(permissions::EINVAL);
+    }
+    if path.is_empty() || path.len() > 255 {
+        return Err(permissions::ENAMETOOLONG);
+    }
+    let creds = effective_credentials(index).unwrap_or_else(Credentials::root);
+    let access = flags & 3;
+    let writable = access == NATIVE_O_WRONLY || access == NATIVE_O_RDWR;
+    let readable = access == NATIVE_O_RDONLY || access == NATIVE_O_RDWR;
+    let mut is_dir = false;
+    let mut entries = alloc::vec::Vec::new();
+    match crate::vfs::stat_as(path, creds) {
+        Ok(entry) => {
+            if entry.is_dir {
+                if writable || flags & (NATIVE_O_TRUNC | NATIVE_O_CREAT) != 0 {
+                    return Err(permissions::EISDIR);
+                }
+                if let Err(error) = permissions::check_list(entry.mode, entry.uid, entry.gid, &creds) {
+                    return Err(error);
+                }
+                let listing = crate::vfs::list_as(path, creds).map_err(|error| error.code)?;
+                for item in listing {
+                    entries.push(item.name);
+                }
+                is_dir = true;
+            } else {
+                if flags & NATIVE_O_DIRECTORY != 0 {
+                    return Err(permissions::ENOTDIR);
+                }
+                if readable {
+                    permissions::check_read(entry.mode, entry.uid, entry.gid, &creds)?;
+                }
+                if writable {
+                    permissions::check_write(entry.mode, entry.uid, entry.gid, &creds)?;
+                }
+                if writable && flags & NATIVE_O_TRUNC != 0 {
+                    crate::vfs::truncate_as(path, 0, creds).map_err(|error| error.code)?;
+                }
+            }
+        }
+        Err(error) => {
+            if error.code != permissions::ENOENT {
+                return Err(error.code);
+            }
+            if flags & NATIVE_O_CREAT == 0 || !writable {
+                return Err(error.code);
+            }
+            if flags & NATIVE_O_DIRECTORY != 0 {
+                return Err(permissions::ENOTDIR);
+            }
+            crate::vfs::create_file_mode_as(path, &[], creds, mode & 0o777)
+                .map_err(|failure| failure.code)?;
+        }
+    }
+    let fd = crate::pipes::file_fd_alloc(index)? as usize;
+    let Some(slot) = native_slot(index, fd) else {
+        crate::pipes::close_fd(index, fd as u64);
+        return Err(permissions::EBADF);
+    };
+    NATIVE_OPEN.lock()[slot] = Some(NativeFile {
+        path: String::from(path),
+        flags,
+        offset: 0,
+        is_dir,
+        entries,
+        next_entry: 0,
+    });
+    Ok(fd as u64)
+}
+
+/// Drop native file metadata when a descriptor closes. The shared descriptor
+/// table clears the slot itself; this frees the path and cached listing.
+pub fn native_file_close(index: usize, fd: usize) {
+    if let Some(slot) = native_slot(index, fd) {
+        NATIVE_OPEN.lock()[slot] = None;
+    }
+}
+
+fn native_file_state(index: usize, fd: u64) -> Option<(String, u32, usize, bool)> {
+    let fd = usize::try_from(fd).ok()?;
+    let slot = native_slot(index, fd)?;
+    let open = NATIVE_OPEN.lock();
+    let file = open[slot].as_ref()?;
+    Some((file.path.clone(), file.flags, file.offset, file.is_dir))
+}
+
+/// Read from a native file descriptor into a validated user buffer. Returns
+/// bytes copied, 0 at EOF, or a negative errno.
+pub fn native_file_read(
+    root: u64,
+    index: usize,
+    fd: u64,
+    pointer: u64,
+    length: u64,
+) -> i64 {
+    if length == 0 {
+        return 0;
+    }
+    if length > crate::pipes::ring3::USER_COPY_MAX
+        || !paging::user_range_ok(root, pointer, length, true, false)
+    {
+        return NATIVE_EFAULT;
+    }
+    let Some((path, flags, offset, is_dir)) = native_file_state(index, fd) else {
+        return permissions::EBADF;
+    };
+    if is_dir {
+        return permissions::EISDIR;
+    }
+    if flags & 3 == NATIVE_O_WRONLY {
+        return permissions::EBADF;
+    }
+    let creds = effective_credentials(index).unwrap_or_else(Credentials::root);
+    let want = (length as usize).min(NATIVE_FILE_MAX_READ as usize);
+    let mut buffer = alloc::vec![0u8; want];
+    let amount = match crate::vfs::read_at_as(&path, offset, &mut buffer, creds) {
+        Ok(amount) => amount,
+        Err(error) => return error.code,
+    };
+    if amount > 0 {
+        paging::user_access_begin();
+        // SAFETY: the user range was validated above and is at least `amount`
+        // bytes long; the copy stays inside it.
+        unsafe {
+            core::ptr::copy_nonoverlapping(buffer.as_ptr(), pointer as *mut u8, amount);
+        }
+        paging::user_access_end();
+        if let Some(slot) = usize::try_from(fd).ok().and_then(|fd| native_slot(index, fd)) {
+            if let Some(file) = NATIVE_OPEN.lock()[slot].as_mut() {
+                file.offset = file.offset.saturating_add(amount);
+            }
+        }
+    }
+    amount as i64
+}
+
+/// Write from a validated user buffer to a native file descriptor, honouring
+/// O_APPEND and the filesystem permission checks on every call. Returns bytes
+/// written or a negative errno.
+pub fn native_file_write(
+    root: u64,
+    index: usize,
+    fd: u64,
+    pointer: u64,
+    length: u64,
+) -> i64 {
+    if length == 0 {
+        return 0;
+    }
+    if length > crate::pipes::ring3::USER_COPY_MAX
+        || !paging::user_range_ok(root, pointer, length, false, false)
+    {
+        return NATIVE_EFAULT;
+    }
+    let Some((path, flags, mut offset, is_dir)) = native_file_state(index, fd) else {
+        return permissions::EBADF;
+    };
+    if is_dir {
+        return permissions::EISDIR;
+    }
+    if flags & 3 == NATIVE_O_RDONLY {
+        return permissions::EBADF;
+    }
+    let creds = effective_credentials(index).unwrap_or_else(Credentials::root);
+    if flags & NATIVE_O_APPEND != 0 {
+        if let Ok(entry) = crate::vfs::stat_as(&path, creds) {
+            offset = entry.size;
+        }
+    }
+    let amount = length as usize;
+    let mut data = alloc::vec![0u8; amount];
+    paging::user_access_begin();
+    // SAFETY: the user range was validated above; the temporary buffer has
+    // exactly `amount` bytes.
+    unsafe {
+        core::ptr::copy_nonoverlapping(pointer as *const u8, data.as_mut_ptr(), amount);
+    }
+    paging::user_access_end();
+    let written = match crate::vfs::write_at_as(&path, offset, &data, creds) {
+        Ok(written) => written,
+        Err(error) => return error.code,
+    };
+    if let Some(slot) = usize::try_from(fd).ok().and_then(|fd| native_slot(index, fd)) {
+        if let Some(file) = NATIVE_OPEN.lock()[slot].as_mut() {
+            file.offset = offset.saturating_add(written);
+        }
+    }
+    written as i64
+}
+
+/// Return the next directory entry name (NUL-terminated) in a native open
+/// directory. Returns the name length, 0 at end of directory, or a negative
+/// errno when the descriptor is not a directory or the buffer is too small.
+pub fn native_file_readdir(
+    root: u64,
+    index: usize,
+    fd: u64,
+    pointer: u64,
+    length: u64,
+) -> i64 {
+    if length == 0 || length > crate::pipes::ring3::USER_COPY_MAX {
+        return permissions::EINVAL;
+    }
+    if !paging::user_range_ok(root, pointer, length, true, false) {
+        return NATIVE_EFAULT;
+    }
+    let Ok(fd) = usize::try_from(fd) else {
+        return permissions::EBADF;
+    };
+    let Some(slot) = native_slot(index, fd) else {
+        return permissions::EBADF;
+    };
+    let (name, is_dir) = {
+        let open = NATIVE_OPEN.lock();
+        let Some(file) = open[slot].as_ref() else {
+            return permissions::EBADF;
+        };
+        if !file.is_dir {
+            return permissions::ENOTDIR;
+        }
+        (file.entries.get(file.next_entry).cloned(), true)
+    };
+    if !is_dir {
+        return permissions::ENOTDIR;
+    }
+    let Some(name) = name else {
+        return 0;
+    };
+    if name.len() + 1 > length as usize {
+        return permissions::ERANGE;
+    }
+    paging::user_access_begin();
+    // SAFETY: buffer size was validated above for the whole name plus NUL.
+    unsafe {
+        core::ptr::copy_nonoverlapping(name.as_ptr(), pointer as *mut u8, name.len());
+        core::ptr::write_volatile((pointer as *mut u8).add(name.len()), 0);
+    }
+    paging::user_access_end();
+    if let Some(file) = NATIVE_OPEN.lock()[slot].as_mut() {
+        file.next_entry = file.next_entry.saturating_add(1);
+    }
+    name.len() as i64
 }
 
 /// Swap in a new address space after execve and reset the Linux per-process
@@ -701,6 +1003,9 @@ pub fn linux_page_fault(
     if index >= MAX_PROCESSES {
         return false;
     }
+    if !uses_linux(index) {
+        return native_page_fault(index, address, write, executable);
+    }
     let root = root(index);
     if root == 0 {
         return false;
@@ -708,6 +1013,40 @@ pub fn linux_page_fault(
     let mut tables = LINUX_MAPS.lock();
     let mut memory = ProcessMemory { root };
     tables[index].fault(&mut memory, address, write, executable)
+}
+
+/// Resolve a ring-3 page fault in the native brk heap by allocating one zeroed
+/// page lazily. Only addresses below the current program break, inside the
+/// fixed heap window and on non-executable pages are accepted.
+pub fn native_page_fault(
+    index: usize,
+    address: u64,
+    _write: bool,
+    executable: bool,
+) -> bool {
+    if index >= MAX_PROCESSES || uses_linux(index) || executable {
+        return false;
+    }
+    let root = root(index);
+    if root == 0 {
+        return false;
+    }
+    let page = address & !(memmap::PAGE_SIZE - 1);
+    let brk = PROCESSES[index].brk.load(Ordering::Acquire);
+    if brk <= BRK_BASE || page < BRK_BASE || page >= page_end(brk) {
+        return false;
+    }
+    if paging::translate_in(root, page).is_some() {
+        return false;
+    }
+    let Some(frame) = memmap::alloc_zeroed_frame() else {
+        return false;
+    };
+    if !paging::map_user_page(root, page, frame, true, false) {
+        memmap::free_frames(frame, 1);
+        return false;
+    }
+    true
 }
 
 /// Make a user range resident and permission-checked for a Linux syscall.
@@ -1029,8 +1368,10 @@ pub fn thread_exit_with_signal(index: usize, thread_code: i32, signal: u32) -> u
         process.exit_code.store(thread_code, Ordering::Release);
         thread_code
     };
-    // Release pipe ends before the parent can observe the process as done.
+    // Release pipe ends and native file metadata before the parent can observe
+    // the process as done.
     crate::pipes::close_all(index);
+    clear_native_open(index);
     let flags = interrupts::irq_save();
     let guard = WAIT_LOCK.lock();
     process.exit_code.store(code, Ordering::Release);
@@ -1526,6 +1867,30 @@ fn unmap_user_pages(root: u64, start: u64, end: u64) {
 /// the requested break on success and the old break on an invalid request or
 /// when a frame cannot be mapped (the Linux convention; brk does not return an
 /// errno). Pages a failed call mapped are rolled back.
+pub fn native_brk(index: usize, requested: u64) -> u64 {
+    if index >= MAX_PROCESSES {
+        return 0;
+    }
+    let old = PROCESSES[index].brk.load(Ordering::Acquire);
+    if requested == 0 || requested == old {
+        return old;
+    }
+    if requested < BRK_BASE || requested > BRK_LIMIT {
+        return old;
+    }
+    let root = root(index);
+    if root == 0 {
+        return old;
+    }
+    let old_end = page_end(old);
+    let new_end = page_end(requested);
+    if new_end < old_end {
+        unmap_user_pages(root, new_end, old_end);
+    }
+    PROCESSES[index].brk.store(requested, Ordering::Release);
+    requested
+}
+
 pub fn brk(index: usize, requested: u64) -> u64 {
     if index >= MAX_PROCESSES {
         return 0;
