@@ -341,7 +341,7 @@ def provision_image():
         vm.stdin.write(b"angelos\r")
         vm.stdin.flush()
         pos = wait_serial("Welcome, root.", boot_wait, pos)
-        wait_serial("[US] root@angelos:/root#", boot_wait, pos)
+        wait_serial("[US] root@angelos:~#", boot_wait, pos)
     except BrokenPipeError:
         raise SystemExit(
             "[screens] FAIL    QEMU closed the serial console during provisioning\n"

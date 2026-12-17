@@ -75,7 +75,7 @@ def wait_prompt(timeout=70):
     while time.time() < end:
         with serial_lock:
             data = bytes(serial_buffer).replace(b"\x00", b"")
-        if b"root@angelos:/root#" in data:
+        if b"root@angelos:~#" in data:
             return True
         time.sleep(0.2)
     return False

@@ -1,13 +1,37 @@
+use alloc::borrow::Cow;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-const MAX_BYTES: usize = 8192;
+pub const MAX_BYTES: usize = 8192;
 const MAX_LINES: usize = 128;
 const MAX_LINE: usize = 512;
 const MAX_VALUE: usize = 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Theme { Classic, Compact, Diagnostic }
+pub enum Theme { Classic, Compact, Diagnostic, Studio }
+
+impl Theme {
+    pub const NAMES: &[&str] = &["studio", "classic", "compact", "diagnostic"];
+
+    pub fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "studio" => Self::Studio,
+            "classic" => Self::Classic,
+            "compact" => Self::Compact,
+            "diagnostic" => Self::Diagnostic,
+            _ => return None,
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Studio => "studio",
+            Self::Classic => "classic",
+            Self::Compact => "compact",
+            Self::Diagnostic => "diagnostic",
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CornerStyle { Rounded, Square }
@@ -28,10 +52,11 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { theme: Theme::Classic, banner: true, greeting: String::new(),
+        Self { theme: Theme::Studio, banner: true, greeting: String::new(),
             prompt: String::from("{layout} {user}@{host}:{path}{priv} "),
             custom_prompt: false, accent: 255, corners: None,
-            aliases: Vec::new(), env: Vec::new(), startup: Vec::new() }
+            aliases: alloc::vec![(String::from("ll"), String::from("ls -l"))],
+            env: Vec::new(), startup: Vec::new() }
     }
 }
 
@@ -144,15 +169,8 @@ pub fn parse(base: &Config, source: &[u8]) -> Result<Config, ParseError> {
         let key = key.trim();
         let raw_value = raw_value.trim();
         if let Some(name) = key.strip_prefix("alias ") {
-            let name = name.trim();
-            if !identifier(name) || matches!(name, "exit" | "reload" | "source" | "config"
-                | "fly" | "sudo" | "reboot" | "shutdown" | "halt" | "poweroff"
-                | "install" | "fault" | "passwd" | "su" | "useradd" | "userdel") {
-                return Err(error(line, "invalid alias"));
-            }
-            let expanded = value(raw_value, line)?;
-            if expanded.len() > MAX_VALUE { return Err(error(line, "alias too long")); }
-            set_pair(&mut next.aliases, name, expanded, 64, line)?;
+            next.set_alias(name.trim(), value(raw_value, line)?)
+                .map_err(|reason| error(line, reason))?;
             continue;
         }
         if let Some(name) = key.strip_prefix("env ") {
@@ -176,10 +194,11 @@ pub fn parse(base: &Config, source: &[u8]) -> Result<Config, ParseError> {
         match key {
             "version" if raw_value == "1" => {},
             "version" => return Err(error(line, "unsupported version")),
-            "theme" => next.theme = match value(raw_value, line)?.as_str() {
-                "classic" => Theme::Classic, "compact" => Theme::Compact,
-                "diagnostic" => Theme::Diagnostic, _ => return Err(error(line, "unknown theme")),
-            },
+            "theme" => {
+                next.theme = Theme::parse(&value(raw_value, line)?)
+                    .ok_or_else(|| error(line, "unknown theme"))?;
+                next.custom_prompt = false;
+            }
             "banner" => next.banner = match raw_value {
                 "true" => true, "false" => false, _ => return Err(error(line, "expected true or false")),
             },
@@ -192,11 +211,12 @@ pub fn parse(base: &Config, source: &[u8]) -> Result<Config, ParseError> {
             }
             "accent" => {
                 let color = value(raw_value, line)?;
-                if color.len() != 7 || !color.starts_with('#') { return Err(error(line, "expected #RRGGBB")); }
+                if color.len() != 7 || !color.starts_with('#') || !color.is_ascii() { return Err(error(line, "expected #RRGGBB")); }
                 let red = u8::from_str_radix(&color[1..3], 16).map_err(|_| error(line, "bad color"))?;
                 let green = u8::from_str_radix(&color[3..5], 16).map_err(|_| error(line, "bad color"))?;
                 let blue = u8::from_str_radix(&color[5..7], 16).map_err(|_| error(line, "bad color"))?;
                 if red != green || green != blue { return Err(error(line, "accent must be grayscale")); }
+                if red < 176 { return Err(error(line, "accent must be #B0B0B0 or brighter")); }
                 next.accent = red;
             }
             "corners" => next.corners = Some(match value(raw_value, line)?.as_str() {
@@ -207,45 +227,40 @@ pub fn parse(base: &Config, source: &[u8]) -> Result<Config, ParseError> {
             _ => unreachable!(),
         }
     }
+    if seen[4] { next.custom_prompt = true; }
     Ok(next)
 }
 
-pub fn expand_alias(config: &Config, input: &str) -> Result<String, &'static str> {
-    let mut expanded = input.to_string();
-    for _ in 0..8 {
-        let command = expanded.split_whitespace().next().unwrap_or("");
-        if let Some((_, replacement)) = config.aliases.iter().find(|entry| entry.0 == command) {
-            let tail = &expanded[command.len()..];
-            if replacement.len() + tail.len() > MAX_VALUE { return Err("alias expansion too long"); }
-            expanded = alloc::format!("{}{}", replacement, tail);
-        } else { return Ok(expanded); }
+impl Config {
+    pub fn set_alias(&mut self, name: &str, expansion: String) -> Result<(), &'static str> {
+        if !identifier(name) || matches!(name, "exit" | "logout" | "reload" | "source" | "config"
+            | "theme" | "alias" | "unalias" | "fly" | "sudo" | "reboot" | "shutdown" | "halt"
+            | "poweroff" | "install" | "fault" | "passwd" | "su" | "useradd" | "userdel") {
+            return Err("invalid or reserved alias name");
+        }
+        let target = expansion.split_whitespace().next().ok_or("empty alias")?;
+        if matches!(target, "fly" | "sudo" | "su" | "passwd") {
+            return Err("type authentication commands directly");
+        }
+        if expansion.len() > MAX_VALUE || expansion.chars().any(char::is_control) {
+            return Err("invalid alias expansion");
+        }
+        set_pair(&mut self.aliases, name, String::from(expansion.trim()), 64, 0)
+            .map_err(|error| error.reason)
     }
-    Err("alias expansion too deep")
 }
 
-pub fn render_prompt(config: &Config, layout: &str, user: &str, host: &str,
-    path: &str, root: bool) -> String {
-    let mut out = String::new();
-    let template = if !config.custom_prompt {
-        match config.theme {
-            Theme::Classic => config.prompt.as_str(),
-            Theme::Compact => "{layout} {path} {priv} ",
-            Theme::Diagnostic => "{layout} --:-- [?] {user}@{host}:{path}{priv} ",
-        }
-    } else { config.prompt.as_str() };
-    let mut chars = template.chars().peekable();
-    while let Some(character) = chars.next() {
-        if character == '{' && chars.peek() == Some(&'{') { chars.next(); out.push('{'); continue; }
-        if character == '}' && chars.peek() == Some(&'}') { chars.next(); out.push('}'); continue; }
-        if character != '{' { out.push(character); continue; }
-        let mut name = String::new();
-        for next in chars.by_ref() { if next == '}' { break; } name.push(next); }
-        let replacement = match name.as_str() {
-            "layout" => layout, "user" => user, "host" => host, "path" => path,
-            "priv" => if root { "#" } else { "$" },
-            "time" => "--:--", "exit" => "?", _ => "",
+pub fn expand_alias<'a>(config: &Config, input: &'a str) -> Result<Cow<'a, str>, &'static str> {
+    let mut expanded = Cow::Borrowed(input.trim_start());
+    for depth in 0..=8 {
+        let command = expanded.split_whitespace().next().unwrap_or("");
+        let Some((_, replacement)) = config.aliases.iter().find(|entry| entry.0 == command) else {
+            return Ok(expanded);
         };
-        out.push_str(replacement);
+        if depth == 8 { return Err("alias expansion too deep"); }
+        let tail = &expanded[command.len()..];
+        if replacement.len() + tail.len() > MAX_VALUE { return Err("alias expansion too long"); }
+        expanded = Cow::Owned(alloc::format!("{replacement}{tail}"));
     }
-    out
+    unreachable!()
 }

@@ -865,7 +865,7 @@ fn boot_image(name: &str) -> Option<(alloc::string::String, alloc::vec::Vec<u8>)
 /// program set or the VFS, wait for it to finish and always print the exit
 /// status. A fault kills only the child: the kernel prints the fault report
 /// and this call returns a negative status.
-pub fn run_command(name: &str, args: &[&str], uid: u32, gid: u32) -> bool {
+pub fn run_command(name: &str, args: &[&str], uid: u32, gid: u32) -> i64 {
     let creds = crate::permissions::Credentials::from_uid_gid(uid, gid)
         .with_umask(crate::users::shell_umask());
     let mut argv: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
@@ -930,7 +930,7 @@ pub fn run_command(name: &str, args: &[&str], uid: u32, gid: u32) -> bool {
             ),
             Err(error) => {
                 crate::kprintln!("[run] rejected   {}: {}", name, error.message);
-                return false;
+                return 126;
             }
         }
     };
@@ -938,12 +938,12 @@ pub fn run_command(name: &str, args: &[&str], uid: u32, gid: u32) -> bool {
         Ok(pid) => pid,
         Err(error) => {
             crate::kprintln!("[run] rejected   {}: {}", name, error.as_str());
-            return false;
+            return 126;
         }
     };
     let code = process::wait(0, pid);
     crate::kprintln!("[run] {} pid {} exit status {}", name, pid, code);
-    code == 0
+    i64::from(code)
 }
 
 /// Run a user image under a shell login identity.

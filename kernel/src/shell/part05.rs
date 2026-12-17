@@ -44,7 +44,7 @@ fn long_entry(entry: &vfs::Entry) -> String {
     )
 }
 
-fn vfs_list(args: &[&str]) {
+fn vfs_list(args: &[&str]) -> i64 {
     let mut long = false;
     let mut path = None;
     for argument in args {
@@ -74,13 +74,13 @@ fn vfs_list(args: &[&str]) {
                     );
                 }
             }
+            0
         }
-        Err(error) => crate::kprintln!("[vfs] error     ls {}: {}", path, error.message),
+        Err(error) => {
+            crate::kprintln!("[vfs] error     ls {}: {}", path, error.message);
+            1
+        }
     }
-}
-
-fn command_ls(args: &[&str]) {
-    vfs_list(args);
 }
 
 fn command_stat(args: &[&str]) {
@@ -464,13 +464,21 @@ fn command_rm(args: &[&str]) {
     }
 }
 
-fn command_cd(args: &[&str]) {
+fn command_cd(args: &[&str]) -> i64 {
     let account = users::shell_account();
     let path = args.first().copied().unwrap_or_else(|| account.home());
-    let creds = users::shell_credentials();
-    match vfs::chdir_as(path, creds) {
-        Ok(_) => print_cwd(),
-        Err(error) => crate::kprintln!("[vfs] error     cd {}: {}", path, error.message),
+    let mut expanded = FixedText::<{ vfs::PATH_MAX }>::new();
+    let path = if let Some(suffix) = path.strip_prefix('~')
+        .filter(|suffix| suffix.is_empty() || suffix.starts_with('/')) {
+        if write!(expanded, "{}{suffix}", account.home().trim_end_matches('/')).is_err() {
+            crate::kprintln!("[vfs] error     cd: path too long");
+            return 1;
+        }
+        if expanded.as_str().is_empty() { "/" } else { expanded.as_str() }
+    } else { path };
+    match vfs::chdir_as(path, users::shell_credentials()) {
+        Ok(_) => { print_cwd(); 0 }
+        Err(error) => { crate::kprintln!("[vfs] error     cd {}: {}", path, error.message); 1 }
     }
 }
 
@@ -538,7 +546,7 @@ fn command_vfs(args: &[&str]) {
         "mount" => command_angelfs_mount(&args[1..]),
         "unmount" | "umount" => command_angelfs_unmount(&args[1..]),
         "fsck" => print_angelfs_check(),
-        "ls" | "list" => vfs_list(&args[1..]),
+        "ls" | "list" => { vfs_list(&args[1..]); }
         "chmod" => command_chmod(&args[1..]),
         "chown" => command_chown(&args[1..]),
         "umask" => command_umask(&args[1..]),
@@ -547,7 +555,7 @@ fn command_vfs(args: &[&str]) {
         "write" => command_write(&args[1..]),
         "cat" => command_cat(&args[1..]),
         "rm" => command_rm(&args[1..]),
-        "cd" => command_cd(&args[1..]),
+        "cd" => { command_cd(&args[1..]); }
         "pwd" => command_pwd(),
         other => crate::kprintln!(
             "[vfs] usage     vfs [info|test|format|inodes|mount|unmount|fsck|ls|chmod|chown|umask|mkdir|rmdir|write|cat|rm|cd|pwd]  (got '{}')",
