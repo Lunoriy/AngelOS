@@ -1,7 +1,7 @@
 # Accounts on AngelOS
 
-A person who runs an AngelOS machine can add an account, change a password and
-remove an account without editing a file by hand. Four shell commands do it:
+After first-start setup, an administrator can add accounts, change passwords and
+remove accounts without editing a file by hand.
 `useradd`, `userdel`, `passwd` and `users`. Password hashing, the login prompt
 and the lockout are described in [the login](LOGIN.md); this page is the
 management side.
@@ -10,6 +10,12 @@ The code is in `kernel/src/useradmin.rs` (who may do what, the questions, the
 refusals), `kernel/src/users.rs` (the account table), `kernel/src/vfs.rs` (the
 home directory and the default files) and `kernel/src/shell.rs` (the four
 commands and the console they use).
+
+## First-start account
+
+The setup wizard creates the first administrator with a salted password hash and a
+real `/home/<name>` directory. Writable installed systems do not have an `angel`
+demo account. The `angel`/`angel` account exists only on read-only live media.
 
 ## The four commands
 

@@ -9,27 +9,16 @@ is still weak. The code is in `kernel/src/login.rs` (prompt, policy, lockout),
 
 ## What the user sees
 
-**First boot.** A fresh image has no account table that holds a password, so the
-boot ends with a one-time setup screen instead of a shell:
+**First boot after installation.** A writable installed system with no setup
+marker enters the setup wizard before login. It selects `us` or `de`, asks for
+a hostname and `UTC` or `Europe/Berlin`, creates the first administrator,
+and can set a root password. Passwords use the masked input path. The live ISO
+keeps its live-only `angel` account; installed systems do not create it.
 
-```
-  AngelOS! first boot. No password is set for root.
-  Set one now; the shell starts after the next login.
-New password:
-Retype new password:
-  Password set for root.
-
-angelos login:
-```
-
-**Every boot.** After the setup screen (first boot only) the login prompt asks
-for the user name, then for the password:
-
-```
-angelos login: root
-Password: ****
-Welcome, root.
-```
+After setup, sign in with the administrator name chosen in the wizard. The
+`setup` command reruns the wizard later as root. `Ctrl+Alt+L` changes the
+keyboard layout during a session. The RTC remains in UTC while displayed local
+time follows the configured zone.
 
 The password is masked: each typed character shows as one `*`, and Backspace
 removes one character and erases one `*`. The real characters never reach the
