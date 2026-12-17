@@ -15,7 +15,7 @@
 > `kernel/src/ring3.rs` holds the pure page-table flag, kernel-PDPT clone and
 > user-range rules used by `paging.rs`; `tests/ring3_userland.rs` checks them on
 > the host and `scripts/ring3-proof.sh` proves the exit status, fault kill and
-> shell recovery in QEMU (screenshot `docs/images/ring3-proof.png`).
+> shell recovery in QEMU (screenshot `docs/images/latest/ring3-proof.png`).
 >
 > The line-by-line notes below read from commit `e091c09` and cover the older
 > embedded-image userland; they are kept as history.

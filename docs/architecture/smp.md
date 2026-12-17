@@ -188,7 +188,7 @@ fallback, `cpus`, `sched test`, reboot). Saved evidence:
 
 - [smp-4cpu-serial.log](../images/smp-4cpu-serial.log)
 - [smp-1cpu-serial.log](../images/smp-1cpu-serial.log)
-- [smp-4cpu.png](../images/smp-4cpu.png)
+- [smp-4cpu.png](../images/latest/smp-4cpu.png)
 
 ## With one CPU
 
