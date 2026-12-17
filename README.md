@@ -62,6 +62,8 @@ read-only: the shell refuses writes with `read-only media (CD-ROM)`. See
 real-hardware limits, and [docs/LOGIN.md](docs/LOGIN.md) for the login gate.
 The ISO is unsigned, so Secure Boot must be off.
 
+To install AngelOS onto an internal disk from the ISO shell, type `install` (or see [docs/INSTALL.md](docs/INSTALL.md) for the disk list, typed `ERASE` confirmation, unattended one-liner and limits).
+
 ## Boot video
 
 The `boot video` workflow records a real boot in QEMU and uploads the clip as

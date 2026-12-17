@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 
 use crate::users::useradmin;
 
-use crate::{acpi, ahci, apic, bench, bluetooth, bootinfo, clock, cpu, fs_mount, gpt, heap, input, installer, interrupts, irq, login, memmap, net, nvme, paging, pci, power, process, profile, sched, serial, smp, splash, user, users, vfs, xhci, CODENAME, VERSION};
+use crate::{acpi, ahci, apic, bench, bluetooth, bootinfo, clock, cpu, fs_mount, gpt, heap, input, interrupts, irq, login, memmap, net, nvme, paging, pci, power, process, profile, sched, serial, smp, splash, user, users, vfs, xhci, CODENAME, VERSION};
 
 pub const LINE_MAX: usize = 256;
 const HISTORY_MAX: usize = 16;

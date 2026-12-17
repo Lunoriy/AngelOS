@@ -18,8 +18,9 @@ use std::collections::HashMap;
 
 use plan::{
     check_range, confirmation_matches, crc32, disk_list, esp_partition, fat_plan, first_partition,
-    format_esp, gpt_entries, gpt_header, open_dir, pick, plan, read_dir, write_gpt, DirEntry,
-    GptError, PickError, PlanError, PortReport, RangeError, SectorReader, SectorSink,
+    data_volume, format_esp, gpt_entries, gpt_entries_lba, gpt_header, gpt_table_bytes,
+    open_dir, pick, plan, read_dir, root_directory, write_gpt, DirEntry, GptError, PickError,
+    PlanError, PortReport, RangeError, SectorReader, SectorSink, FAT16_ROOT,
     FAT_BOOT_CLUSTER, FAT_EFI_CLUSTER, FAT_ROOT_CLUSTER, MAX_DIR_READ, SECTOR_BYTES,
 };
 
@@ -372,4 +373,216 @@ fn model_text_stops_at_nul() {
     let mut model = [b' '; 40];
     model[..6].copy_from_slice(b"MODEL ");
     assert_eq!(plan::model_text(&model), b"MODEL");
+}
+
+
+/// Minimal FAT16 ESP builder with the same geometry as the ISO El Torito
+/// image: 16 MiB, 4 sectors per cluster, 4 reserved sectors, 2 FATs, 512 root
+/// entries and 32 FAT sectors per copy.
+fn fat16_esp(part_lba: u64) -> (Memory, plan::FatVolume, Vec<u8>, Vec<u8>) {
+    let mut memory = Memory::new();
+    let reserved: u64 = 4;
+    let fats: u64 = 2;
+    let total: u16 = 32_768;
+    let spc: u32 = 4;
+    let fat_sectors: u16 = 32;
+    let root_entries: u16 = 512;
+    let mut boot = [0u8; SECTOR_BYTES];
+    boot[0] = 0xEB;
+    boot[1] = 0x3C;
+    boot[2] = 0x90;
+    boot[3..11].copy_from_slice(b"ANGELOS ");
+    boot[11..13].copy_from_slice(&512u16.to_le_bytes());
+    boot[13] = spc as u8;
+    boot[14..16].copy_from_slice(&(reserved as u16).to_le_bytes());
+    boot[16] = fats as u8;
+    boot[17..19].copy_from_slice(&root_entries.to_le_bytes());
+    boot[19..21].copy_from_slice(&total.to_le_bytes());
+    boot[21] = 0xF8;
+    boot[22..24].copy_from_slice(&fat_sectors.to_le_bytes());
+    boot[24..26].copy_from_slice(&63u16.to_le_bytes());
+    boot[26..28].copy_from_slice(&255u16.to_le_bytes());
+    boot[38] = 0x29;
+    boot[39..43].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+    boot[43..54].copy_from_slice(b"ANGELOS    ");
+    boot[54..62].copy_from_slice(b"FAT16   ");
+    boot[510] = 0x55;
+    boot[511] = 0xAA;
+    assert!(memory.write(part_lba, &boot));
+    let fat_lba = part_lba + reserved;
+    let set_fat = |memory: &mut Memory, fat_lba: u64, cluster: u32, value: u16| {
+        let byte = cluster as u64 * 2;
+        let lba = fat_lba + byte / 512;
+        let mut sector = memory.sector(lba);
+        let offset = (byte % 512) as usize;
+        sector[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+        memory.sectors.insert(lba, sector);
+    };
+    for copy in 0..fats {
+        let base = fat_lba + copy * fat_sectors as u64;
+        set_fat(&mut memory, base, 0, 0xFFF8);
+        set_fat(&mut memory, base, 1, 0xFFFF);
+        set_fat(&mut memory, base, 2, 0xFFFF);
+        set_fat(&mut memory, base, 3, 0xFFFF);
+        set_fat(&mut memory, base, 4, 5);
+        set_fat(&mut memory, base, 5, 0xFFFF);
+        set_fat(&mut memory, base, 6, 0xFFFF);
+    }
+    let root_lba = part_lba + reserved + fats * fat_sectors as u64;
+    let root_sectors = (root_entries as u64 * 32 + 511) / 512;
+    let data_lba = root_lba + root_sectors;
+    let dir_entry = |sector: &mut [u8; SECTOR_BYTES], slot: usize, name: &[u8; 11], attr: u8, cluster: u16, size: u32| {
+        let offset = slot * 32;
+        sector[offset..offset + 11].copy_from_slice(name);
+        sector[offset + 11] = attr;
+        sector[offset + 26..offset + 28].copy_from_slice(&cluster.to_le_bytes());
+        sector[offset + 28..offset + 32].copy_from_slice(&size.to_le_bytes());
+    };
+    let mut root = [0u8; SECTOR_BYTES];
+    dir_entry(&mut root, 0, b"EFI        ", 0x10, 2, 0);
+    memory.sectors.insert(root_lba, root);
+    let cluster_lba = |cluster: u32| data_lba + (cluster as u64 - 2) * spc as u64;
+    let mut boot_dir = [0u8; SECTOR_BYTES];
+    dir_entry(&mut boot_dir, 0, b"BOOT       ", 0x10, 3, 0);
+    memory.sectors.insert(cluster_lba(2), boot_dir);
+    let loader: Vec<u8> = (0..2500u32).map(|index| (index % 251) as u8).collect();
+    let kernel: Vec<u8> = (0..100u32).map(|index| (index % 239) as u8 ^ 0x5a).collect();
+    let mut files = [0u8; SECTOR_BYTES];
+    dir_entry(&mut files, 0, b"BOOTX64 EFI", 0x20, 4, loader.len() as u32);
+    dir_entry(&mut files, 1, b"KERNEL  ELF", 0x20, 6, kernel.len() as u32);
+    memory.sectors.insert(cluster_lba(3), files);
+    // Loader spans clusters 4 and 5; kernel sits in cluster 6.
+    let mut loader_sector = 0usize;
+    for chunk_index in 0..2usize {
+        let start = chunk_index * 2048;
+        let end = (start + 2048).min(loader.len());
+        for sector_index in 0..((end - start + 511) / 512) {
+            let mut sector = [0u8; SECTOR_BYTES];
+            let from = start + sector_index * 512;
+            let to = (from + 512).min(end);
+            sector[..to - from].copy_from_slice(&loader[from..to]);
+            memory
+                .sectors
+                .insert(cluster_lba(4 + chunk_index as u32) + sector_index as u64, sector);
+            loader_sector += 1;
+        }
+    }
+    let _ = loader_sector;
+    let mut sector = [0u8; SECTOR_BYTES];
+    sector[..kernel.len()].copy_from_slice(&kernel);
+    memory.sectors.insert(cluster_lba(6), sector);
+    let _ = (data_lba, spc);
+    let volume = plan::parse_fat(&boot, part_lba).expect("FAT16 BPB must parse");
+    (memory, volume, loader, kernel)
+}
+
+#[test]
+fn fat16_esp_reads_boot_files_and_directories() {
+    let part_lba = 160u64;
+    let (mut memory, volume, loader, kernel) = fat16_esp(part_lba);
+    assert!(volume.fat16);
+    assert_eq!(volume.clusters, 8167);
+    assert_eq!(volume.data_lba, part_lba + 4 + 64 + 32);
+    assert_eq!(volume.root_lba, part_lba + 4 + 64);
+    assert_eq!(root_directory(&volume), FAT16_ROOT);
+    assert_eq!(open_dir(&volume, &mut memory, ""), Some(FAT16_ROOT));
+    let root = list_dir(&volume, &mut memory, FAT16_ROOT);
+    assert_eq!(root.len(), 1);
+    assert_eq!(&root[0].name, b"EFI        ");
+    assert_eq!(open_dir(&volume, &mut memory, "EFI/BOOT"), Some(3));
+
+    let loader_entry = plan::open_path(&volume, &mut memory, plan::LOADER_PATH).expect("loader");
+    let kernel_entry = plan::open_path(&volume, &mut memory, plan::KERNEL_PATH).expect("kernel");
+    assert_eq!(loader_entry.size as usize, loader.len());
+    assert_eq!(loader_entry.cluster, 4);
+    assert_eq!(kernel_entry.cluster, 6);
+    let mut read_back = vec![0u8; loader.len()];
+    assert_eq!(
+        plan::read_file(&volume, &mut memory, &loader_entry, &mut read_back),
+        Ok(loader.len())
+    );
+    assert_eq!(read_back, loader);
+    let mut kernel_back = vec![0u8; kernel.len()];
+    assert_eq!(
+        plan::read_file(&volume, &mut memory, &kernel_entry, &mut kernel_back),
+        Ok(kernel.len())
+    );
+    assert_eq!(kernel_back, kernel);
+    assert_eq!(
+        plan::file_checksum(&volume, &mut memory, &loader_entry),
+        Some((loader.len() as u32, crc32(&loader)))
+    );
+}
+
+#[test]
+fn fat16_rejects_fat12_geometry_and_damaged_bpb() {
+    let (_, volume, _, _) = fat16_esp(160);
+    let mut boot = [0u8; SECTOR_BYTES];
+    boot[510] = 0x55;
+    boot[511] = 0xAA;
+    boot[11..13].copy_from_slice(&512u16.to_le_bytes());
+    boot[13] = 1;
+    boot[14..16].copy_from_slice(&1u16.to_le_bytes());
+    boot[16] = 2;
+    boot[17..19].copy_from_slice(&224u16.to_le_bytes());
+    boot[19..21].copy_from_slice(&2880u16.to_le_bytes());
+    boot[22..24].copy_from_slice(&9u16.to_le_bytes());
+    assert_eq!(plan::parse_fat(&boot, 0), None, "FAT12 must be refused");
+    let mut good = [0u8; SECTOR_BYTES];
+    good[510] = 0x55;
+    good[511] = 0xAA;
+    good[11..13].copy_from_slice(&512u16.to_le_bytes());
+    good[13] = 4;
+    good[14..16].copy_from_slice(&4u16.to_le_bytes());
+    good[16] = 2;
+    good[17..19].copy_from_slice(&512u16.to_le_bytes());
+    good[19..21].copy_from_slice(&32768u16.to_le_bytes());
+    good[22..24].copy_from_slice(&32u16.to_le_bytes());
+    assert!(plan::parse_fat(&good, 160).is_some());
+    assert!(volume.fat16);
+}
+
+#[test]
+fn gpt_table_geometry_handles_large_iso_tables() {
+    let layout = plan(256 * 1024 * 2).expect("256 MiB must plan");
+    let entries = gpt_entries(&layout, &GUID);
+    let header = gpt_header(&layout, &GUID, crc32(&entries), true);
+    assert_eq!(gpt_table_bytes(&header), Some(plan::GPT_TABLE_BYTES));
+    assert_eq!(gpt_entries_lba(&header), Some(2));
+    let mut iso = header;
+    iso[80..84].copy_from_slice(&248u32.to_le_bytes());
+    iso[84..88].copy_from_slice(&128u32.to_le_bytes());
+    assert_eq!(gpt_table_bytes(&iso), Some(248 * 128));
+    let mut huge = header;
+    huge[80..84].copy_from_slice(&100_000u32.to_le_bytes());
+    assert_eq!(gpt_table_bytes(&huge), None);
+    let mut zero = header;
+    zero[80..84].copy_from_slice(&0u32.to_le_bytes());
+    assert_eq!(gpt_table_bytes(&zero), None);
+    let mut bad_lba = header;
+    bad_lba[72..80].copy_from_slice(&1u64.to_le_bytes());
+    assert_eq!(gpt_entries_lba(&bad_lba), None);
+}
+
+#[test]
+fn angeldata_partition_geometry_and_bounds() {
+    let layout = plan(128 * 1024 * 2).expect("128 MiB must plan");
+    let (base, sectors, blocks) = data_volume(&layout, 2048, 4096, 100).expect("volume fits");
+    assert_eq!(layout.esp_start, 2048);
+    assert_eq!(layout.esp_end, 133_119);
+    assert_eq!(layout.data_start, 133_120);
+    assert_eq!(base, layout.data_start + 2048);
+    assert_eq!(sectors, layout.data_end - layout.data_start + 1 - 2048);
+    assert_eq!(blocks, 4096, "capped at the kernel's 16 MiB volume");
+    assert_eq!(data_volume(&layout, 2048, 4096, 5000), None, "too few blocks refused");
+    let big = plan(1024 * 1024 * 2).expect("1 GiB must plan");
+    let (_, _, big_blocks) = data_volume(&big, 2048, 4096, 100).expect("1 GiB volume fits");
+    assert_eq!(big_blocks, 4096);
+    let entries = gpt_entries(&big, &GUID);
+    let named = &entries[128..256];
+    let expected_name: Vec<u8> = "AngelData"
+        .encode_utf16()
+        .flat_map(|unit| unit.to_le_bytes())
+        .collect();
+    assert_eq!(&named[56..56 + expected_name.len()], expected_name.as_slice());
 }

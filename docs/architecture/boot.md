@@ -5,7 +5,7 @@ Read from commit `e091c09`. Line numbers refer to that tree.
 AngelOS boots as two binaries. `boot/angel-boot` is a UEFI application that
 reads the kernel from disk, copies it to a fixed address and releases the
 firmware. The kernel is a freestanding ELF for `x86_64-unknown-none`. The only
-thing they share is `libs/angel-bootinfo`, a 160-byte `repr(C)` structure. No
+thing they share is `libs/angel-bootinfo`, a 168-byte `repr(C)` structure. No
 BIOS call, no VGA text mode and no E820 are used anywhere on this path.
 
 ## Artifacts
@@ -72,14 +72,14 @@ at another address is rejected, not moved.
 
 ## Handoff structure
 
-`BootInfo` is `repr(C)`, version 2, 160 bytes on x86-64
+`BootInfo` is `repr(C)`, version 3, 168 bytes on x86-64
 (`libs/angel-bootinfo/src/lib.rs:54`). Offsets are bytes from the start.
 
 | Offset | Size | Field | Meaning |
 | --- | --- | --- | --- |
 | 0 | 8 | `magic` | `0x414E_4745_4C42_4F4F`, "ANGELBOO" (`libs/angel-bootinfo/src/lib.rs:10`) |
-| 8 | 4 | `version` | 2 (`libs/angel-bootinfo/src/lib.rs:11`) |
-| 12 | 4 | `size` | `size_of::<BootInfo>()`, 160 |
+| 8 | 4 | `version` | 3 (`libs/angel-bootinfo/src/lib.rs:11`) |
+| 12 | 4 | `size` | `size_of::<BootInfo>()`, 168 |
 | 16 | 56 | `framebuffer` | `Screen`, see below |
 | 72 | 8 | `rsdp` | physical RSDP address, 0 when the firmware table has none |
 | 80 | 8 | `memory_map_addr` | physical address of the loader's memory-map copy |
@@ -92,7 +92,8 @@ at another address is rejected, not moved.
 | 128 | 8 | `kernel_base` | `0x0400_0000` |
 | 136 | 8 | `kernel_size` | bytes from the lowest to the highest segment |
 | 144 | 8 | `kernel_entry` | ELF `e_entry` |
-| 152 | 8 | `checksum` | see below |
+| 152 | 4 | `boot_medium` | 0 unknown, 1 disk, 2 CD-ROM, 3 USB |
+| 160 | 8 | `checksum` | see below |
 
 `Screen`, 56 bytes at offset 16:
 
