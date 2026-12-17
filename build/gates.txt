@@ -1,18 +1,17 @@
-branch=p7-browser-b1
-base=c65cbf7be84c3ffa6938e45c7d7e7679e0771730
+branch=p7-browser-b2
+base=cf45fde30c4f14e8120be20065872d11b43a8c73
 reapply=false
-Switched to a new branch 'integrate/p7-browser-b1'
+Switched to a new branch 'integrate/p7-browser-b2'
 M	build/gates.txt
-branch 'integrate/p7-browser-b1' set up to track 'origin/main'.
+branch 'integrate/p7-browser-b2' set up to track 'origin/main'.
 checkout code=0
-Auto-merging tests/browser_local.rs
 Automatic merge went well; stopped before committing as requested
 merge code=0
 unmerged: 
 main.rs: no conflict
 commit code=0
-head is now 8e93d83
-8e93d83 feat(browser): merge p7-browser-b1 into main
+head is now 1c23c84
+1c23c84 feat(browser): merge p7-browser-b2 (OCSP revocation and TLS coverage B2)
 stage gates
 gate check=0 build=0 docs=0 smoke=0
 stage record
