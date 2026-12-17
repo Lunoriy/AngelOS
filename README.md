@@ -37,4 +37,6 @@ make run
 | ![Browser showing a local HTTPS page](docs/images/latest/browser-https-page.png)<br>HTTPS browser | ![Text editor](docs/images/latest/editor.png)<br>Editor |
 | ![Mai on the desktop](docs/images/latest/mai-desktop.png)<br>Mai on the desktop | ![Mai waving](docs/images/latest/mai-wave.png)<br>Mai waving |
 
+[QEMU boot and desktop clips](docs/videos/clips/)
+
 [Wiki](docs/wiki/Home.md)
