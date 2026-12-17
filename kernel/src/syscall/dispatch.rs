@@ -1,5 +1,9 @@
 use super::*;
 
+const SYS_OPEN: u64 = 31;
+const SYS_BRK: u64 = 34;
+const SYS_READDIR: u64 = 35;
+
 pub(super) fn dispatch_inner(frame: *mut SyscallFrame) -> u64 {
     if frame.is_null() {
         return ERROR;
@@ -53,6 +57,9 @@ pub(super) fn dispatch_inner(frame: *mut SyscallFrame) -> u64 {
                 Some(pipes::FdType::PipeWrite(_)) => {
                     return pipes::pipe_write(root, index, fd, rsi, rdx) as u64;
                 }
+                Some(pipes::FdType::File) => {
+                    return process::native_file_write(root, index, fd, rsi, rdx) as u64;
+                }
                 Some(pipes::FdType::Stdout) | Some(pipes::FdType::Stderr) => {
                     let Some(bytes) = copy_user_bytes(root, rsi, rdx, false) else {
                         return EFAULT;
@@ -76,6 +83,9 @@ pub(super) fn dispatch_inner(frame: *mut SyscallFrame) -> u64 {
             match pipes::fd_type(index, fd) {
                 Some(pipes::FdType::PipeRead(_)) => {
                     return pipes::pipe_read(root, index, fd, rsi, rdx) as u64;
+                }
+                Some(pipes::FdType::File) => {
+                    return process::native_file_read(root, index, fd, rsi, rdx) as u64;
                 }
                 Some(pipes::FdType::Stdin) => {
                     let Some(buffer) = copy_user_bytes_mut(root, rsi, rdx) else {
@@ -389,10 +399,53 @@ pub(super) fn dispatch_inner(frame: *mut SyscallFrame) -> u64 {
                 return ERROR;
             };
             if pipes::close_fd(index, rdi) {
+                if let Ok(fd) = usize::try_from(rdi) {
+                    process::native_file_close(index, fd);
+                }
                 0
             } else {
                 EBADF
             }
+        }
+        SYS_OPEN => {
+            let Some(root) = current_root() else {
+                return ERROR;
+            };
+            let Some(index) = process::current_index() else {
+                return ERROR;
+            };
+            let mut path_bytes = [0u8; 256];
+            paging::user_access_begin();
+            let length = copy_user_string(root, rdi, &mut path_bytes);
+            paging::user_access_end();
+            let Some(length) = length else {
+                return (-14i64) as u64;
+            };
+            let Ok(path) = core::str::from_utf8(&path_bytes[..length]) else {
+                return EINVAL_RET;
+            };
+            if rsi > u32::MAX as u64 {
+                return EINVAL_RET;
+            }
+            match process::native_open(index, path, rsi as u32, (rdx & 0o777) as u16) {
+                Ok(fd) => fd,
+                Err(error) => error as u64,
+            }
+        }
+        SYS_BRK => {
+            let Some(index) = process::current_index() else {
+                return ERROR;
+            };
+            process::native_brk(index, rdi)
+        }
+        SYS_READDIR => {
+            let Some(root) = current_root() else {
+                return ERROR;
+            };
+            let Some(index) = process::current_index() else {
+                return ERROR;
+            };
+            process::native_file_readdir(root, index, rdi, rsi, rdx) as u64
         }
         SYS_PIPE | LINUX_PIPE => {
             let Some(root) = current_root() else {

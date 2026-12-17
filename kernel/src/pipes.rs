@@ -8,6 +8,9 @@
 //! opposite side: readers get EOF once the last writer is gone, and writers
 //! get -EPIPE once the last reader is gone.
 
+#[path = "ring3.rs"]
+pub mod ring3;
+
 use crate::interrupts;
 use crate::paging;
 use crate::process::{self, MAX_PROCESSES};
@@ -31,6 +34,7 @@ const FD_STDOUT: u8 = 2;
 const FD_STDERR: u8 = 3;
 const FD_PIPE_READ: u8 = 4;
 const FD_PIPE_WRITE: u8 = 5;
+const FD_FILE: u8 = 6;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum FdType {
@@ -39,6 +43,7 @@ pub enum FdType {
     Stderr,
     PipeRead(usize),
     PipeWrite(usize),
+    File,
 }
 
 #[derive(Clone, Copy)]
@@ -209,6 +214,9 @@ pub fn init_process_fds(index: usize, parent_pid: u32) {
             if source.kind == FD_FREE {
                 continue;
             }
+            if source.kind == FD_FILE {
+                continue;
+            }
             let mut copy = source;
             if source.kind == FD_PIPE_READ || source.kind == FD_PIPE_WRITE {
                 let pipe_index = source.pipe as usize;
@@ -242,11 +250,32 @@ pub fn fd_type(index: usize, fd: u64) -> Option<FdType> {
         FD_STDERR => Some(FdType::Stderr),
         FD_PIPE_READ => Some(FdType::PipeRead(slot.pipe as usize)),
         FD_PIPE_WRITE => Some(FdType::PipeWrite(slot.pipe as usize)),
+        FD_FILE => Some(FdType::File),
         _ => None,
     };
     drop(table);
     interrupts::irq_restore(flags);
     result
+}
+
+/// Allocate the lowest free descriptor slot to a native VFS file. The file
+/// metadata itself lives in `process::NATIVE_OPEN`; this table only owns the
+/// descriptor number so pipes, stdio and files share one namespace.
+pub fn file_fd_alloc(index: usize) -> Result<u64, i64> {
+    if index >= MAX_PROCESSES {
+        return Err(EMFILE);
+    }
+    let flags = interrupts::irq_save();
+    let mut table = TABLE.lock();
+    let Some(fd) = (0..MAX_FDS).find(|fd| table.fds[index][*fd].kind == FD_FREE) else {
+        drop(table);
+        interrupts::irq_restore(flags);
+        return Err(EMFILE);
+    };
+    table.fds[index][fd] = Fd { kind: FD_FILE, pipe: 0 };
+    drop(table);
+    interrupts::irq_restore(flags);
+    Ok(fd as u64)
 }
 
 pub fn close_fd(index: usize, fd: u64) -> bool {
@@ -345,7 +374,7 @@ pub fn dup(index: usize, oldfd: u64) -> i64 {
     let flags = interrupts::irq_save();
     let mut table = TABLE.lock();
     let source = table.fds[index][oldfd as usize];
-    if source.kind == FD_FREE {
+    if source.kind == FD_FREE || source.kind == FD_FILE {
         drop(table);
         interrupts::irq_restore(flags);
         return EBADF;
@@ -368,7 +397,7 @@ pub fn dup2(index: usize, oldfd: u64, newfd: u64) -> i64 {
     let flags = interrupts::irq_save();
     let mut table = TABLE.lock();
     let source = table.fds[index][oldfd as usize];
-    if source.kind == FD_FREE {
+    if source.kind == FD_FREE || source.kind == FD_FILE {
         drop(table);
         interrupts::irq_restore(flags);
         return EBADF;
