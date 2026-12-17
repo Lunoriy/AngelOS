@@ -481,9 +481,9 @@ event, and CSS percentages/padding/borders. The serial log showed
 logged `[js ] b4 key r`/`[js ] b4 input r`, `b4 input re`, `b4 input reg` and
 `b4 input regx`. Real framebuffer frames from that run:
 
-![B4 fixture after classes, template literals, fetch JSON and regex render](../images/browser-b4-initial.png)
+![B4 fixture after classes, template literals, fetch JSON and regex render](../images/latest/browser-b4.png)
 
-![B4 fixture after clicking the input and typing reg: one regex match](../images/browser-b4-filtered.png)
+![B4 fixture after clicking the input and typing reg: one regex match](../images/latest/browser-b4-filtered.png)
 
 ![B4 fixture after typing regx: zero matches and updated status](../images/browser-b4-empty.png)
 
@@ -504,7 +504,7 @@ image fetches, `fetch POST /api/data HTTP 200 34 B`, the POST JSON result
 `HTTPS OK https://10.0.2.2:8443/page.html | 200 OK | text/html | chunked`.
 The full log is kept at `browser-b4-web-serial.log`. Real framebuffer frames:
 
-![Local HTTPS B4 web fixture with layout, images, float and POST fetch](../images/browser-b4-web.png)
+![Local HTTPS B4 web fixture with layout, images, float and POST fetch](../images/latest/browser-https-page.png)
 
 ![Second page after forward history reload](../images/browser-b4-web-history.png)
 
@@ -516,7 +516,7 @@ and readable text were shown. Its small script calls `insertAdjacentHTML`,
 which the JavaScript DOM subset does not implement yet, so the JS error banner
 is visible in the frame. The serial log is `browser-b4-web-real-serial.log`.
 
-![Real https://example.com/ rendered over QEMU user networking](../images/browser-b4-web-real.png)
+![Real https://example.com/ rendered over QEMU user networking](../images/latest/browser-public.png)
 
 ## See also
 
