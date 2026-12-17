@@ -19,9 +19,10 @@
 mod ring3;
 
 use ring3::{
-    copy_kernel_pdpt, user_entry_allows, user_kernel_root_entry, user_leaf_flags,
-    user_range_in_window, user_table_entry, ADDR_MASK, NX, PAGE_ENTRIES, PAGE_SIZE, PRESENT,
-    USER, WRITE,
+    copy_kernel_pdpt, layout_native_stack, user_copy_range_ok, user_entry_allows,
+    user_kernel_root_entry, user_leaf_flags, user_range_in_window, user_table_entry, ADDR_MASK,
+    MAX_STACK_ARGS, MAX_STACK_ARG_BYTES, NX, PAGE_ENTRIES, PAGE_SIZE, PRESENT, STACK_BOOTSTRAP_BYTES,
+    STACK_BOOTSTRAP_MARGIN, USER, USER_COPY_MAX, WRITE,
 };
 
 const USER_BASE: u64 = 0x0000_0080_0000_0000;
@@ -163,4 +164,74 @@ fn user_range_window_refuses_outside_and_wrapped_ranges() {
     assert!(!user_range_in_window(USER_BASE, 1, USER_BASE, USER_BASE));
     assert!(!user_range_in_window(USER_BASE, 1, USER_LIMIT, USER_BASE));
     assert_eq!(PAGE_SIZE, 4096);
+}
+
+#[test]
+fn copy_range_checks_window_and_per_call_cap() {
+    assert!(user_copy_range_ok(USER_BASE, 64, USER_BASE, USER_LIMIT));
+    assert!(user_copy_range_ok(USER_BASE, USER_COPY_MAX, USER_BASE, USER_LIMIT));
+    assert!(user_copy_range_ok(0, 0, USER_BASE, USER_LIMIT));
+    assert!(!user_copy_range_ok(
+        USER_BASE,
+        USER_COPY_MAX + 1,
+        USER_BASE,
+        USER_LIMIT
+    ));
+    assert!(!user_copy_range_ok(USER_BASE - 1, 1, USER_BASE, USER_LIMIT));
+    assert!(!user_copy_range_ok(USER_LIMIT - 1, 2, USER_BASE, USER_LIMIT));
+    assert!(!user_copy_range_ok(u64::MAX - 3, 8, USER_BASE, USER_LIMIT));
+    assert!(!user_copy_range_ok(USER_BASE, 1, USER_LIMIT, USER_BASE));
+    assert!(!user_copy_range_ok(0, 8, USER_BASE, USER_BASE));
+}
+
+#[test]
+fn native_stack_layout_places_strings_arrays_and_bootstrap() {
+    let bottom = USER_BASE + 0x2000;
+    let top = USER_BASE + 0x9000;
+    let layout = layout_native_stack(bottom, top, &[5, 0, 3], &[2, 1]).expect("layout");
+    assert_eq!(layout.bootstrap, top - STACK_BOOTSTRAP_BYTES);
+    assert_eq!(layout.arg_count, 3);
+    assert_eq!(layout.env_count, 2);
+    assert_eq!(layout.arg_pointers[0], bottom);
+    assert_eq!(layout.arg_pointers[1], bottom + 6);
+    assert_eq!(layout.arg_pointers[2], bottom + 7);
+    assert_eq!(layout.env_pointers[0], bottom + 11);
+    assert_eq!(layout.env_pointers[1], bottom + 14);
+    assert_eq!(layout.env_array, bottom + 16);
+    // envp: 2 pointers + NULL (24 bytes), then argv: 3 pointers + NULL (32).
+    assert_eq!(layout.arg_array, layout.env_array + 24);
+    assert_eq!(layout.end, layout.arg_array + 32);
+    assert!(layout.end < layout.bootstrap - STACK_BOOTSTRAP_MARGIN);
+}
+
+#[test]
+fn native_stack_layout_accepts_empty_args_and_env() {
+    let bottom = USER_BASE + 0x4000;
+    let top = USER_BASE + 0xa000;
+    let layout = layout_native_stack(bottom, top, &[], &[]).expect("empty layout");
+    assert_eq!(layout.arg_count, 0);
+    assert_eq!(layout.env_count, 0);
+    assert_eq!(layout.arg_pointers[0], 0);
+    assert_eq!(layout.env_pointers[0], 0);
+    assert_eq!(layout.env_array, bottom);
+    assert_eq!(layout.arg_array, bottom + 8);
+    assert_eq!(layout.end, bottom + 16);
+    assert_eq!(layout.bootstrap, top - STACK_BOOTSTRAP_BYTES);
+}
+
+#[test]
+fn native_stack_layout_rejects_limits_overflow_and_crowding() {
+    let bottom = USER_BASE + 0x2000;
+    let top = USER_BASE + 0x9000;
+    let limit = MAX_STACK_ARG_BYTES;
+    assert!(layout_native_stack(bottom, top, &[limit - 1], &[]).is_some());
+    assert!(layout_native_stack(bottom, top, &[limit], &[]).is_none());
+    assert!(layout_native_stack(bottom, top, &[], &[limit]).is_none());
+    assert!(layout_native_stack(bottom, top, &vec![1; MAX_STACK_ARGS + 1], &[]).is_none());
+    assert!(layout_native_stack(bottom, top, &[], &vec![1; MAX_STACK_ARGS + 1]).is_none());
+    assert!(layout_native_stack(u64::MAX - 8, top, &[1], &[]).is_none());
+    assert!(layout_native_stack(bottom, 16, &[], &[]).is_none());
+    let small_top = bottom + 512;
+    assert!(layout_native_stack(bottom, small_top, &[16], &[]).is_none());
+    assert!(layout_native_stack(bottom, bottom, &[], &[]).is_none());
 }

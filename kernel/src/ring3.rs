@@ -93,3 +93,101 @@ pub fn user_range_in_window(address: u64, length: u64, base: u64, limit: u64) ->
     };
     address >= base && end <= limit && end >= address
 }
+
+/// Largest single copy a syscall accepts from or to user memory.
+pub const USER_COPY_MAX: u64 = 1 << 20;
+
+/// Syscall copy range check: inside the user window and no larger than the
+/// per-call copy cap. The page-table check runs separately in `paging.rs`.
+pub fn user_copy_range_ok(
+    address: u64,
+    length: u64,
+    base: u64,
+    limit: u64,
+) -> bool {
+    if length > USER_COPY_MAX {
+        return false;
+    }
+    user_range_in_window(address, length, base, limit)
+}
+
+pub const MAX_STACK_ARGS: usize = 16;
+pub const MAX_STACK_ARG_BYTES: usize = 256;
+pub const STACK_BOOTSTRAP_BYTES: u64 = 32;
+pub const STACK_BOOTSTRAP_MARGIN: u64 = 1024;
+
+/// Absolute stack addresses for the native ring-3 bootstrap: argument strings,
+/// environment strings, the two NULL-terminated pointer arrays and the three
+/// bootstrap words (`argc`, `argv`, `envp`). Everything sits in the mapped
+/// stack pages; the caller only has to write the bytes at these addresses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeStackLayout {
+    pub arg_pointers: [u64; MAX_STACK_ARGS],
+    pub env_pointers: [u64; MAX_STACK_ARGS],
+    pub arg_count: usize,
+    pub env_count: usize,
+    pub env_array: u64,
+    pub arg_array: u64,
+    pub bootstrap: u64,
+    pub end: u64,
+}
+
+/// Lay out the native stack image for `arg_lengths` and `env_lengths` (byte
+/// lengths without the NUL). Returns `None` for too many strings, a string at
+/// or above the byte limit, a range overflow, or a result that comes within
+/// 1 KiB of the bootstrap words at the top of the stack.
+pub fn layout_native_stack(
+    stack_bottom: u64,
+    stack_top: u64,
+    arg_lengths: &[usize],
+    env_lengths: &[usize],
+) -> Option<NativeStackLayout> {
+    if arg_lengths.len() > MAX_STACK_ARGS || env_lengths.len() > MAX_STACK_ARGS {
+        return None;
+    }
+    let bootstrap = stack_top.checked_sub(STACK_BOOTSTRAP_BYTES)?;
+    if stack_bottom > bootstrap || bootstrap < STACK_BOOTSTRAP_MARGIN {
+        return None;
+    }
+    let minimum_end = bootstrap - STACK_BOOTSTRAP_MARGIN;
+    let mut pointers = NativeStackLayout {
+        arg_pointers: [0; MAX_STACK_ARGS],
+        env_pointers: [0; MAX_STACK_ARGS],
+        arg_count: arg_lengths.len(),
+        env_count: env_lengths.len(),
+        env_array: 0,
+        arg_array: 0,
+        bootstrap,
+        end: stack_bottom,
+    };
+    let mut cursor = stack_bottom;
+    for (index, length) in arg_lengths.iter().enumerate() {
+        if length.checked_add(1)? > MAX_STACK_ARG_BYTES {
+            return None;
+        }
+        pointers.arg_pointers[index] = cursor;
+        cursor = cursor.checked_add((length + 1) as u64)?;
+    }
+    for (index, length) in env_lengths.iter().enumerate() {
+        if length.checked_add(1)? > MAX_STACK_ARG_BYTES {
+            return None;
+        }
+        pointers.env_pointers[index] = cursor;
+        cursor = cursor.checked_add((length + 1) as u64)?;
+    }
+    if cursor >= minimum_end {
+        return None;
+    }
+    pointers.env_array = cursor;
+    cursor = cursor.checked_add(((env_lengths.len() + 1) * 8) as u64)?;
+    if cursor >= minimum_end {
+        return None;
+    }
+    pointers.arg_array = cursor;
+    cursor = cursor.checked_add(((arg_lengths.len() + 1) * 8) as u64)?;
+    if cursor >= minimum_end {
+        return None;
+    }
+    pointers.end = cursor;
+    Some(pointers)
+}
