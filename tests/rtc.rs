@@ -16,6 +16,7 @@
 mod rtc;
 
 use rtc::{
+    is_trusted_time,
     bcd_to_binary, binary_to_bcd, days_in_month, decode, encode, fields_to_unix, format,
     format_with_offset, is_leap_year, may_set_clock, offset_minutes, parse_date_time, read_with,
     set_offset_minutes, unix_to_fields, Clock, Fields, RawFields, RegisterSource, Timestamp,
@@ -654,4 +655,14 @@ fn tick_clock_holds_a_day_without_accumulating_drift() {
         );
         assert!(worst_lag_ticks < hz as u64);
     }
+}
+
+#[test]
+fn trusted_time_range_rejects_epoch_and_far_future() {
+    assert!(!is_trusted_time(Timestamp::ZERO));
+    assert!(!is_trusted_time(Timestamp::from_unix(1_577_836_799)));
+    assert!(is_trusted_time(Timestamp::from_unix(1_577_836_800)));
+    assert!(is_trusted_time(Timestamp::from_unix(1_800_000_000)));
+    assert!(is_trusted_time(Timestamp::from_unix(4_102_444_799)));
+    assert!(!is_trusted_time(Timestamp::from_unix(4_102_444_800)));
 }

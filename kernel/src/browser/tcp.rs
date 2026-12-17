@@ -77,7 +77,8 @@ pub fn checksum(source: [u8; 4], destination: [u8; 4], segment: &[u8]) -> u16 {
     sum += u16::from_be_bytes([source[2], source[3]]) as u32;
     sum += u16::from_be_bytes([destination[0], destination[1]]) as u32;
     sum += u16::from_be_bytes([destination[2], destination[3]]) as u32;
-    sum += segment.len() as u32; // protocol byte is zero, then the length
+    sum += 6; // pseudo-header protocol word: 0x00, 0x06 (TCP)
+    sum += segment.len() as u32;
     let mut index = 0usize;
     while index + 1 < segment.len() {
         sum += u16::from_be_bytes([segment[index], segment[index + 1]]) as u32;

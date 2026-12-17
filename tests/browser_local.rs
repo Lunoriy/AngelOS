@@ -13,7 +13,7 @@ mod address;
 mod chrome;
 #[path = "../kernel/src/browser/local.rs"]
 mod local;
-use local::{Browser, Page};
+use local::{Browser, Page, RemotePhase};
 
 fn enter(b: &mut Browser, s: &str) {
     b.key(12, false);
@@ -24,24 +24,134 @@ fn enter(b: &mut Browser, s: &str) {
 }
 
 #[test]
+fn local_pages_still_work_and_https_schedules_a_request() {
+    let mut b = Browser::new();
+    enter(&mut b, "about:reader");
+    assert_eq!(b.current().page(), Page::Reader);
+    b.key(6, false);
+    for byte in b"ctrl" {
+        b.key(*byte, false);
+    }
+    assert_eq!(b.current().matches().count(), 6);
+    b.key(13, true);
+    assert_eq!(b.current().row, 5);
+
+    // A verified HTTPS request is pending, not an error. The kernel fetch
+    // path takes it and later stores the page or a clear refusal.
+    enter(&mut b, "https://example.com/a?b=1");
+    assert_eq!(b.current().page(), Page::Remote);
+    assert_eq!(b.current().remote_phase, RemotePhase::Pending);
+    assert_eq!(b.current().display_url(), "https://example.com/a?b=1");
+    assert!(b.current().input().is_empty());
+    let (index, generation, request) = b.pending_request().expect("a pending HTTPS request");
+    assert_eq!(request.host, "example.com");
+    assert_eq!(request.port, 443);
+    assert_eq!(request.path, "/a?b=1");
+    assert_eq!(request.url, "https://example.com/a?b=1");
+    assert!(b.pending_request().is_none(), "request is taken once");
+    b.finish_request(
+        index,
+        generation,
+        Ok((String::from("Example"), b"Example Domain\n".to_vec())),
+    );
+    assert_eq!(b.current().remote_phase, RemotePhase::Ready);
+    assert_eq!(b.current().display_title(), "Example");
+    assert!(!b.current().is_error());
+    // Reload does not duplicate history and re-arms the same request.
+    b.key(18, false);
+    assert_eq!(b.current().remote_phase, RemotePhase::Pending);
+    let (_, _, again) = b.pending_request().expect("reload pending");
+    assert_eq!(again.url, "https://example.com/a?b=1");
+    // Back returns to the local page.
+    b.tab().back();
+    assert_eq!(b.current().page(), Page::Reader);
+}
+
+#[test]
+fn search_uses_https_and_insecure_schemes_are_refused() {
+    let mut b = Browser::new();
+    enter(&mut b, "a query");
+    assert_eq!(b.current().page(), Page::Remote);
+    assert_eq!(b.current().remote_phase, RemotePhase::Pending);
+    let (_, _, request) = b.pending_request().expect("search request");
+    assert_eq!(request.host, "html.duckduckgo.com");
+    assert_eq!(request.port, 443);
+    assert_eq!(request.path, "/html/?q=a+query");
+
+    for (input, needle) in [
+        ("http://localhost", "HTTP"),
+        ("file:///root", "file"),
+        ("data:text/html,test", "data"),
+        ("javascript:alert(1)", "javascript"),
+    ] {
+        enter(&mut b, input);
+        assert!(b.current().is_error(), "{input} must be refused");
+        assert!(b.current().input().is_empty());
+        let detail = &b.current().remote_error;
+        assert!(
+            detail.contains(needle) || detail.contains("https://"),
+            "{input}: {detail}"
+        );
+        assert!(b.pending_request().is_none());
+    }
+    enter(&mut b, "about:reader/..");
+    assert_eq!(b.current().page(), Page::Missing);
+    assert!(b.current().is_error());
+    assert!(b.pending_request().is_none());
+}
+
+#[test]
+fn certificate_refusal_is_shown_and_never_dropped() {
+    let mut b = Browser::new();
+    enter(&mut b, "https://wrong.example/");
+    let (index, generation, _) = b.pending_request().expect("request");
+    b.finish_request(
+        index,
+        generation,
+        Err((
+            String::from("Secure connection failed"),
+            String::from("TLS: the certificate is for a different host name"),
+        )),
+    );
+    assert_eq!(b.current().remote_phase, RemotePhase::Failed);
+    assert!(b.current().is_error());
+    assert_eq!(b.current().display_title(), "Secure connection failed");
+    assert_eq!(b.current().display_url(), "https://wrong.example/");
+    assert!(b.current().remote_error.contains("different host name"));
+    assert!(b.pending_request().is_none());
+    // A stale result cannot overwrite the page later.
+    b.finish_request(
+        index,
+        generation.wrapping_add(1),
+        Ok((String::from("late"), b"late".to_vec())),
+    );
+    assert_eq!(b.current().remote_phase, RemotePhase::Failed);
+
+    let mut c = gfx::Compositor::new(640, 400, 0xff080808).unwrap();
+    let id = c.add_surface(640, 400).unwrap();
+    b.paint(c.surface_mut(id).unwrap(), "US");
+}
+
+#[test]
 fn only_compiled_in_fixtures_can_render() {
     let mut b = Browser::new();
     for input in [
-        "https://example.com",
         "http://localhost",
         "file:///root",
-        "about:reader/..",
         "data:text/html,test",
         "javascript:alert(1)",
-        "a query",
     ] {
         enter(&mut b, input);
-        assert!(b.current().page().error());
+        assert!(b.current().is_error());
         assert!(b.current().input().is_empty());
         b.key(18, false);
-        assert!(b.current().page().error());
+        assert!(b.current().is_error());
     }
-    assert_eq!(b.status, "HTTPS search unavailable");
+    enter(&mut b, "about:reader/..");
+    assert_eq!(b.current().page(), Page::Missing);
+    assert!(b.current().is_error());
+    b.key(18, false);
+    assert!(b.current().is_error());
     enter(&mut b, "about:reader");
     assert_eq!(b.current().page(), Page::Reader);
     b.key(6, false);

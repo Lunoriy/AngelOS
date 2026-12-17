@@ -21,10 +21,20 @@ mod pkg_sig;
 
 #[path = "../kernel/src/browser/crypto.rs"]
 mod crypto;
+#[path = "../kernel/src/browser/pk.rs"]
+mod pk;
+#[path = "../kernel/src/browser/x509.rs"]
+mod x509;
+#[path = "../kernel/src/browser/trust_store.rs"]
+mod trust_store;
 #[path = "../kernel/src/browser/tls.rs"]
 mod tls;
 #[path = "tls13_vectors.rs"]
 mod vectors;
+
+const NOW: i64 = 1_800_000_000;
+const ROOT: &[u8] = include_bytes!("certs/root_ed.der");
+const LEAF: &[u8] = include_bytes!("certs/leaf_ed.der");
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -262,59 +272,58 @@ fn rfc8448_server_flight_decrypts() {
 }
 
 // ---------------------------------------------------------------------------
-// Certificate pinning.
+// Certificate validation and the trust store.
 // ---------------------------------------------------------------------------
 
-fn pin_for(host: &'static str, der: &[u8]) -> tls::Pin {
-    tls::Pin {
-        host,
-        sha256: crypto::sha256(der),
-        subject: "test",
-        not_after: "test",
-    }
-}
-
 #[test]
-fn pinning_accepts_only_the_pinned_certificate() {
-    let der = vectors::TEST_CERTIFICATE_DER;
-    let pins = [pin_for("localhost", der)];
-    tls::verify_certificate(&pins, "localhost", der).expect("the pinned certificate is accepted");
-    tls::verify_certificate(&pins, "LOCALHOST", der).expect("host names are case-insensitive");
+fn certificate_validation_accepts_the_valid_chain_and_refuses_errors() {
+    let roots: [&[u8]; 1] = [ROOT];
+    let chain: [&[u8]; 1] = [LEAF];
+    tls::verify_certificate(&roots, "localhost", &chain, Some(NOW))
+        .expect("valid chain and host");
+    tls::verify_certificate(&roots, "LOCALHOST", &chain, Some(NOW))
+        .expect("host names are case-insensitive");
 
     assert_eq!(
-        tls::verify_certificate(&pins, "example.com", der),
-        Err(tls::TlsError::NoPin)
+        tls::verify_certificate(&roots, "example.com", &chain, Some(NOW)).err(),
+        Some(tls::TlsError::Certificate(x509::VerifyError::NameMismatch))
     );
     assert_eq!(
-        tls::verify_certificate(&[], "localhost", der),
-        Err(tls::TlsError::NoPin),
-        "an empty pin list must never accept"
+        tls::verify_certificate(&[], "localhost", &chain, Some(NOW)).err(),
+        Some(tls::TlsError::Certificate(x509::VerifyError::UntrustedRoot)),
+        "an empty trust store must never accept"
+    );
+    assert_eq!(
+        tls::verify_certificate(&roots, "localhost", &chain, None).err(),
+        Some(tls::TlsError::ClockUntrusted),
+        "no trusted clock means no HTTPS"
+    );
+    assert_eq!(
+        tls::verify_certificate(&roots, "localhost", &chain, Some(0)).err(),
+        Some(tls::TlsError::Certificate(x509::VerifyError::ClockUntrusted))
     );
 
-    let mut changed = der.to_vec();
+    let mut changed = LEAF.to_vec();
     let index = changed.len() / 2;
     changed[index] ^= 0x01;
-    assert_eq!(
-        tls::verify_certificate(&pins, "localhost", &changed),
-        Err(tls::TlsError::CertificateRejected)
-    );
+    let changed_chain: [&[u8]; 1] = [&changed];
+    assert!(tls::verify_certificate(&roots, "localhost", &changed_chain, Some(NOW)).is_err());
 
     assert_eq!(
-        tls::verify_certificate(&pins, "localhost", &[0x30, 0x00]),
-        Err(tls::TlsError::BadCertificate)
+        tls::verify_certificate(&roots, "localhost", &[&[0x30, 0x00]], Some(NOW)).err(),
+        Some(tls::TlsError::Certificate(x509::VerifyError::MalformedCertificate))
     );
     assert_eq!(
-        tls::verify_certificate(&pins, "localhost", &[0x31; 200]),
-        Err(tls::TlsError::BadCertificate)
+        tls::verify_certificate(&roots, "localhost", &[&[0x31; 200]], Some(NOW)).err(),
+        Some(tls::TlsError::Certificate(x509::VerifyError::MalformedCertificate))
     );
 }
 
 #[test]
-fn the_repository_pin_table_is_not_empty_and_named() {
-    assert!(!tls::PINS.is_empty());
-    for pin in tls::PINS {
-        assert!(!pin.host.is_empty());
-        assert_ne!(pin.sha256, [0u8; 32]);
+fn the_compiled_trust_store_is_not_empty_and_parses() {
+    assert!(!trust_store::ROOTS.is_empty());
+    for root in trust_store::ROOTS {
+        assert!(x509::leaf_public_key(root).is_ok());
     }
 }
 
@@ -485,36 +494,18 @@ fn certificate_message(der: &[u8]) -> Vec<u8> {
     handshake(tls::HANDSHAKE_CERTIFICATE, &body)
 }
 
-const LEAF: &[u8] = &[
-    0x30, 0x82, 0x01, 0x3c, 0x30, 0x81, 0xef, 0xa0, 0x03, 0x02, 0x01, 0x02, 0x02, 0x14, 0x74, 0xc6,
-    0xa2, 0x8e, 0x54, 0x13, 0x97, 0x65, 0xfb, 0xb4, 0x5f, 0x38, 0xee, 0xd2, 0x6f, 0x36, 0x99, 0x91,
-    0x7e, 0xf6, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x30, 0x14, 0x31, 0x12, 0x30, 0x10, 0x06,
-    0x03, 0x55, 0x04, 0x03, 0x0c, 0x09, 0x6c, 0x6f, 0x63, 0x61, 0x6c, 0x68, 0x6f, 0x73, 0x74, 0x30,
-    0x1e, 0x17, 0x0d, 0x32, 0x36, 0x31, 0x32, 0x31, 0x36, 0x31, 0x38, 0x33, 0x32, 0x33, 0x33, 0x5a,
-    0x17, 0x0d, 0x32, 0x37, 0x30, 0x31, 0x31, 0x35, 0x31, 0x38, 0x33, 0x32, 0x33, 0x33, 0x5a, 0x30,
-    0x14, 0x31, 0x12, 0x30, 0x10, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x09, 0x6c, 0x6f, 0x63, 0x61,
-    0x6c, 0x68, 0x6f, 0x73, 0x74, 0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21,
-    0x00, 0x41, 0xdb, 0xb4, 0x44, 0x55, 0xf0, 0x66, 0xaf, 0x01, 0xa0, 0x84, 0xe1, 0x95, 0x45, 0x85,
-    0xde, 0x00, 0x4a, 0x32, 0x1a, 0xc6, 0xd8, 0xd8, 0xff, 0xd9, 0xc4, 0x73, 0x06, 0xa4, 0xfd, 0x61,
-    0x60, 0xa3, 0x53, 0x30, 0x51, 0x30, 0x1d, 0x06, 0x03, 0x55, 0x1d, 0x0e, 0x04, 0x16, 0x04, 0x14,
-    0xab, 0xb8, 0x05, 0xa1, 0xb4, 0xb4, 0xeb, 0x0e, 0x57, 0x59, 0xb6, 0x81, 0x07, 0x16, 0x80, 0x69,
-    0xeb, 0x9c, 0x53, 0xe0, 0x30, 0x1f, 0x06, 0x03, 0x55, 0x1d, 0x23, 0x04, 0x18, 0x30, 0x16, 0x80,
-    0x14, 0xab, 0xb8, 0x05, 0xa1, 0xb4, 0xb4, 0xeb, 0x0e, 0x57, 0x59, 0xb6, 0x81, 0x07, 0x16, 0x80,
-    0x69, 0xeb, 0x9c, 0x53, 0xe0, 0x30, 0x0f, 0x06, 0x03, 0x55, 0x1d, 0x13, 0x01, 0x01, 0xff, 0x04,
-    0x05, 0x30, 0x03, 0x01, 0x01, 0xff, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x41, 0x00,
-    0xec, 0x8f, 0x2c, 0x4d, 0x50, 0x4a, 0x7b, 0x77, 0xbb, 0xa6, 0x97, 0x26, 0x7e, 0x38, 0xf4, 0xb0,
-    0x55, 0xcb, 0xa0, 0x2b, 0xe4, 0x87, 0x8e, 0xf9, 0x09, 0x87, 0x8b, 0x68, 0xbd, 0xd0, 0xcc, 0xa5,
-    0xf4, 0x64, 0x7f, 0xdc, 0x0c, 0xd0, 0xcf, 0x62, 0x50, 0x47, 0xa2, 0xbc, 0x6b, 0x27, 0xf4, 0xf3,
-    0xe9, 0xfd, 0x05, 0x74, 0x34, 0x42, 0xc6, 0xc2, 0xbf, 0x19, 0x34, 0xf6, 0x28, 0x33, 0x36, 0x05,
-];
+// Ed25519 signature over the exact CertificateVerify input for the scripted
+// handshake below (fixed keys and randoms). Generated once with OpenSSL from
+// tests/certs/leaf_ed.der's key; the client verifies it with the leaf public
+// key from the certificate, not with a test shortcut.
 fn certificate_verify_message() -> Vec<u8> {
-    let mut body = vec![8, 7, 0, 64];
+    let mut body = vec![0x08, 0x07, 0x00, 0x40];
     body.extend_from_slice(&[
-    0x0c, 0x6e, 0xe2, 0x35, 0x4f, 0x75, 0x7f, 0x05, 0x93, 0xbe, 0x0e, 0x99, 0x73, 0xa7, 0xe0, 0x27,
-    0xaf, 0x75, 0x24, 0x53, 0xfb, 0xbd, 0x5c, 0xec, 0xa2, 0x68, 0x1c, 0xc5, 0x55, 0x61, 0xb1, 0x71,
-    0x09, 0xac, 0x13, 0x3c, 0x55, 0x0f, 0x8c, 0xf1, 0xb7, 0xe1, 0x3b, 0x01, 0x91, 0x8f, 0x74, 0xea,
-    0x81, 0x66, 0x7e, 0xac, 0x52, 0x65, 0x11, 0x19, 0x60, 0x9a, 0xb7, 0x11, 0x03, 0x70, 0x4b, 0x0b,
-]);
+        0x69, 0xa1, 0x8c, 0xad, 0xf4, 0x4b, 0x16, 0xdf, 0xbc, 0x56, 0x1a, 0x3d, 0x28, 0xe2, 0x8b, 0xa8,
+        0x3a, 0x66, 0x73, 0xb0, 0xf1, 0x92, 0x9d, 0x8c, 0xf5, 0x37, 0xc0, 0xdb, 0x3b, 0x91, 0xea, 0xcc,
+        0x0a, 0x7a, 0xe1, 0xa8, 0xa2, 0xf9, 0x61, 0xd3, 0x2d, 0xfc, 0xd0, 0xce, 0x75, 0x65, 0xc2, 0x81,
+        0x5d, 0x3c, 0x0c, 0x90, 0xb9, 0xff, 0x1f, 0xab, 0x53, 0x11, 0xb3, 0xe4, 0x92, 0xce, 0xf9, 0x02,
+    ]);
     handshake(tls::HANDSHAKE_CERTIFICATE_VERIFY, &body)
 }
 
@@ -544,7 +535,7 @@ enum Fault {
 struct Script {
     transport: Scripted,
     client: tls::Client,
-    pins: Vec<tls::Pin>,
+    roots: Vec<&'static [u8]>,
 }
 
 fn script(fault: Fault) -> Script {
@@ -564,7 +555,7 @@ fn script(fault: Fault) -> Script {
     } else {
         LEAF.to_vec()
     };
-    let pins = vec![pin_for("localhost", LEAF)];
+    let roots = vec![ROOT];
 
     let (random_sh, cipher, keyshare, legacy_bad, retry) = match fault {
         Fault::RetryRequest => {
@@ -595,7 +586,7 @@ fn script(fault: Fault) -> Script {
                 sent: Vec::new(),
             },
             client: tls::Client::new(host, random, client_private),
-            pins,
+            roots,
         };
     }
 
@@ -637,7 +628,7 @@ fn script(fault: Fault) -> Script {
                 sent: Vec::new(),
             },
             client: tls::Client::new(host, random, client_private),
-            pins,
+            roots,
         };
     }
     if fault == Fault::Alert {
@@ -648,7 +639,7 @@ fn script(fault: Fault) -> Script {
                 sent: Vec::new(),
             },
             client: tls::Client::new(host, random, client_private),
-            pins,
+            roots,
         };
     }
 
@@ -670,7 +661,7 @@ fn script(fault: Fault) -> Script {
             sent: Vec::new(),
         },
         client: tls::Client::new(host, random, client_private),
-        pins,
+        roots,
     }
 }
 
@@ -679,7 +670,7 @@ fn a_scripted_handshake_completes_and_loads_a_page() {
     let mut script = script(Fault::None);
     script
         .client
-        .connect(&mut script.transport, &script.pins)
+        .connect(&mut script.transport, Some(NOW), &script.roots)
         .expect("handshake completes");
     assert_eq!(
         script.client.certificate_sha256().unwrap().to_vec(),
@@ -755,24 +746,47 @@ fn the_handshake_fails_closed_on_every_fault() {
         Fault::WrongCertificate,
     ] {
         let mut script = script(fault);
-        let result = script.client.connect(&mut script.transport, &script.pins);
+        let result = script.client.connect(&mut script.transport, Some(NOW), &script.roots);
         assert!(result.is_err(), "fault {:?} must fail", fault as u8);
     }
 }
 
 #[test]
-fn no_pin_means_no_connection() {
+fn no_trusted_root_means_no_connection() {
     let mut script = script(Fault::None);
-    let result = script.client.connect(&mut script.transport, &[]);
-    assert_eq!(result, Err(tls::TlsError::NoPin));
+    let result = script.client.connect(&mut script.transport, Some(NOW), &[]);
+    assert_eq!(
+        result,
+        Err(tls::TlsError::Certificate(x509::VerifyError::UntrustedRoot))
+    );
+    assert!(script.client.certificate_sha256().is_none());
+    // Only the ClientHello left; no client Finished was sent.
+    assert_eq!(split_records(&script.transport.sent).len(), 1);
 }
 
+#[test]
+fn untrusted_clock_refuses_before_sending_anything() {
+    let mut first = script(Fault::None);
+    let result = first.client.connect(&mut first.transport, None, &first.roots);
+    assert_eq!(result, Err(tls::TlsError::ClockUntrusted));
+    assert!(first.transport.sent.is_empty());
+    assert!(first.client.certificate_sha256().is_none());
+
+    let mut second = script(Fault::None);
+    let result = second
+        .client
+        .connect(&mut second.transport, Some(100), &second.roots);
+    assert_eq!(result, Err(tls::TlsError::ClockUntrusted));
+    assert!(second.transport.sent.is_empty());
+}
 
 #[test]
-fn valid_pin_and_finished_cannot_mask_an_invalid_signature() {
+fn valid_chain_cannot_mask_an_invalid_certificate_verify_signature() {
     let mut peer = script(Fault::BadSignature);
-    assert_eq!(peer.client.connect(&mut peer.transport, &peer.pins),
-               Err(tls::TlsError::CertificateRejected));
+    assert_eq!(
+        peer.client.connect(&mut peer.transport, Some(NOW), &peer.roots),
+        Err(tls::TlsError::CertificateRejected)
+    );
     assert!(peer.client.certificate_sha256().is_none());
     assert_eq!(peer.client.get(&mut peer.transport, "/", &|_| true, 1024),
                Err(tls::TlsError::BadHandshake));

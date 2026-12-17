@@ -1,4 +1,6 @@
-//! Trusted local reader. No transport is available to chrome or page input.
+//! Native browser: local pages plus verified HTTPS over the kernel network stack.
+//! Chrome and page input never call the network directly; a submitted HTTPS
+//! request is recorded in the tab and fetched by this module.
 mod address;
 mod chrome;
 pub(crate) mod crypto;
@@ -6,12 +8,17 @@ pub(crate) mod dns;
 pub(crate) mod http;
 mod local;
 pub(crate) mod netwire;
+pub(crate) mod pk;
 pub(crate) mod tcp;
 mod text;
 pub(crate) mod tls;
+pub(crate) mod trust_store;
+mod web;
 pub(crate) mod worker;
+pub(crate) mod x509;
 
 use crate::gfx::platform;
+use alloc::string::String;
 use alloc::vec::Vec;
 
 /// Run the in-kernel self-test and return `(checks, failures)`. It exercises the
@@ -42,11 +49,19 @@ pub fn self_test() -> (usize, usize) {
         address::classify("https://example.com/"),
         Some(address::Target::SecureUrl { .. })
     ));
-    check!(!tls::PINS.is_empty() && tls::PINS[0].host == "example.com");
-    // SHA-256 of "abc" (FIPS 180-2). Every pin depends on this digest, so the
-    // boot line checks one published value.
+    check!(!trust_store::ROOTS.is_empty());
+    check!(x509::clock_sane(1_800_000_000) && !x509::clock_sane(0));
+    // SHA-256 and SHA-384 of "abc" (FIPS 180-2/4). Every certificate check
+    // depends on these digests, so the boot line checks published values.
     let digest = crypto::sha256(b"abc");
     check!(digest[0] == 0xba && digest[31] == 0xad);
+    let digest384 = pk::sha384(b"abc");
+    check!(
+        digest384.len() == 48
+            && digest384[0] == 0xcb
+            && digest384[1] == 0x00
+            && digest384[47] == 0xa7
+    );
 
     let response = http::parse(b"HTTP/1.0 200 OK\r\nContent-Length: 5\r\n\r\nhello");
     check!(response
@@ -61,7 +76,8 @@ pub fn self_test() -> (usize, usize) {
 
     check!(text::html_to_text("<p>a<b>b</b> c</p>") == "ab c");
     check!(text::wrap("alpha beta gamma", 5) == alloc::vec!["alpha", "beta", "gamma"]);
-    check!(local::Page::resolve("https://example.com") == local::Page::WebDenied);
+    check!(local::Page::resolve("https://example.com") == local::Page::Remote);
+    check!(local::Page::resolve("http://example.com") == local::Page::WebDenied);
     check!(dns::build_query("example.com", 7).is_ok());
 
     (checks, failures)
@@ -116,6 +132,34 @@ pub fn run_session() {
             let key = crate::input::read_event(true);
             if dirty && (key.is_none() || burst >= 32) {
                 burst = 0;
+                let c = platform::compositor().unwrap();
+                browser.paint(c.surface_mut(id).unwrap(), crate::keymap::current().label());
+                c.frame();
+                expiry =
+                    crate::gfx::now_cycles().saturating_add(crate::gfx::tsc_hz().saturating_mul(3));
+                dirty = false;
+            }
+            // One blocking HTTPS fetch per pending tab request. The loading
+            // state was painted above; the result or refusal is painted before
+            // the loop waits for the next key, so serial screenshots see it.
+            if let Some((index, generation, request)) = browser.pending_request() {
+                crate::kprintln!("[web ] GET {}", request.url);
+                let result = match web::fetch(&request) {
+                    Ok(page) => {
+                        crate::kprintln!("[web ] HTTPS OK {} | {}", request.url, page.summary);
+                        Ok((page.title, page.text))
+                    }
+                    Err(detail) => {
+                        crate::kprintln!("[web ] HTTPS REFUSED {} | {}", request.url, detail);
+                        let title = if detail.starts_with("TLS:") {
+                            "Secure connection failed"
+                        } else {
+                            "Fetch failed"
+                        };
+                        Err((String::from(title), detail))
+                    }
+                };
+                browser.finish_request(index, generation, result);
                 let c = platform::compositor().unwrap();
                 browser.paint(c.surface_mut(id).unwrap(), crate::keymap::current().label());
                 c.frame();

@@ -127,10 +127,11 @@ impl pkg_net::Fetcher for KernelFetcher {
                 error.as_str()
             ))
         })?;
-        let Some(mac) = crate::net::resolve(peer, ARP_BUDGET_MS) else {
+        let next_hop = crate::net::route(peer);
+        let Some(mac) = crate::net::resolve(next_hop, ARP_BUDGET_MS) else {
             return Err(pkg_net::FetchError::Network(format!(
-                "{} did not answer ARP within {} ms; nothing was downloaded",
-                crate::net::ip_text(peer),
+                "next hop {} did not answer ARP within {} ms; nothing was downloaded",
+                crate::net::ip_text(next_hop),
                 ARP_BUDGET_MS
             )));
         };
@@ -153,9 +154,14 @@ impl pkg_net::Fetcher for KernelFetcher {
                     "the CPU refused to produce random bytes for the TLS handshake; nothing was downloaded",
                 )));
             }
+            let now = crate::clock::trusted_now();
             let mut client = browser::tls::Client::new(&url.host, random, private);
             client
-                .connect(&mut connection, browser::tls::PINS)
+                .connect(
+                    &mut connection,
+                    now.map(|time| time.unix()),
+                    browser::trust_store::ROOTS,
+                )
                 .map_err(|error| match error {
                     browser::tls::TlsError::Io => pkg_net::FetchError::Stall,
                     other => pkg_net::FetchError::Network(format!(

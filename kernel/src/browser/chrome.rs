@@ -1,4 +1,4 @@
-use super::local::{Browser, Focus, Page, ARTICLE};
+use super::local::{Browser, Focus, Page, RemotePhase, ARTICLE};
 use crate::gfx::{tokens::*, Rect, Surface};
 use crate::terminal::font8x16;
 
@@ -69,6 +69,29 @@ fn field(
         );
     }
 }
+fn error_panel(
+    s: &mut Surface,
+    w: i32,
+    title: &str,
+    url: &str,
+    detail: &str,
+) {
+    fill(s, 0, 104, w, 136, ERROR);
+    text(s, 16, 114, w - 32, "ERROR", FOCUS);
+    text(s, 16, 132, w - 32, title, FOCUS);
+    text(s, 16, 150, w - 32, url, FOCUS);
+    let cols = ((w - 32) / 8).max(1) as usize;
+    let mut y = 168;
+    for part in detail.as_bytes().chunks(cols).take(2) {
+        let line = core::str::from_utf8(part).unwrap_or("");
+        text(s, 16, y, w - 32, line, FOCUS);
+        y += 16;
+    }
+    for (x, name) in [(16, "Retry"), (96, "Back"), (176, "Details")] {
+        text(s, x + 8, 206, 88, name, FOCUS);
+    }
+}
+
 struct Layout {
     first: usize,
     visible: usize,
@@ -126,6 +149,7 @@ impl Browser {
             },
             104.. => {
                 let p = self.current().page();
+                let is_error = self.current().is_error();
                 if p == Page::Start && (l.search.x..l.search.right()).contains(&x) {
                     if (l.search.y..l.search.bottom()).contains(&y) {
                         if self.current().focus != Focus::Search {
@@ -136,7 +160,7 @@ impl Browser {
                     if (l.search.bottom() + 8..l.search.bottom() + 40).contains(&y) {
                         self.navigate(Page::Reader);
                     }
-                } else if p.error() && (200..232).contains(&y) {
+                } else if is_error && (196..232).contains(&y) {
                     match x {
                         16..96 => {
                             self.key(18, false);
@@ -196,7 +220,7 @@ impl Browser {
                 x + 8,
                 40,
                 l.tab - 36,
-                tab.page().title(),
+                tab.display_title(),
                 if index == self.active {
                     PRIMARY
                 } else {
@@ -263,6 +287,13 @@ impl Browser {
             l.address - 104,
             if t.private {
                 "Private"
+            } else if page == Page::Remote {
+                match t.remote_phase {
+                    RemotePhase::Pending => "Loading",
+                    RemotePhase::Ready => "HTTPS",
+                    RemotePhase::Failed => "Blocked",
+                    RemotePhase::None => "Local",
+                }
             } else if page.error() {
                 "Blocked"
             } else {
@@ -276,7 +307,7 @@ impl Browser {
             68,
             l.end - l.address,
             32,
-            if focus { t.input() } else { page.url() },
+            if focus { t.input() } else { t.display_url() },
             focus,
             t.selected,
         );
@@ -411,14 +442,61 @@ impl Browser {
                     }
                 }
             }
-            p if p.error() => {
-                fill(s, 0, 104, w, 136, ERROR);
-                text(s, 16, 120, w - 32, "ERROR", FOCUS);
-                text(s, 16, 144, w - 32, p.title(), FOCUS);
-                text(s, 16, 168, w - 32, p.url(), FOCUS);
-                for (x, name) in [(16, "Retry"), (96, "Back"), (176, "Details")] {
-                    text(s, x + 8, 208, 88, name, FOCUS);
+            Page::Remote => {
+                if t.remote_phase == RemotePhase::Failed {
+                    error_panel(
+                        s,
+                        w,
+                        &t.remote_title,
+                        &t.remote_url,
+                        &t.remote_error,
+                    );
+                } else {
+                    use super::local::RemotePhase as Phase;
+                    let content = match t.remote_phase {
+                        Phase::Pending => "Loading HTTPS page...",
+                        Phase::None => "No page loaded",
+                        Phase::Ready => core::str::from_utf8(&t.remote_text)
+                            .unwrap_or("")
+                            .trim_end_matches('\0'),
+                        Phase::Failed => "",
+                    };
+                    let cols = ((w - 32) / 8).min(72) as usize;
+                    let rows = content
+                        .lines()
+                        .map(|line| line.len().div_ceil(cols))
+                        .sum::<usize>();
+                    let skip = t
+                        .scroll
+                        .min(rows.saturating_sub(((h - top - 16) / 24) as usize));
+                    let mut y = top + 16 - 24 * skip as i32;
+                    for line in content.lines() {
+                        for part in line.as_bytes().chunks(cols) {
+                            if y < top {
+                                y += 24;
+                                continue;
+                            }
+                            text(
+                                s,
+                                (w - cols as i32 * 8) / 2,
+                                y,
+                                w - 32,
+                                core::str::from_utf8(part).unwrap_or(""),
+                                fg,
+                            );
+                            y += 24;
+                        }
+                    }
                 }
+            }
+            p if p.error() => {
+                error_panel(
+                    s,
+                    w,
+                    p.title(),
+                    p.url(),
+                    "This address is blocked. Only local pages and verified HTTPS are shown.",
+                );
             }
             _ => {
                 text(s, 16, 120, w - 32, page.title(), fg);

@@ -77,6 +77,18 @@ pub struct Timestamp {
     pub unix: i64,
 }
 
+/// Earliest UTC time accepted as a trusted wall clock for certificate checks.
+/// 2020-01-01 00:00:00 UTC. A clock at the epoch, or in the past, is not sane.
+pub const TRUSTED_FROM_UNIX: i64 = 1_577_836_800;
+/// Latest UTC time accepted as a trusted wall clock. 2100-01-01 00:00:00 UTC.
+pub const TRUSTED_UNTIL_UNIX: i64 = 4_102_444_800;
+
+/// True when `timestamp` is inside the range a real clock can reasonably be in.
+/// Secure HTTPS refuses to run without such a time.
+pub fn is_trusted_time(timestamp: Timestamp) -> bool {
+    (TRUSTED_FROM_UNIX..TRUSTED_UNTIL_UNIX).contains(&timestamp.unix)
+}
+
 impl Timestamp {
     pub const ZERO: Timestamp = Timestamp { unix: 0 };
 
@@ -471,6 +483,7 @@ static BASE_UNIX: AtomicI64 = AtomicI64::new(0);
 static BASE_TICKS: AtomicU64 = AtomicU64::new(0);
 static BASE_HZ: AtomicU32 = AtomicU32::new(1);
 static ANCHORED: AtomicBool = AtomicBool::new(false);
+static CLOCK_TRUSTED: AtomicBool = AtomicBool::new(false);
 static UIP_REPORTED: AtomicBool = AtomicBool::new(false);
 
 /// The CMOS ports as a register source.
@@ -508,6 +521,7 @@ fn anchor(base: Timestamp) {
     BASE_UNIX.store(base.unix, Ordering::Relaxed);
     BASE_TICKS.store(ticks, Ordering::Relaxed);
     BASE_HZ.store(hz, Ordering::Relaxed);
+    CLOCK_TRUSTED.store(is_trusted_time(base), Ordering::Relaxed);
     ANCHORED.store(true, Ordering::Relaxed);
 }
 
@@ -526,8 +540,12 @@ pub fn init() {
     let text = core::str::from_utf8(&text).unwrap_or("?");
     if base.unix == 0 {
         crate::kprintln!(
-            "[clock] rtc         unavailable; UTC starts at 1970-01-01 00:00:00 | {} Hz tick layer",
-            crate::interrupts::tick_hz().max(1)
+            "[clock] rtc         unavailable; UTC starts at 1970-01-01 00:00:00 | HTTPS disabled: clock untrusted"
+        );
+    } else if !is_trusted_time(base) {
+        crate::kprintln!(
+            "[clock] rtc         {} UTC is outside 2020-2100; HTTPS disabled: clock untrusted",
+            text
         );
     } else {
         crate::kprintln!(
@@ -614,6 +632,22 @@ pub fn now() -> Timestamp {
         BASE_HZ.load(Ordering::Relaxed),
     );
     clock.now(crate::interrupts::ticks())
+}
+
+/// The wall clock only when it came from a sane RTC reading (2020-2100) and is
+/// still inside that range. `None` means the time cannot be trusted for
+/// certificate expiry checks, and HTTPS must refuse.
+#[cfg(any(target_os = "none", target_os = "uefi"))]
+pub fn trusted_now() -> Option<Timestamp> {
+    if !CLOCK_TRUSTED.load(Ordering::Relaxed) {
+        return None;
+    }
+    let time = now();
+    if is_trusted_time(time) {
+        Some(time)
+    } else {
+        None
+    }
 }
 
 /// The clock settings file, `/etc/settings.conf`.
