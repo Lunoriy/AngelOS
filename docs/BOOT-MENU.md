@@ -1,11 +1,13 @@
 # Boot menu
 
 The UEFI loader `boot/angel-boot` shows a small boot menu on the GOP
-framebuffer before it hands over to the kernel. The menu is drawn from code
-with the shipped 13x15 font (`assets/font/angel-13x15.fnt`), on the same dark
-background (`0x00080B10`) and accent colour (`0x00FFC14D`) as the splash and
-login screens. The renderer is `boot/angel-boot/src/menu.rs`; the firmware
-glue (timing, keyboard, file protocol) is in `boot/angel-boot/src/main.rs`.
+framebuffer before it hands over to the kernel. The screen is split like the
+boot splash: the live loader log runs down the left third on black, and the
+large anti-aliased `AngelOS!` banner, the boot entries and the countdown sit in
+the right two thirds. Text uses the shipped `angel-display`, `angel-ui` and
+`angel-mono` atlases, and every pixel is monochrome. The renderer is
+`boot/angel-boot/src/menu.rs`; the firmware glue (timing, keyboard, file
+protocol) is in `boot/angel-boot/src/main.rs`.
 
 ## Entries
 

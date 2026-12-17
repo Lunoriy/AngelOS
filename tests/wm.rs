@@ -269,6 +269,49 @@ fn random_split_close_resize_and_minima_keep_all_ids() {
     }
 }
 
+
+#[test]
+fn menus_paint_monochrome_and_route_clicks() {
+    use gfx::wm::PanelAction;
+    let mut compositor = gfx::Compositor::new(1280, 800, gfx::BACKGROUND).unwrap();
+    let mut wm = WindowManager::new(1280, 800).unwrap();
+    let mut ui = OutputUi::new(&mut compositor).unwrap();
+
+    ui.toggle_panel();
+    assert!(ui.panel_open());
+    assert!(ui.paint(&wm, &mut compositor));
+    compositor.compose();
+    // Performance row inside the quick-settings panel.
+    assert_eq!(ui.action_at(960, 40 + 86 + 10), Some(PanelAction::Profile));
+    // The quick-settings pill closes its own popup instead of just dismissing it.
+    assert_eq!(ui.action_at(1180, 16), Some(PanelAction::Toggle));
+    assert_eq!(ui.action_at(208, 16), Some(PanelAction::ToggleStart));
+    // Volume minus and plus buttons.
+    assert_eq!(ui.action_at(1280 - 8 - 360 + 360 - 96 + 4, 40 + 136 + 10), Some(PanelAction::VolumeDown));
+    assert_eq!(ui.action_at(1280 - 8 - 360 + 360 - 48 + 4, 40 + 136 + 10), Some(PanelAction::VolumeUp));
+
+    ui.toggle_start();
+    assert!(ui.start_open());
+    assert!(!ui.panel_open());
+    assert!(ui.paint(&wm, &mut compositor));
+    assert_eq!(ui.action_at(100, 36 + 64 + 10), Some(PanelAction::OpenTerminal));
+
+    ui.open_context(300, 300);
+    assert!(ui.context_open());
+    assert!(ui.paint(&wm, &mut compositor));
+    assert_eq!(ui.action_at(320, 300 + 8 + 10), Some(PanelAction::OpenTerminal));
+    compositor.compose();
+
+    // The whole composed frame, popups included, stays monochrome.
+    for y in 0..800 {
+        for x in 0..1280 {
+            let pixel = compositor.back_pixel(x, y).unwrap();
+            assert_eq!((pixel >> 16) & 255, (pixel >> 8) & 255);
+            assert_eq!((pixel >> 8) & 255, pixel & 255);
+        }
+    }
+}
+
 #[test]
 fn output_ui_paints_bar_and_focused_tile_boundary() {
     let mut compositor = gfx::Compositor::new(1280, 800, gfx::BACKGROUND).unwrap();

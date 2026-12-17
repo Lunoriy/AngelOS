@@ -18,6 +18,8 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LOG="$ROOT/build/serial.log"
 mkdir -p "$ROOT/build"
 export PATH="$HOME/.cargo/bin:$PATH"
+# Host tests read the anti-aliased font atlases; build.sh regenerates them too.
+python3 "$ROOT/scripts/gen-font-hd.py" >/dev/null || exit 1
 
 # Live serial log and the prompt-aware wait helpers for the QEMU driver.
 TEST_LOG="$LOG"

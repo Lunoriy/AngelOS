@@ -5,16 +5,11 @@
 //! and runs the input loop. Every failure here ends in [`Outcome::Fallback`], so
 //! the plain text prompt still asks when the card cannot be drawn.
 
-use crate::gfx::{self, Compositor, Rect, Surface};
+use crate::gfx::{self, font, Compositor, Rect, Surface};
 use crate::login::{self, Auth};
 use crate::login_screen::{
     self as card, palette, Decision, Env, ErrorLine, Event, Field, Form, Key, Layout,
 };
-
-/// The font the boot banner and the card share.
-static FONT: &[u8] = include_bytes!("../../../assets/font/angel-13x15.fnt");
-const FONT_MAGIC: &[u8; 8] = b"ANGLFONT";
-const FONT_HEADER: usize = 12;
 
 /// Layer of the blurred, darkened veil over the desktop, below the card.
 const VEIL_Z: i32 = 90;
@@ -188,7 +183,7 @@ fn paint_card(
     surface.clear_rect(Rect::new(1, 1, surface.width - 2, surface.height - 2));
     surface.fill_round_rect(Rect::new(1, 1, surface.width - 2, surface.height - 2),
         layout.radius - 1, card::CARD_COLOR);
-    draw_text(surface, centred(surface.width, card::text_width(card::TITLE, 1)),
+    draw_text(surface, centred(surface.width, font::ui().text_width(card::TITLE)),
         layout.title_y, card::TITLE, 1, palette::TEXT);
     draw_text(surface, 24, layout.user_label_y, card::LABEL_USER, 1, palette::MUTED);
     draw_text(surface, 24, layout.password_label_y, card::LABEL_PASSWORD, 1, palette::MUTED);
@@ -204,7 +199,7 @@ fn paint_card(
     }
     draw_text(surface, 32, layout.user_value_y, form.user(), 1, palette::TEXT);
     draw_dots(surface, layout, form.dots());
-    draw_text(surface, centred(surface.width, card::text_width(card::FOOTER, 1)),
+    draw_text(surface, centred(surface.width, font::ui().text_width(card::FOOTER)),
         layout.footer_y + 10, card::FOOTER, 1, palette::TEXT);
     let message = error.text();
     if !message.is_empty() {
@@ -229,66 +224,12 @@ fn draw_dots(surface: &mut Surface, layout: &Layout, count: usize) {
     }
 }
 
-fn draw_text(surface: &mut Surface, x: i32, y: i32, text: &str, scale: i32, colour: u32) {
-    let scale = scale.max(1);
-    let mut pen = x;
-    for byte in text.bytes() {
-        if let Some(glyph) = glyph(byte) {
-            for row in 0..card::GLYPH_HEIGHT as usize {
-                for column in 0..card::GLYPH_WIDTH as usize {
-                    let coverage = glyph[row * card::GLYPH_WIDTH as usize + column];
-                    if coverage == 0 {
-                        continue;
-                    }
-                    let source = ((coverage as u32) << 24) | (colour & 0x00FF_FFFF);
-                    for dy in 0..scale {
-                        for dx in 0..scale {
-                            let px = pen + column as i32 * scale + dx;
-                            let py = y + row as i32 * scale + dy;
-                            let below = surface.pixel(px, py);
-                            surface.put(px, py, gfx::blend_over(below, source));
-                        }
-                    }
-                }
-            }
-        }
-        pen += (card::GLYPH_WIDTH + card::GLYPH_GAP) * scale;
-    }
+fn draw_text(surface: &mut Surface, x: i32, y: i32, text: &str, _scale: i32, colour: u32) {
+    font::draw(surface, font::ui(), x, y, text, 0xFF00_0000 | (colour & 0x00FF_FFFF));
 }
 
 fn draw_small_text(surface: &mut Surface, x: i32, y: i32, text: &str, colour: u32) {
-    for (index, byte) in text.bytes().enumerate() {
-        let glyph = crate::terminal::font8x16::glyph(byte);
-        for (row, bits) in glyph.iter().enumerate() {
-            for column in 0..8 {
-                if bits & (0x80 >> column) != 0 {
-                    surface.put(x + index as i32 * 8 + column, y + row as i32,
-                        0xFF00_0000 | colour);
-                }
-            }
-        }
-    }
-}
-
-/// One glyph of the embedded font, 13x15 coverage bytes.
-fn glyph(byte: u8) -> Option<&'static [u8]> {
-    if FONT.len() < FONT_HEADER || &FONT[..8] != FONT_MAGIC {
-        return None;
-    }
-    let width = FONT[8] as usize;
-    let height = FONT[9] as usize;
-    let first = FONT[10];
-    let count = FONT[11];
-    if width == 0 || height == 0 || count == 0 || byte < first {
-        return None;
-    }
-    let index = (byte - first) as usize;
-    if index >= count as usize {
-        return None;
-    }
-    let size = width * height;
-    let start = FONT_HEADER + index * size;
-    FONT.get(start..start + size)
+    font::draw(surface, font::ui(), x, y, text, 0xFF00_0000 | (colour & 0x00FF_FFFF));
 }
 
 /// Show the pulse while the password is checked. The check itself blocks this

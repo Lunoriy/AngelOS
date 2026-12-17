@@ -20,7 +20,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use super::{
-    blend_over, OPAQUE, Compositor, Rect, Surface,
+    font, OPAQUE, Compositor, Rect, Surface,
 };
 
 /// Accent colour of the focused title bar, as an RGB value (`0x00RRGGBB`).
@@ -51,12 +51,6 @@ pub const MIN_WIDTH: i32 = BORDER * 2 + CLOSE_SIZE + CLOSE_MARGIN * 2 + 8;
 pub const MIN_HEIGHT: i32 = BORDER * 2 + TITLE_HEIGHT + 4;
 /// Base z-order of the first window; the cursor keeps `i32::MAX`.
 pub const WINDOW_Z_BASE: i32 = 100;
-
-/// The 13x15 font from the boot splash. One alpha byte per pixel, printable
-/// ASCII from `' '`, the same font the rest of the kernel uses.
-pub static FONT: &[u8] = include_bytes!("../../../assets/font/angel-13x15.fnt");
-const FONT_MAGIC: &[u8; 8] = b"ANGLFONT";
-const FONT_HEADER: usize = 12;
 
 /// One open window.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -355,42 +349,6 @@ pub fn title_probe(rect: Rect) -> (i32, i32) {
     )
 }
 
-/// Font cell size and first/count, or `(0, 0, 0, 0)` for a bad header.
-fn font_header() -> (i32, i32, usize, usize) {
-    if FONT.len() < FONT_HEADER || &FONT[..8] != FONT_MAGIC {
-        return (0, 0, 0, 0);
-    }
-    let width = FONT[8] as i32;
-    let height = FONT[9] as i32;
-    let first = FONT[10] as usize;
-    let count = FONT[11] as usize;
-    if width <= 0 || height <= 0 || count == 0 {
-        return (0, 0, 0, 0);
-    }
-    let expected = FONT_HEADER as u64 + count as u64 * width as u64 * height as u64;
-    if FONT.len() as u64 != expected {
-        return (0, 0, 0, 0);
-    }
-    (width, height, first, count)
-}
-
-fn glyph(ch: char) -> Option<&'static [u8]> {
-    let (width, height, first, count) = font_header();
-    if width == 0 {
-        return None;
-    }
-    let cell = (width * height) as usize;
-    let mut code = ch as u32;
-    if code < first as u32 || code >= (first + count) as u32 {
-        code = b'?' as u32;
-        if code < first as u32 || code >= (first + count) as u32 {
-            return None;
-        }
-    }
-    let start = FONT_HEADER + (code - first as u32) as usize * cell;
-    FONT.get(start..start + cell)
-}
-
 /// Paint the border, body and title bar of a fresh window.
 fn paint_frame(surface: &mut Surface, title: &str, active: bool) {
     let full = Rect::new(0, 0, surface.width, surface.height);
@@ -427,39 +385,14 @@ fn paint_title_bar(surface: &mut Surface, title: &str, active: bool) {
     draw_close_box(surface);
 }
 
-/// Draw the title with the existing 13x15 font. A long title is clipped before
-/// the close box instead of painting over it.
+/// Draw the title with the anti-aliased UI font. A long title is clipped
+/// before the close box instead of painting over it.
 fn draw_title(surface: &mut Surface, title: &str) {
-    let (glyph_width, glyph_height, _, _) = font_header();
-    if glyph_width == 0 {
-        return;
-    }
-    let mut x = BORDER + 8;
-    let y = BORDER + (TITLE_HEIGHT - glyph_height) / 2;
+    let ui = font::ui();
+    let y = BORDER + (TITLE_HEIGHT - font::UI_LINE) / 2 + 2;
     let limit = surface.width - BORDER - CLOSE_MARGIN - CLOSE_SIZE - 6;
-    for ch in title.chars() {
-        if x + glyph_width > limit {
-            break;
-        }
-        let Some(bitmap) = glyph(ch) else {
-            x += glyph_width;
-            continue;
-        };
-        for row in 0..glyph_height {
-            for column in 0..glyph_width {
-                let alpha = bitmap[(row * glyph_width + column) as usize];
-                if alpha == 0 {
-                    continue;
-                }
-                let px = x + column;
-                let py = y + row;
-                let source = (WINDOW_TEXT_COLOR & 0x00FF_FFFF) | ((alpha as u32) << 24);
-                let pixel = blend_over(surface.pixel(px, py), source);
-                surface.put(px, py, pixel);
-            }
-        }
-        x += glyph_width;
-    }
+    let clip = Rect::new(BORDER + 4, BORDER, (limit - BORDER - 4).max(0), TITLE_HEIGHT);
+    font::draw_clipped(surface, ui, BORDER + 8, y, title, WINDOW_TEXT_COLOR, clip);
 }
 
 /// Draw the close box as an outline and an X, a few lines from code.

@@ -143,51 +143,7 @@ pub fn pointer_click(x: i32, y: i32) -> bool {
     let Some(desktop) = state().as_mut() else { return false; };
     let Some(compositor) = platform::compositor() else { return false; };
     if let Some(action) = desktop.host.ui.action_at(x, y) {
-        match action {
-            PanelAction::Toggle => desktop.host.ui.toggle_panel(),
-            PanelAction::Dismiss => desktop.host.ui.close_panel(),
-            PanelAction::Profile => {
-                let all = crate::profile::Profile::ALL;
-                let index = all.iter().position(|item| *item == crate::profile::current()).unwrap_or(0);
-                crate::profile::apply(all[(index + 1) % all.len()]);
-                crate::notifications::post("Performance profile changed");
-            }
-            PanelAction::VolumeDown | PanelAction::VolumeUp => {
-                if let Some(current) = crate::audio::volume() {
-                    let next = if action == PanelAction::VolumeDown {
-                        current.saturating_sub(10)
-                    } else { current.saturating_add(10).min(100) };
-                    if crate::audio::set_volume(next).is_ok() { crate::notifications::post("Volume changed"); }
-                }
-            }
-            PanelAction::Notifications => {
-                crate::notifications::set_enabled(!crate::notifications::enabled());
-            }
-            PanelAction::Shutdown | PanelAction::Reboot => {
-                if desktop.power_armed == Some(action) {
-                    if action == PanelAction::Shutdown {
-                        crate::syscall::request_init_shutdown();
-                        let mut waited = 0;
-                        while !crate::syscall::init_shutdown_done() && waited < 4000 {
-                            crate::sched::sleep_ms(50); waited += 50;
-                        }
-                        crate::power::init();
-                        crate::power::shutdown();
-                    } else {
-                        crate::power::init();
-                        crate::power::reboot();
-                    }
-                }
-                desktop.power_armed = Some(action);
-            }
-            PanelAction::Logout => {
-                LOGOUT_REQUESTED.store(true, Ordering::Release);
-                desktop.host.ui.close_panel();
-            }
-        }
-        if !matches!(action, PanelAction::Shutdown | PanelAction::Reboot) {
-            desktop.power_armed = None;
-        }
+        handle_panel_action(desktop, compositor, action);
         desktop.refresh(compositor);
         return true;
     }
@@ -201,6 +157,108 @@ pub fn pointer_click(x: i32, y: i32) -> bool {
             }
         }
     }
+    desktop.refresh(compositor);
+    true
+}
+
+fn handle_panel_action(desktop: &mut Desktop, compositor: &mut Compositor, action: PanelAction) {
+    match action {
+        PanelAction::Toggle => desktop.host.ui.toggle_panel(),
+        PanelAction::ToggleStart => desktop.host.ui.toggle_start(),
+        PanelAction::Dismiss => desktop.host.ui.close_panel(),
+        PanelAction::OpenTerminal => {
+            desktop.host.ui.close_panel();
+            let _ = desktop.host.wm.focus(desktop.terminal);
+            desktop.host.sync(compositor);
+        }
+        PanelAction::OpenFiles => {
+            desktop.host.ui.close_panel();
+            if desktop.files.is_none() {
+                if let Ok(id) = desktop.host.open_tiled(compositor, AppKind::Files,
+                    MinSize::new(320, 240), None) {
+                    desktop.files = Some((id, files_ui::Session::new()));
+                    desktop.files_dirty = true;
+                }
+            } else if let Some((id, _)) = &desktop.files {
+                let _ = desktop.host.wm.focus(*id);
+            }
+            desktop.host.sync(compositor);
+        }
+        PanelAction::OpenSettings => {
+            desktop.host.ui.close_panel();
+            match crate::settings::window::open() {
+                Ok(summary) => crate::kprintln!("[settings] window    closed after {} action(s)", summary.actions),
+                Err(reason) => crate::kprintln!("[settings] unavailable: {}", reason),
+            }
+        }
+        PanelAction::CloseWindow => {
+            desktop.host.ui.close_panel();
+            desktop.close_focused(compositor);
+        }
+        PanelAction::Profile => {
+            let all = crate::profile::Profile::ALL;
+            let index = all.iter().position(|item| *item == crate::profile::current()).unwrap_or(0);
+            crate::profile::apply(all[(index + 1) % all.len()]);
+            crate::notifications::post("Performance profile changed");
+            desktop.host.ui.close_panel();
+        }
+        PanelAction::VolumeDown | PanelAction::VolumeUp => {
+            if let Some(current) = crate::audio::volume() {
+                let next = if action == PanelAction::VolumeDown {
+                    current.saturating_sub(10)
+                } else { current.saturating_add(10).min(100) };
+                if crate::audio::set_volume(next).is_ok() { crate::notifications::post("Volume changed"); }
+            }
+        }
+        PanelAction::Notifications => {
+            crate::notifications::set_enabled(!crate::notifications::enabled());
+        }
+        PanelAction::Shutdown | PanelAction::Reboot => {
+            if desktop.power_armed == Some(action) {
+                if action == PanelAction::Shutdown {
+                    crate::syscall::request_init_shutdown();
+                    let mut waited = 0;
+                    while !crate::syscall::init_shutdown_done() && waited < 4000 {
+                        crate::sched::sleep_ms(50); waited += 50;
+                    }
+                    crate::power::init();
+                    crate::power::shutdown();
+                } else {
+                    crate::power::init();
+                    crate::power::reboot();
+                }
+            }
+            desktop.power_armed = Some(action);
+        }
+        PanelAction::Logout => {
+            LOGOUT_REQUESTED.store(true, Ordering::Release);
+            desktop.host.ui.close_panel();
+        }
+    }
+    if !matches!(action, PanelAction::Shutdown | PanelAction::Reboot) {
+        desktop.power_armed = None;
+    }
+}
+
+/// Right-click on the desktop: act on an open menu, otherwise open the context
+/// menu at the pointer. The top bar keeps its own click handling.
+pub fn context_click(x: i32, y: i32) -> bool {
+    let Some(desktop) = state().as_mut() else { return false; };
+    let Some(compositor) = platform::compositor() else { return false; };
+    if desktop.host.ui.panel_open() || desktop.host.ui.start_open() || desktop.host.ui.context_open() {
+        if let Some(action) = desktop.host.ui.action_at(x, y) {
+            handle_panel_action(desktop, compositor, action);
+            desktop.refresh(compositor);
+            return true;
+        }
+    }
+    let active = desktop.host.wm.output();
+    if y < active.y + 32 {
+        desktop.host.ui.close_panel();
+        desktop.refresh(compositor);
+        return true;
+    }
+    desktop.host.ui.open_context(x, y);
     desktop.refresh(compositor);
     true
 }

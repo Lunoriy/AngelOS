@@ -284,6 +284,7 @@ fn serial_byte(byte: u8) {
 }
 
 fn serial_str(text: &str) {
+    angel_splash::log_str(text);
     for byte in text.bytes() {
         if byte == b'\n' {
             serial_byte(b'\r');

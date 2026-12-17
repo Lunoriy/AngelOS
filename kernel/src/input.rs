@@ -72,6 +72,8 @@ static mut POINTER: Pointer = Pointer::new();
 /// Presses already reported, so a held button is one click and not one per
 /// report.
 static mut CLICKS: u32 = 0;
+/// Last right-button state of the polled pointer, for one context click.
+static mut RIGHT_DOWN: bool = false;
 
 /// The one pointer state. Only the shell thread touches it.
 fn pointer() -> &'static mut Pointer {
@@ -425,6 +427,14 @@ fn handle_absolute(abs: AbsPointer) {
             buttons, cx, cy
         );
     }
+    if buttons & MOUSE_RIGHT != 0 && previous & MOUSE_RIGHT == 0 {
+        let (cx, cy) = crate::gfx::platform::cursor().unwrap_or((x, y));
+        crate::gfx::desktop::context_click(cx, cy);
+        crate::kprintln!(
+            "[mouse] context    buttons 0x{:02x} at {},{} | absolute pointer",
+            buttons, cx, cy
+        );
+    }
 }
 
 /// Pair the attached digitizer's declared geometry with the gesture tracker.
@@ -525,6 +535,20 @@ pub fn pump_pointer() {
             crate::gfx::platform::window_pointer_click(x, y);
         }
     }
+    let right = pointer().buttons() & MOUSE_RIGHT != 0;
+    // SAFETY: only the shell thread reads and writes this edge detector.
+    let right_down = unsafe { RIGHT_DOWN };
+    if right && !right_down {
+        crate::gfx::desktop::context_click(x, y);
+        crate::kprintln!(
+            "[mouse] context    buttons 0x{:02x} at {},{} | polled pointer",
+            pointer().buttons(),
+            x,
+            y
+        );
+    }
+    // SAFETY: only the shell thread reads and writes this edge detector.
+    unsafe { RIGHT_DOWN = right; }
     crate::kprintln!(
         "[mouse] click      buttons 0x{:02x} at {},{} | {} report(s)",
         pointer().buttons(),
@@ -548,6 +572,7 @@ pub struct Mouse {
 }
 
 const MOUSE_LEFT: u8 = 0x01;
+const MOUSE_RIGHT: u8 = 0x02;
 
 impl Mouse {
     pub fn left(&self) -> bool {

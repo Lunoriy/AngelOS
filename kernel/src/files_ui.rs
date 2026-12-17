@@ -30,7 +30,6 @@ use files_view::{
 };
 use crate::{auth_gate, fs_mount, input, splash};
 use crate::gfx::{self, Rect};
-use crate::terminal::font8x16;
 
 trait Canvas {
     fn cols(&self) -> u32;
@@ -68,8 +67,8 @@ impl Canvas for splash::Surface {
 struct TileCanvas<'a> { surface: &'a mut gfx::Surface, rect: Rect }
 
 impl Canvas for TileCanvas<'_> {
-    fn cols(&self) -> u32 { ((self.rect.width - 16).max(0) / 8) as u32 }
-    fn rows(&self) -> u32 { ((self.rect.height - 16).max(0) / 16) as u32 }
+    fn cols(&self) -> u32 { ((self.rect.width - 16).max(0) / gfx::font::MONO_WIDTH) as u32 }
+    fn rows(&self) -> u32 { ((self.rect.height - 16).max(0) / gfx::font::MONO_HEIGHT) as u32 }
     fn screen_width(&self) -> u32 { self.rect.right().max(0) as u32 }
     fn screen_height(&self) -> u32 { self.rect.bottom().max(0) as u32 }
     fn clear(&mut self) {
@@ -86,24 +85,21 @@ impl Canvas for TileCanvas<'_> {
     }
     fn cell(&mut self, column: u32, row: u32, byte: u8, selected: bool) {
         if column >= self.cols() || row >= self.rows() { return; }
-        let x = 8 + column as i32 * 8;
-        let y = 8 + row as i32 * 16;
-        if selected { self.surface.fill_rect(Rect::new(x, y, 8, 16), gfx::tokens::SELECTION); }
-        let glyph = font8x16::glyph(byte);
-        for (dy, bits) in glyph.iter().enumerate() {
-            for dx in 0..8 {
-                if bits & (0x80 >> dx) != 0 {
-                    self.surface.put(x + dx, y + dy as i32, gfx::tokens::PRIMARY);
-                }
-            }
+        let x = 8 + column as i32 * gfx::font::MONO_WIDTH;
+        let y = 8 + row as i32 * gfx::font::MONO_HEIGHT;
+        if selected {
+            self.surface.fill_rect(Rect::new(x, y, gfx::font::MONO_WIDTH, gfx::font::MONO_HEIGHT),
+                gfx::tokens::SELECTION);
         }
+        let clip = Rect::new(x, y, gfx::font::MONO_WIDTH, gfx::font::MONO_HEIGHT);
+        gfx::font::draw_byte(self.surface, gfx::font::mono(), x, y, byte, gfx::tokens::PRIMARY, clip);
     }
     fn hit(&self, x: u32, y: u32) -> Option<(u32, u32)> {
         let x = x as i32 - self.rect.x - 8;
         let y = y as i32 - self.rect.y - 8;
         if x < 0 || y < 0 { return None; }
-        let column = (x / 8) as u32;
-        let row = (y / 16) as u32;
+        let column = (x / gfx::font::MONO_WIDTH) as u32;
+        let row = (y / gfx::font::MONO_HEIGHT) as u32;
         if column < self.cols() && row < self.rows() { Some((column, row)) } else { None }
     }
 }

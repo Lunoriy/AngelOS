@@ -1,9 +1,11 @@
 //! ANGEL SPLASH — the first screen that belongs to AngelOS!.
 //!
 //! The loader paints the first frame and every later boot milestone repaints
-//! one step of the progress line. The mark is drawn from filled shapes in code
-//! and the text uses the shipped 13x15 font. There is no image decoder here,
-//! no allocation, no polling, no timer and no animation loop.
+//! one step of the progress line. The left third of the screen stays black and
+//! carries the live boot log; the banner, progress line and status sit centred
+//! in the right two thirds, as the ORBITAL specification describes. Text uses
+//! the anti-aliased Aileron atlases shipped in `assets/font/`, so no font engine
+//! is needed here and no allocation happens.
 //!
 //! Every entry point is best effort: an absent or unexpected framebuffer makes
 //! the call return `false` without touching memory, so the boot continues as it
@@ -20,22 +22,30 @@ pub const ENABLED: bool = true;
 /// The accent colour shared with the login screen and the terminal.
 pub const ACCENT: u32 = 0x00F2_F2F2;
 
-/// Dark background the splash paints over firmware output.
-pub const BACKGROUND: u32 = 0x0008_0808;
+/// Black background the splash paints over firmware output.
+pub const BACKGROUND: u32 = 0x0000_0000;
 
 const TITLE_COLOR: u32 = 0x00F2_F2F2;
 const START_TEXT: u32 = 0x00B0_B0B0;
+const LOG_TEXT: u32 = 0x00F2_F2F2;
 const TRACK_COLOR: u32 = 0x0030_3030;
 
 const TITLE: &[u8] = b"AngelOS!";
 const STATUS: &[u8] = b"Starting ...";
 
-static FONT: &[u8] = include_bytes!("../../../assets/font/angel-13x15.fnt");
-const FONT_MAGIC: &[u8; 8] = b"ANGLFONT";
+static DISPLAY_DATA: &[u8] = include_bytes!("../../../assets/font/angel-display.fnt");
+static MONO_DATA: &[u8] = include_bytes!("../../../assets/font/angel-mono.fnt");
+static UI_DATA: &[u8] = include_bytes!("../../../assets/font/angel-ui.fnt");
+const FONT_MAGIC: &[u8; 8] = b"ANGLADV1";
 const FONT_HEADER: usize = 12;
 
 const MIN_WIDTH: u32 = 320;
 const MIN_HEIGHT: u32 = 200;
+
+const LOG_MARGIN: i64 = 12;
+const LOG_LINE_HEIGHT: i64 = 22;
+const LOG_MAX_LINES: usize = 16;
+const LOG_LINE_BYTES: usize = 72;
 
 /// The four boot milestones, in order. `None` is the first frame before the
 /// loader has finished.
@@ -97,38 +107,365 @@ pub fn available(screen: &Screen) -> bool {
     bytes <= screen.bytes && screen.base.checked_add(bytes).is_some()
 }
 
+// ---------------------------------------------------------------------------
+// High-resolution font atlas
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+pub struct Font {
+    pub width: i64,
+    pub height: i64,
+    first: u8,
+    count: u8,
+    advances: &'static [u8],
+    pixels: &'static [u8],
+}
+
+fn parse_font(data: &'static [u8]) -> Font {
+    let empty = Font { width: 0, height: 0, first: 32, count: 0, advances: &[], pixels: &[] };
+    if data.len() < FONT_HEADER || &data[..8] != FONT_MAGIC {
+        return empty;
+    }
+    let width = data[8] as usize;
+    let height = data[9] as usize;
+    let first = data[10];
+    let count = data[11] as usize;
+    let table = FONT_HEADER + count;
+    let cells = count * width * height;
+    if width == 0 || height == 0 || count == 0 || data.len() < table + cells {
+        return empty;
+    }
+    Font {
+        width: width as i64,
+        height: height as i64,
+        first,
+        count: count as u8,
+        advances: &data[FONT_HEADER..table],
+        pixels: &data[table..table + cells],
+    }
+}
+
+/// Large proportional face for the banner and the menu title.
+pub fn display_font() -> Font {
+    parse_font(DISPLAY_DATA)
+}
+
+/// Fixed-cell face for the boot log and status lines.
+pub fn mono_font() -> Font {
+    parse_font(MONO_DATA)
+}
+
+/// Proportional body face for menu entries.
+pub fn ui_font() -> Font {
+    parse_font(UI_DATA)
+}
+
+impl Font {
+    fn advance(&self, byte: u8) -> i64 {
+        if self.count == 0 || byte < self.first {
+            return 0;
+        }
+        let index = (byte - self.first) as usize;
+        if index >= self.count as usize {
+            return 0;
+        }
+        let value = self.advances.get(index).copied().unwrap_or(self.width as u8);
+        if value == 0 { self.width } else { value as i64 }
+    }
+}
+
+/// Width of a byte string in pixels.
+pub fn text_width(font: Font, text: &[u8]) -> i64 {
+    text.iter().map(|byte| font.advance(*byte)).sum()
+}
+
+/// Draw a byte string on `screen`, clipped to the right and bottom edges.
+/// The glyph coverage is blended over `background`, which must match the fill
+/// already painted into that region.
+pub fn draw_text(
+    screen: &Screen,
+    font: Font,
+    text: &[u8],
+    left: i64,
+    top: i64,
+    color: u32,
+    background: u32,
+    clip_right: i64,
+    clip_bottom: i64,
+) {
+    if font.width == 0 || font.height == 0 {
+        return;
+    }
+    let right = clip_right.min(screen.width as i64);
+    let bottom = clip_bottom.min(screen.height as i64);
+    let glyph_bytes = (font.width * font.height) as usize;
+    let mut pen = left;
+    for &byte in text {
+        let advance = font.advance(byte);
+        if pen >= right {
+            break;
+        }
+        if byte >= font.first && byte < font.first.saturating_add(font.count) {
+            let glyph = (byte - font.first) as usize;
+            let origin_x = pen;
+            let mut row = 0i64;
+            while row < font.height {
+                let y = top + row;
+                if y >= 0 && y < bottom {
+                    let mut x = 0i64;
+                    while x < font.width {
+                        let px = origin_x + x;
+                        if px >= 0 && px < right {
+                            let index = glyph * glyph_bytes + (row * font.width + x) as usize;
+                            if let Some(&alpha) = font.pixels.get(index) {
+                                if alpha != 0 {
+                                    let blended = blend(background, color, alpha);
+                                    write_pixel(screen, px as u32, y as u32, encode(screen, blended));
+                                }
+                            }
+                        }
+                        x += 1;
+                    }
+                }
+                row += 1;
+            }
+        }
+        pen += advance;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Framebuffer boot log, left third
+// ---------------------------------------------------------------------------
+
+struct Log {
+    lines: [[u8; LOG_LINE_BYTES]; LOG_MAX_LINES],
+    lengths: [u8; LOG_MAX_LINES],
+    count: usize,
+    current: [u8; LOG_LINE_BYTES],
+    current_len: usize,
+    screen: Screen,
+    active: bool,
+}
+
+const fn empty_log() -> Log {
+    Log {
+        lines: [[0u8; LOG_LINE_BYTES]; LOG_MAX_LINES],
+        lengths: [0u8; LOG_MAX_LINES],
+        count: 0,
+        current: [0u8; LOG_LINE_BYTES],
+        current_len: 0,
+        screen: Screen::EMPTY,
+        active: false,
+    }
+}
+
+static mut LOG: Log = empty_log();
+
+fn log_columns(screen: &Screen) -> usize {
+    let boundary = (screen.width / 3) as i64;
+    let available = (boundary - 2 * LOG_MARGIN).max(0);
+    ((available / 13) as usize).clamp(8, LOG_LINE_BYTES)
+}
+
+fn max_log_rows(screen: &Screen) -> usize {
+    let height = screen.height as i64;
+    ((height - 2 * LOG_MARGIN).max(0) / LOG_LINE_HEIGHT) as usize
+}
+
+fn push_log_chunk(log: &mut Log, chunk: &[u8]) {
+    if log.count == LOG_MAX_LINES {
+        for index in 1..LOG_MAX_LINES {
+            log.lines[index - 1] = log.lines[index];
+            log.lengths[index - 1] = log.lengths[index];
+        }
+        log.count -= 1;
+    }
+    let index = log.count;
+    let len = chunk.len().min(LOG_LINE_BYTES);
+    log.lines[index][..len].copy_from_slice(&chunk[..len]);
+    log.lengths[index] = len as u8;
+    log.count += 1;
+}
+
+fn commit_log_line(log: &mut Log, columns: usize) {
+    if log.current_len == 0 {
+        push_log_chunk(log, b"");
+        return;
+    }
+    let mut start = 0usize;
+    let mut chunk = [0u8; LOG_LINE_BYTES];
+    while start < log.current_len {
+        let end = (start + columns).min(log.current_len);
+        let len = end - start;
+        chunk[..len].copy_from_slice(&log.current[start..end]);
+        push_log_chunk(log, &chunk[..len]);
+        start = end;
+    }
+    log.current_len = 0;
+}
+
+/// Append serial console text to the framebuffer boot log. The loader calls
+/// this for every line it prints, so the left third mirrors the serial log.
+pub fn log_str(text: &str) {
+    // SAFETY: the boot path is single-threaded and this is the only writer.
+    let log = unsafe { &mut *core::ptr::addr_of_mut!(LOG) };
+    let columns = if log.active { log_columns(&log.screen) } else { 32 };
+    let mut changed = false;
+    for &byte in text.as_bytes() {
+        if byte == b'\n' {
+            commit_log_line(log, columns);
+            if log.count > LOG_MAX_LINES { log.count = LOG_MAX_LINES; }
+            changed = true;
+        } else if byte != b'\r' && log.current_len < LOG_LINE_BYTES {
+            log.current[log.current_len] = byte;
+            log.current_len += 1;
+        }
+    }
+    if changed && log.active {
+        redraw_log(log);
+    }
+}
+
+fn redraw_log(log: &mut Log) {
+    if !log.active {
+        return;
+    }
+    let screen = log.screen;
+    let boundary = (screen.width / 3) as i64;
+    fill_rect(&screen, 0, 0, boundary, screen.height as i64, BACKGROUND);
+    let rows = max_log_rows(&screen);
+    let first = log.count.saturating_sub(rows);
+    let font = mono_font();
+    let mut row = 0usize;
+    let mut index = first;
+    while index < log.count {
+        let len = log.lengths[index] as usize;
+        let y = LOG_MARGIN + row as i64 * LOG_LINE_HEIGHT;
+        draw_text(
+            &screen,
+            font,
+            &log.lines[index][..len],
+            LOG_MARGIN,
+            y,
+            LOG_TEXT,
+            BACKGROUND,
+            boundary - 6,
+            screen.height as i64 - 4,
+        );
+        row += 1;
+        index += 1;
+    }
+}
+
+/// Redraw the stored boot log into the left third of `screen`. The boot menu
+/// calls this after it has painted the right side.
+pub fn draw_log_panel(screen: &Screen) -> bool {
+    if !available(screen) {
+        return false;
+    }
+    // SAFETY: boot-time single writer.
+    let log = unsafe { &mut *core::ptr::addr_of_mut!(LOG) };
+    log.screen = *screen;
+    log.active = true;
+    redraw_log(log);
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Splash frame
+// ---------------------------------------------------------------------------
+
 /// Paint the complete first frame with `step` milestones lit. This clears the
 /// firmware text and is the only full paint before the final clear.
 pub fn paint(screen: &Screen, step: SplashStep) -> bool {
     if !ENABLED || !available(screen) {
         return false;
     }
-    let Some(font) = load_font() else {
+    let display = display_font();
+    let mono = mono_font();
+    if display.width == 0 || mono.width == 0 {
         return false;
-    };
+    }
     fill_screen(screen, BACKGROUND);
-    let layout = layout(screen, font);
-    draw_mark(screen, &layout);
-    draw_text(
-        screen,
-        font,
-        TITLE,
-        layout.title_top,
-        layout.title_scale,
-        TITLE_COLOR,
-        layout.title_left,
-    );
-    draw_progress(screen, &layout, step);
-    draw_text(
-        screen,
-        font,
-        STATUS,
-        layout.status_top,
-        layout.status_scale,
-        START_TEXT,
-        layout.status_left,
-    );
+    // SAFETY: boot-time single writer.
+    unsafe {
+        let log = &mut *core::ptr::addr_of_mut!(LOG);
+        if !log.active {
+            log.screen = *screen;
+            log.active = true;
+        }
+    }
+    paint_artwork(screen, display, mono, step);
+    draw_log_panel(screen);
     true
+}
+
+fn paint_artwork(screen: &Screen, display: Font, mono: Font, step: SplashStep) {
+    let w = screen.width as i64;
+    let h = screen.height as i64;
+    let left = (screen.width / 3) as i64;
+    let centre_x = left + (w - left) / 2;
+
+    let title_width = text_width(display, TITLE);
+    let title_height = display.height;
+    let mark_radius: i64 = if h >= 600 { 14 } else { 10 };
+    let gap_mark: i64 = 18;
+    let gap_line: i64 = 22;
+    let line_height: i64 = 4;
+    let gap_status: i64 = 18;
+    let status_height = mono.height;
+    let total = mark_radius * 2 + gap_mark + title_height + gap_line + line_height + gap_status + status_height;
+    let top = ((h - total) / 2).max(8);
+    let mark_cy = top + mark_radius;
+    let title_top = top + mark_radius * 2 + gap_mark;
+    let line_top = title_top + title_height + gap_line;
+    let status_top = line_top + line_height + gap_status;
+
+    // The diamond mark sits above the wordmark, both centred in the right region.
+    fill_diamond(screen, centre_x, mark_cy, mark_radius, ACCENT);
+    fill_diamond(screen, centre_x, mark_cy, mark_radius * 54 / 100, BACKGROUND);
+    fill_diamond(screen, centre_x, mark_cy, mark_radius * 22 / 100, ACCENT);
+
+    let title_left = (centre_x - title_width / 2).max(left + 8);
+    draw_text(
+        screen,
+        display,
+        TITLE,
+        title_left,
+        title_top,
+        TITLE_COLOR,
+        BACKGROUND,
+        w - 8,
+        line_top,
+    );
+
+    let line_width: i64 = if w >= 1152 { 264 } else { 208 };
+    let line_left = centre_x - line_width / 2;
+    let segment_gap: i64 = 8;
+    let segment = (line_width - segment_gap * (SplashStep::COUNT as i64 - 1)) / SplashStep::COUNT as i64;
+    let reached = step.reached() as i64;
+    let mut index = 0i64;
+    while index < SplashStep::COUNT as i64 {
+        let x = line_left + index * (segment + segment_gap);
+        let color = if index < reached { ACCENT } else { TRACK_COLOR };
+        fill_rect(screen, x, line_top, segment, line_height, color);
+        index += 1;
+    }
+
+    let status_width = text_width(mono, STATUS);
+    let status_left = centre_x - status_width / 2;
+    draw_text(
+        screen,
+        mono,
+        STATUS,
+        status_left,
+        status_top,
+        START_TEXT,
+        BACKGROUND,
+        w - 8,
+        h,
+    );
 }
 
 /// Redraw only the step line with milestones up to `step` lit. The first frame
@@ -137,11 +474,12 @@ pub fn mark(screen: &Screen, step: SplashStep) -> bool {
     if !ENABLED || !available(screen) {
         return false;
     }
-    let Some(font) = load_font() else {
+    let display = display_font();
+    let mono = mono_font();
+    if display.width == 0 || mono.width == 0 {
         return false;
-    };
-    let layout = layout(screen, font);
-    draw_progress(screen, &layout, step);
+    }
+    paint_artwork(screen, display, mono, step);
     true
 }
 
@@ -155,180 +493,27 @@ pub fn clear(screen: &Screen) -> bool {
     true
 }
 
-#[derive(Clone, Copy)]
-struct Font {
-    width: i64,
-    height: i64,
-    first: u8,
-    count: u8,
-    pixels: &'static [u8],
-}
+// ---------------------------------------------------------------------------
+// Pixel helpers
+// ---------------------------------------------------------------------------
 
-fn load_font() -> Option<Font> {
-    if FONT.len() < FONT_HEADER || FONT[..8] != FONT_MAGIC[..] {
-        return None;
-    }
-    let width = FONT[8] as u32;
-    let height = FONT[9] as u32;
-    let first = FONT[10];
-    let count = FONT[11];
-    if width == 0 || height == 0 || count == 0 {
-        return None;
-    }
-    let expected = FONT_HEADER as u64 + count as u64 * width as u64 * height as u64;
-    if FONT.len() as u64 != expected {
-        return None;
-    }
-    Some(Font {
-        width: width as i64,
-        height: height as i64,
-        first,
-        count,
-        pixels: &FONT[FONT_HEADER..],
-    })
-}
-
-struct Layout {
-    width: i64,
-    mark_radius: i64,
-    mark_center_y: i64,
-    title_scale: i64,
-    title_top: i64,
-    title_left: i64,
-    status_scale: i64,
-    status_top: i64,
-    status_left: i64,
-    line_left: i64,
-    line_top: i64,
-    line_height: i64,
-    segment_width: i64,
-    segment_gap: i64,
-}
-
-fn layout(screen: &Screen, font: Font) -> Layout {
-    let w = screen.width as i64;
-    let h = screen.height as i64;
-    let title_unit_width = font.width * TITLE.len() as i64;
-    let scale_x = (w * 46 / 100) / title_unit_width.max(1);
-    let scale_y = (h * 26 / 100) / font.height.max(1);
-    let title_scale = scale_x.min(scale_y).clamp(1, 6);
-    let status_scale = (title_scale / 2).clamp(1, 2);
-
-    let title_width = title_unit_width * title_scale;
-    let title_height = font.height * title_scale;
-    let status_width = font.width * STATUS.len() as i64 * status_scale;
-
-    let mark_radius = (title_height * 28 / 100).max(6);
-    let gap_after_mark = (title_height * 30 / 100).max(8);
-    let gap_after_title = (title_height * 26 / 100).max(8);
-    let gap_after_line = (title_height * 30 / 100).max(8);
-    let line_height = (title_height / 28).clamp(2, 4);
-    let line_width = ((title_width * 85 / 100).max(status_width)).min(w * 86 / 100);
-    let segment_gap = (line_height * 2).max(4);
-    let segments = SplashStep::COUNT as i64;
-    let segment_width = ((line_width - segment_gap * (segments - 1)) / segments).max(1);
-    let line_width = segment_width * segments + segment_gap * (segments - 1);
-
-    let total = mark_radius * 2
-        + gap_after_mark
-        + title_height
-        + gap_after_title
-        + line_height
-        + gap_after_line
-        + font.height * status_scale;
-    let top = ((h - total) / 2).max(0);
-    let mark_center_y = top + mark_radius;
-    let title_top = mark_center_y + mark_radius + gap_after_mark;
-    let line_top = title_top + title_height + gap_after_title;
-    let status_top = line_top + line_height + gap_after_line;
-
-    Layout {
-        width: w,
-        mark_radius,
-        mark_center_y,
-        title_scale,
-        title_top,
-        title_left: ((w - title_width) / 2).max(0),
-        status_scale,
-        status_top,
-        status_left: ((w - status_width) / 2).max(0),
-        line_left: ((w - line_width) / 2).max(0),
-        line_top,
-        line_height,
-        segment_width,
-        segment_gap,
-    }
-}
-
-fn draw_mark(screen: &Screen, layout: &Layout) {
-    let cx = layout.width / 2;
-    let cy = layout.mark_center_y;
-    let radius = layout.mark_radius;
-    fill_diamond(screen, cx, cy, radius, ACCENT);
-    fill_diamond(screen, cx, cy, radius * 54 / 100, BACKGROUND);
-    fill_diamond(screen, cx, cy, radius * 22 / 100, ACCENT);
-}
-
-fn draw_progress(screen: &Screen, layout: &Layout, step: SplashStep) {
-    let reached = step.reached() as i64;
-    let mut index = 0i64;
-    while index < SplashStep::COUNT as i64 {
-        let left = layout.line_left + index * (layout.segment_width + layout.segment_gap);
-        let color = if index < reached {
-            ACCENT
-        } else {
-            TRACK_COLOR
-        };
-        fill_rect(
-            screen,
-            left,
-            layout.line_top,
-            layout.segment_width,
-            layout.line_height,
-            color,
-        );
-        index += 1;
-    }
-}
-
-fn draw_text(
-    screen: &Screen,
-    font: Font,
-    text: &[u8],
-    top: i64,
-    scale: i64,
-    color: u32,
-    left: i64,
-) {
-    let glyph_bytes = (font.width * font.height) as usize;
-    let mut column = 0i64;
-    for &byte in text {
-        if byte >= font.first && byte < font.first.saturating_add(font.count) {
-            let glyph = (byte - font.first) as usize;
-            let origin_x = left + column * font.width * scale;
-            let mut row = 0i64;
-            while row < font.height {
-                let mut x = 0i64;
-                while x < font.width {
-                    let index = glyph * glyph_bytes + (row * font.width + x) as usize;
-                    let alpha = font.pixels[index];
-                    if alpha != 0 {
-                        let blended = blend(BACKGROUND, color, alpha);
-                        fill_rect(
-                            screen,
-                            origin_x + x * scale,
-                            top + row * scale,
-                            scale,
-                            scale,
-                            blended,
-                        );
-                    }
-                    x += 1;
-                }
-                row += 1;
+fn fill_screen(screen: &Screen, rgb: u32) {
+    let raw = encode(screen, rgb);
+    let stride = screen.stride as u64;
+    let mut y = 0u32;
+    while y < screen.height {
+        let row = screen.base + y as u64 * stride * 4;
+        let mut x = 0u32;
+        while x < screen.stride {
+            let address = row + x as u64 * 4;
+            // SAFETY: `available` verified stride * height * 4 fits inside the
+            // surface length and the address space.
+            unsafe {
+                core::ptr::write_volatile(address as *mut u32, raw);
             }
+            x += 1;
         }
-        column += 1;
+        y += 1;
     }
 }
 
@@ -370,26 +555,6 @@ fn fill_diamond(screen: &Screen, cx: i64, cy: i64, radius: i64, rgb: u32) {
             }
         }
         dy += 1;
-    }
-}
-
-fn fill_screen(screen: &Screen, rgb: u32) {
-    let raw = encode(screen, rgb);
-    let stride = screen.stride as u64;
-    let mut y = 0u32;
-    while y < screen.height {
-        let row = screen.base + y as u64 * stride * 4;
-        let mut x = 0u32;
-        while x < screen.stride {
-            let address = row + x as u64 * 4;
-            // SAFETY: `available` verified stride * height * 4 fits inside
-            // both the surface length and the address space.
-            unsafe {
-                core::ptr::write_volatile(address as *mut u32, raw);
-            }
-            x += 1;
-        }
-        y += 1;
     }
 }
 

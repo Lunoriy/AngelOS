@@ -323,8 +323,8 @@ impl Terminal {
             pending: Rect::new(
                 0,
                 0,
-                columns as i32 * font8x16::WIDTH + 2 * PADDING,
-                rows as i32 * font8x16::HEIGHT + 2 * PADDING,
+                columns as i32 * gfx::font::MONO_WIDTH + 2 * PADDING,
+                rows as i32 * gfx::font::MONO_HEIGHT + 2 * PADDING,
             ),
             wrap_pending: false,
             utf8: text::Utf8Decoder::new(),
@@ -340,8 +340,8 @@ impl Terminal {
         scrollback_lines: u16,
         style: Style,
     ) -> Option<Terminal> {
-        let columns = (width - 2 * PADDING) / font8x16::WIDTH;
-        let rows = (height - 2 * PADDING) / font8x16::HEIGHT;
+        let columns = (width - 2 * PADDING) / gfx::font::MONO_WIDTH;
+        let rows = (height - 2 * PADDING) / gfx::font::MONO_HEIGHT;
         if columns <= 0 || rows <= 0 || columns > u16::MAX as i32 || rows > u16::MAX as i32 {
             return None;
         }
@@ -404,12 +404,12 @@ impl Terminal {
 
     /// Widget width in pixels: the grid plus the margin on both sides.
     pub fn width(&self) -> i32 {
-        self.columns as i32 * font8x16::WIDTH + 2 * PADDING
+        self.columns as i32 * gfx::font::MONO_WIDTH + 2 * PADDING
     }
 
     /// Widget height in pixels.
     pub fn height(&self) -> i32 {
-        self.rows as i32 * font8x16::HEIGHT + 2 * PADDING
+        self.rows as i32 * gfx::font::MONO_HEIGHT + 2 * PADDING
     }
 
     /// Row and column of the cursor.
@@ -420,10 +420,10 @@ impl Terminal {
     /// Rectangle of one cell in surface space.
     pub fn cell_rect(&self, row: u16, column: u16) -> Rect {
         Rect::new(
-            PADDING + column as i32 * font8x16::WIDTH,
-            PADDING + row as i32 * font8x16::HEIGHT,
-            font8x16::WIDTH,
-            font8x16::HEIGHT,
+            PADDING + column as i32 * gfx::font::MONO_WIDTH,
+            PADDING + row as i32 * gfx::font::MONO_HEIGHT,
+            gfx::font::MONO_WIDTH,
+            gfx::font::MONO_HEIGHT,
         )
     }
 
@@ -707,7 +707,7 @@ impl Terminal {
             start.x,
             start.y,
             end.right() - start.x,
-            font8x16::HEIGHT,
+            gfx::font::MONO_HEIGHT,
         )
     }
 
@@ -859,40 +859,46 @@ impl Terminal {
         if cell.ch == b' ' {
             return;
         }
-        let glyph = if font8x16::has_glyph(cell.ch) {
-            font8x16::glyph(cell.ch)
-        } else if let Some(glyph) = font8x16_ext::extended_glyph(cell.ch) {
-            glyph
-        } else if text::is_extended_slot(cell.ch) {
-            font8x16::glyph(b'?')
-        } else {
-            return;
-        };
         let ink = if inverse {
             self.style.background | 0xFF00_0000
         } else {
             colour
         };
-        for (row, bits) in glyph.iter().enumerate() {
-            if *bits == 0 {
-                continue;
-            }
-            let y = origin.y + row as i32;
-            if y < clip.y || y >= clip.bottom() {
-                continue;
-            }
-            let line = y as usize * surface.width as usize;
-            for column in 0..font8x16::WIDTH {
-                let mask = 1 << (font8x16::WIDTH - 1 - column);
-                if *bits as i32 & mask == 0 {
+        let mono = gfx::font::mono();
+        if font8x16::has_glyph(cell.ch) {
+            gfx::font::draw_byte(surface, mono, origin.x, origin.y, cell.ch, ink, clip);
+            return;
+        }
+        if let Some(glyph) = font8x16_ext::extended_glyph(cell.ch) {
+            // Box drawing and block glyphs stay on the 8x16 table and sit
+            // centred in the taller mono cell.
+            let ox = origin.x + (gfx::font::MONO_WIDTH - 8) / 2;
+            let oy = origin.y + (gfx::font::MONO_HEIGHT - 16) / 2;
+            for (row, bits) in glyph.iter().enumerate() {
+                if *bits == 0 {
                     continue;
                 }
-                let x = origin.x + column;
-                if x < clip.x || x >= clip.right() {
+                let y = oy + row as i32;
+                if y < clip.y || y >= clip.bottom() {
                     continue;
                 }
-                surface.pixels[line + x as usize] = ink;
+                let line = y as usize * surface.width as usize;
+                for column in 0..8 {
+                    let mask = 1 << (7 - column);
+                    if *bits as i32 & mask == 0 {
+                        continue;
+                    }
+                    let x = ox + column;
+                    if x < clip.x || x >= clip.right() {
+                        continue;
+                    }
+                    surface.pixels[line + x as usize] = ink;
+                }
             }
+            return;
+        }
+        if text::is_extended_slot(cell.ch) {
+            gfx::font::draw_byte(surface, mono, origin.x, origin.y, b'?', ink, clip);
         }
     }
 
@@ -915,15 +921,15 @@ impl Terminal {
         let grid = Rect::new(
             PADDING,
             PADDING,
-            self.columns as i32 * font8x16::WIDTH,
-            self.rows as i32 * font8x16::HEIGHT,
+            self.columns as i32 * gfx::font::MONO_WIDTH,
+            self.rows as i32 * gfx::font::MONO_HEIGHT,
         );
         let visible = grid.intersect(&clip);
         if visible.is_empty() {
             return None;
         }
-        let first = (visible.y - PADDING) / font8x16::HEIGHT;
-        let last = (visible.bottom() - 1 - PADDING) / font8x16::HEIGHT;
+        let first = (visible.y - PADDING) / gfx::font::MONO_HEIGHT;
+        let last = (visible.bottom() - 1 - PADDING) / gfx::font::MONO_HEIGHT;
         Some((
             first.clamp(0, self.rows as i32 - 1) as u16,
             last.clamp(0, self.rows as i32 - 1) as u16,

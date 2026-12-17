@@ -6,7 +6,7 @@ use core::fmt::Write;
 use crate::gfx;
 use crate::gfx::{Rect, Surface};
 use crate::settings::{self, Cursor, Page, Snapshot, DISPLAY_NOTE};
-use crate::terminal::font8x16;
+use crate::gfx::font;
 
 use super::{snapshot, BORDER, LIST_WIDTH, PAD, ROW_HEIGHT, TITLE, TITLE_HEIGHT};
 
@@ -50,17 +50,17 @@ fn paint(surface: &mut Surface, cursor: &Cursor, live: &Snapshot, note: &str) {
         gfx::CORNER_TOP_LEFT | gfx::CORNER_TOP_RIGHT,
         0xE030_3030,
     );
-    let title_width = TITLE.len() as i32 * font8x16::WIDTH;
+    let title_width = font::ui().text_width(TITLE);
     text(
         surface,
         BORDER + ((width - 2 * BORDER) - title_width) / 2,
-        BORDER + (TITLE_HEIGHT - font8x16::HEIGHT) / 2,
+        BORDER + (TITLE_HEIGHT - font::UI_LINE) / 2,
         TITLE,
         0xFFFF_FFFF,
     );
 
     let top = BORDER + TITLE_HEIGHT + PAD;
-    let list_height = height - top - PAD - 2 * font8x16::HEIGHT;
+    let list_height = height - top - PAD - 2 * font::UI_LINE;
     surface.fill_round_rect(
         Rect::new(BORDER + PAD, top, LIST_WIDTH - PAD, list_height),
         8,
@@ -69,11 +69,11 @@ fn paint(surface: &mut Surface, cursor: &Cursor, live: &Snapshot, note: &str) {
 
     // Left list: every page, in the order of `settings::PAGES`.
     for (index, entry) in settings::PAGES.iter().enumerate() {
-        let row_y = top + PAD + index as i32 * (font8x16::HEIGHT + 6);
+        let row_y = top + PAD + index as i32 * (font::UI_LINE + 6);
         let selected = index == cursor.page;
         if selected {
             surface.fill_round_rect(
-                Rect::new(BORDER + PAD, row_y - 3, LIST_WIDTH - PAD, font8x16::HEIGHT + 6),
+                Rect::new(BORDER + PAD, row_y - 3, LIST_WIDTH - PAD, font::UI_LINE + 6),
                 4,
                 accent.selection(),
             );
@@ -88,7 +88,7 @@ fn paint(surface: &mut Surface, cursor: &Cursor, live: &Snapshot, note: &str) {
     text(surface, left, top, settings::page_title(cursor.page()), gfx::tokens::PRIMARY);
     let rows = settings::controls(cursor.page());
     for (index, control) in rows.iter().enumerate() {
-        let row_y = top + font8x16::HEIGHT + 10 + index as i32 * ROW_HEIGHT;
+        let row_y = top + font::UI_LINE + 10 + index as i32 * ROW_HEIGHT;
         let selected = index == cursor.row;
         if selected {
             surface.fill_round_rect(
@@ -101,22 +101,22 @@ fn paint(surface: &mut Surface, cursor: &Cursor, live: &Snapshot, note: &str) {
         let value_ink = if selected { accent.selection() } else { gfx::tokens::DISABLED };
         text(surface, left, row_y, control.label, label_ink);
         let value = settings::value(control, live);
-        text(surface, left + PAD, row_y + font8x16::HEIGHT, &value, value_ink);
+        text(surface, left + PAD, row_y + font::UI_LINE, &value, value_ink);
     }
 
-    let note_y = top + font8x16::HEIGHT + 10 + rows.len() as i32 * ROW_HEIGHT + 4;
+    let note_y = top + font::UI_LINE + 10 + rows.len() as i32 * ROW_HEIGHT + 4;
     if cursor.page() == Page::Appearance {
         preview(surface, left, note_y, right_width, live);
     } else if cursor.page() == Page::Display {
         text(surface, left, note_y, DISPLAY_NOTE, gfx::tokens::SECONDARY);
     }
 
-    let status_y = height - PAD - 2 * font8x16::HEIGHT;
+    let status_y = height - PAD - 2 * font::UI_LINE;
     text(surface, left, status_y, note, gfx::tokens::SECONDARY);
     text(
         surface,
         left,
-        status_y + font8x16::HEIGHT,
+        status_y + font::UI_LINE,
         "up/down rows, left/right pages, Enter acts, Escape closes",
         gfx::tokens::DISABLED,
     );
@@ -125,7 +125,7 @@ fn paint(surface: &mut Surface, cursor: &Cursor, live: &Snapshot, note: &str) {
 /// The terminal transparency preview: the terminal background colour at the
 /// exact opacity the widget will use, with two sample lines on it.
 fn preview(surface: &mut Surface, x: i32, y: i32, width: i32, live: &Snapshot) {
-    let height = font8x16::HEIGHT * 2;
+    let height = font::UI_LINE * 2;
     let alpha = live.settings.terminal_opacity() as u32;
     let background = (alpha << 24) | (crate::terminal::DEFAULT_BACKGROUND & 0x00FF_FFFF);
     surface.fill_round_rect(Rect::new(x, y, width, height), 6, background);
@@ -138,28 +138,11 @@ fn preview(surface: &mut Surface, x: i32, y: i32, width: i32, live: &Snapshot) {
     );
     let mut line = String::new();
     let _ = write!(line, "{} % transparent", live.settings.transparency);
-    text(surface, x + 6, y + font8x16::HEIGHT, &line, 0xFFE6_E6E6);
+    text(surface, x + 6, y + font::UI_LINE, &line, 0xFFE6_E6E6);
 }
 
-/// One line of text with the terminal font. A byte the font does not have draws
-/// nothing, so the grid never shifts.
+/// One line of anti-aliased UI text. A byte the font does not have draws
+/// nothing, so the layout never shifts.
 fn text(surface: &mut Surface, x: i32, y: i32, line: &str, color: u32) {
-    let mut column = 0i32;
-    for byte in line.bytes() {
-        if font8x16::has_glyph(byte) {
-            let glyph = font8x16::glyph(byte);
-            for (row, bits) in glyph.iter().enumerate() {
-                if *bits == 0 {
-                    continue;
-                }
-                for pixel in 0..font8x16::WIDTH {
-                    let mask = 1 << (font8x16::WIDTH - 1 - pixel);
-                    if *bits as i32 & mask != 0 {
-                        surface.put(x + column * font8x16::WIDTH + pixel, y + row as i32, color);
-                    }
-                }
-            }
-        }
-        column += 1;
-    }
+    font::draw(surface, font::ui(), x, y, line, color);
 }

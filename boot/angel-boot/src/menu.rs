@@ -1,25 +1,28 @@
 //! Boot menu renderer and configuration parser.
 //!
-//! The menu is drawn from code with the shipped 13x15 font, in the same dark
-//! palette as the splash and login screens. Every entry point returns `false`
-//! or `None` on a bad surface or malformed font, so the loader can fall back to
-//! the normal start with no delay.
+//! The screen is split like the boot splash: the left third carries the live
+//! loader log on black, the right two thirds carry the banner, the three boot
+//! entries and the countdown. Text uses the anti-aliased Aileron atlases from
+//! `assets/font/` at their native size, so nothing is scaled block by block.
+//! Every entry point returns `false` or `None` on a bad surface or malformed
+//! font, so the loader can fall back to the normal start with no delay.
 
 use angel_bootinfo::Screen;
+use angel_splash::{self, Font};
 
-pub const BACKGROUND: u32 = 0x0008_0808;
+pub const BACKGROUND: u32 = 0x0000_0000;
 pub const ACCENT: u32 = 0x00F2_F2F2;
 const TITLE_COLOR: u32 = 0x00F2_F2F2;
 const ROW_TEXT: u32 = 0x00B0_B0B0;
 const MUTED: u32 = 0x0073_7373;
 const ROW_SELECTED: u32 = 0x0038_3838;
+const ROW_CARD: u32 = 0x0010_1010;
+const ROW_BORDER: u32 = 0x0030_3030;
 const TRACK: u32 = 0x0030_3030;
 
 const TITLE: &[u8] = b"AngelOS!";
+const SUBTITLE: &[u8] = b"Boot menu";
 const HINT: &[u8] = b"Arrow keys and Enter, or number keys 1-3";
-const FONT: &[u8] = include_bytes!("../../../assets/font/angel-13x15.fnt");
-const FONT_MAGIC: &[u8; 8] = b"ANGLFONT";
-const FONT_HEADER: usize = 12;
 
 const MIN_WIDTH: u32 = 480;
 const MIN_HEIGHT: u32 = 320;
@@ -53,6 +56,14 @@ impl BootMode {
             BootMode::Normal => "AngelOS!",
             BootMode::NoSplash => "AngelOS!, no splash",
             BootMode::Serial => "Serial console",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            BootMode::Normal => "Full splash and desktop",
+            BootMode::NoSplash => "Skip the boot animation",
+            BootMode::Serial => "Serial console on COM1",
         }
     }
 
@@ -168,136 +179,68 @@ pub fn available(screen: &Screen) -> bool {
     bytes <= screen.bytes && screen.base.checked_add(bytes).is_some()
 }
 
-#[derive(Clone, Copy)]
-struct Font {
-    width: i64,
-    height: i64,
-    first: u8,
-    count: u8,
-    pixels: &'static [u8],
-}
-
-fn load_font() -> Option<Font> {
-    if FONT.len() < FONT_HEADER || FONT[..8] != FONT_MAGIC[..] {
-        return None;
-    }
-    let width = FONT[8] as u32;
-    let height = FONT[9] as u32;
-    let first = FONT[10];
-    let count = FONT[11];
-    if width == 0 || height == 0 || count == 0 || width > 64 || height > 64 {
-        return None;
-    }
-    let expected = FONT_HEADER as u64 + count as u64 * width as u64 * height as u64;
-    if FONT.len() as u64 != expected {
-        return None;
-    }
-    Some(Font {
-        width: width as i64,
-        height: height as i64,
-        first,
-        count,
-        pixels: &FONT[FONT_HEADER..],
-    })
-}
-
 struct Layout {
-    scale: i64,
-    title_scale: i64,
-    mark_radius: i64,
-    mark_center_y: i64,
+    right: i64,
+    centre_x: i64,
     title_top: i64,
-    title_left: i64,
+    subtitle_top: i64,
     rows_top: i64,
     row_left: i64,
     row_width: i64,
     row_height: i64,
     row_gap: i64,
     hint_top: i64,
-    hint_left: i64,
-    hint_scale: i64,
     count_top: i64,
-    count_left: i64,
-    count_strip_top: i64,
     bar_top: i64,
     bar_left: i64,
     bar_segment: i64,
     bar_gap: i64,
     bar_height: i64,
+    bottom: i64,
 }
 
-fn layout(screen: &Screen, font: Font) -> Layout {
+fn layout(screen: &Screen, display: Font, ui: Font) -> Layout {
     let w = screen.width as i64;
     let h = screen.height as i64;
-    let scale = if h >= 600 && w >= 900 { 2 } else { 1 };
-    let title_scale = if h >= 600 && w >= 900 {
-        3
-    } else if w >= 480 {
-        2
-    } else {
-        1
-    };
-    let title_width = font.width * TITLE.len() as i64 * title_scale;
-    let title_height = font.height * title_scale;
-    let margin = (h * 7 / 100).max(8);
-    let mark_radius = (title_height * 24 / 100).max(6);
-    let mark_center_y = margin + mark_radius;
-    let title_top = mark_center_y + mark_radius + (title_height * 18 / 100).max(6);
-
-    let text_height = font.height * scale;
-    let row_height = text_height + 14 * scale;
-    let row_gap = 6 * scale;
-    let rows_top = title_top + title_height + (title_height * 42 / 100).max(14);
-    let longest = BootMode::NoSplash.title().len();
-    let row_width = (font.width * longest as i64 + 62) * scale;
-    let row_width = row_width.min(w - 16 * scale).max(font.width * 6 * scale);
-    let row_left = (w - row_width) / 2;
-
+    let left = (screen.width / 3) as i64;
+    let right = w;
+    let centre_x = left + (w - left) / 2;
+    let compact = h < 600 || w < 900;
+    let title_height = display.height;
+    let subtitle_height = ui.height;
+    let title_top = if compact { (h * 5 / 100).max(10) } else { (h * 8 / 100).max(20) };
+    let subtitle_top = title_top + title_height + 2;
+    let rows_top = subtitle_top + subtitle_height + if compact { 18 } else { 30 };
+    let row_width = ((right - left) * 76 / 100).clamp(300, 520);
+    let row_left = centre_x - row_width / 2;
+    let row_height = if compact { 42 } else { 54 };
+    let row_gap = if compact { 8 } else { 12 };
     let rows_bottom = rows_top + MODE_COUNT as i64 * row_height + (MODE_COUNT as i64 - 1) * row_gap;
-    let hint_top = rows_bottom + (20 * scale).max(10);
-    let hint_scale = if font.width * HINT.len() as i64 * scale + 8 <= w {
-        scale
-    } else {
-        1
-    };
-    let hint_width = font.width * HINT.len() as i64 * hint_scale;
-    let hint_left = ((w - hint_width) / 2).max(4);
-
-    let bar_height = (3 * scale).max(2);
-    let count_gap = (8 * scale).max(4);
-    let count_top = hint_top + text_height + (26 * scale).max(16);
-    let bar_top = count_top + text_height + count_gap;
-    let bar_segment = (38 * scale).max(18);
-    let bar_gap = (6 * scale).max(3);
-    let bar_width = (COUNTDOWN_SECONDS as i64) * bar_segment + (COUNTDOWN_SECONDS as i64 - 1) * bar_gap;
-    let bar_left = ((w - bar_width) / 2).max(4);
-    let count_text = b"Starting in 5 s";
-    let count_width = font.width * count_text.len() as i64 * scale;
-    let count_left = ((w - count_width) / 2).max(4);
-
+    let hint_top = rows_bottom + if compact { 14 } else { 24 };
+    let count_top = hint_top + ui.height + if compact { 8 } else { 16 };
+    let bar_height = if compact { 3 } else { 4 };
+    let bar_top = count_top + ui.height + 10;
+    let bar_segment = if compact { 30 } else { 44 };
+    let bar_gap = if compact { 5 } else { 8 };
+    let bar_width = COUNTDOWN_SECONDS as i64 * bar_segment + (COUNTDOWN_SECONDS as i64 - 1) * bar_gap;
     Layout {
-        scale,
-        title_scale,
-        mark_radius,
-        mark_center_y,
+        right,
+        centre_x,
         title_top,
-        title_left: ((w - title_width) / 2).max(0),
+        subtitle_top,
         rows_top,
         row_left,
         row_width,
         row_height,
         row_gap,
         hint_top,
-        hint_left,
-        hint_scale,
         count_top,
-        count_left,
-        count_strip_top: (count_top - 6 * scale).max(0),
         bar_top,
-        bar_left,
+        bar_left: centre_x - bar_width / 2,
         bar_segment,
         bar_gap,
         bar_height,
+        bottom: h,
     }
 }
 
@@ -307,63 +250,110 @@ pub fn draw(screen: &Screen, selected: usize, remaining_secs: u32, stopped: bool
     if !available(screen) {
         return false;
     }
-    let Some(font) = load_font() else {
+    let display = angel_splash::display_font();
+    let ui = angel_splash::ui_font();
+    let mono = angel_splash::mono_font();
+    if display.width == 0 || ui.width == 0 || mono.width == 0 {
         return false;
-    };
-    let layout = layout(screen, font);
+    }
+    let layout = layout(screen, display, ui);
     fill_screen(screen, BACKGROUND);
-    draw_mark(screen, &layout);
-    draw_text(
+    // Left third: live loader log.
+    let _ = angel_splash::draw_log_panel(screen);
+    // Right region background stays black; banner and entries are drawn on top.
+    let title_width = angel_splash::text_width(display, TITLE);
+    angel_splash::draw_text(
         screen,
-        font,
+        display,
         TITLE,
-        layout.title_left,
+        layout.centre_x - title_width / 2,
         layout.title_top,
-        layout.title_scale,
         TITLE_COLOR,
         BACKGROUND,
+        layout.right - 8,
+        layout.bottom,
     );
-    // Short accent rule under the title.
-    let rule_width = (layout.scale * 56).max(28);
-    let rule_height = (layout.scale * 2).max(1);
-    let rule_left = ((screen.width as i64 - rule_width) / 2).max(0);
-    let rule_top = layout.title_top + font.height * layout.title_scale + 4;
-    fill_rect(screen, rule_left, rule_top, rule_width, rule_height, ACCENT);
+    let subtitle_width = angel_splash::text_width(ui, SUBTITLE);
+    angel_splash::draw_text(
+        screen,
+        ui,
+        SUBTITLE,
+        layout.centre_x - subtitle_width / 2,
+        layout.subtitle_top,
+        MUTED,
+        BACKGROUND,
+        layout.right - 8,
+        layout.bottom,
+    );
 
     let mut index = 0usize;
     while index < MODE_COUNT {
         let top = layout.rows_top + index as i64 * (layout.row_height + layout.row_gap);
         let is_selected = index == selected;
+        let fill = if is_selected { ROW_SELECTED } else { ROW_CARD };
+        let border = if is_selected { ACCENT } else { ROW_BORDER };
+        paint_round_card(screen, layout.row_left, top, layout.row_width, layout.row_height, 10, fill, border);
         if is_selected {
-            fill_rect(screen, layout.row_left, top, layout.row_width, layout.row_height, ROW_SELECTED);
-            let bar_width = (5 * layout.scale).max(3);
-            fill_rect(screen, layout.row_left, top, bar_width, layout.row_height, ACCENT);
+            let bar_width = 4;
+            fill_rect(screen, layout.row_left, top + 10, bar_width, layout.row_height - 20, ACCENT);
         }
         let mode = BootMode::from_index(index);
         if let Some(mode) = mode {
             let text_color = if is_selected { ACCENT } else { ROW_TEXT };
-            let row_bg = if is_selected { ROW_SELECTED } else { BACKGROUND };
-            let text_left = layout.row_left + 18 * layout.scale;
-            let text_top = top + (layout.row_height - font.height * layout.scale) / 2;
-            draw_text(screen, font, mode.title().as_bytes(), text_left, text_top, layout.scale, text_color, row_bg);
+            let text_left = layout.row_left + 22;
+            let title_top = top + 4;
+            angel_splash::draw_text(
+                screen,
+                ui,
+                mode.title().as_bytes(),
+                text_left,
+                title_top,
+                text_color,
+                fill,
+                layout.row_left + layout.row_width - 48,
+                top + layout.row_height,
+            );
+            angel_splash::draw_text(
+                screen,
+                mono,
+                mode.description().as_bytes(),
+                text_left,
+                title_top + ui.height - 2,
+                if is_selected { ROW_TEXT } else { MUTED },
+                fill,
+                layout.row_left + layout.row_width - 48,
+                top + layout.row_height,
+            );
             let number = [b'1' + index as u8];
-            let number_left = layout.row_left + layout.row_width - 20 * layout.scale;
-            draw_text(screen, font, &number, number_left, text_top, layout.scale, text_color, row_bg);
+            let number_width = angel_splash::text_width(ui, &number);
+            angel_splash::draw_text(
+                screen,
+                ui,
+                &number,
+                layout.row_left + layout.row_width - 20 - number_width,
+                title_top + (layout.row_height - 4 - ui.height) / 2,
+                text_color,
+                fill,
+                layout.row_left + layout.row_width - 8,
+                top + layout.row_height,
+            );
         }
         index += 1;
     }
 
-    draw_text(
+    let hint_width = angel_splash::text_width(mono, HINT);
+    angel_splash::draw_text(
         screen,
-        font,
+        mono,
         HINT,
-        layout.hint_left,
+        layout.centre_x - hint_width / 2,
         layout.hint_top,
-        layout.hint_scale,
         MUTED,
         BACKGROUND,
+        layout.right - 8,
+        layout.bottom,
     );
-    paint_countdown(screen, font, &layout, remaining_secs, stopped);
+    paint_countdown(screen, &layout, ui, mono, remaining_secs, stopped);
     true
 }
 
@@ -372,44 +362,54 @@ pub fn draw_countdown(screen: &Screen, remaining_secs: u32, stopped: bool) -> bo
     if !available(screen) {
         return false;
     }
-    let Some(font) = load_font() else {
+    let display = angel_splash::display_font();
+    let ui = angel_splash::ui_font();
+    let mono = angel_splash::mono_font();
+    if display.width == 0 || ui.width == 0 || mono.width == 0 {
         return false;
-    };
-    let layout = layout(screen, font);
-    paint_countdown(screen, font, &layout, remaining_secs, stopped);
+    }
+    let layout = layout(screen, display, ui);
+    paint_countdown(screen, &layout, ui, mono, remaining_secs, stopped);
     true
 }
 
-fn paint_countdown(screen: &Screen, font: Font, layout: &Layout, remaining_secs: u32, stopped: bool) {
-    let strip_height = (screen.height as i64 - layout.count_strip_top).max(0);
-    fill_rect(screen, 0, layout.count_strip_top, screen.width as i64, strip_height, BACKGROUND);
+fn paint_countdown(
+    screen: &Screen,
+    layout: &Layout,
+    ui: Font,
+    mono: Font,
+    remaining_secs: u32,
+    stopped: bool,
+) {
+    let right = layout.right;
+    let strip_top = layout.count_top - 6;
+    fill_rect(screen, (screen.width / 3) as i64, strip_top, right - (screen.width / 3) as i64,
+        screen.height as i64 - strip_top, BACKGROUND);
     let count_text: &[u8];
     let mut text = [0u8; 24];
     if stopped {
         count_text = b"Countdown stopped";
     } else {
-        let mut value = remaining_secs.min(COUNTDOWN_SECONDS);
+        let value = remaining_secs.min(COUNTDOWN_SECONDS).max(1);
         text[..12].copy_from_slice(b"Starting in ");
-        if value == 0 {
-            value = 1;
-        }
         text[12] = b'0' + value as u8;
         text[13] = b' ';
         text[14] = b's';
         count_text = &text[..15];
     }
-    let text_width = font.width * count_text.len() as i64 * layout.scale;
-    let text_left = ((screen.width as i64 - text_width) / 2).max(4);
-    draw_text(
+    let width = angel_splash::text_width(ui, count_text);
+    angel_splash::draw_text(
         screen,
-        font,
+        ui,
         count_text,
-        text_left,
+        layout.centre_x - width / 2,
         layout.count_top,
-        layout.scale,
         ACCENT,
         BACKGROUND,
+        right - 8,
+        layout.bottom,
     );
+    let _ = mono;
     let mut index = 0u32;
     while index < COUNTDOWN_SECONDS {
         let left = layout.bar_left + index as i64 * (layout.bar_segment + layout.bar_gap);
@@ -420,54 +420,64 @@ fn paint_countdown(screen: &Screen, font: Font, layout: &Layout, remaining_secs:
     }
 }
 
-fn draw_mark(screen: &Screen, layout: &Layout) {
-    let cx = screen.width as i64 / 2;
-    fill_diamond(screen, cx, layout.mark_center_y, layout.mark_radius, ACCENT);
-    fill_diamond(screen, cx, layout.mark_center_y, layout.mark_radius * 54 / 100, BACKGROUND);
-    fill_diamond(screen, cx, layout.mark_center_y, layout.mark_radius * 22 / 100, ACCENT);
-}
-
-fn draw_text(
+fn paint_round_card(
     screen: &Screen,
-    font: Font,
-    text: &[u8],
     left: i64,
     top: i64,
-    scale: i64,
-    color: u32,
-    background: u32,
+    width: i64,
+    height: i64,
+    radius: i64,
+    fill: u32,
+    border: u32,
 ) {
-    let glyph_bytes = (font.width * font.height) as usize;
-    let mut column = 0i64;
-    for &byte in text {
-        if byte >= font.first && byte < font.first.saturating_add(font.count) {
-            let glyph = (byte - font.first) as usize;
-            let origin_x = left + column * font.width * scale;
-            let mut row = 0i64;
-            while row < font.height {
-                let mut x = 0i64;
-                while x < font.width {
-                    let index = glyph * glyph_bytes + (row * font.width + x) as usize;
-                    if let Some(&alpha) = font.pixels.get(index) {
-                        if alpha != 0 {
-                            let blended = blend(background, color, alpha);
-                            fill_rect(
-                                screen,
-                                origin_x + x * scale,
-                                top + row * scale,
-                                scale,
-                                scale,
-                                blended,
-                            );
-                        }
-                    }
-                    x += 1;
-                }
-                row += 1;
-            }
-        }
-        column += 1;
+    if width <= 0 || height <= 0 {
+        return;
     }
+    let radius = radius.min(width / 2).min(height / 2);
+    let raw_fill = encode(screen, fill);
+    let raw_border = encode(screen, border);
+    let mut dy = 0i64;
+    while dy < height {
+        let inset = corner_inset(dy, height, radius);
+        let start = left + inset;
+        let end = left + width - inset;
+        let edge = dy == 0 || dy == height - 1 || inset != corner_inset(dy - 1, height, radius)
+            || inset != corner_inset(dy + 1, height, radius);
+        let mut x = start;
+        while x < end {
+            if x >= 0 && x < screen.width as i64 {
+                let pixel = if edge && (x == start || x == end - 1) { raw_border } else { raw_fill };
+                write_pixel(screen, x as u32, (top + dy) as u32, pixel);
+            }
+            x += 1;
+        }
+        dy += 1;
+    }
+}
+
+/// Horizontal inset of a rounded corner at row `y`, using a quarter-circle
+/// approximation with a final 1 px step for the anti-aliased look.
+fn corner_inset(y: i64, height: i64, radius: i64) -> i64 {
+    if radius <= 0 {
+        return 0;
+    }
+    let from_edge = if y < radius {
+        radius - y
+    } else if y >= height - radius {
+        y - (height - radius) + 1
+    } else {
+        return 0;
+    };
+    let value = radius * radius - from_edge * from_edge;
+    if value <= 0 {
+        return radius;
+    }
+    // Integer square root of value, subtract from radius for the inset.
+    let mut root = 0i64;
+    while (root + 1) * (root + 1) <= value {
+        root += 1;
+    }
+    radius - root
 }
 
 fn fill_rect(screen: &Screen, left: i64, top: i64, width: i64, height: i64, rgb: u32) {
@@ -485,29 +495,6 @@ fn fill_rect(screen: &Screen, left: i64, top: i64, width: i64, height: i64, rgb:
             x += 1;
         }
         y += 1;
-    }
-}
-
-fn fill_diamond(screen: &Screen, cx: i64, cy: i64, radius: i64, rgb: u32) {
-    if radius <= 0 {
-        return;
-    }
-    let raw = encode(screen, rgb);
-    let mut dy = -radius;
-    while dy <= radius {
-        let half = radius - dy.abs();
-        let y = cy + dy;
-        if y >= 0 && y < screen.height as i64 {
-            let mut x = cx - half;
-            let end = cx + half;
-            while x <= end {
-                if x >= 0 && x < screen.width as i64 {
-                    write_pixel(screen, x as u32, y as u32, raw);
-                }
-                x += 1;
-            }
-        }
-        dy += 1;
     }
 }
 
@@ -541,18 +528,6 @@ fn write_pixel(screen: &Screen, x: u32, y: u32, raw: u32) {
     unsafe {
         core::ptr::write_volatile((screen.base + offset) as *mut u32, raw);
     }
-}
-
-fn blend(background: u32, foreground: u32, alpha: u8) -> u32 {
-    if alpha == 255 {
-        return foreground & 0x00FF_FFFF;
-    }
-    let base = alpha as u32;
-    let inverse = 255 - base;
-    let red = ((((foreground >> 16) & 0xFF) * base + ((background >> 16) & 0xFF) * inverse + 127) / 255) & 0xFF;
-    let green = ((((foreground >> 8) & 0xFF) * base + ((background >> 8) & 0xFF) * inverse + 127) / 255) & 0xFF;
-    let blue = (((foreground & 0xFF) * base + (background & 0xFF) * inverse + 127) / 255) & 0xFF;
-    (red << 16) | (green << 8) | blue
 }
 
 fn encode(screen: &Screen, rgb: u32) -> u32 {

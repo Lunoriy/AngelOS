@@ -73,10 +73,14 @@ fn widget(columns: u16, rows: u16) -> Terminal {
 #[test]
 fn the_grid_follows_the_surface_size() {
     let widget = Terminal::for_surface(720, 400, 16, Style::DEFAULT).expect("terminal");
-    assert_eq!(widget.columns(), 88);
-    assert_eq!(widget.rows(), 24);
-    assert_eq!(widget.width(), 88 * 8 + 16);
-    assert_eq!(widget.height(), 24 * 16 + 16);
+    let cell_w = gfx::font::MONO_WIDTH;
+    let cell_h = gfx::font::MONO_HEIGHT;
+    let columns = (720 - 16) / cell_w;
+    let rows = (400 - 16) / cell_h;
+    assert_eq!(widget.columns() as i32, columns);
+    assert_eq!(widget.rows() as i32, rows);
+    assert_eq!(widget.width(), columns * cell_w + 16);
+    assert_eq!(widget.height(), rows * cell_h + 16);
     // A surface smaller than one cell has no grid at all.
     assert!(Terminal::for_surface(8, 8, 0, Style::DEFAULT).is_none());
     assert!(Terminal::new(0, 4, 0, Style::DEFAULT).is_none());
@@ -86,7 +90,7 @@ fn the_grid_follows_the_surface_size() {
 fn tile_resize_keeps_visible_text() {
     let mut original = widget(8, 4);
     original.write_str("first\r\nsecond\r\nthird");
-    let narrower = original.resized(6 * 8 + 16, 3 * 16 + 16).unwrap();
+    let narrower = original.resized(6 * gfx::font::MONO_WIDTH + 16, 3 * gfx::font::MONO_HEIGHT + 16).unwrap();
     assert_eq!(narrower.columns(), 6);
     assert_eq!(narrower.rows(), 3);
     assert!((0..narrower.rows()).any(|row| narrower.row_text(row).starts_with("third")));
@@ -243,11 +247,13 @@ fn rounded_corner_coverage_on_a_three_by_three_grid() {
 /// pixel, or a panel and the terminal on it would have two edge qualities.
 #[test]
 fn the_corner_sampling_matches_the_compositors_panel() {
-    // A 3x1 grid is 40x32 pixels, the size of the reference rectangle.
-    let mut reference = Compositor::new(40, 32, DESKTOP).expect("back buffer");
-    let reference_id = reference.add_surface(40, 32).expect("surface");
+    // A 3x1 grid at the current cell size.
+    let width = 3 * gfx::font::MONO_WIDTH + 16;
+    let height = gfx::font::MONO_HEIGHT + 16;
+    let mut reference = Compositor::new(width, height, DESKTOP).expect("back buffer");
+    let reference_id = reference.add_surface(width, height).expect("surface");
     if let Some(surface) = reference.surface_mut(reference_id) {
-        surface.fill_round_rect(Rect::new(0, 0, 40, 32), 6, 0xFF33_6699);
+        surface.fill_round_rect(Rect::new(0, 0, width, height), 6, 0xFF33_6699);
     }
     let style = Style { background: 0x0033_6699, opacity: 255, radius: 6, ..Style::DEFAULT };
     let mut widget = Terminal::new(3, 1, 0, style).expect("terminal");
@@ -256,8 +262,8 @@ fn the_corner_sampling_matches_the_compositors_panel() {
     let ours = compositor.surface(id).expect("surface");
     let theirs = reference.surface(reference_id).expect("surface");
     assert_eq!((ours.width, ours.height), (theirs.width, theirs.height));
-    for y in 0..32 {
-        for x in 0..40 {
+    for y in 0..height {
+        for x in 0..width {
             assert_eq!(
                 ours.pixel(x, y),
                 theirs.pixel(x, y),
@@ -301,10 +307,10 @@ fn a_half_transparent_background_blends_over_a_known_colour() {
     let expected = blend(DESKTOP, 0x8080_4020);
     assert_eq!(compositor.back_pixel(10, 10), Some(expected));
     assert_ne!(expected, DESKTOP);
-    // Text is opaque: it is the text colour itself, not a blend.
+    // Text is opaque at full coverage: it is the text colour itself, not a blend.
     let mut ink = None;
-    for y in 8..24 {
-        for x in 8..24 {
+    for y in 8..8 + gfx::font::MONO_HEIGHT {
+        for x in 8..8 + 2 * gfx::font::MONO_WIDTH {
             if compositor.back_pixel(x, y) == Some(style.text | 0xFF00_0000) {
                 ink = Some((x, y));
             }
@@ -352,18 +358,25 @@ fn glyphs_are_written_opaque() {
     let (compositor, id) = surface_of(&terminal);
     let surface = compositor.surface(id).expect("surface");
     let text = Style::DEFAULT.text | 0xFF00_0000;
+    let blank_x = 8 + 5 * gfx::font::MONO_WIDTH + 2;
+    let background = surface.pixel(blank_x, 9);
     let mut ink = 0;
-    for y in 0..32 {
-        for x in 0..48 {
-            if surface.pixel(x, y) == text {
+    let mut partial = 0;
+    for y in 8..8 + gfx::font::MONO_HEIGHT {
+        for x in 8..8 + gfx::font::MONO_WIDTH {
+            let pixel = surface.pixel(x, y);
+            if pixel == text {
                 ink += 1;
+            } else if pixel != background && (pixel & 0x00FF_FFFF) != (background & 0x00FF_FFFF) && (pixel & 0x00FF_FFFF) != 0 {
+                partial += 1;
             }
         }
     }
-    // 'H' has three vertical strokes and one crossbar: more than a few pixels.
-    assert!(ink > 20, "expected the H glyph, found {} ink pixels", ink);
-    // The cell is otherwise the background at the widget opacity, nothing else.
-    assert_eq!((surface.pixel(9, 9) >> 24) as u8, DEFAULT_OPACITY);
+    // 'H' has full-coverage stroke pixels and anti-aliased edge pixels.
+    assert!(ink >= 10, "expected the H glyph, found {} ink pixels", ink);
+    assert!(partial > 10, "expected anti-aliased edges, found {} pixels", partial);
+    // An empty cell is the background at the widget opacity, nothing else.
+    assert_eq!((background >> 24) as u8, DEFAULT_OPACITY);
 }
 
 /// Inverse video swaps text and background inside one cell, and the attribute
@@ -392,10 +405,11 @@ fn the_selection_uses_the_accent_colour() {
     );
     let compositor = compose_widget(&terminal);
     // Row 1 is blank, so the selected cells hold nothing but the fill.
-    let pixel = compositor.back_pixel(8 + 8 + 4, 8 + 16 + 4).expect("pixel");
+    let x = 8 + gfx::font::MONO_WIDTH + 4;
+    let pixel = compositor.back_pixel(x, 8 + gfx::font::MONO_HEIGHT + 4).expect("pixel");
     assert_eq!(pixel, blend(DESKTOP, expected_surface));
     // The same column one row down is plain background.
-    let plain = compositor.back_pixel(8 + 8 + 4, 8 + 32 + 4).expect("pixel");
+    let plain = compositor.back_pixel(x, 8 + 2 * gfx::font::MONO_HEIGHT + 4).expect("pixel");
     assert_eq!(plain, blend(DESKTOP, 0xE010_1010));
 }
 
@@ -408,16 +422,18 @@ fn the_cursor_damage_rectangle_is_one_cell() {
     terminal.write_str("a");
     assert_eq!(terminal.cursor(), (0, 1));
     // Cells 0 and 1 of row 0: two cells wide, one cell high.
-    assert_eq!(terminal.damage(), Rect::new(8, 8, 16, 16));
+    let w = gfx::font::MONO_WIDTH;
+    let h = gfx::font::MONO_HEIGHT;
+    assert_eq!(terminal.damage(), Rect::new(8, 8, 2 * w, h));
     terminal.take_damage();
     let blink = terminal.toggle_cursor();
-    assert_eq!(blink, Rect::new(16, 8, 8, 16));
+    assert_eq!(blink, Rect::new(8 + w, 8, w, h));
     assert_eq!(terminal.damage(), blink);
     assert!(!terminal.cursor_visible());
     // Nothing to damage when the state does not change.
     assert_eq!(terminal.set_cursor_visible(false), Rect::EMPTY);
     let blink = terminal.set_cursor_visible(true);
-    assert_eq!(blink, Rect::new(16, 8, 8, 16));
+    assert_eq!(blink, Rect::new(8 + w, 8, w, h));
 }
 
 /// The cursor is drawn in the accent colour, on top of the glyph in its cell.
@@ -440,13 +456,13 @@ fn the_bar_cursor_covers_two_pixels() {
     let mut terminal = Terminal::new(4, 1, 0, style).expect("terminal");
     terminal.write_str("ab");
     let rect = terminal.cursor_rect();
-    assert_eq!(rect, Rect::new(8 + 2 * 8, 8, 2, 16));
+    assert_eq!(rect, Rect::new(8 + 2 * gfx::font::MONO_WIDTH, 8, 2, gfx::font::MONO_HEIGHT));
     let compositor = compose_widget(&terminal);
     let accent = DEFAULT_ACCENT | 0xFF00_0000;
-    assert_eq!(compositor.back_pixel(24, 10), Some(accent));
-    assert_eq!(compositor.back_pixel(25, 10), Some(accent));
+    assert_eq!(compositor.back_pixel(8 + 2 * gfx::font::MONO_WIDTH, 10), Some(accent));
+    assert_eq!(compositor.back_pixel(8 + 2 * gfx::font::MONO_WIDTH + 1, 10), Some(accent));
     // The rest of the cell is not the cursor.
-    assert_ne!(compositor.back_pixel(28, 10), Some(accent));
+    assert_ne!(compositor.back_pixel(8 + 3 * gfx::font::MONO_WIDTH, 10), Some(accent));
 }
 
 // ---------------------------------------------------------------------------
@@ -478,6 +494,35 @@ fn the_font_covers_every_printable_character() {
     assert!(!font8x16::has_glyph(0x7F));
     // A byte outside the table returns a blank cell, never a stray read.
     assert_eq!(font8x16::glyph(0xC3), [0u8; 16]);
+}
+
+/// The high-resolution atlases cover the same printable range, carry smooth
+/// coverage values and have a usable advance for every glyph.
+#[test]
+fn high_resolution_font_has_smooth_coverage_and_advances() {
+    for font in [gfx::font::ui(), gfx::font::mono(), gfx::font::display()] {
+        assert!(font.width > 8 && font.height > 16);
+        assert_eq!(font.count, 95);
+        assert!(font.text_width("AngelOS!") > 0);
+        for code in 33..=126u8 {
+            assert!(font.cell_width(code) > 0, "glyph {} has no advance", code as char);
+        }
+    }
+    // Anti-aliasing: the body atlas uses partial coverage, not just 0 and 255.
+    let text = gfx::font::ui().text_width("Hamburgefonstiv");
+    assert!(text > 60);
+    let mut compositor = gfx::Compositor::new(240, 40, DESKTOP).unwrap();
+    let id = compositor.add_surface(240, 40).unwrap();
+    if let Some(surface) = compositor.surface_mut(id) {
+        surface.fill_rect(Rect::new(0, 0, 240, 40), 0xFF00_0000);
+        gfx::font::draw(surface, gfx::font::ui(), 4, 6, "AngelOS! 0123", 0xFFF2_F2F2);
+        let mut partial = 0;
+        for &pixel in &surface.pixels {
+            let value = pixel & 0xFF;
+            if value > 8 && value < 247 { partial += 1; }
+        }
+        assert!(partial > 20, "expected anti-aliased pixels, got {}", partial);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -512,7 +557,7 @@ fn render_a_preview_image() {
          docs  kernel  scripts  tests\r\n\
          $ cat notes.txt\r\n\
          background 88 % | corners 12 px | cursor #FFFFFF\r\n\
-         font 8x16, ASCII 32..126 | scrollback 512 lines\r\n\
+         font 13x20 anti-aliased, ASCII 32..126 | scrollback 512 lines\r\n\
          $ _",
     );
     let mut compositor = Compositor::new(752, 432, DESKTOP).expect("back buffer");

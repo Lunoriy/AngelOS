@@ -97,6 +97,7 @@ pub fn cycles_to_us(cycles: u64) -> u64 {
 
 mod geometry;
 pub use geometry::*;
+pub mod font;
 pub mod output;
 #[cfg(any(target_os = "none", target_os = "uefi"))]
 pub mod bochs;

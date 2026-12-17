@@ -24,15 +24,15 @@ pub const MARGIN: i32 = 32;
 /// Width of the window, capped by the screen.
 pub const WINDOW_WIDTH: i32 = 620;
 /// Height of the window, capped by the screen.
-pub const WINDOW_HEIGHT: i32 = 560;
+pub const WINDOW_HEIGHT: i32 = 640;
 /// Width of the border, in pixels.
 pub const BORDER: i32 = 2;
 /// Height of the title bar, in pixels.
-pub const TITLE_HEIGHT: i32 = 26;
+pub const TITLE_HEIGHT: i32 = 30;
 /// Width of the page list on the left, in pixels.
 pub const LIST_WIDTH: i32 = 150;
 /// Height of one row, in pixels: a label line and a value line.
-pub const ROW_HEIGHT: i32 = 34;
+pub const ROW_HEIGHT: i32 = 42;
 /// Padding inside the window, in pixels.
 pub const PAD: i32 = 10;
 /// Corner radius of the window, in pixels.
