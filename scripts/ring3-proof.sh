@@ -21,7 +21,7 @@
 # R3HELLO.ELF, R3FAULT.ELF, R3PRIV.ELF, R3CAT.ELF and R3HEAP.ELF in its root.
 #
 # Output: build/ring3-proof/serial.log (raw), serial-clean.log (ANSI stripped)
-#         docs/images/ring3-proof-serial.log (stripped serial log)
+#         docs/images/ring3-proof-serial.log (stripped ring-3 session excerpt)
 #         docs/images/ring3-proof.png (framebuffer screenshot of the session)
 #
 # Requires QEMU + OVMF (scripts/emulator-env.sh), parted, dosfstools, mtools
@@ -268,7 +268,7 @@ then
 fi
 
 sed 's/\x1b\[[0-9;]*m//g' "$LOG" >"$CLEAN"
-cp -f "$CLEAN" "$SERIAL_DOC"
+sed -n '/write \/tmp\/r3src/,$p' "$CLEAN" >"$SERIAL_DOC"
 
 python3 - "$SHOT" "$PNG" <<'PY'
 import pathlib, sys
