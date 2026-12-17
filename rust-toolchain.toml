@@ -1,9 +1,0 @@
-[toolchain]
-channel = "stable"
-# Both targets are needed for a working tree:
-#   x86_64-unknown-none  the freestanding kernel (kernel/src)
-#   x86_64-unknown-uefi  the UEFI loader and installer (boot/)
-# `cargo build` in a fresh clone uses this file, so rustup installs the missing
-# targets on the first invocation. Without the second entry the kernel build
-# fails with "can't find crate for `core`" until a target is added by hand.
-targets = ["x86_64-unknown-uefi", "x86_64-unknown-none"]
