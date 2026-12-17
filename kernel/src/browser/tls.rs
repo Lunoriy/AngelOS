@@ -962,6 +962,43 @@ impl Client {
         Ok(())
     }
 
+    /// Send raw HTTP request bytes and read until `stop` accepts the response,
+    /// the peer closes, or `max` bytes arrived. Reuses the encrypted TLS 1.3
+    /// session of this client.
+    pub fn request<T: Transport>(
+        &mut self,
+        transport: &mut T,
+        raw: &[u8],
+        stop: &dyn Fn(&[u8]) -> bool,
+        max: usize,
+    ) -> Result<Vec<u8>, TlsError> {
+        if self.certificate_sha256.is_none() || self.closed {
+            return Err(TlsError::BadHandshake);
+        }
+        self.send_encrypted(transport, CONTENT_APPLICATION_DATA, raw)?;
+        let mut response = Vec::new();
+        while !self.closed && response.len() < max {
+            if !self.plaintext.is_empty() {
+                let take = (max - response.len()).min(self.plaintext.len());
+                response.extend_from_slice(&self.plaintext[..take]);
+                self.plaintext.drain(..take);
+                if stop(&response) {
+                    break;
+                }
+                continue;
+            }
+            match self.receive_once(transport) {
+                Ok(()) => {}
+                Err(TlsError::Io) => break,
+                Err(error) => return Err(error),
+            }
+        }
+        if response.is_empty() {
+            return Err(TlsError::Io);
+        }
+        Ok(response)
+    }
+
     /// Send the request and read the response until `stop` accepts it, the peer
     /// closes, or `max` bytes arrived.
     pub fn get<T: Transport>(

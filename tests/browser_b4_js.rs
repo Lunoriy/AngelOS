@@ -15,10 +15,14 @@ mod terminal {
 mod address;
 #[path = "../kernel/src/browser/chrome.rs"]
 mod chrome;
+#[path = "../kernel/src/browser/cookies.rs"]
+mod cookies;
 #[path = "../kernel/src/browser/css.rs"]
 mod css;
 #[path = "../kernel/src/browser/html.rs"]
 mod html;
+#[path = "../kernel/src/browser/http.rs"]
+mod http;
 #[path = "../kernel/src/browser/image.rs"]
 mod image;
 #[path = "../kernel/src/browser/js/mod.rs"]

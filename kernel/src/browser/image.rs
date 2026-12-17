@@ -9,6 +9,11 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
+#[path = "jpeg.rs"]
+mod jpeg;
+#[path = "gif.rs"]
+mod gif;
+
 pub const MAX_DIMENSION: u32 = 2048;
 pub const MAX_PIXELS: usize = 1_000_000;
 const MAX_INFLATE: usize = 8 * 1024 * 1024;
@@ -51,9 +56,21 @@ pub fn decode(bytes: &[u8]) -> Result<Image, ImageError> {
         decode_png(bytes)
     } else if bytes.starts_with(b"BM") {
         decode_bmp(bytes)
+    } else if bytes.starts_with(&[0xff, 0xd8]) {
+        jpeg::decode_jpeg(bytes)
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        gif::decode_gif(bytes)
     } else {
         Err(ImageError::Unsupported)
     }
+}
+
+pub fn decode_jpeg(bytes: &[u8]) -> Result<Image, ImageError> {
+    jpeg::decode_jpeg(bytes)
+}
+
+pub fn decode_gif(bytes: &[u8]) -> Result<Image, ImageError> {
+    gif::decode_gif(bytes)
 }
 
 // ---------------------------------------------------------------------------
@@ -282,7 +299,7 @@ fn be_u32(data: &[u8], offset: usize) -> Option<u32> {
     Some(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
-fn crc32(data: &[u8]) -> u32 {
+pub(crate) fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xffff_ffffu32;
     for &byte in data {
         crc ^= byte as u32;
@@ -896,6 +913,49 @@ pub fn inflate_zlib(data: &[u8], max_out: usize) -> Result<Vec<u8>, ImageError> 
     let expected = u32::from_be_bytes([checksum[0], checksum[1], checksum[2], checksum[3]]);
     if adler32(&out) != expected {
         return Err(ImageError::BadZlib);
+    }
+    Ok(out)
+}
+
+/// Inflate a raw DEFLATE stream (RFC 1951), without a zlib or gzip wrapper.
+pub fn inflate_raw(data: &[u8], max_out: usize) -> Result<Vec<u8>, ImageError> {
+    if data.is_empty() {
+        return Err(ImageError::Truncated);
+    }
+    let limit = max_out.min(MAX_INFLATE);
+    let mut reader = BitReader::new(data);
+    let mut out = Vec::new();
+    loop {
+        let final_block = reader.read_bits(1)? != 0;
+        let block_type = reader.read_bits(2)?;
+        match block_type {
+            0 => {
+                reader.align_byte();
+                let len = reader.read_byte()? as usize | ((reader.read_byte()? as usize) << 8);
+                let nlen = reader.read_byte()? as usize | ((reader.read_byte()? as usize) << 8);
+                if len != (!nlen & 0xffff) {
+                    return Err(ImageError::BadZlib);
+                }
+                if out.len() + len > limit {
+                    return Err(ImageError::TooLarge);
+                }
+                for _ in 0..len {
+                    out.push(reader.read_byte()?);
+                }
+            }
+            1 => {
+                let (lit, dist) = fixed_tables()?;
+                inflate_compressed(&mut reader, &lit, &dist, &mut out, limit)?;
+            }
+            2 => {
+                let (lit, dist) = dynamic_tables(&mut reader)?;
+                inflate_compressed(&mut reader, &lit, &dist, &mut out, limit)?;
+            }
+            _ => return Err(ImageError::BadZlib),
+        }
+        if final_block {
+            break;
+        }
     }
     Ok(out)
 }

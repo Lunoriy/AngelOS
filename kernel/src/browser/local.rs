@@ -5,7 +5,9 @@
 //! verified TLS, then `finish_request` stores either rendered text or a clear
 //! failure. Non-HTTPS targets fail immediately and never fall back.
 use super::address::{self, looks_like_host, Target};
+use super::cookies::CookieJar;
 use super::html;
+use super::http;
 use super::image::Image;
 use super::js;
 use super::layout::Layout;
@@ -151,6 +153,7 @@ pub struct Tab {
     pub render: Render,
     pub private: bool,
     history: Vec<Page>,
+    remote_history: Vec<Option<String>>,
     position: usize,
     pub focus: Focus,
     pub edit: Vec<u8>,
@@ -183,6 +186,7 @@ impl Tab {
             render: Render::Pending,
             private,
             history: vec![Page::Start],
+            remote_history: vec![None],
             position: 0,
             focus: Focus::Search,
             edit: Vec::new(),
@@ -275,19 +279,68 @@ impl Tab {
         self.remote_width = 0;
         self.focus_node = None;
     }
+    fn arm_remote_url(&mut self, url: &str) -> bool {
+        let Some(Target::SecureUrl { host, port, path }) = address::classify(url) else {
+            return false;
+        };
+        self.remote_phase = RemotePhase::Pending;
+        self.remote_url = url.to_string();
+        self.remote_host = host.clone();
+        self.remote_port = port;
+        self.remote_path = path.clone();
+        self.remote_title = host.clone();
+        self.request = Some(HttpRequest {
+            url: url.to_string(),
+            host,
+            port,
+            path,
+        });
+        self.focus = Focus::Page;
+        true
+    }
     pub fn back(&mut self) {
         if !self.can_back() {
             return;
         }
         self.position -= 1;
+        let restored = if self.page() == Page::Remote {
+            self.remote_history.get(self.position).cloned().flatten()
+        } else {
+            None
+        };
         self.reset();
+        if self.page() == Page::Remote {
+            if let Some(url) = restored {
+                if self.arm_remote_url(&url) {
+                    return;
+                }
+            }
+            self.remote_phase = RemotePhase::Failed;
+            self.remote_title = String::from("History unavailable");
+            self.remote_error = String::from("This history entry has no saved URL");
+        }
     }
     pub fn forward(&mut self) {
         if !self.can_forward() {
             return;
         }
         self.position += 1;
+        let restored = if self.page() == Page::Remote {
+            self.remote_history.get(self.position).cloned().flatten()
+        } else {
+            None
+        };
         self.reset();
+        if self.page() == Page::Remote {
+            if let Some(url) = restored {
+                if self.arm_remote_url(&url) {
+                    return;
+                }
+            }
+            self.remote_phase = RemotePhase::Failed;
+            self.remote_title = String::from("History unavailable");
+            self.remote_error = String::from("This history entry has no saved URL");
+        }
     }
     pub fn can_back(&self) -> bool {
         self.position > 0
@@ -316,15 +369,16 @@ impl Tab {
         self.remote_layout = Some(layout);
     }
 
-    pub fn page_click_node(&mut self, node: usize) {
-        let (target, errors, logs) = {
+    pub fn page_click_node(&mut self, node: usize) -> Option<String> {
+        let (target, errors, logs, href) = {
             let Some(runtime) = self.remote_runtime.as_mut() else {
-                return;
+                return None;
             };
             let target = runtime.click_target(node);
+            let href = runtime.link_href(node);
             let errors = runtime.dispatch_click(node);
             let logs = runtime.take_logs();
-            (target, errors, logs)
+            (target, errors, logs, href)
         };
         self.focus = Focus::Page;
         self.focus_node = target;
@@ -334,19 +388,21 @@ impl Tab {
             .map(|error| error.message.clone())
             .unwrap_or_default();
         self.rebuild_layout();
+        href
     }
 
-    pub fn activate_focus_node(&mut self) {
+    pub fn activate_focus_node(&mut self) -> Option<String> {
         let Some(node) = self.focus_node else {
-            return;
+            return None;
         };
-        let (errors, logs) = {
+        let (errors, logs, href) = {
             let Some(runtime) = self.remote_runtime.as_mut() else {
-                return;
+                return None;
             };
+            let href = runtime.link_href(node);
             let errors = runtime.activate_focus(node);
             let logs = runtime.take_logs();
-            (errors, logs)
+            (errors, logs, href)
         };
         self.remote_js_log.extend(logs);
         self.remote_script_error = errors
@@ -354,6 +410,7 @@ impl Tab {
             .map(|error| error.message.clone())
             .unwrap_or_default();
         self.rebuild_layout();
+        href
     }
 
     pub fn focus_node_is_editable(&self) -> bool {
@@ -395,6 +452,7 @@ pub struct Browser {
     closed: Vec<Tab>,
     visits: Vec<Page>,
     marks: Vec<Page>,
+    cookie_jar: CookieJar,
     pub status: &'static str,
     pub light: bool,
 }
@@ -406,9 +464,26 @@ impl Browser {
             closed: Vec::new(),
             visits: Vec::new(),
             marks: Vec::new(),
+            cookie_jar: CookieJar::new(),
             status: "",
             light: false,
         }
+    }
+    /// Cookies shared by pages, images, stylesheets and fetch() in this window.
+    pub fn cookie_jar_mut(&mut self) -> &mut CookieJar {
+        &mut self.cookie_jar
+    }
+    fn push_history(&mut self, page: Page, remote: Option<String>) {
+        let tab = self.tab();
+        tab.history.truncate(tab.position + 1);
+        tab.remote_history.truncate(tab.position + 1);
+        if tab.history.len() == 64 {
+            tab.history.remove(0);
+            tab.remote_history.remove(0);
+        }
+        tab.history.push(page);
+        tab.remote_history.push(remote);
+        tab.position = tab.history.len() - 1;
     }
     pub fn current(&self) -> &Tab {
         &self.tabs[self.active]
@@ -453,13 +528,9 @@ impl Browser {
     pub fn navigate(&mut self, page: Page) {
         let tab = self.tab();
         if tab.page() != page {
-            tab.history.truncate(tab.position + 1);
-            if tab.history.len() == 64 {
-                tab.history.remove(0);
-            }
-            tab.history.push(page);
-            tab.position = tab.history.len() - 1;
+            self.push_history(page, None);
         }
+        let tab = self.tab();
         tab.reset();
         if !tab.private && matches!(page, Page::Reader | Page::Article | Page::Start) {
             if self.visits.len() == 1000 {
@@ -488,27 +559,30 @@ impl Browser {
     }
 
     fn start_https(&mut self, host: String, port: u16, path: String, url: String) {
-        if self.current().page() != Page::Remote {
-            let tab = self.tab();
-            tab.history.truncate(tab.position + 1);
-            if tab.history.len() == 64 {
-                tab.history.remove(0);
-            }
-            tab.history.push(Page::Remote);
-            tab.position = tab.history.len() - 1;
+        let same = self.current().page() == Page::Remote && self.current().remote_url == url;
+        if !same {
+            self.push_history(Page::Remote, Some(url.clone()));
         }
         self.arm_remote(host, port, path, url);
     }
 
+    fn open_url(&mut self, url: &str) {
+        let Some(Target::SecureUrl { host, port, path }) = address::classify(url) else {
+            return;
+        };
+        let authority = if port == 443 {
+            host.clone()
+        } else {
+            format!("{}:{}", host, port)
+        };
+        let canonical = format!("https://{}{}", authority, path);
+        self.start_https(host, port, path, canonical);
+    }
+
     fn show_remote_failure(&mut self, url: String, title: &str, detail: String) {
-        if self.current().page() != Page::Remote {
-            let tab = self.tab();
-            tab.history.truncate(tab.position + 1);
-            if tab.history.len() == 64 {
-                tab.history.remove(0);
-            }
-            tab.history.push(Page::Remote);
-            tab.position = tab.history.len() - 1;
+        let same = self.current().page() == Page::Remote && self.current().remote_url == url;
+        if !same {
+            self.push_history(Page::Remote, Some(url.clone()));
         }
         let tab = self.tab();
         tab.reset();
@@ -704,6 +778,40 @@ impl Browser {
         scripts: Vec<js::Script>,
         fetches: Vec<(String, String, u16)>,
     ) {
+        let resources = fetches
+            .into_iter()
+            .map(|(url, body, status)| js::FetchedResource::get(url, body, status))
+            .collect();
+        self.finish_page_with_scripts_and_fetches_at(
+            index,
+            generation,
+            title,
+            text,
+            html,
+            images,
+            width,
+            scripts,
+            resources,
+            String::new(),
+        );
+    }
+
+    /// Store a fetched HTML page with prefetched fetch metadata and the final
+    /// URL after redirects.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_page_with_scripts_and_fetches_at(
+        &mut self,
+        index: usize,
+        generation: u64,
+        title: String,
+        text: Vec<u8>,
+        html: Option<String>,
+        images: Vec<(String, Image)>,
+        width: i32,
+        scripts: Vec<js::Script>,
+        fetches: Vec<js::FetchedResource>,
+        final_url: String,
+    ) {
         let Some(tab) = self.tabs.get_mut(index) else {
             return;
         };
@@ -713,16 +821,21 @@ impl Browser {
         {
             return;
         }
+        let page_url = if final_url.is_empty() {
+            tab.remote_url.clone()
+        } else {
+            final_url
+        };
         let mut runtime = html.as_ref().map(|source| {
-            let mut runtime = js::Runtime::new(html::parse(source), &tab.remote_url);
+            let mut runtime = js::Runtime::new(html::parse(source), &page_url);
             runtime.set_viewport(width.max(1) as usize, 600);
             runtime
         });
         let mut script_error = String::new();
         let mut logs = Vec::new();
         if let Some(runtime) = runtime.as_mut() {
-            for (url, body, status) in fetches {
-                runtime.add_fetch_resource(&url, &body, status);
+            for resource in fetches {
+                runtime.add_fetched_resource(resource);
             }
             let errors = runtime.run_scripts(&scripts);
             if let Some(error) = errors.first() {
@@ -737,6 +850,10 @@ impl Browser {
         tab.remote_title = title;
         tab.remote_text = text;
         tab.remote_error.clear();
+        tab.remote_url = page_url;
+        if let Some(entry) = tab.remote_history.get_mut(tab.position) {
+            *entry = Some(tab.remote_url.clone());
+        }
         tab.remote_html = html;
         tab.remote_images = images;
         tab.remote_runtime = runtime;
@@ -749,14 +866,28 @@ impl Browser {
         tab.scroll = 0;
     }
 
-    /// Focus the clickable target for a clicked DOM node and run its handlers.
-    pub fn page_click_node(&mut self, node: usize) {
-        self.tab().page_click_node(node);
+    /// Focus the clickable target for a clicked DOM node and run its handlers,
+    /// returning an `href` when the click landed on a link.
+    pub fn page_click_node(&mut self, node: usize) -> Option<String> {
+        let href = self.tab().page_click_node(node);
+        if let Some(href) = href {
+            let resolved = http::resolve_redirect_url(&self.current().remote_url, &href);
+            if let Some(url) = resolved {
+                self.open_url(&url);
+            }
+        }
+        None
     }
 
     /// Activate the focused DOM node through the existing Enter key path.
     pub fn activate_focus_node(&mut self) {
-        self.tab().activate_focus_node();
+        let href = self.tab().activate_focus_node();
+        if let Some(href) = href {
+            let resolved = http::resolve_redirect_url(&self.current().remote_url, &href);
+            if let Some(url) = resolved {
+                self.open_url(&url);
+            }
+        }
     }
 
     /// Feed a printable or editing key to the focused DOM form field.
