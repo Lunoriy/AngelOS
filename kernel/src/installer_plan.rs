@@ -60,6 +60,22 @@ pub const ANGELFS_TYPE_GUID: [u8; 16] = [
     0xe4,
 ];
 
+/// Bus type of one installer target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiskKind {
+    Sata,
+    Nvme,
+}
+
+impl DiskKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Sata => "sata",
+            Self::Nvme => "nvme",
+        }
+    }
+}
+
 /// One AHCI port as the driver reports it after IDENTIFY DEVICE.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PortReport {
@@ -89,10 +105,44 @@ impl PortReport {
     }
 }
 
-/// One row of the disk list the user sees.
+/// One NVMe namespace as the existing NVMe driver reports it. The driver
+/// currently brings up namespace 1 of the first controller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NvmeReport {
+    pub namespace: u32,
+    pub present: bool,
+    pub model: [u8; 40],
+    pub model_len: u8,
+    pub sectors: u64,
+    pub lba_size: u32,
+}
+
+impl NvmeReport {
+    pub const EMPTY: NvmeReport = NvmeReport {
+        namespace: 0,
+        present: false,
+        model: [0; 40],
+        model_len: 0,
+        sectors: 0,
+        lba_size: 0,
+    };
+
+    pub fn bytes(&self) -> u64 {
+        self.sectors.saturating_mul(SECTOR_BYTES as u64)
+    }
+
+    pub fn model_str(&self) -> &[u8] {
+        let length = (self.model_len as usize).min(self.model.len());
+        &self.model[..length]
+    }
+}
+
+/// One row of the disk list the user sees. `port` is the AHCI port for a SATA
+/// disk and the namespace id for an NVMe disk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DiskEntry {
     pub index: u8,
+    pub kind: DiskKind,
     pub port: u8,
     pub model: [u8; 40],
     pub model_len: u8,
@@ -101,12 +151,31 @@ pub struct DiskEntry {
 }
 
 impl DiskEntry {
+    pub const EMPTY: DiskEntry = DiskEntry {
+        index: 0,
+        kind: DiskKind::Sata,
+        port: 0,
+        model: [0; 40],
+        model_len: 0,
+        sectors: 0,
+        boot: false,
+    };
+
     pub fn bytes(&self) -> u64 {
         self.sectors.saturating_mul(SECTOR_BYTES as u64)
     }
 
     pub fn mib(&self) -> u64 {
         self.bytes() / (1024 * 1024)
+    }
+
+    pub fn gib_part(&self) -> (u64, u64) {
+        let bytes = self.bytes();
+        (bytes / (1024 * 1024 * 1024), (bytes % (1024 * 1024 * 1024)) / (1024 * 1024))
+    }
+
+    pub fn kind_label(&self) -> &'static str {
+        self.kind.label()
     }
 
     pub fn model_str(&self) -> &[u8] {
@@ -120,29 +189,63 @@ impl DiskEntry {
 /// in `boot_ports` carries an AngelOS boot signature and is marked, so a target
 /// can never be one of them.
 pub fn disk_list(ports: &[PortReport], boot_ports: &[u8]) -> ([DiskEntry; MAX_DISKS], usize) {
-    let mut list = [DiskEntry {
-        index: 0,
-        port: 0,
-        model: [0; 40],
-        model_len: 0,
-        sectors: 0,
-        boot: false,
-    }; MAX_DISKS];
+    mixed_disk_list(ports, boot_ports, &[], &[])
+}
+
+/// Build one list from AHCI SATA ports followed by NVMe namespaces. SATA
+/// entries always come first and NVMe entries follow, so indices do not move
+/// when one bus changes. Boot disks are marked by port or namespace identity.
+pub fn mixed_disk_list(
+    ports: &[PortReport],
+    boot_ports: &[u8],
+    nvme: &[NvmeReport],
+    boot_namespaces: &[u32],
+) -> ([DiskEntry; MAX_DISKS], usize) {
+    let mut list = [DiskEntry::EMPTY; MAX_DISKS];
     let mut count = 0usize;
     for report in ports {
-        if !report.present || count == MAX_DISKS {
-            if count == MAX_DISKS {
-                break;
-            }
+        if count == MAX_DISKS {
+            break;
+        }
+        if !report.present {
             continue;
         }
         list[count] = DiskEntry {
             index: count as u8,
+            kind: DiskKind::Sata,
             port: report.port,
             model: report.model,
             model_len: report.model_len,
             sectors: report.sectors,
             boot: boot_ports.contains(&report.port),
+        };
+        count += 1;
+    }
+    for report in nvme {
+        if count == MAX_DISKS {
+            break;
+        }
+        if !report.present
+            || report.namespace == 0
+            || report.namespace > u8::MAX as u32
+            || report.lba_size != SECTOR_BYTES as u32
+            || report.sectors == 0
+        {
+            continue;
+        }
+        let model = report.model;
+        let mut model_len = report.model_len as usize;
+        while model_len > 0 && (model[model_len - 1] == 0 || model[model_len - 1] == b' ') {
+            model_len -= 1;
+        }
+        list[count] = DiskEntry {
+            index: count as u8,
+            kind: DiskKind::Nvme,
+            port: report.namespace as u8,
+            model,
+            model_len: model_len as u8,
+            sectors: report.sectors,
+            boot: boot_namespaces.contains(&report.namespace),
         };
         count += 1;
     }
@@ -715,19 +818,14 @@ pub fn boot_dir(plan: &FatPlan) -> [u8; SECTOR_BYTES] {
     sector
 }
 
-/// Write the fresh FAT32: both boot sectors, both FSInfo sectors, both FATs,
-/// the three directories and the two files. Every write is a whole sector and
-/// every loop is bounded by the plan.
-pub fn format_esp(
+/// Write the fresh FAT32 metadata: both boot sectors, both FSInfo sectors, both
+/// FATs and the three directories. The two payload files are written by
+/// [`format_esp_file`] so the installer can report loader and kernel progress.
+pub fn format_esp_layout(
     plan: &FatPlan,
     sink: &mut impl SectorSink,
     volume_id: u32,
-    loader: &[u8],
-    kernel: &[u8],
 ) -> Result<(), RangeError> {
-    if loader.len() != plan.loader_len || kernel.len() != plan.kernel_len {
-        return Err(RangeError::Empty);
-    }
     let boot = boot_sector(plan, volume_id);
     check_range(plan.start, 1, plan.start + plan.part_sectors)?;
     if !sink.write(plan.start, &boot) {
@@ -767,9 +865,35 @@ pub fn format_esp(
     if !sink.write(plan.cluster_lba(FAT_BOOT_CLUSTER), &boot_dir(plan)) {
         return Err(RangeError::Empty);
     }
+    Ok(())
+}
 
-    write_chain(plan, sink, plan.loader_start(), loader)?;
-    write_chain(plan, sink, plan.kernel_start(), kernel)?;
+/// Write one payload file into its planned cluster chain.
+pub fn format_esp_file(
+    plan: &FatPlan,
+    sink: &mut impl SectorSink,
+    start_cluster: u32,
+    data: &[u8],
+) -> Result<(), RangeError> {
+    write_chain(plan, sink, start_cluster, data)
+}
+
+/// Write the fresh FAT32: both boot sectors, both FSInfo sectors, both FATs,
+/// the three directories and the two files. Every write is a whole sector and
+/// every loop is bounded by the plan.
+pub fn format_esp(
+    plan: &FatPlan,
+    sink: &mut impl SectorSink,
+    volume_id: u32,
+    loader: &[u8],
+    kernel: &[u8],
+) -> Result<(), RangeError> {
+    if loader.len() != plan.loader_len || kernel.len() != plan.kernel_len {
+        return Err(RangeError::Empty);
+    }
+    format_esp_layout(plan, sink, volume_id)?;
+    format_esp_file(plan, sink, plan.loader_start(), loader)?;
+    format_esp_file(plan, sink, plan.kernel_start(), kernel)?;
     Ok(())
 }
 
@@ -1508,7 +1632,22 @@ pub fn first_partition(
 /// A disk GUID that is stable for one medium and one payload but differs
 /// between targets. Not a random generator: the installer has no entropy source.
 pub fn disk_guid(port: u8, sectors: u64, payload_crc: u32) -> [u8; 16] {
-    let left = (sectors as u32 as u64).rotate_left(17) ^ (port as u64) << 48;
+    disk_guid_kind(DiskKind::Sata, port, sectors, payload_crc)
+}
+
+/// The same deterministic GUID with the bus type in bit 56, so a SATA port and
+/// an NVMe namespace with the same number do not share an identity.
+pub fn disk_guid_kind(
+    kind: DiskKind,
+    unit: u8,
+    sectors: u64,
+    payload_crc: u32,
+) -> [u8; 16] {
+    let kind_bit = match kind {
+        DiskKind::Sata => 0u64,
+        DiskKind::Nvme => 1u64,
+    } << 56;
+    let left = ((sectors as u32 as u64).rotate_left(17) ^ (unit as u64) << 48) ^ kind_bit;
     let right = (payload_crc as u64) << 32 | sectors.rotate_right(7);
     let mut guid = [0u8; 16];
     guid[0..8].copy_from_slice(&left.to_le_bytes());

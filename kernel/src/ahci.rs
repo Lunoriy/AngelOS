@@ -71,7 +71,7 @@ const IS_TFES: u32 = 1 << 30;
 const SATA_SIG_ATA: u32 = 0x0000_0101;
 const SATA_SIG_ATAPI: u32 = 0xEB14_0101;
 
-const WAIT_SPINS: usize = 2_000_000;
+const WAIT_SPINS: usize = 20_000_000;
 
 /// Command slot 0 is the only slot this driver uses.
 const COMMAND_SLOT: u32 = 1;
@@ -476,7 +476,7 @@ fn transfer(
             LAST_TFD.store(tfd, Ordering::Relaxed);
             if status & IS_TFES != 0 || tfd & TFD_ERR != 0 {
                 FAILED.fetch_add(1, Ordering::Relaxed);
-                return Err(TransferError::Port);
+                return Err(refuse(TransferError::Port));
             }
             // PRDBC above the programmed length means the HBA moved more bytes
             // than this driver described: treat it as a failure, never as data.
@@ -490,7 +490,7 @@ fn transfer(
         core::hint::spin_loop();
     }
     FAILED.fetch_add(1, Ordering::Relaxed);
-    Err(TransferError::Timeout)
+    Err(refuse(TransferError::Timeout))
 }
 
 /// Program one ATAPI PACKET command with a DMA data stage. The packet lives in

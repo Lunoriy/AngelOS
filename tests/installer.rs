@@ -586,3 +586,110 @@ fn angeldata_partition_geometry_and_bounds() {
         .collect();
     assert_eq!(&named[56..56 + expected_name.len()], expected_name.as_slice());
 }
+
+fn nvme_report(namespace: u32, sectors: u64) -> plan::NvmeReport {
+    let mut report = plan::NvmeReport::EMPTY;
+    report.namespace = namespace;
+    report.present = true;
+    report.model[..14].copy_from_slice(b"QEMU NVMe Ctrl");
+    report.model_len = 14;
+    report.sectors = sectors;
+    report.lba_size = 512;
+    report
+}
+
+#[test]
+fn mixed_list_keeps_sata_then_nvme_indices_and_labels() {
+    let ports = Ports::boot_and_target();
+    let nvme = nvme_report(1, 1024 * 1024 * 2);
+    let (list, count) = plan::mixed_disk_list(&ports, &[0], &[nvme], &[]);
+    assert_eq!(count, 3);
+    assert_eq!(list[0].kind, plan::DiskKind::Sata);
+    assert_eq!(list[0].kind_label(), "sata");
+    assert_eq!(list[0].index, 0);
+    assert!(list[0].boot);
+    assert_eq!(list[1].kind, plan::DiskKind::Sata);
+    assert_eq!(list[1].index, 1);
+    assert_eq!(list[1].port, 1);
+    assert_eq!(list[2].kind, plan::DiskKind::Nvme);
+    assert_eq!(list[2].kind_label(), "nvme");
+    assert_eq!(list[2].index, 2);
+    assert_eq!(list[2].port, 1);
+    assert_eq!(list[2].model_str(), b"QEMU NVMe Ctrl");
+    assert!(!list[2].boot);
+
+    let target = pick(&list[..count], 2).expect("non-boot NVMe namespace is a target");
+    assert_eq!(target.kind, plan::DiskKind::Nvme);
+    assert_eq!(target.mib(), 1024);
+    assert_eq!(target.gib_part(), (1, 0));
+    assert_eq!(pick(&list[..count], 0), Err(PickError::BootDisk));
+}
+
+#[test]
+fn nvme_boot_and_small_namespaces_are_refused() {
+    let ports: [PortReport; 0] = [];
+    let boot = nvme_report(1, 256 * 1024 * 2);
+    let (list, count) = plan::mixed_disk_list(&ports, &[], &[boot], &[1]);
+    assert_eq!(count, 1);
+    assert!(list[0].boot);
+    assert_eq!(pick(&list[..count], 0), Err(PickError::BootDisk));
+
+    let small = nvme_report(1, 64 * 1024 * 2);
+    let (list, count) = plan::mixed_disk_list(&ports, &[], &[small], &[]);
+    assert_eq!(count, 1);
+    assert_eq!(
+        pick(&list[..count], 0),
+        Err(PickError::TooSmall {
+            sectors: 64 * 1024 * 2,
+            needed: 128 * 1024 * 2,
+        })
+    );
+
+    let mut bad_lba = nvme_report(1, 256 * 1024 * 2);
+    bad_lba.lba_size = 4096;
+    let (_, count) = plan::mixed_disk_list(&ports, &[], &[bad_lba], &[]);
+    assert_eq!(count, 0, "a non-512-byte namespace is not writable");
+}
+
+#[test]
+fn nvme_guid_differs_from_sata_for_the_same_unit() {
+    let sata = plan::disk_guid(1, 256 * 1024 * 2, 0x1234_5678);
+    let sata_kind = plan::disk_guid_kind(plan::DiskKind::Sata, 1, 256 * 1024 * 2, 0x1234_5678);
+    let nvme = plan::disk_guid_kind(plan::DiskKind::Nvme, 1, 256 * 1024 * 2, 0x1234_5678);
+    assert_eq!(sata, sata_kind);
+    assert_ne!(sata, nvme);
+}
+
+#[test]
+fn nvme_esp_written_in_steps_reads_back_both_files() {
+    let layout = plan(256 * 1024 * 2).expect("256 MiB NVMe namespace must plan");
+    let loader: Vec<u8> = (0..900u32).map(|index| (index % 241) as u8).collect();
+    let kernel: Vec<u8> = (0..6000u32)
+        .map(|index| (index % 229) as u8 ^ 0x3c)
+        .collect();
+    let fat = fat_plan(loader.len(), kernel.len()).expect("files must fit");
+    let mut memory = Memory::new();
+    write_gpt(&layout, &GUID, &mut memory).expect("GPT must be written");
+    plan::format_esp_layout(&fat, &mut memory, 0x1234_5678).expect("ESP layout must write");
+    plan::format_esp_file(&fat, &mut memory, fat.loader_start(), &loader)
+        .expect("loader must write");
+    plan::format_esp_file(&fat, &mut memory, fat.kernel_start(), &kernel)
+        .expect("kernel must write");
+
+    let volume = plan::parse_fat(&memory.sector(plan::ESP_START_LBA), plan::ESP_START_LBA)
+        .expect("the BPB must parse");
+    let loader_entry = plan::open_path(&volume, &mut memory, plan::LOADER_PATH).expect("loader");
+    let kernel_entry = plan::open_path(&volume, &mut memory, plan::KERNEL_PATH).expect("kernel");
+    let mut loader_back = vec![0u8; loader.len()];
+    assert_eq!(
+        plan::read_file(&volume, &mut memory, &loader_entry, &mut loader_back),
+        Ok(loader.len())
+    );
+    assert_eq!(loader_back, loader);
+    let mut kernel_back = vec![0u8; kernel.len()];
+    assert_eq!(
+        plan::read_file(&volume, &mut memory, &kernel_entry, &mut kernel_back),
+        Ok(kernel.len())
+    );
+    assert_eq!(kernel_back, kernel);
+}
