@@ -12,28 +12,28 @@
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-stable-orange.svg)](rust-toolchain.toml)
 
-This repo contains the kernel, UEFI bootloader, installer, AngelFS filesystem, desktop, and user programs.
+AngelOS is a small x86-64 operating system written in Rust. This repository contains its kernel, UEFI bootloader, installer, AngelFS filesystem, desktop, and user programs.
 
 ![AngelOS architecture wiring diagram](docs/images/architecture-wiring.svg)
 
 ## Build and run
 
-Install Rust stable via rustup, GCC and G++, Python 3 with Pillow, and QEMU with OVMF.
+Install Rust stable and the host tools listed in the [build and run guide](docs/wiki/Build-and-Run.md).
 
 ```sh
 make build
 make run
 ```
 
-`make run` opens the serial console. For setup and disk images, see the [build and run guide](docs/wiki/Build-and-Run.md).
+`make run` builds the system and boots it in QEMU with OVMF.
 
 ## Screenshots
 
 | | |
 | --- | --- |
 | ![Boot splash](docs/images/latest/boot-splash.png)<br>Boot splash | ![Login screen](docs/images/latest/login.png)<br>Login |
-| ![Desktop with wallpaper, top bar, and clock](docs/images/latest/desktop-wallpaper.png)<br>Desktop and clock | ![Open quick settings dropdown](docs/images/latest/quick-settings.png)<br>Quick settings dropdown |
-| ![Terminal running sysinfo](docs/images/latest/terminal-sysinfo.png)<br>Terminal | ![Terminal and Files tiled side by side](docs/images/latest/tiling-gap.png)<br>Tiled windows |
-| ![Browser displaying a local HTTPS page](docs/images/latest/browser-https-page.png)<br>HTTPS browser | ![Text editor](docs/images/latest/editor.png)<br>Editor |
+| ![Desktop wallpaper with top bar and clock](docs/images/latest/desktop-wallpaper.png)<br>Desktop and clock | ![Quick settings dropdown open](docs/images/latest/quick-settings.png)<br>Quick settings dropdown |
+| ![Terminal running sysinfo](docs/images/latest/terminal-sysinfo.png)<br>Terminal | ![Terminal and Files windows tiled side by side](docs/images/latest/tiling-gap.png)<br>Tiling |
+| ![Browser showing a local HTTPS page](docs/images/latest/browser-https-page.png)<br>HTTPS browser | ![Text editor](docs/images/latest/editor.png)<br>Editor |
 
 [Wiki](docs/wiki/Home.md)
