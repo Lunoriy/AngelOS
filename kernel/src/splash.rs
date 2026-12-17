@@ -11,6 +11,7 @@
 use crate::uefi::{self, BootServices, Guid, SystemTable};
 use angel_splash::{self, SplashStep};
 use core::ptr;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 const HEADER_BYTES: usize = 20;
 const MAGIC: [u8; 8] = *b"ANGLSRAW";
@@ -86,6 +87,7 @@ static mut ORBITAL_LAST_FRAME: u64 = u64::MAX;
 static mut ORBITAL_BASIC: bool = false;
 static mut ORBITAL_SLOW_FRAMES: u8 = 0;
 static mut ORBITAL_CAN_ANIMATE: bool = false;
+static CONSOLE_SUSPENDED: AtomicBool = AtomicBool::new(false);
 
 /// Framebuffer geometry captured before `ExitBootServices`. Valid only if the
 /// GOP was available and the current mode has a directly addressable surface.
@@ -311,7 +313,8 @@ pub fn paint_after_handoff() -> bool {
 
 /// Emergency display handoff. No compositor lock or allocation is involved.
 pub fn panic_takeover() {
-    if unsafe { !ORBITAL_ACTIVE } { return; }
+    let suspended = CONSOLE_SUSPENDED.swap(false, Ordering::Relaxed);
+    if !suspended && unsafe { !ORBITAL_ACTIVE } { return; }
     unsafe { ORBITAL_ACTIVE = false; }
     let screen = info();
     clear(&screen);
@@ -892,7 +895,7 @@ fn console_init(screen: &Screen, banner_bottom: u32) {
 /// `serial::write_byte`, so the live boot log and the shell both stay visible on
 /// a real display while the UART remains the primary diagnostic transport.
 pub fn console_byte(byte: u8) {
-    if boot_splash_active() {
+    if boot_splash_active() || CONSOLE_SUSPENDED.load(Ordering::Relaxed) {
         return;
     }
     // SAFETY: the console is written only by the boot/shell thread. Serial
@@ -991,6 +994,21 @@ pub fn console_byte(byte: u8) {
             console.x += 1;
         }
         _ => {}
+    }
+}
+
+/// Keep direct console writes off the framebuffer while the greeter owns it.
+/// Serial output and boot log capture continue independently.
+pub fn suspend_console() -> ConsoleSuspension {
+    CONSOLE_SUSPENDED.store(true, Ordering::Relaxed);
+    ConsoleSuspension
+}
+
+pub struct ConsoleSuspension;
+
+impl Drop for ConsoleSuspension {
+    fn drop(&mut self) {
+        CONSOLE_SUSPENDED.store(false, Ordering::Relaxed);
     }
 }
 

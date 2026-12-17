@@ -1098,7 +1098,7 @@ impl Compositor {
 }
 
 mod blur;
-use blur::blur_region;
+pub(crate) use blur::blur_region;
 
 fn draw_shadow(back: &mut [u32], stride: i32, tile: Rect, window: Rect) {
     let shifted = window.translate(0, tokens::SHADOW_OFFSET_Y);
