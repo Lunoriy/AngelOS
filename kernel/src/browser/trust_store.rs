@@ -17,4 +17,8 @@ pub const ROOTS: &[&[u8]] = &[
     include_bytes!("../../../assets/certs/sectigo_public_server_auth_root_r46.der"),
     include_bytes!("../../../assets/certs/ssl_com_tls_rsa_root_2022.der"),
     include_bytes!("../../../assets/certs/usertrust_rsa_ca.der"),
+    // Only the local-fixture QEMU proof build enables this feature; the
+    // default kernel and every CI gate keep the 9 public anchors above.
+    #[cfg(feature = "local-fixture-root")]
+    include_bytes!("../../../build/local_fixture_root.der"),
 ];

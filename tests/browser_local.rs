@@ -11,8 +11,18 @@ mod terminal {
 mod address;
 #[path = "../kernel/src/browser/chrome.rs"]
 mod chrome;
+#[path = "../kernel/src/browser/css.rs"]
+mod css;
+#[path = "../kernel/src/browser/html.rs"]
+mod html;
+#[path = "../kernel/src/browser/image.rs"]
+mod image;
+#[path = "../kernel/src/browser/layout.rs"]
+mod layout;
 #[path = "../kernel/src/browser/local.rs"]
 mod local;
+#[path = "../kernel/src/browser/text.rs"]
+mod text;
 use local::{Browser, Page, RemotePhase};
 
 fn enter(b: &mut Browser, s: &str) {
@@ -294,4 +304,53 @@ fn render_output_is_bounded_and_navigation_revokes_it() {
     b.key(18, false);
     assert!(b.current().render == local::Render::Pending);
     assert_ne!(b.current().generation, generation);
+}
+
+#[test]
+fn remote_html_page_renders_css_and_image_and_scrolls() {
+    let mut b = Browser::new();
+    enter(&mut b, "https://example.com/");
+    let (index, generation, _) = b.pending_request().expect("request");
+    let image = image::Image {
+        width: 2,
+        height: 2,
+        pixels: vec![0xffff_0000, 0xff00_ff00, 0xff00_00ff, 0xffff_ff00],
+    };
+    let html = r#"<style>
+        body { margin: 0; background-color: #ffffff; }
+        h1 { color: #aa0000; }
+        .box { width: 100px; height: 20px; background-color: #0000ff; }
+    </style><body>
+        <h1>Hello</h1>
+        <div class="box"></div>
+        <p>world</p>
+        <img src="pic.png" width="4" height="4">
+    </body>"#
+        .to_string();
+    b.finish_page(
+        index,
+        generation,
+        String::from("Test"),
+        b"Hello\n".to_vec(),
+        Some(html),
+        vec![(String::from("pic.png"), image)],
+        640,
+    );
+    assert_eq!(b.current().remote_phase, RemotePhase::Ready);
+    let layout = b.current().remote_layout.as_ref().expect("layout");
+    assert!(layout.find_text("Hello"));
+    assert!(layout.find_text("world"));
+
+    let mut c = gfx::Compositor::new(640, 400, 0xff080808).unwrap();
+    let id = c.add_surface(640, 400).unwrap();
+    b.paint(c.surface_mut(id).unwrap(), "US");
+    let surface = c.surface_mut(id).unwrap();
+    let page = &surface.pixels[104 * 640..];
+    assert!(page.iter().any(|pixel| *pixel == 0xff00_00ff));
+    assert!(page.iter().any(|pixel| *pixel == 0xffff_0000));
+
+    b.key(b'j', false);
+    assert!(b.current().scroll > 0);
+    b.key(b'k', false);
+    assert_eq!(b.current().scroll, 0);
 }

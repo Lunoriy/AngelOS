@@ -27,9 +27,16 @@ python3 "$ROOT/scripts/build-splash.py"
 python3 "$ROOT/scripts/build-orbital-mask.py"
 bash "$ROOT/scripts/build-user.sh"
 bash "$ROOT/scripts/build-packages.sh"
-KERNEL_FEATURES=()
+FEATURES=()
 if [[ "${ANGEL_DESKTOP_PET:-0}" == 1 ]]; then
-    KERNEL_FEATURES+=(--features desktop-pet)
+    FEATURES+=(desktop-pet)
+fi
+if [[ "${ANGEL_LOCAL_FIXTURE:-0}" == 1 ]]; then
+    FEATURES+=(local-fixture-root)
+fi
+KERNEL_FEATURES=()
+if [ "${#FEATURES[@]}" -gt 0 ]; then
+    KERNEL_FEATURES+=(--features "$(IFS=,; echo "${FEATURES[*]}")")
 fi
 cargo build --target x86_64-unknown-none --profile "$PROFILE" -p angelos-kernel "${KERNEL_FEATURES[@]}"
 cp "$ROOT/target/x86_64-unknown-none/$PROFILE/angelos" "$ROOT/build/kernel.elf"

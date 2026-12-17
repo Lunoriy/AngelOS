@@ -5,6 +5,8 @@
 //! verified TLS, then `finish_request` stores either rendered text or a clear
 //! failure. Non-HTTPS targets fail immediately and never fall back.
 use super::address::{self, looks_like_host, Target};
+use super::image::Image;
+use super::layout::Layout;
 use alloc::string::{String, ToString};
 use alloc::{format, vec, vec::Vec};
 
@@ -162,6 +164,9 @@ pub struct Tab {
     pub remote_title: String,
     pub remote_error: String,
     pub remote_text: Vec<u8>,
+    pub remote_layout: Option<Layout>,
+    pub remote_html: Option<String>,
+    pub remote_images: Vec<(String, Image)>,
 }
 impl Tab {
     fn new(private: bool) -> Self {
@@ -186,6 +191,9 @@ impl Tab {
             remote_title: String::new(),
             remote_error: String::new(),
             remote_text: Vec::new(),
+            remote_layout: None,
+            remote_html: None,
+            remote_images: Vec::new(),
         }
     }
 
@@ -246,6 +254,9 @@ impl Tab {
         self.remote_title.clear();
         self.remote_error.clear();
         self.remote_text.clear();
+        self.remote_layout = None;
+        self.remote_html = None;
+        self.remote_images.clear();
     }
     pub fn back(&mut self) {
         if !self.can_back() {
@@ -526,6 +537,9 @@ impl Browser {
                 tab.remote_title = title;
                 tab.remote_text = text;
                 tab.remote_error.clear();
+                tab.remote_layout = None;
+                tab.remote_html = None;
+                tab.remote_images.clear();
                 tab.remote_phase = RemotePhase::Ready;
                 tab.scroll = 0;
             }
@@ -533,9 +547,46 @@ impl Browser {
                 tab.remote_title = title;
                 tab.remote_error = detail;
                 tab.remote_text.clear();
+                tab.remote_layout = None;
+                tab.remote_html = None;
+                tab.remote_images.clear();
                 tab.remote_phase = RemotePhase::Failed;
             }
         }
+    }
+
+    /// Store a fetched HTML page and lay it out for the current viewport width.
+    /// Text-only results keep using `finish_request`.
+    pub fn finish_page(
+        &mut self,
+        index: usize,
+        generation: u64,
+        title: String,
+        text: Vec<u8>,
+        html: Option<String>,
+        images: Vec<(String, Image)>,
+        width: i32,
+    ) {
+        let Some(tab) = self.tabs.get_mut(index) else {
+            return;
+        };
+        if tab.generation != generation
+            || tab.page() != Page::Remote
+            || tab.remote_phase != RemotePhase::Pending
+        {
+            return;
+        }
+        let layout = html
+            .as_ref()
+            .map(|html| Layout::build(html, &images, width));
+        tab.remote_title = title;
+        tab.remote_text = text;
+        tab.remote_error.clear();
+        tab.remote_html = html;
+        tab.remote_images = images;
+        tab.remote_layout = layout;
+        tab.remote_phase = RemotePhase::Ready;
+        tab.scroll = 0;
     }
 
     fn reload_remote(&mut self) {
@@ -681,7 +732,11 @@ impl Browser {
                         t.scroll.saturating_sub(1)
                     };
                 } else if page == Page::Remote {
-                    let lines = t.remote_text.iter().filter(|b| **b == b'\n').count();
+                    let lines = if let Some(layout) = &t.remote_layout {
+                        layout.scroll_lines()
+                    } else {
+                        t.remote_text.iter().filter(|b| **b == b'\n').count()
+                    };
                     t.scroll = if key == b'j' {
                         (t.scroll + 1).min(lines.saturating_sub(1))
                     } else {
