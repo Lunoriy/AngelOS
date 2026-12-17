@@ -17,7 +17,7 @@
 use super::address::{self, Target};
 use super::local::HttpRequest;
 use super::trust_store;
-use super::{html, http, image, netwire, revocation, tcp, text, tls};
+use super::{html, http, image, js, netwire, revocation, tcp, text, tls};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
@@ -28,6 +28,8 @@ pub const OCSP_ARP_BUDGET_MS: u64 = 750;
 pub const MAX_TEXT: usize = 16 * 1024;
 pub const MAX_IMAGES: usize = 4;
 pub const IMAGE_BUDGET_MS: u64 = 5_000;
+pub const MAX_SCRIPTS: usize = 6;
+pub const SCRIPT_BUDGET_MS: u64 = 5_000;
 
 pub struct FetchedPage {
     pub title: String,
@@ -37,6 +39,8 @@ pub struct FetchedPage {
     pub html: Option<String>,
     /// Decoded images keyed by the `src` string from the page.
     pub images: Vec<(String, image::Image)>,
+    /// Inline and HTTPS-fetched scripts in document order.
+    pub scripts: Vec<js::Script>,
 }
 
 fn tcp_error(error: tcp::TcpError) -> &'static str {
@@ -353,8 +357,68 @@ pub fn fetch(request: &HttpRequest) -> Result<FetchedPage, String> {
         (body.clone(), request.host.clone())
     };
     let mut images: Vec<(String, image::Image)> = Vec::new();
+    let mut scripts: Vec<js::Script> = Vec::new();
     if is_html {
         let document = html::parse(&body);
+        for (index, node) in document.nodes.iter().enumerate() {
+            if !node.is_element || node.tag != "script" {
+                continue;
+            }
+            if scripts.len() >= MAX_SCRIPTS {
+                crate::kprintln!("[web ] script limit reached ({})", MAX_SCRIPTS);
+                break;
+            }
+            let src = document
+                .attr(index, "src")
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty());
+            if let Some(src) = src {
+                let Some(script_request) = resolve_image_request(request, &src) else {
+                    crate::kprintln!("[web ] script {} skipped (not HTTPS)", src);
+                    continue;
+                };
+                match fetch_response(&script_request, SCRIPT_BUDGET_MS) {
+                    Ok(response) if (200..300).contains(&response.status) => {
+                        if !response.is_textual() {
+                            crate::kprintln!(
+                                "[web ] script {} failed: not text ({})",
+                                src,
+                                response.media_type()
+                            );
+                        } else if response.body.len() > js::MAX_SCRIPT_BYTES {
+                            crate::kprintln!(
+                                "[web ] script {} failed: {} bytes exceeds limit {}",
+                                src,
+                                response.body.len(),
+                                js::MAX_SCRIPT_BYTES
+                            );
+                        } else {
+                            let code = response.body_text();
+                            crate::kprintln!("[web ] script {} {} B", src, response.body.len());
+                            scripts.push(js::Script::external(src, code));
+                        }
+                    }
+                    Ok(response) => crate::kprintln!(
+                        "[web ] script {} failed: HTTP {} {}",
+                        src,
+                        response.status,
+                        response.media_type()
+                    ),
+                    Err(error) => crate::kprintln!("[web ] script {} failed: {}", src, error),
+                }
+            } else {
+                let source = document.text_content(index);
+                if source.len() > js::MAX_SCRIPT_BYTES {
+                    crate::kprintln!(
+                        "[web ] inline script skipped: {} bytes exceeds limit {}",
+                        source.len(),
+                        js::MAX_SCRIPT_BYTES
+                    );
+                } else if !source.trim().is_empty() {
+                    scripts.push(js::Script::inline(source));
+                }
+            }
+        }
         for (src, _alt) in document.image_sources().into_iter().take(MAX_IMAGES) {
             if images.iter().any(|(key, _)| key == &src) {
                 continue;
@@ -398,6 +462,7 @@ pub fn fetch(request: &HttpRequest) -> Result<FetchedPage, String> {
         summary: parsed.summary(),
         html: if is_html { Some(body) } else { None },
         images,
+        scripts,
     })
 }
 

@@ -9,6 +9,7 @@ pub(crate) mod dns;
 mod html;
 mod image;
 pub(crate) mod http;
+mod js;
 mod layout;
 mod local;
 pub(crate) mod netwire;
@@ -158,7 +159,7 @@ pub fn run_session() {
                 match web::fetch(&request) {
                     Ok(page) => {
                         crate::kprintln!("[web ] HTTPS OK {} | {}", request.url, page.summary);
-                        browser.finish_page(
+                        browser.finish_page_with_scripts(
                             index,
                             generation,
                             page.title,
@@ -166,7 +167,11 @@ pub fn run_session() {
                             page.html,
                             page.images,
                             w,
+                            page.scripts,
                         );
+                        for line in browser.take_js_log() {
+                            crate::kprintln!("[js ] {}", line);
+                        }
                     }
                     Err(detail) => {
                         crate::kprintln!("[web ] HTTPS REFUSED {} | {}", request.url, detail);
@@ -203,6 +208,9 @@ pub fn run_session() {
                     if let Some((x, y)) = platform::cursor() {
                         if !browser.click(w, h, x, y) {
                             break;
+                        }
+                        for line in browser.take_js_log() {
+                            crate::kprintln!("[js ] {}", line);
                         }
                         dirty = true;
                     }
@@ -252,6 +260,9 @@ pub fn run_session() {
                 } else if !browser.key(key, shift) {
                     break;
                 }
+            }
+            for line in browser.take_js_log() {
+                crate::kprintln!("[js ] {}", line);
             }
             dirty = true;
         }

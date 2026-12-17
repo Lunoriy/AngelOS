@@ -24,6 +24,7 @@ pub struct LayoutBox {
     pub h: i32,
     pub kind: BoxKind,
     pub style: Style,
+    pub node: Option<usize>,
     pub children: Vec<LayoutBox>,
 }
 
@@ -64,6 +65,10 @@ pub struct Layout {
 impl Layout {
     pub fn build(html_text: &str, images: &[(String, Image)], viewport_width: i32) -> Layout {
         let doc = html::parse(html_text);
+        Layout::build_document(&doc, images, viewport_width)
+    }
+
+    pub fn build_document(doc: &Document, images: &[(String, Image)], viewport_width: i32) -> Layout {
         let mut sheets = Vec::new();
         let mut order = 0usize;
         for css_text in doc.style_texts() {
@@ -71,14 +76,15 @@ impl Layout {
             order += sheet.rules.len();
             sheets.push(sheet);
         }
-        let styles = css::compute_styles(&doc, &sheets);
+        let styles = css::compute_styles(doc, &sheets);
         let builder = Builder {
-            doc: &doc,
+            doc,
             styles: &styles,
             images,
         };
         let width = viewport_width.max(1);
-        let root = builder.layout_block(doc.root, width, 0, 0, None, None);
+        let mut root = builder.layout_block(doc.root, width, 0, 0, None, None);
+        root.node = None;
         let mut page_background = 0xffff_ffffu32;
         if let Some(html_node) = doc.find_tag("html") {
             if let Some(color) = styles.get(html_node).and_then(|style| style.background) {
@@ -96,6 +102,43 @@ impl Layout {
             width,
             height,
             page_background,
+        }
+    }
+
+    /// Find the deepest painted DOM node under a page-space point.
+    pub fn hit_node(&self, x: i32, y: i32) -> Option<usize> {
+        hit_box(&self.root, 0, 0, x, y)
+    }
+
+    /// Bounding rectangle of the first box that belongs to `node`.
+    pub fn node_rect(&self, node: usize) -> Option<(i32, i32, i32, i32)> {
+        find_node_rect(&self.root, 0, 0, node)
+    }
+
+    pub fn paint_with_focus(
+        &self,
+        surface: &mut Surface,
+        origin_x: i32,
+        origin_y: i32,
+        viewport_w: i32,
+        viewport_h: i32,
+        scroll_y: i32,
+        focus_node: Option<usize>,
+    ) {
+        self.paint(surface, origin_x, origin_y, viewport_w, viewport_h, scroll_y);
+        if let Some(node) = focus_node {
+            if let Some((x, y, w, h)) = self.node_rect(node) {
+                let top = origin_y + y - scroll_y;
+                let left = origin_x + x;
+                let clip = Rect::new(origin_x, origin_y, viewport_w, viewport_h);
+                if h > 0 && w > 0 {
+                    let color = 0xff00_78d4;
+                    fill_clipped(surface, Rect::new(left - 2, top - 2, w + 4, 2), color, clip);
+                    fill_clipped(surface, Rect::new(left - 2, top + h, w + 4, 2), color, clip);
+                    fill_clipped(surface, Rect::new(left - 2, top, 2, h), color, clip);
+                    fill_clipped(surface, Rect::new(left + w, top, 2, h), color, clip);
+                }
+            }
         }
     }
 
@@ -169,6 +212,35 @@ fn collect_text_runs(b: &LayoutBox, out: &mut Vec<(i32, i32, String)>) {
     }
 }
 
+fn hit_box(b: &LayoutBox, _ox: i32, _oy: i32, x: i32, y: i32) -> Option<usize> {
+    if b.w <= 0 || b.h <= 0 || x < b.x || x >= b.x + b.w || y < b.y || y >= b.y + b.h {
+        return None;
+    }
+    for child in &b.children {
+        if let Some(node) = hit_box(child, 0, 0, x, y) {
+            return Some(node);
+        }
+    }
+    b.node
+}
+
+fn find_node_rect(
+    b: &LayoutBox,
+    _ox: i32,
+    _oy: i32,
+    node: usize,
+) -> Option<(i32, i32, i32, i32)> {
+    if b.node == Some(node) && b.w > 0 && b.h > 0 {
+        return Some((b.x, b.y, b.w, b.h));
+    }
+    for child in &b.children {
+        if let Some(rect) = find_node_rect(child, 0, 0, node) {
+            return Some(rect);
+        }
+    }
+    None
+}
+
 // ---------------------------------------------------------------------------
 // Layout builder
 // ---------------------------------------------------------------------------
@@ -180,8 +252,13 @@ struct Builder<'a> {
 }
 
 enum InlineItem {
-    Text { text: String, style: Style },
+    Text {
+        node: Option<usize>,
+        text: String,
+        style: Style,
+    },
     Image {
+        node: Option<usize>,
         src: String,
         alt: String,
         image: Option<Image>,
@@ -203,6 +280,7 @@ struct Placed {
 
 enum PlacedKind {
     Text {
+        node: Option<usize>,
         text: String,
         scale: i32,
         bold: bool,
@@ -210,6 +288,7 @@ enum PlacedKind {
         underline: bool,
     },
     Image {
+        node: Option<usize>,
         src: String,
         alt: String,
         image: Option<Image>,
@@ -263,7 +342,7 @@ impl<'a> InlineFlow<'a> {
         self.pending_space = false;
     }
 
-    fn push_text(&mut self, text: &str, width: i32, style: &Style) {
+    fn push_text(&mut self, node: Option<usize>, text: &str, width: i32, style: &Style) {
         if width <= 0 || text.is_empty() {
             return;
         }
@@ -273,6 +352,7 @@ impl<'a> InlineFlow<'a> {
             w: width,
             h: height,
             kind: PlacedKind::Text {
+                node,
                 text: text.to_string(),
                 scale: style.text_scale(),
                 bold: style.bold,
@@ -286,7 +366,7 @@ impl<'a> InlineFlow<'a> {
         self.line.height = self.line.height.max(height);
     }
 
-    fn place_word(&mut self, word: &str, style: &Style) {
+    fn place_word(&mut self, node: Option<usize>, word: &str, style: &Style) {
         if word.is_empty() {
             return;
         }
@@ -305,10 +385,10 @@ impl<'a> InlineFlow<'a> {
             0
         };
         if space_w > 0 {
-            self.push_text(" ", space_w, style);
+            self.push_text(node, " ", space_w, style);
         }
         if word_w <= self.content_w - self.line.width {
-            self.push_text(word, word_w, style);
+            self.push_text(node, word, word_w, style);
         } else {
             let mut chunk = String::new();
             for ch in word.chars() {
@@ -317,7 +397,7 @@ impl<'a> InlineFlow<'a> {
                 let candidate_w = text_width(&candidate, style);
                 if !chunk.is_empty() && self.line.width + candidate_w > self.content_w {
                     let chunk_w = text_width(&chunk, style);
-                    self.push_text(&chunk, chunk_w, style);
+                    self.push_text(node, &chunk, chunk_w, style);
                     self.finish_line();
                     chunk.clear();
                 }
@@ -328,13 +408,13 @@ impl<'a> InlineFlow<'a> {
                 if self.line.width > 0 && self.line.width + chunk_w > self.content_w {
                     self.finish_line();
                 }
-                self.push_text(&chunk, chunk_w, style);
+                self.push_text(node, &chunk, chunk_w, style);
             }
         }
         self.pending_space = false;
     }
 
-    fn place_preserved(&mut self, text: &str, style: &Style) {
+    fn place_preserved(&mut self, node: Option<usize>, text: &str, style: &Style) {
         if text.is_empty() {
             return;
         }
@@ -343,7 +423,7 @@ impl<'a> InlineFlow<'a> {
             self.finish_line();
         }
         if width <= self.content_w - self.line.width {
-            self.push_text(text, width, style);
+            self.push_text(node, text, width, style);
             return;
         }
         let mut chunk = String::new();
@@ -353,7 +433,7 @@ impl<'a> InlineFlow<'a> {
             let candidate_w = text_width(&candidate, style);
             if !chunk.is_empty() && self.line.width + candidate_w > self.content_w {
                 let chunk_w = text_width(&chunk, style);
-                self.push_text(&chunk, chunk_w, style);
+                self.push_text(node, &chunk, chunk_w, style);
                 self.finish_line();
                 chunk.clear();
             }
@@ -364,12 +444,13 @@ impl<'a> InlineFlow<'a> {
             if self.line.width > 0 && self.line.width + chunk_w > self.content_w {
                 self.finish_line();
             }
-            self.push_text(&chunk, chunk_w, style);
+            self.push_text(node, &chunk, chunk_w, style);
         }
     }
 
     fn place_image(
         &mut self,
+        node: Option<usize>,
         src: String,
         alt: String,
         image: Option<Image>,
@@ -401,6 +482,7 @@ impl<'a> InlineFlow<'a> {
             w: width,
             h: height.max(1),
             kind: PlacedKind::Image {
+                node,
                 src,
                 alt,
                 image,
@@ -469,6 +551,7 @@ impl<'a> InlineFlow<'a> {
                 let item_y = content_y + y + ((line_h - placed.h) / 2).max(0);
                 match placed.kind {
                     PlacedKind::Text {
+                        node,
                         text,
                         scale,
                         bold,
@@ -487,9 +570,11 @@ impl<'a> InlineFlow<'a> {
                             underline,
                         },
                         style: placed.style,
+                        node,
                         children: Vec::new(),
                     }),
                     PlacedKind::Image {
+                        node,
                         src,
                         alt,
                         image,
@@ -508,6 +593,7 @@ impl<'a> InlineFlow<'a> {
                             natural_h,
                         },
                         style: placed.style,
+                        node,
                         children: Vec::new(),
                     }),
                     PlacedKind::Atomic(mut boxed) => {
@@ -578,6 +664,7 @@ impl<'a> Builder<'a> {
                 h: 0,
                 kind: BoxKind::Block,
                 style,
+                node: Some(node),
                 children: Vec::new(),
             };
         }
@@ -651,6 +738,7 @@ impl<'a> Builder<'a> {
                     natural_h,
                 },
                 style,
+                node: Some(node),
                 children: Vec::new(),
             };
         }
@@ -749,6 +837,7 @@ impl<'a> Builder<'a> {
                     h: marker_h,
                     kind: BoxKind::ListMarker { text: marker_text },
                     style: marker_style,
+                    node: Some(node),
                     children: Vec::new(),
                 });
             }
@@ -811,6 +900,7 @@ impl<'a> Builder<'a> {
                 BoxKind::Block
             },
             style,
+            node: Some(node),
             children,
         }
     }
@@ -827,12 +917,12 @@ impl<'a> Builder<'a> {
         for item in items {
             match item {
                 InlineItem::Break => flow.finish_line(),
-                InlineItem::Text { text, style } => {
+                InlineItem::Text { node, text, style } => {
                     if style.white_space == WhiteSpace::Pre {
                         let count = text.split('\n').count();
                         for (index, segment) in text.split('\n').enumerate() {
                             if !segment.is_empty() {
-                                flow.place_preserved(segment, &style);
+                                flow.place_preserved(node, segment, &style);
                             }
                             if index + 1 < count {
                                 flow.finish_line();
@@ -844,7 +934,7 @@ impl<'a> Builder<'a> {
                         for ch in text.chars() {
                             if ch.is_whitespace() {
                                 if !word.is_empty() {
-                                    flow.place_word(&word, &style);
+                                    flow.place_word(node, &word, &style);
                                     word.clear();
                                 }
                                 flow.pending_space = true;
@@ -855,7 +945,7 @@ impl<'a> Builder<'a> {
                             }
                         }
                         if !word.is_empty() {
-                            flow.place_word(&word, &style);
+                            flow.place_word(node, &word, &style);
                             flow.pending_space = false;
                         } else if ended_space {
                             flow.pending_space = true;
@@ -863,13 +953,14 @@ impl<'a> Builder<'a> {
                     }
                 }
                 InlineItem::Image {
+                    node,
                     src,
                     alt,
                     image,
                     width,
                     height,
                     style,
-                } => flow.place_image(src, alt, image, width, height, &style),
+                } => flow.place_image(node, src, alt, image, width, height, &style),
                 InlineItem::Atomic { boxed } => {
                     let style = boxed.style.clone();
                     flow.place_atomic(boxed, &style);
@@ -891,6 +982,7 @@ impl<'a> Builder<'a> {
         };
         if !entry.is_element {
             items.push(InlineItem::Text {
+                node: entry.parent,
                 text: entry.text.clone(),
                 style: inherited.clone(),
             });
@@ -914,6 +1006,7 @@ impl<'a> Builder<'a> {
             if let Some(img) = image {
                 let (width, height) = self.image_dimensions(node, &style, available_width);
                 items.push(InlineItem::Image {
+                    node: Some(node),
                     src,
                     alt,
                     image: Some(img),
@@ -927,7 +1020,11 @@ impl<'a> Builder<'a> {
                 } else {
                     alt
                 };
-                items.push(InlineItem::Text { text, style });
+                items.push(InlineItem::Text {
+                    node: Some(node),
+                    text,
+                    style,
+                });
             }
             return;
         }
@@ -966,6 +1063,7 @@ impl<'a> Builder<'a> {
                 marker_style.bold = false;
                 marker_style.italic = false;
                 items.push(InlineItem::Text {
+                    node: Some(node),
                     text: " [link]".to_string(),
                     style: marker_style,
                 });
@@ -1180,6 +1278,7 @@ impl<'a> Builder<'a> {
                 h: row_height.max(1),
                 kind: BoxKind::TableRow,
                 style: row_style,
+                node: Some(row_node),
                 children: cell_boxes,
             };
             row_boxes.push(row_box);

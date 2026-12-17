@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 mkdir -p build
 rustc --edition 2021 --test user/browser/document.rs -o build/document-test
 build/document-test
-for suite in browser browser_local browser_b3 tls13 revocation x509; do
+for suite in browser browser_local browser_b3 browser_b3_js tls13 revocation x509; do
     rustc --edition 2021 --test "tests/$suite.rs" -o "build/$suite-test"
     "build/$suite-test"
 done

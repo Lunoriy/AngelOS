@@ -97,6 +97,247 @@ impl Document {
         }
         out
     }
+
+    /// Create an empty element node. Returns `None` at the node budget.
+    pub fn create_element(&mut self, tag: &str) -> Option<usize> {
+        if self.nodes.len() >= MAX_NODES || tag.is_empty() {
+            return None;
+        }
+        let tag = tag.to_ascii_lowercase();
+        let index = self.nodes.len();
+        self.nodes.push(Node {
+            tag,
+            attrs: Vec::new(),
+            text: String::new(),
+            parent: None,
+            children: Vec::new(),
+            is_element: true,
+        });
+        Some(index)
+    }
+
+    /// Create a text node. Returns `None` at the node budget.
+    pub fn create_text(&mut self, text: &str) -> Option<usize> {
+        if self.nodes.len() >= MAX_NODES {
+            return None;
+        }
+        let index = self.nodes.len();
+        self.nodes.push(Node {
+            tag: "#text".to_string(),
+            attrs: Vec::new(),
+            text: text.to_string(),
+            parent: None,
+            children: Vec::new(),
+            is_element: false,
+        });
+        Some(index)
+    }
+
+    /// Detach a child from its current parent. Returns the old parent.
+    fn detach(&mut self, child: usize) -> Option<usize> {
+        let parent = self.nodes.get(child)?.parent?;
+        if let Some(parent_node) = self.nodes.get_mut(parent) {
+            if let Some(index) = parent_node.children.iter().position(|&c| c == child) {
+                parent_node.children.remove(index);
+            }
+        }
+        self.nodes[child].parent = None;
+        Some(parent)
+    }
+
+    /// Append `child` under `parent`, detaching it from any old parent first.
+    /// Refuses invalid indices, self-parenting and ancestor cycles.
+    pub fn append_child(&mut self, parent: usize, child: usize) -> bool {
+        if parent == child
+            || parent >= self.nodes.len()
+            || child >= self.nodes.len()
+            || !self.nodes[parent].is_element
+            || child == self.root
+        {
+            return false;
+        }
+        let mut walk = Some(parent);
+        while let Some(node) = walk {
+            if node == child {
+                return false;
+            }
+            walk = self.nodes[node].parent;
+        }
+        if self.nodes[child].parent == Some(parent) {
+            if let Some(list) = self.nodes.get_mut(parent) {
+                if let Some(index) = list.children.iter().position(|&c| c == child) {
+                    list.children.remove(index);
+                }
+            }
+        } else {
+            self.detach(child);
+        }
+        self.nodes[child].parent = Some(parent);
+        self.nodes[parent].children.push(child);
+        true
+    }
+
+    pub fn remove_child(&mut self, parent: usize, child: usize) -> bool {
+        if parent >= self.nodes.len() || child >= self.nodes.len() {
+            return false;
+        }
+        let Some(index) = self.nodes[parent]
+            .children
+            .iter()
+            .position(|&c| c == child)
+        else {
+            return false;
+        };
+        self.nodes[parent].children.remove(index);
+        self.nodes[child].parent = None;
+        true
+    }
+
+    pub fn set_attr(&mut self, node: usize, name: &str, value: &str) {
+        let Some(entry) = self.nodes.get_mut(node) else {
+            return;
+        };
+        let name = name.to_ascii_lowercase();
+        if let Some(pair) = entry.attrs.iter_mut().find(|(key, _)| key.eq_ignore_ascii_case(&name)) {
+            pair.1 = value.to_string();
+        } else {
+            entry.attrs.push((name, value.to_string()));
+        }
+    }
+
+    pub fn remove_attr(&mut self, node: usize, name: &str) {
+        if let Some(entry) = self.nodes.get_mut(node) {
+            entry.attrs.retain(|(key, _)| !key.eq_ignore_ascii_case(name));
+        }
+    }
+
+    /// Replace an element's children with a single text node.
+    pub fn set_text_content(&mut self, node: usize, text: &str) {
+        let Some(entry) = self.nodes.get_mut(node) else {
+            return;
+        };
+        if !entry.is_element {
+            entry.text = text.to_string();
+            return;
+        }
+        let old = core::mem::take(&mut entry.children);
+        for child in old {
+            if let Some(child_node) = self.nodes.get_mut(child) {
+                child_node.parent = None;
+            }
+        }
+        if text.is_empty() {
+            return;
+        }
+        if let Some(text_node) = self.create_text(text) {
+            self.append_child(node, text_node);
+        }
+    }
+
+    /// Parse an HTML fragment and append its nodes under `parent`.
+    pub fn parse_fragment_into(&mut self, parent: usize, fragment: &str) -> bool {
+        if parent >= self.nodes.len() || !self.nodes[parent].is_element {
+            return false;
+        }
+        let parsed = parse(fragment);
+        let count = parsed.nodes.len().saturating_sub(1);
+        if count == 0 {
+            return true;
+        }
+        if self.nodes.len() + count > MAX_NODES {
+            return false;
+        }
+        let base = self.nodes.len();
+        for original in parsed.nodes.iter().skip(1) {
+            let mut node = original.clone();
+            node.parent = None;
+            node.children = Vec::new();
+            self.nodes.push(node);
+        }
+        for (offset, original) in parsed.nodes.iter().enumerate().skip(1) {
+            let mapped = base + offset - 1;
+            let children: Vec<usize> = original
+                .children
+                .iter()
+                .map(|&child| base + child - 1)
+                .collect();
+            let new_parent = original.parent.map(|p| if p == 0 { parent } else { base + p - 1 });
+            self.nodes[mapped].children = children;
+            self.nodes[mapped].parent = new_parent;
+        }
+        let root_children: Vec<usize> = parsed.nodes[parsed.root]
+            .children
+            .iter()
+            .map(|&child| base + child - 1)
+            .collect();
+        for child in root_children {
+            self.nodes[parent].children.push(child);
+        }
+        true
+    }
+
+    /// Serialize the children of `node` back to simple HTML (text-level innerHTML).
+    pub fn inner_html(&self, node: usize) -> String {
+        let mut out = String::new();
+        let Some(entry) = self.nodes.get(node) else {
+            return out;
+        };
+        for &child in &entry.children {
+            self.serialize_node(child, &mut out);
+        }
+        out
+    }
+
+    fn serialize_node(&self, node: usize, out: &mut String) {
+        let Some(entry) = self.nodes.get(node) else {
+            return;
+        };
+        if !entry.is_element {
+            for ch in entry.text.chars() {
+                match ch {
+                    '&' => out.push_str("&amp;"),
+                    '<' => out.push_str("&lt;"),
+                    '>' => out.push_str("&gt;"),
+                    _ => out.push(ch),
+                }
+            }
+            return;
+        }
+        out.push('<');
+        out.push_str(&entry.tag);
+        for (name, value) in &entry.attrs {
+            out.push(' ');
+            out.push_str(name);
+            out.push_str("=\"");
+            for ch in value.chars() {
+                match ch {
+                    '&' => out.push_str("&amp;"),
+                    '"' => out.push_str("&quot;"),
+                    '<' => out.push_str("&lt;"),
+                    _ => out.push(ch),
+                }
+            }
+            out.push('"');
+        }
+        out.push('>');
+        if void_tag(&entry.tag) {
+            return;
+        }
+        if matches!(entry.tag.as_str(), "script" | "style") {
+            for &child in &entry.children {
+                if let Some(child_node) = self.nodes.get(child) {
+                    out.push_str(&child_node.text);
+                }
+            }
+        } else {
+            for &child in &entry.children {
+                self.serialize_node(child, out);
+            }
+        }
+        out.push_str("</");
+        out.push_str(&entry.tag);
+        out.push('>');
+    }
 }
 
 fn void_tag(tag: &str) -> bool {

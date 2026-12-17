@@ -8,9 +8,11 @@ B2 adds certificate revocation with OCSP (stapling plus best-effort HTTP
 fetching), ChaCha20-Poly1305, the P-256 key exchange group and RSA-PSS
 SHA-384/512 `CertificateVerify` support. B3 part 1 adds a CSS parser/cascade,
 a block/inline layout engine and BMP/PNG image decoding, still in `no_std` Rust
-with no external crates. Failure refuses the page; there is no accept-all path
-and no plain-HTTP fallback. JavaScript and Ring-3 isolation of the network and
-renderer remain for the next B3 part.
+with no external crates. B3 part 2 adds a small from-scratch JavaScript engine,
+a DOM bridge for scripts, inline and HTTPS `src` scripts, click/focus/Enter
+events and re-layout after DOM/style changes, with hard script budgets. Failure
+refuses the page; there is no accept-all path and no plain-HTTP fallback.
+Ring-3 isolation of the network and renderer remains for the next B3 part.
 
 `TASK_QUEUE.md` calls this M7e, task `WP-22-BROWSER-1`.
 
@@ -31,8 +33,10 @@ renderer remain for the next B3 part.
 | HTML DOM, CSS parser/cascade, inline styles | `kernel/src/browser/{html,css}.rs` | implemented, host-tested |
 | Block/inline layout, lists, tables, images | `kernel/src/browser/layout.rs` | implemented, host-tested; QEMU proof below |
 | BMP/PNG decoding and zlib inflate | `kernel/src/browser/image.rs` | implemented, host-tested |
+| JavaScript subset and DOM bridge | `kernel/src/browser/js/` | implemented, host-tested; QEMU proof below |
+| Inline and HTTPS `src` scripts | `kernel/src/browser/web.rs`, `local.rs`, `mod.rs` | implemented, host-tested; QEMU proof below |
 | Trusted clock for certificate dates | `kernel/src/rtc.rs` (`clock`) | implemented, host-tested |
-| JavaScript, Ring-3 isolation | — | not implemented (next B3 part) |
+| Ring-3 isolation | — | not implemented (next B3 part) |
 
 ## Search and scheme policy
 
@@ -112,8 +116,8 @@ response without `nextUpdate` is accepted for at most 24 hours.
 
 Not implemented: CRL fetching, Certificate Transparency, session resumption,
 0-RTT, client certificates, HelloRetryRequest, P-384/DSA keys and ECDSA chains
-rooted outside the 9 anchors. B3 part 1 did not add P-384 verification or the
-common ECDSA roots; that remains open. Several public ECDSA sites whose chains
+rooted outside the 9 anchors. B3 part 1 and part 2 did not add P-384
+verification or the common ECDSA roots; that remains open. Several public ECDSA sites whose chains
 use P-384 intermediates or ECDSA-only roots (for example GTS Root R4,
 USERTrust ECC, ISRG Root X2 and SSL.com ECC) are refused with
 `UnsupportedAlgorithm`; chains rooted in the compiled anchors work. TLS is a
@@ -157,6 +161,70 @@ trust store, the kernel has a `local-fixture-root` Cargo feature that includes
 proof build. The default build and every CI gate keep the 9 public anchors and
 never enable the feature.
 
+## JavaScript subset (B3 part 2)
+
+`js/` contains a lexer, recursive-descent parser and tree-walking interpreter in
+`no_std` Rust with no external crates. Supported syntax: `var`/`let`/`const`,
+numbers, strings, booleans, `null`/`undefined`, arrays and plain objects,
+arithmetic/comparison/logical and `typeof` operators, `if`/`else`, `while`, C-style
+`for`, `break`/`continue`, function declarations and expressions, `return`, calls,
+member access (`a.b`, `a[i]`) and assignment (including `+=`, `-=`, `*=`, `/=`, `%=`
+and `++`/`--`). Functions are closures over their definition environment. There
+are no classes, async/await, regex, modules or `eval`; the parser rejects nesting
+past 64 levels with a syntax error instead of recursing without bound.
+
+Built-ins include `Math` (`abs`, `floor`, `ceil`, `round`, `trunc`, `max`, `min`,
+`pow`, `sqrt`, `random`, `PI`, `E`), String `length`, `indexOf`, `lastIndexOf`,
+`slice`, `substring`, `charAt`, `toUpperCase`, `toLowerCase`, `trim`, `split`,
+`startsWith`, `endsWith`, `includes`, `concat`, Array `length`, `push`, `pop`,
+`shift`, `join`, `indexOf`, `includes`, `slice`, `forEach`, `JSON.stringify`/
+`JSON.parse`, `parseInt`, `parseFloat`, `String`, `Number`, `Boolean`, `isNaN`,
+`console.log` (collected to serial as `[js ] ...`) and `setTimeout`/
+`clearTimeout` (a simple deferred FIFO queue).
+
+Every script, event dispatch and timer callback starts with a fresh budget:
+100000 instruction ticks and a call depth of 32. DOM scans, large string
+operations and HTML fragments add extra instruction charges so one native call
+cannot hide a lot of work. Exceeding either limit returns a clear `step limit
+reached` or `call depth limit reached` error; the browser logs it, keeps the
+page alive, and paints a red `JS error:` banner at the bottom of the page.
+
+`document` exposes `getElementById`, `querySelector`/`querySelectorAll` for the
+same tag/class/id/descendant selectors as CSS, `createElement`, `createTextNode`,
+`write`/`writeln`, `body`, `head`, `documentElement`, `title`, `URL` and
+`location`. Elements expose `id`, `className`, `tagName`, `textContent`,
+`innerHTML` (text-level serialization plus fragment parsing), `style` properties
+with camelCase mapping, attributes, `children`/`parentNode`, `appendChild`,
+`removeChild`, `setAttribute`/`getAttribute`/`removeAttribute`, `onclick`,
+`addEventListener('click', ...)`, `click()`, `focus()` and `remove()`. Element
+references are stable DOM node ids; appends reject cycles and the 20000-node
+limit, and removed nodes stay detached without invalidating other references.
+Shrinking or growing arrays and changing styles/text re-runs CSS, layout and
+paint from the mutated `Document` (`Layout::build_document`).
+
+Events use the existing input path: clicking a page hit-tests the layout box
+tree to a DOM node, focuses the nearest clickable ancestor (element with a click
+handler/attribute, `button`, `a`, `input`, `select`, `textarea` or `tabindex`),
+and dispatches `onclick` handlers up the ancestor chain. Enter on a focused page
+element activates it again; the focused box gets a blue outline. `window.location`
+and `location` are read-only (`href`, `protocol`, `host`, `hostname`, `pathname`,
+`search`, `hash`, `origin`); attempts to assign them are ignored. `setTimeout`
+callbacks are drained after scripts and after each event, bounded to 32 callbacks
+per drain and 64 queued timers.
+
+`web::fetch` collects `<script>` nodes in document order. Inline scripts run as
+written; a script with `src` is resolved relative to the page and fetched over
+the same HTTPS DNS/ARP/TCP/TLS/certificate/OCSP path as pages and images (up to
+six scripts, 5 s per script, 64 KiB per script). Failed or oversized external
+scripts are logged as `[web ] script ...` and skipped. Scripts run after the DOM
+is parsed and before the first layout; `finish_page_with_scripts` then runs timers
+and lays out the resulting DOM. Existing HTML/CSS/image pages keep working with
+an empty script list.
+
+Not implemented in this part: P-384 verification and common ECDSA roots remain
+open, as do Ring-3 isolation of the network/renderer, classes, async, regex,
+non-click events, full DOM APIs and CSS layout outside the B3 part 1 subset.
+
 ## Fetch path
 
 `web::fetch` runs one bounded request over the kernel network stack:
@@ -173,10 +241,11 @@ never enable the feature.
    whether to continue.
 6. Sends `GET <path> HTTP/1.0` with `Host`, `Connection: close`, reads the
    response up to 576 KiB, and accepts only a 2xx textual response.
-7. For HTML, parses the DOM and CSS, fetches up to four HTTPS images (each with
-   the same verification path and a 5 s budget), decodes BMP/PNG and lays the
-   page out. The HTML-to-text conversion is still kept as a bounded 16 KiB
-   fallback for non-HTML responses and old text-only callers.
+7. For HTML, parses the DOM, collects inline scripts and fetches up to six
+   HTTPS `src` scripts (5 s and 64 KiB each) and up to four HTTPS images (5 s
+   each), decodes BMP/PNG, runs scripts with the JavaScript budgets above and
+   lays the resulting DOM out. The HTML-to-text conversion is still kept as a
+   bounded 16 KiB fallback for non-HTML responses and old text-only callers.
 
 Budgets are 1500 ms for ARP, 750 ms for OCSP next-hop ARP, 2500 ms for an OCSP
 fetch, 10 s for the page TCP + TLS + HTTP transfer and 5 s per image; SYN is
@@ -219,6 +288,7 @@ generation cannot overwrite a newer navigation.
 | Browser | Tab / Shift+Tab | cycle tabs |
 | Address | printable ASCII, Backspace, Enter | edit and submit |
 | Page | `j`, `k`, Space, `g`, `G` | scroll |
+| Page | click element / Enter | focus clickable element and run its `onclick`; Enter activates the focused element |
 | Page | `b`, `f` | back, forward |
 | Page | Ctrl+W | close the last tab and leave the browser |
 
@@ -235,6 +305,12 @@ generation cannot overwrite a newer navigation.
   layout box positions and word wrapping, lists/tables/pre/links/images, PNG
   inflate and decoders (RGBA, RGB, grayscale, palette, filters, CRC errors),
   BMP decoders (24-bit, 8-bit palette, top-down, truncation) and painting.
+- `tests/browser_b3_js.rs` — lexer/parser edge cases (strings, escapes, comments,
+  deep nesting), value/closure/built-in semantics, script order and external
+  sources, step and call-depth limits, DOM reads/writes/styles/innerHTML,
+  `document.write`, events, timers, read-only `window.location`, DOM error
+  handling, layout re-render, the local fixture page in `tests/assets/`, and
+  browser click/focus/Enter plus in-page script error state.
 - `tests/tls13.rs` — recorded TLS 1.3 session, key schedule, CertificateVerify,
   clock refusal, trust-store parsing, certificate rejection cases, SHA-1 and
   ChaCha20-Poly1305 published vectors, and an OpenSSL P-256 ECDH vector.
@@ -271,6 +347,23 @@ Real framebuffer frames from that run:
 ![Local CSS and PNG fixture rendered](../images/browser-b3-page.png)
 
 ![Scrolled local fixture with lists, table and pre](../images/browser-b3-scrolled.png)
+
+The B3 part 2 QEMU proof loaded
+`https://10.0.2.2:8443/js.html` from the same local HTTPS fixture. The page has
+an inline script and `<script src="app.js">`; the serial log showed
+`[web ] script app.js 245 B`,
+`[web ] HTTPS OK https://10.0.2.2:8443/js.html | 200 ok | text/html | 1662 B`,
+`[js ] inline ready`, `[js ] external script loaded`, then a PS/2 mouse click on
+the focused button logged `[js ] increment 1` and Enter logged
+`[js ] increment 2`. The click and Enter also re-laid out the DOM: the counter
+changed and the card toggled between blue/white and red/`#ffe9c7` with a blue
+focus outline. Real framebuffer frames from that run:
+
+![JS fixture after inline and external scripts ran](../images/browser-b3-js-initial.png)
+
+![Counter after mouse click with focus ring and changed color](../images/browser-b3-js-clicked.png)
+
+![Counter after Enter on the focused button](../images/browser-b3-js-enter.png)
 
 B2 frames are kept as `browser-b2-https-ok.png` and `browser-b2-refused.png`;
 B1 frames are kept as `browser-https-ok.png` and `browser-https-refused.png`.

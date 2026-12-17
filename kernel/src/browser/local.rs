@@ -5,7 +5,9 @@
 //! verified TLS, then `finish_request` stores either rendered text or a clear
 //! failure. Non-HTTPS targets fail immediately and never fall back.
 use super::address::{self, looks_like_host, Target};
+use super::html;
 use super::image::Image;
+use super::js;
 use super::layout::Layout;
 use alloc::string::{String, ToString};
 use alloc::{format, vec, vec::Vec};
@@ -167,6 +169,11 @@ pub struct Tab {
     pub remote_layout: Option<Layout>,
     pub remote_html: Option<String>,
     pub remote_images: Vec<(String, Image)>,
+    pub remote_runtime: Option<js::Runtime>,
+    pub remote_script_error: String,
+    pub remote_js_log: Vec<String>,
+    pub remote_width: i32,
+    pub focus_node: Option<usize>,
 }
 impl Tab {
     fn new(private: bool) -> Self {
@@ -194,6 +201,11 @@ impl Tab {
             remote_layout: None,
             remote_html: None,
             remote_images: Vec::new(),
+            remote_runtime: None,
+            remote_script_error: String::new(),
+            remote_js_log: Vec::new(),
+            remote_width: 0,
+            focus_node: None,
         }
     }
 
@@ -257,6 +269,11 @@ impl Tab {
         self.remote_layout = None;
         self.remote_html = None;
         self.remote_images.clear();
+        self.remote_runtime = None;
+        self.remote_script_error.clear();
+        self.remote_js_log.clear();
+        self.remote_width = 0;
+        self.focus_node = None;
     }
     pub fn back(&mut self) {
         if !self.can_back() {
@@ -287,6 +304,56 @@ impl Tab {
                 .filter(move |(_, part)| part.eq_ignore_ascii_case(query))
                 .map(move |(x, _)| (i, x))
         })
+    }
+}
+impl Tab {
+    pub fn rebuild_layout(&mut self) {
+        let width = self.remote_width.max(1);
+        let Some(runtime) = self.remote_runtime.as_ref() else {
+            return;
+        };
+        let layout = Layout::build_document(runtime.document(), &self.remote_images, width);
+        self.remote_layout = Some(layout);
+    }
+
+    pub fn page_click_node(&mut self, node: usize) {
+        let (target, errors, logs) = {
+            let Some(runtime) = self.remote_runtime.as_mut() else {
+                return;
+            };
+            let target = runtime.click_target(node);
+            let errors = runtime.dispatch_click(node);
+            let logs = runtime.take_logs();
+            (target, errors, logs)
+        };
+        self.focus = Focus::Page;
+        self.focus_node = target;
+        self.remote_js_log.extend(logs);
+        self.remote_script_error = errors
+            .first()
+            .map(|error| error.message.clone())
+            .unwrap_or_default();
+        self.rebuild_layout();
+    }
+
+    pub fn activate_focus_node(&mut self) {
+        let Some(node) = self.focus_node else {
+            return;
+        };
+        let (errors, logs) = {
+            let Some(runtime) = self.remote_runtime.as_mut() else {
+                return;
+            };
+            let errors = runtime.dispatch_click(node);
+            let logs = runtime.take_logs();
+            (errors, logs)
+        };
+        self.remote_js_log.extend(logs);
+        self.remote_script_error = errors
+            .first()
+            .map(|error| error.message.clone())
+            .unwrap_or_default();
+        self.rebuild_layout();
     }
 }
 impl Drop for Tab {
@@ -540,6 +607,10 @@ impl Browser {
                 tab.remote_layout = None;
                 tab.remote_html = None;
                 tab.remote_images.clear();
+                tab.remote_runtime = None;
+                tab.remote_script_error.clear();
+                tab.remote_js_log.clear();
+                tab.focus_node = None;
                 tab.remote_phase = RemotePhase::Ready;
                 tab.scroll = 0;
             }
@@ -550,6 +621,10 @@ impl Browser {
                 tab.remote_layout = None;
                 tab.remote_html = None;
                 tab.remote_images.clear();
+                tab.remote_runtime = None;
+                tab.remote_script_error.clear();
+                tab.remote_js_log.clear();
+                tab.focus_node = None;
                 tab.remote_phase = RemotePhase::Failed;
             }
         }
@@ -567,6 +642,22 @@ impl Browser {
         images: Vec<(String, Image)>,
         width: i32,
     ) {
+        self.finish_page_with_scripts(index, generation, title, text, html, images, width, Vec::new());
+    }
+
+    /// Store a fetched HTML page, run its scripts with a hard budget, then lay
+    /// out the resulting DOM for the current viewport width.
+    pub fn finish_page_with_scripts(
+        &mut self,
+        index: usize,
+        generation: u64,
+        title: String,
+        text: Vec<u8>,
+        html: Option<String>,
+        images: Vec<(String, Image)>,
+        width: i32,
+        scripts: Vec<js::Script>,
+    ) {
         let Some(tab) = self.tabs.get_mut(index) else {
             return;
         };
@@ -576,17 +667,53 @@ impl Browser {
         {
             return;
         }
-        let layout = html
+        let mut runtime = html
             .as_ref()
-            .map(|html| Layout::build(html, &images, width));
+            .map(|source| js::Runtime::new(html::parse(source), &tab.remote_url));
+        let mut script_error = String::new();
+        let mut logs = Vec::new();
+        if let Some(runtime) = runtime.as_mut() {
+            let errors = runtime.run_scripts(&scripts);
+            if let Some(error) = errors.first() {
+                script_error = error.message.clone();
+            }
+            logs.extend(runtime.take_logs());
+        }
+        let layout = runtime
+            .as_ref()
+            .map(|runtime| Layout::build_document(runtime.document(), &images, width))
+            .or_else(|| html.as_ref().map(|source| Layout::build(source, &images, width)));
         tab.remote_title = title;
         tab.remote_text = text;
         tab.remote_error.clear();
         tab.remote_html = html;
         tab.remote_images = images;
+        tab.remote_runtime = runtime;
+        tab.remote_script_error = script_error;
+        tab.remote_js_log = logs;
+        tab.remote_width = width;
+        tab.focus_node = None;
         tab.remote_layout = layout;
         tab.remote_phase = RemotePhase::Ready;
         tab.scroll = 0;
+    }
+
+    /// Focus the clickable target for a clicked DOM node and run its handlers.
+    pub fn page_click_node(&mut self, node: usize) {
+        self.tab().page_click_node(node);
+    }
+
+    /// Activate the focused DOM node through the existing Enter key path.
+    pub fn activate_focus_node(&mut self) {
+        self.tab().activate_focus_node();
+    }
+
+    pub fn take_js_log(&mut self) -> Vec<String> {
+        let mut out = Vec::new();
+        for tab in &mut self.tabs {
+            out.append(&mut tab.remote_js_log);
+        }
+        out
     }
 
     fn reload_remote(&mut self) {
@@ -713,6 +840,12 @@ impl Browser {
             13 if matches!(focus, Focus::Search | Focus::Address) => {
                 let input = self.current().input().to_string();
                 self.submit(&input);
+            }
+            13 if page == Page::Remote
+                && focus == Focus::Page
+                && self.current().focus_node.is_some() =>
+            {
+                self.activate_focus_node();
             }
             13 if self.current().is_error() => self.status = "Error details shown above",
             b'l' if page == Page::Menu && focus == Focus::Page => self.light = !self.light,
