@@ -11,6 +11,8 @@ use crate::login_screen::{
     self as card, palette, Decision, Env, ErrorLine, Event, Field, Form, Key, Layout,
 };
 
+use super::backdrop::Backdrop;
+
 /// The font the boot banner and the card share.
 static FONT: &[u8] = include_bytes!("../../../assets/font/angel-13x15.fnt");
 const FONT_MAGIC: &[u8; 8] = b"ANGLFONT";
@@ -22,9 +24,6 @@ const VEIL_Z: i32 = 90;
 const CARD_Z: i32 = 100;
 /// Milliseconds between two frames of the pulse and of the fade.
 const FRAME_MS: u64 = 16;
-/// Radius of the box blur behind the card: the radius the terminal window asks
-/// the compositor for, so the card and the window under it share one blur.
-const VEIL_BLUR: i32 = crate::terminal::platform::BLUR_RADIUS;
 /// Frames the checking pulse shows before the blocking password check starts.
 const PULSE_FRAMES: u64 = 4;
 
@@ -73,27 +72,45 @@ pub fn run<V: login::Verifier>(version: &str, verifier: &mut V, now: fn() -> u64
             surface.z = z;
             surface.x = x;
             surface.y = y;
-            if id == overlay { surface.set_blur_radius(24); }
         }
     }
-    paint_veil(compositor, veil, &layout);
+    let console = crate::splash::suspend_console();
+    crate::splash::finish_boot_splash();
+    let start = gfx::now_cycles();
+    let backdrop = crate::wallpaper::boot::surface_id()
+        .and_then(|id| compositor.surface(id))
+        .and_then(Backdrop::from_wallpaper);
+    if let Some(surface) = compositor.surface_mut(veil) {
+        if let Some(backdrop) = backdrop {
+            backdrop.paint(surface);
+        } else {
+            surface.pixels.fill(palette::FLAT_BACKGROUND);
+        }
+        surface.invalidate_all();
+    }
     crate::kprintln!(
-        "[login] screen     card {}x{} at {},{} | blur {} px",
+        "[login] screen     card {}x{} at {},{} | backdrop prepared in {} us",
         layout.card.width,
         layout.card.height,
         layout.card.x,
         layout.card.y,
-        VEIL_BLUR,
+        gfx::cycles_to_us(gfx::now_cycles().saturating_sub(start)),
     );
 
     let mut form = Form::new();
     let mut error = ErrorLine::None;
     let mut outcome = Outcome::Fallback;
+    let mut first_frame = true;
     loop {
         if let Some(surface) = compositor.surface_mut(overlay) {
             paint_card(surface, &layout, &form, error, version, None);
         }
-        compose_and_present(compositor);
+        if first_frame {
+            compositor.reclaim_display();
+            first_frame = false;
+        } else {
+            compose_and_present(compositor);
+        }
 
         match form.handle(card::key_from_byte(crate::input::read_byte())) {
             Event::None | Event::Redraw => {}
@@ -137,11 +154,11 @@ pub fn run<V: login::Verifier>(version: &str, verifier: &mut V, now: fn() -> u64
 
     compositor.remove_surface(overlay);
     compositor.remove_surface(veil);
-    // A surface that fades to nothing leaves its last frame on screen when only
-    // its own rectangle is presented again. Repaint the whole screen from the
-    // surfaces that remain, so the shell starts on a clean picture.
-    compositor.invalidate_all();
-    compose_and_present(compositor);
+    compositor.reclaim_display();
+    drop(console);
+    if matches!(outcome, Outcome::Fallback) {
+        crate::splash::release_surface();
+    }
     outcome
 }
 
@@ -158,20 +175,6 @@ fn reason_text(reason: card::Reason) -> &'static str {
 fn compose_and_present(compositor: &mut Compositor) {
     compositor.compose();
     compositor.present();
-}
-
-/// Fill the veil with the darkening colour and the console hint, and ask the
-/// compositor for the terminal's box blur.
-///
-/// The blur runs in the compositor on the pixels behind the surface, so what is
-/// blurred is the desktop wallpaper and the boot log underneath the card: the
-/// picture the operator was looking at, which is the wallpaper this machine
-/// actually has. One surface does both halves of the brief, because its pixels
-/// darken and its blur radius blurs.
-fn paint_veil(compositor: &mut Compositor, id: u32, _layout: &Layout) {
-    if let Some(surface) = compositor.surface_mut(id) {
-        surface.fill_rect(Rect::new(0, 0, surface.width, surface.height), 0xFF00_0000);
-    }
 }
 
 fn paint_card(
