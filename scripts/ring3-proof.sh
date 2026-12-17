@@ -278,7 +278,7 @@ raw, out = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
 if not raw.is_file() or raw.stat().st_size == 0:
     raise SystemExit("screendump missing: " + str(raw))
 image = Image.open(raw).convert("RGB")
-image = image.quantize(colors=16, method=Image.Quantize.MEDIANCUT)
+image = image.quantize(colors=2, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
 image.save(out, optimize=True)
 print("[ring3-proof] screenshot", out, image.size)
 PY
