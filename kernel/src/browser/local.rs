@@ -360,6 +360,17 @@ impl Tab {
     }
 }
 impl Tab {
+    pub fn tick_remote_timers(&mut self) {
+        let Some(runtime)=self.remote_runtime.as_mut() else{return;};
+        let errors=runtime.advance_time(16);
+        let logs=runtime.take_logs();
+        self.remote_js_log.extend(logs);
+        if !errors.is_empty() {
+            self.remote_script_error=errors[0].message.clone();
+        }
+        if !errors.is_empty() { self.rebuild_layout(); }
+    }
+
     pub fn rebuild_layout(&mut self) {
         let width = self.remote_width.max(1);
         let Some(runtime) = self.remote_runtime.as_ref() else {
@@ -377,8 +388,9 @@ impl Tab {
             let target = runtime.click_target(node);
             let href = runtime.link_href(node);
             let errors = runtime.dispatch_click(node);
+            let prevented = runtime.event_prevented();
             let logs = runtime.take_logs();
-            (target, errors, logs, href)
+            (target, errors, logs, if prevented { None } else { href })
         };
         self.focus = Focus::Page;
         self.focus_node = target;

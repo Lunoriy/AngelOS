@@ -194,6 +194,7 @@ impl Browser {
         true
     }
     pub fn paint(&mut self, s: &mut Surface, layout: &str) {
+        self.tab().tick_remote_timers();
         let (w, h) = (s.width, s.height);
         let l = Layout::new(self, w, h);
         s.pixels[..32 * w as usize].fill(TOPBAR);

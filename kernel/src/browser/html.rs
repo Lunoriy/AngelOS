@@ -133,6 +133,13 @@ impl Document {
         Some(index)
     }
 
+    pub fn create_fragment(&mut self) -> Option<usize> {
+        if self.nodes.len() >= MAX_NODES { return None; }
+        let index = self.nodes.len();
+        self.nodes.push(Node { tag: "#fragment".to_string(), attrs: Vec::new(), text: String::new(), parent: None, children: Vec::new(), is_element: true });
+        Some(index)
+    }
+
     /// Detach a child from its current parent. Returns the old parent.
     fn detach(&mut self, child: usize) -> Option<usize> {
         let parent = self.nodes.get(child)?.parent?;
@@ -146,15 +153,27 @@ impl Document {
     }
 
     /// Append `child` under `parent`, detaching it from any old parent first.
-    /// Refuses invalid indices, self-parenting and ancestor cycles.
+    /// A document fragment moves its children, not itself. Refuses invalid
+    /// indices, self-parenting and ancestor cycles.
     pub fn append_child(&mut self, parent: usize, child: usize) -> bool {
-        if parent == child
-            || parent >= self.nodes.len()
+        if parent >= self.nodes.len()
             || child >= self.nodes.len()
+            || parent == child
             || !self.nodes[parent].is_element
             || child == self.root
         {
             return false;
+        }
+        if self.nodes[child].tag == "#fragment" {
+            if self.nodes[child].is_element {
+                let pieces: Vec<usize> = self.nodes[child].children.clone();
+                for piece in pieces {
+                    if !self.append_child(parent, piece) {
+                        return false;
+                    }
+                }
+                return true;
+            }
         }
         let mut walk = Some(parent);
         while let Some(node) = walk {
@@ -164,17 +183,100 @@ impl Document {
             walk = self.nodes[node].parent;
         }
         if self.nodes[child].parent == Some(parent) {
-            if let Some(list) = self.nodes.get_mut(parent) {
+            if let Some(list) = self.nodes.get_mut(parent) {{
                 if let Some(index) = list.children.iter().position(|&c| c == child) {
                     list.children.remove(index);
                 }
-            }
+            }}
         } else {
             self.detach(child);
         }
         self.nodes[child].parent = Some(parent);
         self.nodes[parent].children.push(child);
         true
+    }
+
+    /// Insert `child` at a child index under `parent`. A fragment moves its
+    /// children in order. Returns false for a cycle or missing node.
+    pub fn insert_child_at(&mut self, parent: usize, index: usize, child: usize) -> bool {
+        if parent >= self.nodes.len()
+            || child >= self.nodes.len()
+            || parent == child
+            || !self.nodes[parent].is_element
+            || child == self.root
+        {
+            return false;
+        }
+        if self.nodes[child].tag == "#fragment" && self.nodes[child].is_element {
+            let pieces: Vec<usize> = self.nodes[child].children.clone();
+            let mut offset = 0usize;
+            for piece in pieces {
+                let next = (index + offset).min(self.nodes[parent].children.len());
+                if !self.insert_child_at(parent, next, piece) {
+                    return false;
+                }
+                offset += 1;
+            }
+            return true;
+        }
+        let mut walk = Some(parent);
+        while let Some(node) = walk {
+            if node == child {
+                return false;
+            }
+            walk = self.nodes[node].parent;
+        }
+        self.detach(child);
+        let target = index.min(self.nodes[parent].children.len());
+        self.nodes[parent].children.insert(target, child);
+        self.nodes[child].parent = Some(parent);
+        true
+    }
+
+    /// Replace `old` under `parent` with `new`. Returns the removed node.
+    pub fn replace_child(&mut self, parent: usize, new: usize, old: usize) -> Option<usize> {
+        if parent >= self.nodes.len() || old >= self.nodes.len() || new >= self.nodes.len() {
+            return None;
+        }
+        let index = self.nodes[parent].children.iter().position(|&c| c == old)?;
+        if new == old {
+            return Some(old);
+        }
+        if !self.insert_child_at(parent, index, new) {
+            return None;
+        }
+        let after = self.nodes[parent].children.iter().position(|&c| c == old)?;
+        self.nodes[parent].children.remove(after);
+        self.nodes[old].parent = None;
+        Some(old)
+    }
+
+    /// Deep or shallow copy of a node without a parent.
+    pub fn clone_node(&mut self, source: usize, deep: bool) -> Option<usize> {
+        if source >= self.nodes.len() || self.nodes.len() >= MAX_NODES {
+            return None;
+        }
+        let original = self.nodes[source].clone();
+        let index = self.nodes.len();
+        self.nodes.push(Node {
+            tag: original.tag,
+            attrs: original.attrs,
+            text: original.text,
+            parent: None,
+            children: Vec::new(),
+            is_element: original.is_element,
+        });
+        if deep {
+            for child in original.children {
+                let copy = self.clone_node(child, true)?;
+                self.append_child(index, copy);
+            }
+        }
+        Some(index)
+    }
+
+    pub fn has_attr(&self, node: usize, name: &str) -> bool {
+        self.attr(node, name).is_some()
     }
 
     pub fn remove_child(&mut self, parent: usize, child: usize) -> bool {
@@ -236,6 +338,16 @@ impl Document {
 
     /// Parse an HTML fragment and append its nodes under `parent`.
     pub fn parse_fragment_into(&mut self, parent: usize, fragment: &str) -> bool {
+        let end = self
+            .nodes
+            .get(parent)
+            .map(|node| node.children.len())
+            .unwrap_or(0);
+        self.parse_fragment_into_at(parent, end, fragment)
+    }
+
+    /// Parse an HTML fragment and insert its top-level nodes at `index`.
+    pub fn parse_fragment_into_at(&mut self, parent: usize, index: usize, fragment: &str) -> bool {
         if parent >= self.nodes.len() || !self.nodes[parent].is_element {
             return false;
         }
@@ -270,10 +382,44 @@ impl Document {
             .iter()
             .map(|&child| base + child - 1)
             .collect();
+        let mut insert_at = index.min(self.nodes[parent].children.len());
         for child in root_children {
-            self.nodes[parent].children.push(child);
+            self.nodes[parent].children.insert(insert_at, child);
+            insert_at += 1;
         }
         true
+    }
+
+    /// Serialize one node including the node itself.
+    pub fn outer_html(&self, node: usize) -> String {
+        let mut out = String::new();
+        self.serialize_node(node, &mut out);
+        out
+    }
+
+    /// All descendant elements of `root` in tree order, optionally including root.
+    pub fn elements_in(&self, root: usize, include_root: bool) -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut stack = Vec::new();
+        if let Some(entry) = self.nodes.get(root) {
+            if include_root && entry.is_element {
+                out.push(root);
+            }
+            for &child in entry.children.iter().rev() {
+                stack.push(child);
+            }
+        }
+        while let Some(node) = stack.pop() {
+            if let Some(entry) = self.nodes.get(node) {
+                if entry.is_element {
+                    out.push(node);
+                }
+                for &child in entry.children.iter().rev() {
+                    stack.push(child);
+                }
+            }
+        }
+        out
     }
 
     /// Serialize the children of `node` back to simple HTML (text-level innerHTML).

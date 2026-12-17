@@ -848,6 +848,32 @@ impl<'a> Builder<'a> {
                 cursor += height;
             }
             content_h = (cursor - content_y).max(0);
+        } else if matches!(style.display, Display::Flex | Display::Grid) {
+            let items: Vec<usize> = self.doc.nodes[node].children.iter().copied()
+                .filter(|&child| self.doc.nodes[child].is_element && self.styles.get(child).map(|s| s.display != Display::None).unwrap_or(true)).collect();
+            let columns = if style.display == Display::Grid { style.grid_columns.max(1).min(items.len().max(1)) } else if style.flex_row { items.len().max(1) } else { 1 };
+            let rows = (items.len() + columns - 1) / columns;
+            let gap = style.gap.max(0);
+            let cell_w = ((content_w - gap * (columns.saturating_sub(1) as i32)) / columns as i32).max(1);
+            let mut row_heights = vec![0i32; rows];
+            let mut boxes = Vec::new();
+            for (i, child) in items.into_iter().enumerate() {
+                let row = i / columns;
+                let col = i % columns;
+                let child_box = self.layout_block(child, cell_w, content_x + col as i32 * (cell_w + gap), content_y, None, Some(cell_w));
+                row_heights[row] = row_heights[row].max(child_box.h);
+                boxes.push((row, col, child_box));
+            }
+            let mut row_y = content_y;
+            let mut row_offsets = vec![0i32; rows];
+            for row in 0..rows { row_offsets[row] = row_y; row_y += row_heights[row] + gap; }
+            for (row, col, mut child_box) in boxes {
+                let dx = content_x + col as i32 * (cell_w + gap) - child_box.x;
+                let dy = row_offsets[row] - child_box.y;
+                translate_box(&mut child_box, dx, dy);
+                children.push(child_box);
+            }
+            content_h = if rows == 0 { 0 } else { row_y - content_y - gap };
         } else {
             if let Some(marker_text) = marker {
                 let marker_style = style.clone();

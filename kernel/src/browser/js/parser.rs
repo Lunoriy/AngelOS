@@ -438,7 +438,14 @@ impl Parser {
                 self.advance();
                 is_async = true;
             }
-            let name = match self.peek_kind().clone() {
+            let mut accessor: Option<&str> = None;
+            if (self.peek_ident_is("get") || self.peek_ident_is("set"))
+                && !matches!(self.peek_nth(1), Tok::Punct('(') | Tok::Punct('=') | Tok::Punct(';'))
+            {
+                accessor = Some(if self.peek_ident_is("get") { "get" } else { "set" });
+                self.advance();
+            }
+            let raw_name = match self.peek_kind().clone() {
                 Tok::Ident(name) => {
                     self.advance();
                     name
@@ -452,6 +459,11 @@ impl Parser {
                     super::value::number_to_string(number)
                 }
                 _ => return self.error("expected class member name"),
+            };
+            let name = match accessor {
+                Some("get") => super::value::accessor_get_key(&raw_name),
+                Some(_) => super::value::accessor_set_key(&raw_name),
+                None => raw_name,
             };
             if self.peek_punct('(') {
                 let params = self.parse_params()?;
@@ -1191,7 +1203,17 @@ impl Parser {
                     if self.at_eof() {
                         return self.error("unterminated object literal");
                     }
-                    let key = match self.peek_kind().clone() {
+                    let mut accessor: Option<&str> = None;
+                    if (self.peek_ident_is("get") || self.peek_ident_is("set"))
+                        && matches!(
+                            self.peek_nth(1),
+                            Tok::Ident(_) | Tok::String(_) | Tok::Number(_)
+                        )
+                    {
+                        accessor = Some(if self.peek_ident_is("get") { "get" } else { "set" });
+                        self.advance();
+                    }
+                    let raw_key = match self.peek_kind().clone() {
                         Tok::Ident(name) => {
                             self.advance();
                             name
@@ -1205,6 +1227,11 @@ impl Parser {
                             super::value::number_to_string(number)
                         }
                         _ => return self.error("expected object key"),
+                    };
+                    let key = match accessor {
+                        Some("get") => super::value::accessor_get_key(&raw_key),
+                        Some(_) => super::value::accessor_set_key(&raw_key),
+                        None => raw_key,
                     };
                     let value = if self.eat_punct('(') {
                         let params = self.parse_param_list_after_open()?;
