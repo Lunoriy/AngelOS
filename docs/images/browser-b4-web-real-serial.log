@@ -3,8 +3,9 @@ BdsDxe: loading Boot0002 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1
 BdsDxe: starting Boot0002 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
 
 AngelOS! UEFI loader
-[loader] image      0x1e900f98
+[loader] image      0x1ea7c618
 [loader] framebuffer 1280x800 stride 1280 base 0xc0000000
+[loader] medium     disk
 [loader] bootmenu   preset  normal (no saved choice)
 [loader] bootmenu   entries 1="AngelOS" 2="AngelOS, no splash" 3="Serial console"
 [loader] bootmenu   keys    arrows+Enter or 1-3 | 5 s countdown
@@ -12,11 +13,11 @@ AngelOS! UEFI loader
 [loader] bootmenu   choice  normal "AngelOS!" | countdown expired | 5000 ms
 [loader] boot mode  normal (5000 ms in menu)
 [loader] rsdp       0x1fb7e000
-[loader] file       KERNEL.ELF (3692768 bytes)
-[loader] kernel     17996 KiB at 0x4000000, entry 0x4000000
-[loader] bootinfo   v2 160 bytes, 121 regions, 121 descriptors, 449 MiB usable
+[loader] file       KERNEL.ELF (3820536 bytes)
+[loader] kernel     18112 KiB at 0x4000000, entry 0x4000000
+[loader] bootinfo   v3 168 bytes, 121 regions, 121 descriptors, 449 MiB usable
 [loader] handoff    ExitBootServices
-[loader] jump       bootinfo 0x1e03e000, magic 0x414e47454c424f4f, size 160
+[loader] jump       bootinfo 0x1e03c000, magic 0x414e47454c424f4f, size 168
 
 [1mAngelOS![0m
 Built for Performance. Engineered for Control.
@@ -25,12 +26,12 @@ Version 0.1.0 :: UEFI-native bring-up
 [ core ] loader       UEFI loader released firmware; kernel entry reached
 [ core ] ownership    firmware released; AngelOS! owns CPU, memory and devices
 [ mem  ] bootinfo     memory map re-parsed from handoff | 121 regions / 121 descriptors
-[ core ] bootinfo     validated | framebuffer yes | rsdp 0x1fb7e000 | map 5808 bytes | kernel 17996 KiB
-[ mem  ] allocator    131072 frames (512 MiB) | 115161 free | bitmap 16 KiB at 0x5193000
+[ core ] bootinfo     validated | medium disk | framebuffer yes | rsdp 0x1fb7e000 | map 5808 bytes | kernel 18112 KiB
+[ mem  ] allocator    131072 frames (512 MiB) | 115132 free | bitmap 16 KiB at 0x51b0000
 [ gop  ] runtime      framebuffer mapped for live console: yes
 [ mem ] paging       4-level, own CR3 0x1feda000, 512 MiB identity-mapped, NX/W^X active
 [ mem ] hardening    CR4.SMEP=yes | CR4.SMAP=yes | AC cleared outside user copies
-[ mem ] w^x          text RX 2520 KiB | rodata 756 KiB + data 14720 KiB NX | image 17996 KiB at 0x4000000 | CR0.WP on
+[ mem ] w^x          text RX 2596 KiB | rodata 760 KiB + data 14756 KiB NX | image 18112 KiB at 0x4000000 | CR0.WP on
 [ mem ] heap         slab 8..1024 B | 8 classes | 4 KiB in 1 slab pages | GlobalAlloc: Box, Vec
 [ gfx ] compositor  back buffer 1280x800 | 4000 KiB | 1 surfaces | cursor 634,391 | first compose 0 us | damage tracking on | present: damaged rectangles only
 [ acpi ] tables       RSDT | MADT cpus=1 | MCFG ecam=0xb0000000 | IOAPIC 0xfec00000
@@ -42,27 +43,27 @@ Version 0.1.0 :: UEFI-native bring-up
 [ pci ] ecam       segment 0 buses 0-255 | 6 devices, 11 functions | 8199 config pages
 [ ahci ] controller  BAR5=0xc1060000 | version 0x10000 | PI=0x3f | port 0
 [ ahci ] sector 0    read 512 bytes | signature 0xaa55 | first 00 00 00 00
-[ ahci ] dma        sector 0 DMA wrote 0 bytes | verified | VA=0x4364000 PA=0x4364000
+[ ahci ] dma        sector 0 DMA wrote 0 bytes | verified | VA=0x4381000 PA=0x4381000
 [ nvme ] storage    unavailable: no NVMe controller in PCI scan
 [ ehci ] storage    unavailable: no EHCI controller in PCI scan
 [ gpt ] unavailable  no protective MBR entry (type 0xEE)
 [ gfx ] wallpaper    static monochrome 1280x800 | one surface behind every window
-[ arch ] gdt/tss      cs=0x08 ss=0x10 tr=0x18 | gdt 0x48fd080/0x37 | ist1 0x47c1080
+[ arch ] gdt/tss      cs=0x08 ss=0x10 tr=0x18 | gdt 0x491a080/0x37 | ist1 0x47de080
 [ core ] interrupts   own IDT, PIC remapped to 0x20, PIT bootstrap 250 Hz, idle path sti;hlt
 [ irq  ] router       device vectors 0x60-0xfe | IOAPIC INTx + PIRQ | dispatcher lock-free
-[ bench] tsc          3646 MHz | measured against the PIT
+[ bench] tsc          3862 MHz | measured against the PIT
 [ xhci ] error      no xHCI function (class 0x0C/0x03/0x30) in the PCI device list
-[ core ] clock        LAPIC timer 250 Hz (measured 250 Hz) | LAPIC 0xfee00000 | IOAPIC 0xfec00000, 24 redirections masked
-[clock] rtc         2026-12-17 06:26:19 UTC | 250 Hz tick layer | local time from /etc/settings.conf
+[ core ] clock        LAPIC timer 250 Hz (measured 249 Hz) | LAPIC 0xfee00000 | IOAPIC 0xfec00000, 24 redirections masked
+[clock] rtc         2026-12-17 08:32:49 UTC | 250 Hz tick layer | local time from /etc/settings.conf
 [ smp ] cpus       1 discovered | BSP apic 0 | APs online 0/0
 [ smp ] online     1 CPU online | single-CPU fallback | boot CPU apic 0
 [vm ] high frame    no free frame above 1 GiB (machine has 512 MiB)
-[vm ] ist stacks  cpu 0 df 0x47c1080 pf 0x46c1080 | cpu 1 df 0x0 pf 0x0
+[vm ] ist stacks  cpu 0 df 0x47de080 pf 0x46de080 | cpu 1 df 0x0 pf 0x0
 [vm ] self test   RAM 512 MiB | identity-mapped 512 MiB
-[vm ] user space   root 0x1bfbe000 | page 0x8000000000 mapped in the user window
+[vm ] user space   root 0x1bfbb000 | page 0x8000000000 mapped in the user window
 [vm ] high memory test 4 checks: PASS
-[ boot ] phases       gdt 0 ms | irq 3 ms | tsc-cal 55 ms | apic 248 ms
-[ boot ] ready        583 ms to shell prompt | profile ANGEL MAX PERFORMANCE
+[ boot ] phases       gdt 0 ms | irq 3 ms | tsc-cal 52 ms | apic 122 ms
+[ boot ] ready        996 ms to shell prompt | profile ANGEL MAX PERFORMANCE
 [ vfs ] tree       13 directories, 0 files | root/owner/mode checks: PASS
 [ vfs ] angelfs    no AngelData partition with room for a volume
 [ vfs ] store      unavailable: no GPT partition named AngelData
@@ -72,7 +73,7 @@ Version 0.1.0 :: UEFI-native bring-up
 [ net ] link       mac 52:54:00:12:34:56 | link yes | interrupts masked, receive polled
 [ net ] config     0.0.0.0/0 gw 0.0.0.0 (default)
 [ net ] stack      ethernet + arp + ipv4 + icmp echo | ready
-[dhcp] start      DISCOVER xid 0xdfe11175 | retry 1/2/4 s | timeout 7000 ms | background
+[dhcp] start      DISCOVER xid 0xdfe3d002 | retry 1/2/4 s | timeout 7000 ms | background
 [net] self-test  93 checks, 0 failures: PASS
 [audio] controller  none | no Intel HDA controller (PCI class 04/03)
 [web ] self-test  18 checks, 0 failures: PASS
@@ -108,14 +109,14 @@ Welcome, root.
 AngelOS 0.1.0  |  x86-64  |  release  |  angel
 Type help for commands or banner off to hide the welcome.
   layout   [38;5;213mUS[0m (Ctrl+Alt+L switches; layout [us|de])
-[US] root@angelos:/root# [dhcp] lease      10.0.2.15/24 gw 10.0.2.2 dns 10.0.2.3 | server 10.0.2.2 | lease 86400 s | mask option 1 | 3594 ms[init] pid=1
+[US] root@angelos:/root# [dhcp] lease      10.0.2.15/24 gw 10.0.2.2 dns 10.0.2.3 | server 10.0.2.2 | lease 86400 s | mask option 1 | 3450 ms
+[init] pid=1
 [init] angel-init service supervisor
 [init] config     /etc/init.conf missing; using built-in default service
 [init] start attempt=1
 [svc] start attempt=1
 [svc] simulated failure
 [init] child pid=2
-
 [init] child exit=1
 [init] restart policy: starting next attempt
 [init] start attempt=2
@@ -123,8 +124,9 @@ Type help for commands or banner off to hide the welcome.
 [svc] start attempt=2
 [svc] heartbeat
 [svc] heartbeat
-[2K[US] root@angelos:/root# [svc] heartbeat
-browser
+
+[2K[US] root@angelos:/root# b[svc] heartbeat
+rowser
 [svc] clean stop
 [init] child exit=0
 [init] restart policy: starting next attempt
@@ -139,9 +141,9 @@ browser
 [web ] TLS leaf key ECDSA P-256
 [web ] OCSP stapled good
 [web ] decompressed gzip 401 B -> 577 B
+[init] supervisor alive
 [web ] TLS leaf key ECDSA P-256
 [web ] OCSP stapled good
 [web ] decompressed gzip 1387 B -> 1963 B
 [web ] script /s.js 1963 B
 [web ] HTTPS OK https://example.com/ | 200 OK | text/html | chunked
-[js ] ERROR: TypeError: element has no method 'insertAdjacentHTML'

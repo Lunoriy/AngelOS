@@ -1,6 +1,6 @@
 //! Tree-walking interpreter and DOM bridge for the browser JavaScript subset.
 
-use super::super::{css, html};
+use super::super::{css, html, image, layout};
 use super::ast::*;
 use super::parser;
 use super::regex;
@@ -16,6 +16,7 @@ struct Handler {
     node: usize,
     event: String,
     function: Rc<Function>,
+    once: bool,
 }
 
 #[derive(Clone)]
@@ -72,6 +73,20 @@ struct Timer {
     id: u64,
     callback: TimerCallback,
     args: Vec<Value>,
+    due_ms: u64,
+    interval_ms: u64,
+    repeat: bool,
+}
+
+struct AnimationFrame {
+    id: u64,
+    callback: Value,
+}
+
+struct EventState {
+    prevented: bool,
+    stopped: bool,
+    immediate: bool,
 }
 
 enum Flow {
@@ -87,6 +102,8 @@ pub struct Runtime {
     env: EnvRef,
     handlers: Vec<Handler>,
     timers: Vec<Timer>,
+    animation_frames: Vec<AnimationFrame>,
+    next_frame_id: u64,
     microtasks: Vec<Microtask>,
     responses: Vec<FetchResource>,
     resolvers: Vec<PromiseResolver>,
@@ -99,6 +116,16 @@ pub struct Runtime {
     rng: u64,
     viewport_width: f64,
     viewport_height: f64,
+    now_ms: u64,
+    clock_ms: f64,
+    storage: Vec<(String, String)>,
+    document_cookie: String,
+    events: Vec<EventState>,
+    last_event_prevented: bool,
+    images: Vec<(String, image::Image)>,
+    layout_cache: Option<layout::Layout>,
+    hover_node: Option<usize>,
+    scroll_request: Option<i32>,
 }
 
 impl Runtime {
@@ -109,6 +136,8 @@ impl Runtime {
             env: Env::root(),
             handlers: Vec::new(),
             timers: Vec::new(),
+            animation_frames: Vec::new(),
+            next_frame_id: 1,
             microtasks: Vec::new(),
             responses: Vec::new(),
             resolvers: Vec::new(),
@@ -121,6 +150,16 @@ impl Runtime {
             rng: 0x9e37_79b9_7f4a_7c15,
             viewport_width: 800.0,
             viewport_height: 600.0,
+            now_ms: 0,
+            clock_ms: 1_800_000_000_000.0,
+            storage: Vec::new(),
+            document_cookie: String::new(),
+            events: Vec::new(),
+            last_event_prevented: false,
+            images: Vec::new(),
+            layout_cache: None,
+            hover_node: None,
+            scroll_request: None,
         };
         runtime.setup_globals();
         runtime
@@ -167,9 +206,49 @@ impl Runtime {
     pub fn set_viewport(&mut self, width: usize, height: usize) {
         self.viewport_width = width.max(1) as f64;
         self.viewport_height = height.max(1) as f64;
+        self.layout_cache = None;
         let global = self.global_env();
         Env::declare(&global, "innerWidth", Value::Number(self.viewport_width));
         Env::declare(&global, "innerHeight", Value::Number(self.viewport_height));
+    }
+
+    /// Image table used by layout-backed DOM getters (`offsetWidth`, rects).
+    pub fn set_images(&mut self, images: Vec<(String, image::Image)>) {
+        self.images = images;
+        self.layout_cache = None;
+    }
+
+    pub fn set_clock_ms(&mut self, unix_ms: f64) {
+        if unix_ms.is_finite() {
+            self.clock_ms = unix_ms;
+        }
+    }
+
+    pub fn scroll_request(&mut self) -> Option<i32> {
+        self.scroll_request.take()
+    }
+
+    fn invalidate_layout(&mut self) {
+        self.layout_cache = None;
+    }
+
+    fn ensure_layout(&mut self) -> &layout::Layout {
+        if self.layout_cache.is_none() {
+            let width = self.viewport_width.max(1.0) as i32;
+            self.layout_cache = Some(layout::Layout::build_document(
+                &self.document,
+                &self.images,
+                width,
+            ));
+        }
+        self.layout_cache.as_ref().unwrap()
+    }
+
+    fn node_rect(&mut self, node: usize) -> Option<(i32, i32, i32, i32)> {
+        let width = self.viewport_width.max(1.0) as i32;
+        let images = self.images.clone();
+        let rect = layout::Layout::build_document(&self.document, &images, width).node_rect(node);
+        rect
     }
 
     pub fn document(&self) -> &html::Document {
@@ -209,11 +288,12 @@ impl Runtime {
             if let Err(error) = result {
                 self.push_log(format!("ERROR: {}", error.message));
                 errors.push(error);
-                break;
+                // Keep later script files running; a broken script must not
+                // stop an unrelated inline or external script in the page.
             }
         }
         errors.extend(self.run_microtasks());
-        let timer_errors = self.run_timers();
+        let timer_errors = self.run_due_timers(32);
         errors.extend(timer_errors);
         errors.extend(self.run_microtasks());
         let root = self.document.root;
@@ -226,27 +306,80 @@ impl Runtime {
         errors
     }
 
-    pub fn run_timers(&mut self) -> Vec<JsError> {
+    /// Run timers whose due time has passed. Repeating timers stay queued.
+    fn run_due_timers(&mut self, max_runs: usize) -> Vec<JsError> {
         let mut errors = Vec::new();
         let mut ran = 0usize;
-        while ran < 32 && !self.timers.is_empty() {
-            let timer = self.timers.remove(0);
+        while ran < max_runs {
+            let due_index = self
+                .timers
+                .iter()
+                .enumerate()
+                .filter(|(_, timer)| timer.due_ms <= self.now_ms)
+                .min_by_key(|(index, timer)| (timer.due_ms, *index))
+                .map(|(index, _)| index);
+            let Some(index) = due_index else {
+                break;
+            };
+            let mut timer = self.timers.remove(index);
             ran += 1;
             self.steps_left = MAX_STEPS;
-            let result = match timer.callback {
+            let callback = core::mem::replace(&mut timer.callback, TimerCallback::Source(String::new()));
+            let args = core::mem::take(&mut timer.args);
+            let result = match &callback {
                 TimerCallback::Function(function) => {
-                    self.call_function(&function, Value::Undefined, timer.args)
+                    self.call_function(function, Value::Undefined, args.clone())
                 }
-                TimerCallback::Source(source) => match parser::parse(&source) {
+                TimerCallback::Source(source) => match parser::parse(source) {
                     Ok(statements) => self.eval_program(&statements),
                     Err(error) => Err(error),
                 },
             };
+            if timer.repeat && self.timers.len() < MAX_TIMERS {
+                let step = timer.interval_ms.max(1);
+                let next = self.now_ms.saturating_add(step);
+                self.timers.push(Timer {
+                    id: timer.id,
+                    callback,
+                    args,
+                    due_ms: next,
+                    interval_ms: step,
+                    repeat: true,
+                });
+            }
             if let Err(error) = result {
                 self.push_log(format!("ERROR: {}", error.message));
                 errors.push(error);
                 break;
             }
+        }
+        errors
+    }
+
+    pub fn run_timers(&mut self) -> Vec<JsError> {
+        self.run_due_timers(32)
+    }
+
+    /// Advance the timer clock and run due timers and animation frames.
+    pub fn advance_time(&mut self, delta_ms: u64) -> Vec<JsError> {
+        self.now_ms = self.now_ms.saturating_add(delta_ms);
+        self.clock_ms += delta_ms as f64;
+        let mut errors = self.run_due_timers(32);
+        errors.extend(self.run_microtasks());
+        if !self.animation_frames.is_empty() {
+            let frames = core::mem::take(&mut self.animation_frames);
+            for frame in frames {
+                self.steps_left = MAX_STEPS;
+                if let Err(error) = self.call_value(
+                    frame.callback,
+                    Value::Undefined,
+                    vec![Value::Number(self.now_ms as f64)],
+                ) {
+                    self.push_log(format!("ERROR: {}", error.message));
+                    errors.push(error);
+                }
+            }
+            errors.extend(self.run_microtasks());
         }
         errors
     }
@@ -456,24 +589,60 @@ impl Runtime {
     }
 
     fn make_event(
-        &self,
+        &mut self,
         event: &str,
         target: usize,
         current: usize,
         extra: &[(String, Value)],
+        state_id: usize,
     ) -> Value {
+        let target_value = if target == self.document.root {
+            Value::Document
+        } else {
+            Value::Element(target)
+        };
+        let current_value = if current == self.document.root {
+            Value::Document
+        } else {
+            Value::Element(current)
+        };
         let mut entries = vec![
             ("type".to_string(), Value::String(event.to_string())),
-            ("target".to_string(), Value::Element(target)),
-            ("currentTarget".to_string(), Value::Element(current)),
+            ("target".to_string(), target_value),
+            ("currentTarget".to_string(), current_value),
             ("defaultPrevented".to_string(), Value::Bool(false)),
-            ("preventDefault".to_string(), Value::Native(NativeId::Noop)),
-            ("stopPropagation".to_string(), Value::Native(NativeId::Noop)),
+            (
+                "preventDefault".to_string(),
+                Value::Native(NativeId::EventPreventDefault(state_id as u32)),
+            ),
+            (
+                "stopPropagation".to_string(),
+                Value::Native(NativeId::EventStopPropagation(state_id as u32)),
+            ),
+            (
+                "stopImmediatePropagation".to_string(),
+                Value::Native(NativeId::EventStopImmediate(state_id as u32)),
+            ),
         ];
         for (key, value) in extra {
             entries.push((key.clone(), value.clone()));
         }
-        Value::object(entries)
+        Value::Object(Rc::new(core::cell::RefCell::new(entries)))
+    }
+
+    fn set_event_entry(event_value: &Value, key: &str, value: Value) {
+        if let Value::Object(entries) = event_value {
+            let mut borrowed = entries.borrow_mut();
+            if let Some(pair) = borrowed.iter_mut().find(|(name, _)| name == key) {
+                pair.1 = value;
+            } else {
+                borrowed.push((key.to_string(), value));
+            }
+        }
+    }
+
+    pub fn event_prevented(&self) -> bool {
+        self.last_event_prevented
     }
 
     fn dispatch_event_inner(
@@ -482,6 +651,15 @@ impl Runtime {
         event: &str,
         extra: Vec<(String, Value)>,
     ) -> Result<(), JsError> {
+        if node >= self.document.nodes.len() {
+            return Ok(());
+        }
+        let state_id = self.events.len();
+        self.events.push(EventState {
+            prevented: false,
+            stopped: false,
+            immediate: false,
+        });
         let mut chain = Vec::new();
         let mut current = Some(node);
         let mut guard = 0usize;
@@ -499,6 +677,8 @@ impl Runtime {
         }
         let root = self.document.root;
         let event_attr = format!("on{}", event);
+        let event_value = self.make_event(event, node, node, &extra, state_id);
+        let mut handler_error: Option<JsError> = None;
         for index in chain {
             let is_root = index == root;
             let is_element = match self.document.nodes.get(index) {
@@ -508,28 +688,118 @@ impl Runtime {
             if !is_root && !is_element {
                 continue;
             }
-            let event_value = self.make_event(event, node, index, &extra);
-            let handlers: Vec<Rc<Function>> = self
+            Self::set_event_entry(
+                &event_value,
+                "currentTarget",
+                if is_root {
+                    Value::Document
+                } else {
+                    Value::Element(index)
+                },
+            );
+            let this_value = if is_root {
+                Value::Window
+            } else {
+                Value::Element(index)
+            };
+            let listener_list: Vec<(usize, Rc<Function>, bool)> = self
                 .handlers
                 .iter()
-                .filter(|handler| handler.node == index && handler.event == event)
-                .map(|handler| Rc::clone(&handler.function))
+                .enumerate()
+                .filter(|(_, handler)| handler.node == index && handler.event == event)
+                .map(|(slot, handler)| (slot, Rc::clone(&handler.function), handler.once))
                 .collect();
-            for function in handlers {
-                self.call_function(&function, Value::Element(index), vec![event_value.clone()])?;
+            let mut called_slots = Vec::new();
+            for (slot, function, once) in listener_list {
+                if called_slots
+                    .iter()
+                    .any(|(existing, _)| Rc::ptr_eq(existing, &function))
+                {
+                    continue;
+                }
+                called_slots.push((Rc::clone(&function), slot));
+                let outcome = self.call_function(
+                    &function,
+                    Value::clone(&this_value),
+                    vec![Value::clone(&event_value)],
+                );
+                if once {
+                    if let Some(pos) = self.handlers.iter().position(|handler| {
+                        handler.node == index && handler.event == event && Rc::ptr_eq(&handler.function, &function)
+                    }) {
+                        self.handlers.remove(pos);
+                    }
+                }
+                if let Err(error) = outcome {
+                    handler_error = Some(error);
+                    break;
+                }
+                if self.events[state_id].immediate {
+                    break;
+                }
             }
-            if !is_root {
-                if let Some(code) = self.document.attr(index, &event_attr).map(|s| s.to_string()) {
+            if handler_error.is_some() {
+                break;
+            }
+            if is_root {
+                let global = self.global_env();
+                let prop = format!("on{}", event);
+                if let Some(Value::Function(function)) = Env::get(&global, &prop) {
+                    let outcome = self.call_function(
+                        &function,
+                        Value::Window,
+                        vec![Value::clone(&event_value)],
+                    );
+                    if let Err(error) = outcome {
+                        handler_error = Some(error);
+                    }
+                } else if let Some(code) = self.document.attr(index, &event_attr).map(|s| s.to_string()) {
                     if !code.trim().is_empty() {
-                        self.eval_source_with_event(&code, Value::Element(index), event_value.clone())?;
+                        let outcome = self.eval_source_with_event(
+                            &code,
+                            Value::Window,
+                            Value::clone(&event_value),
+                        );
+                        if let Err(error) = outcome {
+                            handler_error = Some(error);
+                        } else if matches!(outcome, Ok(Value::Bool(false))) {
+                            self.events[state_id].prevented = true;
+                            Self::set_event_entry(&event_value, "defaultPrevented", Value::Bool(true));
+                        }
+                    }
+                }
+            } else if let Some(code) = self.document.attr(index, &event_attr).map(|s| s.to_string()) {
+                if !code.trim().is_empty() {
+                    let outcome = self.eval_source_with_event(
+                        &code,
+                        Value::clone(&this_value),
+                        Value::clone(&event_value),
+                    );
+                    if let Err(error) = outcome {
+                        handler_error = Some(error);
+                    } else if matches!(outcome, Ok(Value::Bool(false))) {
+                        self.events[state_id].prevented = true;
+                        Self::set_event_entry(&event_value, "defaultPrevented", Value::Bool(true));
                     }
                 }
             }
+            if handler_error.is_some() || self.events[state_id].stopped || self.events[state_id].immediate {
+                break;
+            }
         }
-        if event == "click" {
-            self.click_default(node)?;
-        }
-        Ok(())
+        let prevented = self.events[state_id].prevented;
+        self.last_event_prevented = prevented;
+        let result = if let Some(error) = handler_error {
+            self.events.pop();
+            Err(error)
+        } else {
+            self.events.pop();
+            if event == "click" && !prevented {
+                self.click_default(node)?;
+            }
+            Ok(())
+        };
+        result
     }
 
     fn click_default(&mut self, node: usize) -> Result<(), JsError> {
@@ -640,10 +910,11 @@ impl Runtime {
             ("random".to_string(), Value::Native(NativeId::MathRandom)),
             ("trunc".to_string(), Value::Native(NativeId::MathTrunc)),
         ]);
-        let console = Value::object(vec![(
-            "log".to_string(),
-            Value::Native(NativeId::ConsoleLog),
-        )]);
+        let console = Value::object(vec![
+            ("log".to_string(), Value::Native(NativeId::ConsoleLog)),
+            ("warn".to_string(), Value::Native(NativeId::ConsoleWarn)),
+            ("error".to_string(), Value::Native(NativeId::ConsoleError)),
+        ]);
         let json = Value::object(vec![
             ("stringify".to_string(), Value::Native(NativeId::JsonStringify)),
             ("parse".to_string(), Value::Native(NativeId::JsonParse)),
@@ -653,6 +924,12 @@ impl Runtime {
             ("values".to_string(), Value::Native(NativeId::ObjectValues)),
             ("entries".to_string(), Value::Native(NativeId::ObjectEntries)),
             ("assign".to_string(), Value::Native(NativeId::ObjectAssign)),
+            ("defineProperty".to_string(), Value::Native(NativeId::ObjectDefineProperty)),
+            (
+                "getOwnPropertyDescriptor".to_string(),
+                Value::Native(NativeId::ObjectGetOwnPropertyDescriptor),
+            ),
+            ("create".to_string(), Value::Native(NativeId::ObjectCreate)),
         ]);
         let array_ctor = Value::object(vec![(
             "isArray".to_string(),
@@ -663,6 +940,11 @@ impl Runtime {
         Env::declare(&env, "JSON", json);
         Env::declare(&env, "Object", object);
         Env::declare(&env, "Array", array_ctor);
+        Env::declare(&env, "navigator", Value::object(vec![
+            ("languages".to_string(), Value::array(vec![Value::String("en-US".to_string()), Value::String("en".to_string())])),
+            ("language".to_string(), Value::String("en-US".to_string())),
+            ("userAgent".to_string(), Value::String("AngelOS Browser".to_string())),
+        ]));
         Env::declare(&env, "Promise", Value::Native(NativeId::PromiseCtor));
         Env::declare(&env, "RegExp", Value::Native(NativeId::RegExpCtor));
         Env::declare(&env, "fetch", Value::Native(NativeId::Fetch));
@@ -684,11 +966,18 @@ impl Runtime {
             ("Error", NativeId::ErrorFn),
             ("setTimeout", NativeId::SetTimeout),
             ("clearTimeout", NativeId::ClearTimeout),
+            ("setInterval", NativeId::SetInterval),
+            ("clearInterval", NativeId::ClearInterval),
+            ("requestAnimationFrame", NativeId::RequestAnimationFrame),
+            ("cancelAnimationFrame", NativeId::CancelAnimationFrame),
+            ("Date", NativeId::DateCtor),
             ("alert", NativeId::Alert),
         ];
+        let _ = math;
         for (name, id) in globals {
             Env::declare(&env, name, Value::Native(id));
         }
+        Env::declare(&env, "localStorage", Value::Storage);
     }
 
     fn push_log(&mut self, line: String) {
@@ -1660,6 +1949,9 @@ impl Runtime {
             Value::Native(NativeId::RegExpCtor) => {
                 self.call_native(NativeId::RegExpCtor, Value::Undefined, args)
             }
+            Value::Native(NativeId::DateCtor) => {
+                self.call_native(NativeId::DateCtor, Value::Undefined, args)
+            }
             other => Err(JsError::new(format!(
                 "TypeError: {} is not a constructor",
                 other.to_display()
@@ -2176,7 +2468,7 @@ impl Runtime {
     fn call_native(
         &mut self,
         id: NativeId,
-        _this: Value,
+        this: Value,
         args: Vec<Value>,
     ) -> Result<Value, JsError> {
         let value = match id {
@@ -2218,13 +2510,20 @@ impl Runtime {
                 self.push_log(format!("alert: {}", text));
                 Value::Undefined
             }
-            NativeId::ConsoleLog => {
+            NativeId::ConsoleLog | NativeId::ConsoleWarn | NativeId::ConsoleError => {
                 let text = args
                     .iter()
                     .map(|value| value.to_display())
                     .collect::<Vec<String>>()
                     .join(" ");
-                self.push_log(text);
+                let prefix = if matches!(id, NativeId::ConsoleWarn) {
+                    "WARN: "
+                } else if matches!(id, NativeId::ConsoleError) {
+                    "ERROR: "
+                } else {
+                    ""
+                };
+                self.push_log(format!("{}{}", prefix, text));
                 Value::Undefined
             }
             NativeId::JsonStringify => match json_stringify(&arg_at(&args, 0)) {
@@ -2258,16 +2557,191 @@ impl Runtime {
                 let id = self.next_timer_id;
                 self.next_timer_id = self.next_timer_id.wrapping_add(1).max(1);
                 let callback_args = if args.len() > 2 { args[2..].to_vec() } else { Vec::new() };
+                let delay = arg_at(&args, 1).to_number();
+                let delay_ms = if delay.is_finite() && delay > 0.0 {
+                    (delay as u64).min(60_000)
+                } else {
+                    0
+                };
                 self.timers.push(Timer {
                     id,
                     callback: timer_callback,
                     args: callback_args,
+                    due_ms: self.now_ms.saturating_add(delay_ms),
+                    interval_ms: delay_ms,
+                    repeat: false,
                 });
                 Value::Number(id as f64)
             }
-            NativeId::ClearTimeout => {
+            NativeId::SetInterval => {
+                let callback = arg_at(&args, 0);
+                let timer_callback = match callback {
+                    Value::Function(function) => TimerCallback::Function(function),
+                    Value::String(source) => TimerCallback::Source(source),
+                    other => {
+                        return Err(JsError::new(format!(
+                            "TypeError: setInterval callback is {}",
+                            other.type_name()
+                        )));
+                    }
+                };
+                if self.timers.len() >= MAX_TIMERS {
+                    return Err(JsError::new("timer queue limit reached"));
+                }
+                let delay = arg_at(&args, 1).to_number();
+                let delay_ms = if delay.is_finite() && delay > 0.0 {
+                    (delay as u64).min(60_000)
+                } else {
+                    1
+                };
+                let id = self.next_timer_id;
+                self.next_timer_id = self.next_timer_id.wrapping_add(1).max(1);
+                let callback_args = if args.len() > 2 { args[2..].to_vec() } else { Vec::new() };
+                self.timers.push(Timer {
+                    id,
+                    callback: timer_callback,
+                    args: callback_args,
+                    due_ms: self.now_ms.saturating_add(delay_ms),
+                    interval_ms: delay_ms,
+                    repeat: true,
+                });
+                Value::Number(id as f64)
+            }
+            NativeId::ClearTimeout | NativeId::ClearInterval => {
                 let id = arg_at(&args, 0).to_number();
                 self.timers.retain(|timer| timer.id as f64 != id);
+                Value::Undefined
+            }
+            NativeId::RequestAnimationFrame => {
+                let callback = arg_at(&args, 0);
+                if !matches!(callback, Value::Function(_) | Value::Native(_)) {
+                    return Err(JsError::new("TypeError: requestAnimationFrame callback is not a function"));
+                }
+                if self.animation_frames.len() >= MAX_TIMERS {
+                    return Err(JsError::new("animation frame queue limit reached"));
+                }
+                let id = self.next_frame_id;
+                self.next_frame_id = self.next_frame_id.wrapping_add(1).max(1);
+                self.animation_frames.push(AnimationFrame { id, callback });
+                Value::Number(id as f64)
+            }
+            NativeId::CancelAnimationFrame => {
+                let id = arg_at(&args, 0).to_number();
+                self.animation_frames.retain(|frame| frame.id as f64 != id);
+                Value::Undefined
+            }
+            NativeId::DateNow => Value::Number(self.clock_ms),
+            NativeId::DateCtor => {
+                let time = if args.is_empty() {
+                    self.clock_ms
+                } else {
+                    arg_at(&args, 0).to_number()
+                };
+                Value::Date(if time.is_finite() { time } else { f64::NAN })
+            }
+            NativeId::ObjectDefineProperty => {
+                let target = arg_at(&args, 0);
+                let key = arg_at(&args, 1).to_display();
+                let descriptor = arg_at(&args, 2);
+                let mut get_value = Value::Undefined;
+                let mut set_value = Value::Undefined;
+                let mut data_value = Value::Undefined;
+                let mut has_data = false;
+                if let Value::Object(_) | Value::Instance { .. } = &descriptor {
+                    get_value = self.get_property(&descriptor, "get")?;
+                    set_value = self.get_property(&descriptor, "set")?;
+                    let value = self.get_property(&descriptor, "value")?;
+                    if !matches!(value, Value::Undefined) {
+                        data_value = value;
+                        has_data = true;
+                    }
+                }
+                let store: Option<ObjectRef> = match &target {
+                    Value::Object(entries) => Some(Rc::clone(entries)),
+                    Value::Instance { props, .. } => Some(Rc::clone(props)),
+                    _ => None,
+                };
+                if let Some(store) = store {
+                    let mut entries = store.borrow_mut();
+                    if matches!(get_value, Value::Function(_)) {
+                        let gkey = accessor_get_key(&key);
+                        entries.retain(|(name, _)| name != &gkey);
+                        entries.push((gkey, get_value));
+                    }
+                    if matches!(set_value, Value::Function(_)) {
+                        let skey = accessor_set_key(&key);
+                        entries.retain(|(name, _)| name != &skey);
+                        entries.push((skey, set_value));
+                    }
+                    if has_data {
+                        entries.retain(|(name, _)| name != &key);
+                        entries.push((key, data_value));
+                    }
+                }
+                target
+            }
+            NativeId::ObjectGetOwnPropertyDescriptor => {
+                let target = arg_at(&args, 0);
+                let key = arg_at(&args, 1).to_display();
+                let entries = match &target {
+                    Value::Object(entries) => Some(Rc::clone(entries)),
+                    Value::Instance { props, .. } => Some(Rc::clone(props)),
+                    _ => None,
+                };
+                let mut result = Vec::new();
+                if let Some(entries) = entries {
+                    let borrowed = entries.borrow();
+                    if let Some((_, value)) = borrowed.iter().rev().find(|(name, _)| name == &key) {
+                        result.push(("value".to_string(), value.clone()));
+                        result.push(("writable".to_string(), Value::Bool(true)));
+                    }
+                    if let Some((_, value)) = borrowed
+                        .iter()
+                        .rev()
+                        .find(|(name, _)| name == &accessor_get_key(&key))
+                    {
+                        result.push(("get".to_string(), value.clone()));
+                    }
+                    if let Some((_, value)) = borrowed
+                        .iter()
+                        .rev()
+                        .find(|(name, _)| name == &accessor_set_key(&key))
+                    {
+                        result.push(("set".to_string(), value.clone()));
+                    }
+                }
+                if result.is_empty() {
+                    Value::Undefined
+                } else {
+                    Value::object(result)
+                }
+            }
+            NativeId::ObjectCreate => {
+                let proto = arg_at(&args, 0);
+                let mut entries = Vec::new();
+                if let Value::Object(parent) = proto {
+                    entries.push(("__proto__".to_string(), Value::Object(parent)));
+                }
+                Value::object(entries)
+            }
+            NativeId::EventPreventDefault(state_id) => {
+                if let Some(state) = self.events.get_mut(state_id as usize) {
+                    state.prevented = true;
+                }
+                Self::set_event_entry(&this, "defaultPrevented", Value::Bool(true));
+                Value::Undefined
+            }
+            NativeId::EventStopPropagation(state_id) => {
+                if let Some(state) = self.events.get_mut(state_id as usize) {
+                    state.stopped = true;
+                }
+                Value::Undefined
+            }
+            NativeId::EventStopImmediate(state_id) => {
+                if let Some(state) = self.events.get_mut(state_id as usize) {
+                    state.stopped = true;
+                    state.immediate = true;
+                }
                 Value::Undefined
             }
             NativeId::MathAbs => Value::Number(f64::from_bits(arg_at(&args, 0).to_number().to_bits() & 0x7fff_ffff_ffff_ffff)),
@@ -2543,7 +3017,132 @@ impl Runtime {
         Ok(value)
     }
 
-    fn get_property(&self, receiver: &Value, key: &str) -> Result<Value, JsError> {
+    fn getter_in(store: &ObjectRef, key: &str) -> Option<Value> {
+        let gkey = accessor_get_key(key);
+        store
+            .borrow()
+            .iter()
+            .rev()
+            .find(|(name, _)| name == &gkey)
+            .map(|(_, value)| value.clone())
+    }
+
+    fn find_getter(&mut self, receiver: &Value, key: &str) -> Result<Option<Value>, JsError> {
+        match receiver {
+            Value::Object(entries) => Ok(Self::getter_in(entries, key)),
+            Value::Instance { props, prototype } => {
+                if let Some(getter) = Self::getter_in(props, key) {
+                    return Ok(Some(getter));
+                }
+                let mut current = Some(Rc::clone(prototype));
+                let mut guard = 0usize;
+                while let Some(proto) = current {
+                    guard += 1;
+                    if guard > 64 {
+                        break;
+                    }
+                    if let Some(getter) = Self::getter_in(&proto, key) {
+                        return Ok(Some(getter));
+                    }
+                    current = proto
+                        .borrow()
+                        .iter()
+                        .rev()
+                        .find(|(name, _)| name == "__proto__")
+                        .and_then(|(_, value)| match value {
+                            Value::Object(parent) => Some(Rc::clone(parent)),
+                            _ => None,
+                        });
+                }
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn find_setter(&mut self, receiver: &Value, key: &str) -> Option<Value> {
+        let skey = accessor_set_key(key);
+        match receiver {
+            Value::Object(entries) => entries
+                .borrow()
+                .iter()
+                .rev()
+                .find(|(name, _)| name == &skey)
+                .map(|(_, value)| value.clone()),
+            Value::Instance { props, prototype } => {
+                if let Some(setter) = props
+                    .borrow()
+                    .iter()
+                    .rev()
+                    .find(|(name, _)| name == &skey)
+                    .map(|(_, value)| value.clone())
+                {
+                    return Some(setter);
+                }
+                let mut current = Some(Rc::clone(prototype));
+                let mut guard = 0usize;
+                while let Some(proto) = current {
+                    guard += 1;
+                    if guard > 64 {
+                        break;
+                    }
+                    let found = proto
+                        .borrow()
+                        .iter()
+                        .rev()
+                        .find(|(name, _)| name == &skey)
+                        .map(|(_, value)| value.clone());
+                    if found.is_some() {
+                        return found;
+                    }
+                    current = proto
+                        .borrow()
+                        .iter()
+                        .rev()
+                        .find(|(name, _)| name == "__proto__")
+                        .and_then(|(_, value)| match value {
+                            Value::Object(parent) => Some(Rc::clone(parent)),
+                            _ => None,
+                        });
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn dataset_attr_name(key: &str) -> String {
+        let mut out = String::from("data-");
+        for ch in key.chars() {
+            if ch.is_ascii_uppercase() {
+                out.push('-');
+                out.push(ch.to_ascii_lowercase());
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    }
+
+    fn get_property(&mut self, receiver: &Value, key: &str) -> Result<Value, JsError> {
+        if let Some(getter) = self.find_getter(receiver, key)? {
+            let own_data = match receiver {
+                Value::Object(entries) => entries
+                    .borrow()
+                    .iter()
+                    .rev()
+                    .any(|(name, _)| name == key),
+                Value::Instance { props, .. } => props
+                    .borrow()
+                    .iter()
+                    .rev()
+                    .any(|(name, _)| name == key),
+                _ => false,
+            };
+            if !own_data {
+                return self.call_value(getter, Value::clone(receiver), Vec::new());
+            }
+        }
         match receiver {
             Value::Undefined | Value::Null => Err(JsError::new(format!(
                 "TypeError: cannot read property '{}' of {}",
@@ -2611,6 +3210,15 @@ impl Runtime {
                     "all" => Value::Native(NativeId::PromiseAll),
                     _ => Value::Undefined,
                 },
+                NativeId::DateCtor => match key {
+                    "now" => Value::Native(NativeId::DateNow),
+                    "parse" => Value::Native(NativeId::ParseFloat),
+                    _ => Value::Undefined,
+                },
+                NativeId::ErrorFn => match key {
+                    "name" => Value::String("Error".to_string()),
+                    _ => Value::Undefined,
+                },
                 _ => Value::Undefined,
             }),
             Value::ClassList(node) => Ok(match key {
@@ -2618,6 +3226,17 @@ impl Runtime {
                 "value" => Value::String(
                     self.document.attr(*node, "class").unwrap_or("").to_string(),
                 ),
+                _ => Value::Undefined,
+            }),
+            Value::Dataset(node) => {
+                let attr=dataset_attribute(key);
+                Ok(self.document.attr(*node,&attr).map(|v|Value::String(v.to_string())).unwrap_or(Value::Undefined))
+            }
+            Value::Fragment(_) => Ok(Value::Undefined),
+            Value::Storage => Ok(Value::Undefined),
+            Value::Date(ms) => Ok(match key {
+                "getTime" | "valueOf" => Value::Number(*ms),
+                "toISOString" | "toJSON" | "toString" => Value::String(number_to_string(*ms)),
                 _ => Value::Undefined,
             }),
             Value::Error(message) => Ok(match key {
@@ -2654,6 +3273,7 @@ impl Runtime {
                 "URL" | "documentURI" => Ok(Value::String(self.url.clone())),
                 "location" => Ok(Value::Location(self.url.clone())),
                 "readyState" => Ok(Value::String("complete".to_string())),
+                "cookie" => Ok(Value::String(self.document_cookie.clone())),
                 _ => Ok(Value::Undefined),
             },
             Value::Element(node) => {
@@ -2679,6 +3299,13 @@ impl Runtime {
                         Ok(Value::String(self.document.text_content(node)))
                     }
                     "innerHTML" => Ok(Value::String(self.document.inner_html(node))),
+                    "outerHTML" => Ok(Value::String(self.document.outer_html(node))),
+                    "dataset" => Ok(Value::Dataset(node)),
+                    "offsetWidth" | "clientWidth" | "offsetHeight" | "clientHeight" => {
+                        let rect = self.node_rect(node).unwrap_or((0, 0, 0, 0));
+                        Ok(Value::Number(if key.ends_with("Height") { rect.3 } else { rect.2 } as f64))
+                    }
+                    "scrollTop" => Ok(Value::Number(self.scroll_request.unwrap_or(0) as f64)),
                     "classList" => Ok(Value::ClassList(node)),
                     "style" => Ok(Value::Style(node)),
                     "value" => {
@@ -2764,6 +3391,13 @@ impl Runtime {
                         Some(parent) if parent != self.document.root => Ok(Value::Element(parent)),
                         _ => Ok(Value::Null),
                     },
+                    "firstChild" | "lastChild" | "lastElementChild" | "nextElementSibling" | "previousElementSibling" => {
+                        let candidate = if key == "firstChild" { entry.children.first().copied() }
+                            else if key == "lastChild" { entry.children.last().copied() }
+                            else if key == "lastElementChild" { entry.children.iter().rev().find(|&&c| self.document.nodes[c].is_element).copied() }
+                            else { entry.parent.and_then(|parent| { let list=&self.document.nodes[parent].children; let pos=list.iter().position(|&c| c==node)?; if key == "nextElementSibling" { list.iter().skip(pos+1).find(|&&c| self.document.nodes[c].is_element).copied() } else { list.iter().take(pos).rev().find(|&&c| self.document.nodes[c].is_element).copied() } }) };
+                        Ok(candidate.map(Value::Element).unwrap_or(Value::Null))
+                    }
                     "firstElementChild" => Ok(entry
                         .children
                         .iter()
@@ -2826,6 +3460,10 @@ impl Runtime {
         key: &str,
         value: Value,
     ) -> Result<Value, JsError> {
+        if let Some(setter)=self.find_setter(receiver,key) {
+            self.call_value(setter,Value::clone(receiver),vec![value.clone()])?;
+            return Ok(value);
+        }
         match receiver {
             Value::Undefined | Value::Null => Err(JsError::new(format!(
                 "TypeError: cannot set property '{}' of {}",
@@ -2855,6 +3493,7 @@ impl Runtime {
                         self.document.set_text_content(title, &text);
                     }
                 }
+                if key == "cookie" { self.document_cookie=value.to_display(); }
                 Ok(value)
             }
             Value::Element(node) => {
@@ -2881,6 +3520,7 @@ impl Runtime {
                             }
                         }
                     }
+                    "scrollTop" => { let number=value.to_number(); self.scroll_request=Some(if number.is_finite(){number.max(0.0) as i32}else{0}); }
                     key if key.starts_with("on") && key.len() > 2 => {
                         let event = key[2..].to_string();
                         match value.clone() {
@@ -2950,6 +3590,8 @@ impl Runtime {
                 }
                 Ok(value)
             }
+            Value::Dataset(node) => { let attr=dataset_attribute(key); self.document.set_attr(*node,&attr,&value.to_display()); Ok(value) }
+            Value::Storage | Value::Date(_) | Value::Fragment(_) => Ok(value),
             Value::Array(items) => {
                 if key == "length" {
                     let requested = value.to_number();
@@ -3022,6 +3664,7 @@ impl Runtime {
                 node,
                 event: event.to_string(),
                 function,
+                once: false,
             });
         }
     }
@@ -3078,6 +3721,10 @@ impl Runtime {
             Value::Element(node) => {
                 let node = *node;
                 self.call_element_method(node, name, args)
+            }
+            Value::Fragment(node) => {
+                let node=*node;
+                self.call_element_method(node,name,args)
             }
             Value::Style(node) => {
                 let node = *node;
@@ -3177,6 +3824,19 @@ impl Runtime {
                 let node = *node;
                 self.call_class_list_method(node, name, args)
             }
+            Value::Storage => match name {
+                "getItem" => { let k=arg_at(&args,0).to_display(); Ok(self.storage.iter().find(|(key,_)|key==&k).map(|(_,v)|Value::String(v.clone())).unwrap_or(Value::Null)) }
+                "setItem" => { let k=arg_at(&args,0).to_display(); let v=arg_at(&args,1).to_display(); if let Some(pair)=self.storage.iter_mut().find(|(key,_)|key==&k){pair.1=v;}else{self.storage.push((k,v));} Ok(Value::Undefined) }
+                "removeItem" => { let k=arg_at(&args,0).to_display(); self.storage.retain(|(key,_)|key!=&k); Ok(Value::Undefined) }
+                "clear" => { self.storage.clear(); Ok(Value::Undefined) }
+                _ => Err(JsError::new(format!("TypeError: storage has no method '{}'",name))),
+            },
+            Value::Dataset(_) => Err(JsError::new(format!("TypeError: dataset has no method '{}'", name))),
+            Value::Date(ms) => match name {
+                "getTime" | "valueOf" => Ok(Value::Number(*ms)),
+                "toISOString" | "toJSON" | "toString" => Ok(Value::String(number_to_string(*ms))),
+                _ => Err(JsError::new(format!("TypeError: date has no method '{}'", name))),
+            },
             Value::Error(message) => match name {
                 "toString" | "valueOf" => Ok(Value::String(message.clone())),
                 _ => Err(JsError::new(format!(
@@ -3247,12 +3907,17 @@ impl Runtime {
     ) -> Result<Value, JsError> {
         let event = arg_at(args, 0).to_display().to_ascii_lowercase();
         if name == "addEventListener" {
+            let once = match args.get(2) {
+                Some(Value::Object(options)) => options.borrow().iter().any(|(key, value)| key == "once" && value.is_truthy()),
+                _ => false,
+            };
             match arg_at(args, 1) {
                 Value::Function(function) => {
                     self.handlers.push(Handler {
                         node,
                         event,
                         function,
+                        once,
                     });
                     Ok(Value::Undefined)
                 }
@@ -3316,13 +3981,23 @@ impl Runtime {
                 self.charge(extra)?;
                 let wanted = arg_at(&args, 0).to_display().to_ascii_lowercase();
                 let mut out = Vec::new();
-                for (index, node) in self.document.nodes.iter().enumerate() {
+                for index in self.document.elements_in(self.document.root,false) {
+                    let node=&self.document.nodes[index];
                     if node.is_element
                         && (wanted == "*" || node.tag.eq_ignore_ascii_case(&wanted))
                     {
                         out.push(Value::Element(index));
                     }
                 }
+                Ok(Value::array(out))
+            }
+            "getElementsByClassName" => {
+                let wanted=arg_at(&args,0).to_display();
+                let classes:Vec<String>=wanted.split_whitespace().map(ToString::to_string).collect();
+                let out=self.document.elements_in(self.document.root,false).into_iter().filter(|&i| {
+                    let attr=self.document.attr(i,"class").unwrap_or("");
+                    classes.iter().all(|class|attr.split_whitespace().any(|item|item==class))
+                }).map(Value::Element).collect();
                 Ok(Value::array(out))
             }
             "createElement" => {
@@ -3339,6 +4014,7 @@ impl Runtime {
                     None => Err(JsError::new("DOM node limit reached")),
                 }
             }
+            "createDocumentFragment" => self.document.create_fragment().map(Value::Fragment).ok_or_else(|| JsError::new("DOM node limit reached")),
             "write" | "writeln" => {
                 let mut text = String::new();
                 for value in &args {
@@ -3373,7 +4049,7 @@ impl Runtime {
         match name {
             "appendChild" => {
                 let child = match arg_at(&args, 0) {
-                    Value::Element(child) => child,
+                    Value::Element(child) | Value::Fragment(child) => child,
                     other => {
                         return Err(JsError::new(format!(
                             "TypeError: appendChild expected a node, got {}",
@@ -3386,6 +4062,59 @@ impl Runtime {
                 } else {
                     Err(JsError::new("invalid appendChild (cycle or missing node)"))
                 }
+            }
+            "prepend" | "append" | "before" | "after" | "replaceWith" => {
+                let parent = if matches!(name, "before" | "after" | "replaceWith") { self.document.nodes.get(node).and_then(|entry| entry.parent) } else { Some(node) };
+                let Some(parent) = parent else { return Ok(Value::Undefined); };
+                let child_index = self.document.nodes[parent].children.iter().position(|&child| child == node).unwrap_or(0);
+                let position = match name { "prepend" => 0, "after" => child_index + 1, "replaceWith" | "before" => child_index, _ => self.document.nodes[parent].children.len() };
+                let mut cursor = position;
+                for value in args {
+                    let child = match value {
+                        Value::Element(child) | Value::Fragment(child) => child,
+                        other => self.document.create_text(&other.to_display()).ok_or_else(|| JsError::new("DOM node limit reached"))?,
+                    };
+                    if !self.document.insert_child_at(parent, cursor, child) { return Err(JsError::new("invalid DOM insertion")); }
+                    cursor += 1;
+                }
+                if name == "replaceWith" { self.document.remove_child(parent, node); }
+                self.invalidate_layout();
+                Ok(Value::Undefined)
+            }
+            "insertAdjacentHTML" => {
+                let position = arg_at(&args, 0).to_display().to_ascii_lowercase();
+                let html = arg_at(&args, 1).to_display();
+                let parent = self.document.nodes.get(node).and_then(|entry| entry.parent);
+                let index = parent.and_then(|p| self.document.nodes[p].children.iter().position(|&child| child == node)).unwrap_or(0);
+                let (target, at) = match position.as_str() {
+                    "beforebegin" => (parent.unwrap_or(node), index),
+                    "afterend" => (parent.unwrap_or(node), index + 1),
+                    "afterbegin" => (node, 0),
+                    "beforeend" => (node, self.document.nodes[node].children.len()),
+                    _ => return Err(JsError::new("SyntaxError: invalid insertAdjacentHTML position")),
+                };
+                if !self.document.parse_fragment_into_at(target, at, &html) { return Err(JsError::new("DOM node limit reached")); }
+                self.invalidate_layout();
+                Ok(Value::Undefined)
+            }
+            "insertAdjacentText" => {
+                let position = arg_at(&args, 0).to_display().to_ascii_lowercase();
+                let text = arg_at(&args, 1).to_display();
+                let parent = self.document.nodes.get(node).and_then(|entry| entry.parent);
+                let index = parent.and_then(|p| self.document.nodes[p].children.iter().position(|&child| child == node)).unwrap_or(0);
+                let (target, at) = match position.as_str() { "beforebegin" => (parent.unwrap_or(node), index), "afterend" => (parent.unwrap_or(node), index + 1), "afterbegin" => (node, 0), "beforeend" => (node, self.document.nodes[node].children.len()), _ => return Err(JsError::new("SyntaxError: invalid insertAdjacentText position")) };
+                let child = self.document.create_text(&text).ok_or_else(|| JsError::new("DOM node limit reached"))?;
+                self.document.insert_child_at(target, at, child);
+                self.invalidate_layout();
+                Ok(Value::Undefined)
+            }
+            "insertAdjacentElement" => {
+                let position = arg_at(&args, 0).to_display().to_ascii_lowercase();
+                let Value::Element(child) = arg_at(&args, 1) else { return Ok(Value::Null); };
+                let parent = self.document.nodes.get(node).and_then(|entry| entry.parent);
+                let index = parent.and_then(|p| self.document.nodes[p].children.iter().position(|&current| current == node)).unwrap_or(0);
+                let (target, at) = match position.as_str() { "beforebegin" => (parent.unwrap_or(node), index), "afterend" => (parent.unwrap_or(node), index + 1), "afterbegin" => (node, 0), "beforeend" => (node, self.document.nodes[node].children.len()), _ => return Err(JsError::new("SyntaxError: invalid insertAdjacentElement position")) };
+                if self.document.insert_child_at(target, at, child) { self.invalidate_layout(); Ok(Value::Element(child)) } else { Ok(Value::Null) }
             }
             "removeChild" => {
                 let child = match arg_at(&args, 0) {
@@ -3417,10 +4146,49 @@ impl Runtime {
                     .map(|value| Value::String(value.to_string()))
                     .unwrap_or(Value::Null))
             }
+            "hasAttribute" => { let key=arg_at(&args,0).to_display(); Ok(Value::Bool(self.document.has_attr(node,&key))) }
+            "toggleAttribute" => {
+                let key=arg_at(&args,0).to_display();
+                let present=self.document.has_attr(node,&key);
+                let force=if args.len()>1 { Some(arg_at(&args,1).is_truthy()) } else { None };
+                let next=force.unwrap_or(!present);
+                if next { self.document.set_attr(node,&key,""); } else { self.document.remove_attr(node,&key); }
+                Ok(Value::Bool(next))
+            }
             "removeAttribute" => {
                 let key = arg_at(&args, 0).to_display();
                 self.document.remove_attr(node, &key);
                 Ok(Value::Undefined)
+            }
+            "replaceChild" => {
+                let (Value::Element(new),Value::Element(old))=(arg_at(&args,0),arg_at(&args,1)) else {return Err(JsError::new("TypeError: replaceChild expects nodes"));};
+                self.document.replace_child(node,new,old).map(Value::Element).ok_or_else(||JsError::new("replaceChild: node is not a child"))
+            }
+            "cloneNode" => {
+                let deep=arg_at(&args,0).is_truthy();
+                self.document.clone_node(node,deep).map(Value::Element).ok_or_else(||JsError::new("DOM node limit reached"))
+            }
+            "getBoundingClientRect" => {
+                let (left,top,width,height)=self.node_rect(node).unwrap_or((0,0,0,0));
+                Ok(Value::object(vec![
+                    ("x".to_string(),Value::Number(left as f64)),("y".to_string(),Value::Number(top as f64)),
+                    ("left".to_string(),Value::Number(left as f64)),("top".to_string(),Value::Number(top as f64)),
+                    ("right".to_string(),Value::Number((left+width) as f64)),("bottom".to_string(),Value::Number((top+height) as f64)),
+                    ("width".to_string(),Value::Number(width as f64)),("height".to_string(),Value::Number(height as f64)),
+                ]))
+            }
+            "contains" => {
+                let child=match arg_at(&args,0){Value::Element(n)|Value::Fragment(n)=>Some(n),_=>None};
+                let mut cur=child; let mut found=false; let mut guard=0;
+                while let Some(index)=cur { if index==node {found=true;break;} guard+=1;if guard>512{break;}cur=self.document.nodes.get(index).and_then(|n|n.parent); }
+                Ok(Value::Bool(found))
+            }
+            "matches" | "closest" => {
+                let selector=arg_at(&args,0).to_display();
+                let Some(parsed)=css::parse_selector(&selector) else {return Ok(if name=="matches"{Value::Bool(false)}else{Value::Null});};
+                let mut current=Some(node);let mut found=None;let mut guard=0;
+                while let Some(index)=current {guard+=1;if guard>512{break;} if parsed.matches(&self.document,index){found=Some(index);break;}if name=="matches"{break;}current=self.document.nodes[index].parent;}
+                Ok(if name=="matches"{Value::Bool(found.is_some())}else{found.map(Value::Element).unwrap_or(Value::Null)})
             }
             "addEventListener" | "removeEventListener" => {
                 self.event_listener_method(node, name, &args)
@@ -3429,7 +4197,9 @@ impl Runtime {
                 self.dispatch_event_inner(node, "click", Vec::new())?;
                 Ok(Value::Undefined)
             }
-            "focus" | "blur" => Ok(Value::Undefined),
+            "scrollIntoView" => { let rect=self.node_rect(node).unwrap_or((0,0,0,0)); self.scroll_request=Some(rect.1.max(0)); Ok(Value::Undefined) }
+            "focus" => { self.dispatch_event_inner(node,"focus",Vec::new())?; Ok(Value::Undefined) }
+            "blur" => { self.dispatch_event_inner(node,"blur",Vec::new())?; Ok(Value::Undefined) }
             "remove" => {
                 let parent = self
                     .document
@@ -3549,7 +4319,17 @@ impl Runtime {
                 }
                 Ok(Value::Undefined)
             }
-            "map" | "filter" => {
+            "reduce" => {
+                let callback=arg_at(&args,0); let snapshot=items.borrow().clone();
+                let mut index=0usize;
+                let mut accumulator=if args.len()>1 {arg_at(&args,1)} else {let Some(first)=snapshot.first() else{return Ok(Value::Undefined)};index=1;first.clone()};
+                while index<snapshot.len() {
+                    accumulator=self.call_value(callback.clone(),Value::Undefined,vec![accumulator,snapshot[index].clone(),Value::Number(index as f64),Value::Array(Rc::clone(&items))])?;
+                    index+=1;
+                }
+                Ok(accumulator)
+            }
+            "map" | "filter" | "some" | "every" | "find" => {
                 let callback = arg_at(&args, 0);
                 let snapshot = items.borrow().clone();
                 let array_value = Value::Array(Rc::clone(&items));
@@ -3563,10 +4343,14 @@ impl Runtime {
                     if name == "map" {
                         out.push(mapped);
                     } else if mapped.is_truthy() {
-                        out.push(value);
+                        if name == "filter" { out.push(value.clone()); }
+                        if name == "some" { return Ok(Value::Bool(true)); }
+                        if name == "find" { return Ok(value); }
+                    } else if name == "every" {
+                        return Ok(Value::Bool(false));
                     }
                 }
-                Ok(Value::array(out))
+                Ok(match name { "some" => Value::Bool(false), "every" => Value::Bool(true), "find" => Value::Undefined, _ => Value::array(out) })
             }
             "concat" => {
                 let mut out = items.borrow().clone();
@@ -3750,6 +4534,12 @@ impl Runtime {
     }
 }
 
+fn dataset_attribute(key: &str) -> String {
+    let mut out=String::from("data-");
+    for ch in key.chars() { if ch.is_ascii_uppercase(){out.push('-');out.push(ch.to_ascii_lowercase());}else{out.push(ch);} }
+    out
+}
+
 fn arg_at(args: &[Value], index: usize) -> Value {
     args.get(index).cloned().unwrap_or(Value::Undefined)
 }
@@ -3895,6 +4685,9 @@ fn object_collect(value: &Value, mode: u8) -> Value {
             let borrowed = entries.borrow();
             let mut seen: Vec<String> = Vec::new();
             for (key, value) in borrowed.iter() {
+                if is_accessor_key(key) {
+                    continue;
+                }
                 if seen.iter().any(|existing| existing == key) {
                     continue;
                 }

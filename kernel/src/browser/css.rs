@@ -17,6 +17,8 @@ pub enum Display {
     Inline,
     InlineBlock,
     None,
+    Flex,
+    Grid,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -112,6 +114,9 @@ pub struct Style {
     pub list_style: ListStyle,
     pub white_space: WhiteSpace,
     pub underline: bool,
+    pub flex_row: bool,
+    pub gap: i32,
+    pub grid_columns: usize,
 }
 
 impl Style {
@@ -151,6 +156,9 @@ impl Style {
             list_style: ListStyle::None,
             white_space: WhiteSpace::Normal,
             underline: false,
+            flex_row: true,
+            gap: 0,
+            grid_columns: 1,
         }
     }
 
@@ -858,9 +866,11 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
     match property {
         "display" => {
             style.display = match value.to_ascii_lowercase().as_str() {
-                "block" | "flex" | "grid" | "table" | "list-item" | "flow-root" => Display::Block,
+                "block" | "table" | "list-item" | "flow-root" => Display::Block,
+                "flex" | "inline-flex" => Display::Flex,
+                "grid" | "inline-grid" => Display::Grid,
                 "inline" => Display::Inline,
-                "inline-block" | "inline-flex" | "inline-grid" | "table-cell" => {
+                "inline-block" | "table-cell" => {
                     Display::InlineBlock
                 }
                 "none" => Display::None,
@@ -937,6 +947,14 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
         "font-style" => {
             let lower = value.to_ascii_lowercase();
             style.italic = matches!(lower.as_str(), "italic" | "oblique");
+        }
+        "flex-direction" => style.flex_row = !value.to_ascii_lowercase().starts_with("column"),
+        "gap" | "grid-gap" | "row-gap" | "column-gap" => style.gap = parse_length_auto(value).0.max(0),
+        "grid-template-columns" => {
+            let count = value.split_whitespace().filter(|token| !token.eq_ignore_ascii_case("/"))
+                .filter(|token| !matches!(token.to_ascii_lowercase().as_str(), "repeat(" | "minmax("))
+                .count().max(1);
+            style.grid_columns = count.min(12);
         }
         "text-align" => {
             style.text_align = match value.to_ascii_lowercase().as_str() {

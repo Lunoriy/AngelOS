@@ -87,6 +87,20 @@ pub enum NativeId {
     RegExpCtor,
     ArrayIsArray,
     ObjectAssign,
+    SetInterval,
+    ClearInterval,
+    RequestAnimationFrame,
+    CancelAnimationFrame,
+    DateNow,
+    DateCtor,
+    ObjectDefineProperty,
+    ObjectGetOwnPropertyDescriptor,
+    ObjectCreate,
+    ConsoleWarn,
+    ConsoleError,
+    EventPreventDefault(u32),
+    EventStopPropagation(u32),
+    EventStopImmediate(u32),
     Noop,
 }
 
@@ -279,14 +293,37 @@ pub enum Value {
     Native(NativeId),
     Instance { props: ObjectRef, prototype: ObjectRef },
     ClassList(usize),
+    Dataset(usize),
+    Fragment(usize),
     Error(String),
     Element(usize),
     Document,
     Window,
     Style(usize),
     Location(String),
+    Storage,
+    Date(f64),
     RegExp(Rc<regex::Regex>),
     Promise(PromiseRef),
+}
+
+pub const ACCESSOR_GET_PREFIX: &str = "\u{1}g:";
+pub const ACCESSOR_SET_PREFIX: &str = "\u{1}s:";
+
+pub fn accessor_get_key(name: &str) -> String {
+    format!("{}{}", ACCESSOR_GET_PREFIX, name)
+}
+
+pub fn accessor_set_key(name: &str) -> String {
+    format!("{}{}", ACCESSOR_SET_PREFIX, name)
+}
+
+pub fn accessor_name<'a>(key: &'a str, prefix: &str) -> Option<&'a str> {
+    key.strip_prefix(prefix)
+}
+
+pub fn is_accessor_key(key: &str) -> bool {
+    key.starts_with(ACCESSOR_GET_PREFIX) || key.starts_with(ACCESSOR_SET_PREFIX)
 }
 
 impl Value {
@@ -360,12 +397,16 @@ impl Value {
             Value::Native(_) => "function".to_string(),
             Value::Instance { .. } => "[object Object]".to_string(),
             Value::ClassList(_) => "[object DOMTokenList]".to_string(),
+            Value::Dataset(_) => "[object DOMStringMap]".to_string(),
             Value::Error(message) => message.clone(),
             Value::Element(_) => "[object HTMLElement]".to_string(),
+            Value::Fragment(_) => "[object DocumentFragment]".to_string(),
             Value::Document => "[object Document]".to_string(),
             Value::Window => "[object Window]".to_string(),
             Value::Style(_) => "[object CSSStyleDeclaration]".to_string(),
             Value::Location(url) => url.clone(),
+            Value::Storage => "[object Storage]".to_string(),
+            Value::Date(ms) => number_to_string(*ms),
             Value::RegExp(re) => format!("/{}/{}", re.source(), re.flags),
             Value::Promise(_) => "[object Promise]".to_string(),
         }
@@ -395,6 +436,8 @@ impl Value {
                 Rc::ptr_eq(a, b)
             }
             (Value::ClassList(a), Value::ClassList(b)) => a == b,
+            (Value::Dataset(a), Value::Dataset(b)) => a == b,
+            (Value::Fragment(a), Value::Fragment(b)) => a == b,
             (Value::Error(a), Value::Error(b)) => a == b,
             (Value::Function(a), Value::Function(b)) => Rc::ptr_eq(a, b),
             (Value::Native(a), Value::Native(b)) => a == b,
@@ -403,6 +446,8 @@ impl Value {
             (Value::Window, Value::Window) => true,
             (Value::Style(a), Value::Style(b)) => a == b,
             (Value::Location(a), Value::Location(b)) => a == b,
+            (Value::Storage, Value::Storage) => true,
+            (Value::Date(a), Value::Date(b)) => a == b,
             (Value::RegExp(a), Value::RegExp(b)) => Rc::ptr_eq(a, b),
             (Value::Promise(a), Value::Promise(b)) => Rc::ptr_eq(a, b),
             _ => false,
@@ -556,7 +601,13 @@ fn write_json(value: &Value, out: &mut String, depth: usize) -> bool {
         | Value::Function(_)
         | Value::Native(_)
         | Value::ClassList(_)
+        | Value::Dataset(_)
         | Value::Error(_) => false,
+        Value::Date(ms) => {
+            write_json_string(&number_to_string(*ms), out);
+            true
+        }
+        Value::Storage => false,
         Value::Null => {
             out.push_str("null");
             true
@@ -598,6 +649,9 @@ fn write_json(value: &Value, out: &mut String, depth: usize) -> bool {
             let borrowed = entries.borrow();
             let mut first = true;
             for (key, item) in borrowed.iter() {
+                if is_accessor_key(key) {
+                    continue;
+                }
                 let mut rendered = String::new();
                 if !write_json(item, &mut rendered, depth + 1) {
                     continue;

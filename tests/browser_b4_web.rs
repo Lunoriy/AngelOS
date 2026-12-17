@@ -35,6 +35,19 @@ mod layout;
 mod local;
 #[path = "../kernel/src/browser/text.rs"]
 mod text;
+use js::Script;
+
+fn runtime(html_text: &str) -> js::Runtime {
+    js::Runtime::new(html::parse(html_text), "https://example.com/")
+}
+
+fn find_element_id(doc: &html::Document, id: &str) -> usize {
+    doc.nodes.iter().enumerate().find(|(i,n)| n.is_element && doc.attr(*i,"id")==Some(id)).map(|(i,_)|i).unwrap()
+}
+
+fn element_children(doc: &html::Document, node: usize) -> Vec<usize> {
+    doc.nodes[node].children.iter().copied().filter(|&i|doc.nodes[i].is_element).collect()
+}
 
 #[test]
 fn gzip_deflate_and_content_encoding() {
@@ -445,4 +458,60 @@ fn history_remote_back_forward_final_url_and_links() {
     assert_eq!(b.current().remote_phase, local::RemotePhase::Pending);
     let (_, _, fwd2) = b.pending_request().expect("forward second");
     assert_eq!(fwd2.url, "https://example.com/next");
+}
+#[test]
+fn dom_adjacent_fragment_events_storage_json_and_timer_fixture() {
+    let mut rt = runtime("<body><div id='host'><b id='anchor'>A</b></div><a id='link' href='/next'>go</a></body>");
+    let errors = rt.run_scripts(&[Script::inline(r#"
+      const host=document.getElementById('host');
+      host.firstElementChild.insertAdjacentHTML('afterend','<i class="made">B</i>');
+      const frag=document.createDocumentFragment(); const c=document.createElement('u'); c.textContent='C'; frag.appendChild(c); host.appendChild(frag);
+      const link=document.getElementById('link'); link.addEventListener('click', e=>e.preventDefault());
+      localStorage.setItem('x','y'); host.dataset.ready='yes';
+      const data=JSON.parse(JSON.stringify({v:[1,2,3].map(x=>x*2).join(',')}));
+      setTimeout(()=>{host.setAttribute('data-done',data.v+localStorage.getItem('x'));},10);
+    "#)]);
+    assert!(errors.is_empty(), "{:?}", errors);
+    let host=find_element_id(rt.document(),"host");
+    assert_eq!(element_children(rt.document(),host).len(),3);
+    assert_eq!(rt.document().text_content(host),"ABC");
+    let link=find_element_id(rt.document(),"link");
+    rt.dispatch_click(link);
+    assert!(rt.event_prevented());
+    rt.advance_time(10);
+    assert_eq!(rt.document().attr(host,"data-done"),Some("2,4,6y"));
+    assert_eq!(rt.document().attr(host,"data-ready"),Some("yes"));
+}
+
+#[test]
+fn flex_and_grid_place_children_in_columns() {
+    let doc=html::parse("<style>.row{display:flex;gap:8px}.grid{display:grid;grid-template-columns:1fr 1fr;gap:4px}.card{height:20px}</style><body><div class='row'><div class='card'>A</div><div class='card'>B</div></div><div class='grid'><div class='card'>C</div><div class='card'>D</div></div></body>");
+    let layout=layout::Layout::build_document(&doc,&[],400);
+    let nodes:Vec<usize>=doc.nodes.iter().enumerate().filter(|(_,n)|n.is_element&&n.attrs.iter().any(|(k,v)|k=="class"&&v=="card")).map(|(i,_)|i).collect();
+    let a=layout.node_rect(nodes[0]).unwrap(); let b=layout.node_rect(nodes[1]).unwrap();
+    assert!(b.0>a.0, "flex children should share a row: {a:?} {b:?}");
+    let c=layout.node_rect(nodes[2]).unwrap(); let d=layout.node_rect(nodes[3]).unwrap();
+    assert!(d.0>c.0, "grid columns should be side by side: {c:?} {d:?}");
+}
+
+#[test]
+fn event_propagation_accessors_and_timer_intervals() {
+    let mut rt=runtime("<body><div id='p'><button id='b'>go</button></div></body>");
+    let errors=rt.run_scripts(&[Script::inline(r#"
+      let trace=''; const p=document.getElementById('p'), b=document.getElementById('b');
+      p.addEventListener('click',()=>{trace+='p';p.setAttribute('data-bubble',trace)});
+      b.addEventListener('click',e=>{trace+='b';e.stopPropagation();},{once:true});
+      const o={get value(){return this._value||0},set value(v){this._value=v}}; o.value=9;
+      Object.defineProperty(o,'double',{get(){return this.value*2}});
+      setInterval(()=>{trace+=String(o.double);b.setAttribute('data-ticked',trace);},5);
+      window.onload=()=>{trace+='L'};
+      b.setAttribute('data-result',String(o.value)+':'+o.double);
+    "#)]);
+    assert!(errors.is_empty(),"{:?}",errors);
+    let b=find_element_id(rt.document(),"b");
+    assert_eq!(rt.document().attr(b,"data-result"),Some("9:18"));
+    rt.dispatch_click(b); rt.dispatch_click(b);
+    assert_eq!(rt.document().attr(find_element_id(rt.document(),"p"),"data-bubble"),Some("Lbp"));
+    rt.advance_time(5);
+    assert_eq!(rt.document().attr(b,"data-ticked"),Some("Lbp18"));
 }
