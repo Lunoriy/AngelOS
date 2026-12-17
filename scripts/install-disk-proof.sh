@@ -3,7 +3,7 @@
 #
 #   bash scripts/install-disk-proof.sh dist/AngelOS-0.1.0-x86_64.iso
 #
-# Four headless QEMU + OVMF boots:
+# Seven headless QEMU + OVMF boots:
 #   1. iso-install    boot the ISO as a CD-ROM with a blank 256 MiB AHCI disk,
 #                     list disks, refuse a wrong confirmation, install with typed
 #                     ERASE, verify GPT/FAT32/AngelFS and shut down
@@ -13,10 +13,19 @@
 #                     file back, take docs/images/install-disk-target.png, shut down
 #   4. boot-refusal   boot the installed disk with a blank second AHCI disk,
 #                     require the boot disk to be marked and refused as a target
+#   5. nvme-install   boot the ISO as a CD-ROM with a blank SATA spare and a
+#                     blank 1 GiB NVMe namespace, check the mixed list labels,
+#                     refuse a wrong confirmation, install onto NVMe with ERASE
+#   6. nvme-write     boot the installed NVMe namespace alone, mount /mnt and
+#                     write a file, shut down
+#   7. nvme-verify    boot the NVMe namespace alone again, read the file back,
+#                     require the NVMe boot disk to be marked and refused, take
+#                     docs/images/install-nvme-target.png, shut down
 #
 # Output in dist/: install-serial*.log, target-*.log, refusal-serial*.log,
-# install-proof.txt. The disk images live in build/install-proof and are removed
-# when the proof ends.
+# nvme-*-serial*.log, install-proof.txt. docs/images/install-nvme-target.png and
+# docs/images/install-nvme-serial.log hold the NVMe proof. The disk images live
+# in build/install-proof and are removed when the proof ends.
 #
 # Requirements: QEMU with OVMF (scripts/emulator-env.sh), python3 with Pillow.
 set -euo pipefail
@@ -47,27 +56,34 @@ MON="$OUT/monitor.sock"
 VARS="$OUT/OVMF_VARS.fd"
 TARGET="$OUT/target.img"
 SPARE="$OUT/spare.img"
+NVME_TARGET="$OUT/nvme-target.img"
+NVME_SATA="$OUT/nvme-sata.img"
 SCREENSHOT="$IMAGES/install-disk-target.png"
+NVME_SCREENSHOT="$IMAGES/install-nvme-target.png"
+NVME_LOG="$IMAGES/install-nvme-serial.log"
 BOOT_WAIT="${ANGEL_ISO_BOOT_WAIT:-90}"
 
 mkdir -p "$OUT" "$DIST" "$IMAGES"
 rm -f "$DIST/install-proof.txt" \
     "$DIST"/install-serial*.log "$DIST"/target-serial*.log "$DIST"/refusal-serial*.log \
-    "$SCREENSHOT" "$MON" "$TARGET" "$SPARE"
+    "$DIST"/nvme-*-serial*.log \
+    "$SCREENSHOT" "$NVME_SCREENSHOT" "$NVME_LOG" "$MON" \
+    "$TARGET" "$SPARE" "$NVME_TARGET" "$NVME_SATA"
 rm -rf "$OUT/stage"
 mkdir -p "$OUT/stage"
 
 clean_logs() {
-    for base in install-serial target-write-serial target-verify-serial refusal-serial; do
+    for base in install-serial target-write-serial target-verify-serial refusal-serial \
+        nvme-install-serial nvme-write-serial nvme-verify-serial; do
         if [ -s "$DIST/$base.log" ]; then
-            sed 's/\x1b\[[0-9;?]*[ -\/]*[@-~]//g' "$DIST/$base.log" | tr -d '\r' \
+            sed 's/\x1b\[[0-9;?=]*[@-~]//g' "$DIST/$base.log" | tr -d '\r' \
                 >"$DIST/$base-clean.log" || true
         fi
     done
 }
 cleanup() {
     clean_logs
-    rm -f "$MON" "$VARS" "$TARGET" "$SPARE"
+    rm -f "$MON" "$VARS" "$TARGET" "$SPARE" "$NVME_TARGET" "$NVME_SATA"
     rm -f "$OUT"/*.ppm "$OUT"/*.txt 2>/dev/null || true
     rm -rf "$OUT/stage"
 }
@@ -121,13 +137,26 @@ command_line = [
     "-drive", "if=pflash,format=raw,readonly=on,file=" + ovmf_code,
     "-drive", "if=pflash,format=raw,file=" + vars_fd,
 ]
+nvme_target = str(pathlib.Path(out_dir) / "nvme-target.img")
+nvme_sata = str(pathlib.Path(out_dir) / "nvme-sata.img")
+nvme_args = [
+    "-drive", "file=" + nvme_target + ",if=none,format=raw,id=nvme0",
+    "-device", "nvme,drive=nvme0,serial=ANGELNVME",
+]
 if stage == "iso-install":
     command_line += [
         "-cdrom", iso,
         "-drive", "if=ide,index=1,format=raw,file=" + target,
     ]
+elif stage == "nvme-install":
+    command_line += [
+        "-cdrom", iso,
+        "-drive", "if=ide,index=1,format=raw,file=" + nvme_sata,
+    ] + nvme_args
 elif stage in ("target-write", "target-verify"):
     command_line += ["-drive", "if=ide,index=0,format=raw,file=" + target]
+elif stage in ("nvme-write", "nvme-verify"):
+    command_line += nvme_args
 elif stage == "boot-refusal":
     command_line += [
         "-drive", "if=ide,index=0,format=raw,file=" + target,
@@ -200,7 +229,7 @@ class Monitor:
         return shown
 
 
-ansi_re = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+ansi_re = re.compile(r"\x1b\[[0-9;?=]*[@-~]")
 prompt_re = re.compile(r"root@angelos:[^ \r\n]*#")
 
 
@@ -416,6 +445,112 @@ try:
                 "boot disk refusal",
             )
             extras["boot_disk_refused"] = "PASS"
+        elif stage == "nvme-install":
+            command("install list", r"\[installer\] disks", 30, "mixed installer disk list")
+            wait_for(r"\[installer\] disk \d+\s+nvme", 20, "NVMe disk row")
+            text = serial()
+            sata_match = re.search(r"\[installer\] disk\s+(\d+)\s+sata[^\n]*", text)
+            nvme_match = re.search(
+                r"\[installer\] disk\s+(\d+)\s+nvme[^\n]*target candidate[^\n]*", text
+            )
+            if sata_match is None:
+                raise SystemExit("mixed list has no sata row in:\n" + text[-1200:])
+            if nvme_match is None:
+                raise SystemExit("mixed list has no candidate nvme row in:\n" + text[-1200:])
+            if sata_match.group(1) == nvme_match.group(1):
+                raise SystemExit("sata and nvme rows share an index")
+            if "1 GiB 0 MiB" not in nvme_match.group(0):
+                raise SystemExit("NVMe row has no exact GiB size: " + nvme_match.group(0))
+            index = nvme_match.group(1)
+            extras["mixed_list"] = "PASS"
+            extras["sata_index"] = sata_match.group(1)
+            extras["nvme_index"] = index
+
+            command(
+                "install " + index,
+                r"Type ERASE to destroy this disk: ",
+                30,
+                "NVMe confirmation prompt",
+            )
+            send_line("no")
+            wait_for(
+                r"\[installer\] aborted\s+confirmation was not ERASE",
+                20,
+                "NVMe wrong confirmation refusal",
+            )
+            extras["nvme_wrong_confirmation_refused"] = "PASS"
+
+            command(
+                "install " + index,
+                r"Type ERASE to destroy this disk: ",
+                30,
+                "second NVMe confirmation prompt",
+            )
+            send_line("ERASE")
+            wait_for(r"\[installer\] progress\s+1/6 partition table", 30, "NVMe partition table step")
+            wait_for(r"\[installer\] progress\s+2/6 ESP filesystem", 30, "NVMe ESP step")
+            wait_for(r"\[installer\] progress\s+3/6 boot loader", 60, "NVMe loader step")
+            wait_for(r"\[installer\] progress\s+4/6 kernel payload", 120, "NVMe kernel step")
+            wait_for(r"\[installer\] progress\s+5/6 data partition", 120, "NVMe data partition step")
+            wait_for(r"\[installer\] progress\s+6/6 verify", 120, "NVMe verify step")
+            wait_for(r"\[installer\] verify\s+GPT, FAT32,", 180, "NVMe GPT and FAT32 verification")
+            wait_for(r"\[installer\] verify\s+AngelFS", 60, "NVMe AngelFS verification")
+            wait_for(
+                r"\[installer\] install\s+disk " + index + r": PASS",
+                60,
+                "NVMe install completion",
+            )
+            extras["nvme_install"] = "PASS"
+            extras["progress"] = "PASS"
+            extras["nvme_typed_confirmation"] = "PASS"
+        elif stage == "nvme-write":
+            if "[loader] medium     disk" not in serial():
+                raise SystemExit("installed NVMe disk did not boot with boot medium disk")
+            if "[ nvme ] namespace" not in serial():
+                raise SystemExit("installed NVMe disk did not bring up the NVMe namespace")
+            command("angelfs mount /mnt", r"\[angelfs\] mount\s+/mnt", 30, "AngelFS mount on installed NVMe disk")
+            command(
+                "write /mnt/install-proof.txt hello from NVMe install",
+                r"\[vfs\] write\s+/mnt/install-proof\.txt",
+                30,
+                "write file on installed NVMe disk",
+            )
+            command(
+                "cat /mnt/install-proof.txt",
+                r"hello from NVMe install",
+                30,
+                "read file back on installed NVMe disk",
+            )
+            extras["nvme_written_from_disk"] = "PASS"
+        elif stage == "nvme-verify":
+            if "[loader] medium     disk" not in serial():
+                raise SystemExit("installed NVMe disk did not boot with boot medium disk")
+            if "[ nvme ] namespace" not in serial():
+                raise SystemExit("installed NVMe disk did not bring up the NVMe namespace after reboot")
+            command("angelfs mount /mnt", r"\[angelfs\] mount\s+/mnt", 30, "AngelFS mount after NVMe reboot")
+            command(
+                "cat /mnt/install-proof.txt",
+                r"hello from NVMe install",
+                30,
+                "persisted file after NVMe reboot",
+            )
+            extras["nvme_persisted"] = "PASS"
+            take_screenshot()
+            command("install list", r"\[installer\] disks", 30, "NVMe boot disk list")
+            wait_for(r"\[installer\] disk \d+\s+nvme[^\n]*BOOT DISK", 20, "NVMe boot disk marked")
+            text = serial()
+            match = re.search(r"\[installer\] disk\s+(\d+)\s+nvme[^\n]*BOOT DISK", text)
+            if not match:
+                raise SystemExit("the running NVMe boot disk was not marked BOOT DISK in:\n" + text[-1200:])
+            index = match.group(1)
+            extras["nvme_boot_disk_index"] = index
+            command(
+                "install " + index,
+                r"carries the running AngelOS boot signature",
+                30,
+                "NVMe boot disk refusal",
+            )
+            extras["nvme_boot_disk_refused"] = "PASS"
         else:
             raise SystemExit("unknown stage: " + stage)
 
@@ -449,7 +584,7 @@ finally:
 if reason:
     tail = "\n".join(serial().splitlines()[-12:])
     raise SystemExit(reason + "; serial log tail:\n" + tail)
-if stage == "target-verify" and shot is None:
+if stage in ("target-verify", "nvme-verify") and shot is None:
     raise SystemExit("the target boot produced no screenshot")
 
 lines = [
@@ -473,8 +608,14 @@ PY
         fi
         return "$status"
     fi
-    if [ "$stage" = "target-verify" ]; then
-        python3 - "$OUT/target-verify.ppm" "$SCREENSHOT" <<'PY'
+    if [ "$stage" = "target-verify" ] || [ "$stage" = "nvme-verify" ]; then
+        source_ppm="$OUT/target-verify.ppm"
+        target_png="$SCREENSHOT"
+        if [ "$stage" = "nvme-verify" ]; then
+            source_ppm="$OUT/nvme-verify.ppm"
+            target_png="$NVME_SCREENSHOT"
+        fi
+        python3 - "$source_ppm" "$target_png" <<'PY'
 import sys
 from PIL import Image
 
@@ -488,6 +629,8 @@ PY
 
 truncate -s 256M "$TARGET"
 truncate -s 256M "$SPARE"
+truncate -s 256M "$NVME_SATA"
+truncate -s 1G "$NVME_TARGET"
 
 run_stage iso-install "$DIST/install-serial.log" ""
 # Host-side check of the installed target before booting it.
@@ -544,6 +687,66 @@ with spare.open("rb") as handle:
 print("[install-proof] spare disk untouched PASS")
 PY
 
+# NVMe proof: mixed list with a blank SATA spare and a blank 1 GiB NVMe target,
+# install onto the NVMe namespace, then boot that namespace alone twice.
+run_stage nvme-install "$DIST/nvme-install-serial.log" ""
+python3 - "$NVME_TARGET" "$NVME_SATA" <<'PY'
+import struct
+import sys
+from pathlib import Path
+
+image = Path(sys.argv[1])
+with image.open("rb") as handle:
+    handle.seek(512)
+    header = handle.read(512)
+    assert header[:8] == b"EFI PART", "NVMe target has no GPT header"
+    count, size = struct.unpack_from("<II", header, 80)
+    handle.seek(1024)
+    table = handle.read(count * size)
+esp = None
+angel = None
+for index in range(count):
+    entry = table[index * size:(index + 1) * size]
+    if entry[:16] == b"\0" * 16:
+        continue
+    first, last = struct.unpack_from("<QQ", entry, 32)
+    name = entry[56:128].decode("utf-16le", "ignore").split("\0")[0]
+    kind = entry[:16].hex()
+    if kind == "28732ac11ff8d211ba4b00a0c93ec93b":
+        esp = (first, last)
+    if name == "AngelData":
+        angel = (first, last)
+assert esp is not None, "NVMe target GPT has no EFI System Partition"
+assert esp[1] - esp[0] + 1 == 64 * 1024 * 2, "NVMe ESP is not 64 MiB"
+assert angel is not None, "NVMe target GPT has no AngelData partition"
+with image.open("rb") as handle:
+    handle.seek((angel[0] + 2048) * 512)
+    magic = handle.read(8)
+    handle.seek(esp[0] * 512)
+    fat_boot = handle.read(512)
+assert magic == b"ANGELFS\0", "NVMe AngelData has no AngelFS superblock: %r" % magic
+assert fat_boot[510:512] == b"\x55\xaa", "NVMe ESP has no FAT boot signature"
+sata = Path(sys.argv[2])
+with sata.open("rb") as handle:
+    if any(handle.read(1024 * 1024)):
+        raise SystemExit("the mixed SATA spare was modified during NVMe install")
+print("[install-proof] host NVMe GPT/FAT32/ESP/AngelFS check PASS: esp=%s data=%s" % (esp, angel))
+PY
+run_stage nvme-write "$DIST/nvme-write-serial.log" ""
+run_stage nvme-verify "$DIST/nvme-verify-serial.log" "$OUT/nvme-verify.png"
+
+clean_logs
+{
+    echo "== nvme-install (ISO CD-ROM + blank SATA spare + blank 1 GiB NVMe target) =="
+    cat "$DIST/nvme-install-serial-clean.log" 2>/dev/null || true
+    echo
+    echo "== nvme-write (installed NVMe target alone, file written) =="
+    cat "$DIST/nvme-write-serial-clean.log" 2>/dev/null || true
+    echo
+    echo "== nvme-verify (installed NVMe target alone again, file read back and boot disk refused) =="
+    cat "$DIST/nvme-verify-serial-clean.log" 2>/dev/null || true
+} > "$NVME_LOG"
+
 FAILED=0
 expect() {
     local file="$1" text="$2"
@@ -571,13 +774,37 @@ expect "$DIST/target-verify-serial-clean.log" "hello from installed disk"
 expect "$DIST/refusal-serial-clean.log" "BOOT DISK"
 expect "$DIST/refusal-serial-clean.log" "carries the running AngelOS boot signature"
 expect "$DIST/refusal-serial-clean.log" "[angel] shutting down through ACPI S5"
+expect "$DIST/nvme-install-serial-clean.log" "sata |"
+expect "$DIST/nvme-install-serial-clean.log" "nvme | QEMU NVMe Ctrl"
+expect "$DIST/nvme-install-serial-clean.log" "1 GiB 0 MiB"
+expect "$DIST/nvme-install-serial-clean.log" "[installer] progress   1/6 partition table"
+expect "$DIST/nvme-install-serial-clean.log" "[installer] progress   2/6 ESP filesystem"
+expect "$DIST/nvme-install-serial-clean.log" "[installer] progress   3/6 boot loader"
+expect "$DIST/nvme-install-serial-clean.log" "[installer] progress   4/6 kernel payload"
+expect "$DIST/nvme-install-serial-clean.log" "[installer] progress   5/6 data partition"
+expect "$DIST/nvme-install-serial-clean.log" "[installer] progress   6/6 verify"
+expect "$DIST/nvme-install-serial-clean.log" "[installer] write      FAT32 ESP"
+expect "$DIST/nvme-install-serial-clean.log" "[installer] verify     AngelFS"
+expect "$DIST/nvme-install-serial-clean.log" "[installer] install    disk 1: PASS"
+expect "$DIST/nvme-write-serial-clean.log" "[loader] medium     disk"
+expect "$DIST/nvme-write-serial-clean.log" "[ nvme ] namespace"
+expect "$DIST/nvme-write-serial-clean.log" "[angelfs] mount     /mnt"
+expect "$DIST/nvme-write-serial-clean.log" "[vfs] write     /mnt/install-proof.txt"
+expect "$DIST/nvme-write-serial-clean.log" "hello from NVMe install"
+expect "$DIST/nvme-verify-serial-clean.log" "[loader] medium     disk"
+expect "$DIST/nvme-verify-serial-clean.log" "[ nvme ] namespace"
+expect "$DIST/nvme-verify-serial-clean.log" "[vfs] cat       /mnt/install-proof.txt"
+expect "$DIST/nvme-verify-serial-clean.log" "hello from NVMe install"
+expect "$DIST/nvme-verify-serial-clean.log" "BOOT DISK"
+expect "$DIST/nvme-verify-serial-clean.log" "carries the running AngelOS boot signature"
+expect "$DIST/nvme-verify-serial-clean.log" "[angel] shutting down through ACPI S5"
 
 if [ "$FAILED" -ne 0 ]; then
     echo "[install-proof] FAILED: $FAILED checks" >&2
     exit 1
 fi
-if [ ! -s "$SCREENSHOT" ]; then
-    echo "[install-proof] missing screenshot $SCREENSHOT" >&2
+if [ ! -s "$SCREENSHOT" ] || [ ! -s "$NVME_SCREENSHOT" ] || [ ! -s "$NVME_LOG" ]; then
+    echo "[install-proof] missing screenshot or NVMe serial log" >&2
     exit 1
 fi
 
@@ -589,14 +816,19 @@ fi
     echo "firmware   $OVMF_CODE"
     echo "qemu       $ANGEL_QEMU"
     echo "screenshot docs/images/$(basename "$SCREENSHOT")"
+    echo "screenshot docs/images/$(basename "$NVME_SCREENSHOT")"
+    echo "serial     docs/images/$(basename "$NVME_LOG")"
     echo
-    for stage in iso-install target-write target-verify boot-refusal; do
+    for stage in iso-install target-write target-verify boot-refusal nvme-install nvme-write nvme-verify; do
         name="$stage"
         case "$stage" in
             iso-install) label="[iso-install: ISO CD-ROM + blank AHCI target, typed ERASE]" ;;
             target-write) label="[target-write: installed disk alone, file written]" ;;
             target-verify) label="[target-verify: installed disk alone again, file read back]" ;;
             boot-refusal) label="[boot-refusal: installed disk + spare, boot disk refused]" ;;
+            nvme-install) label="[nvme-install: ISO CD-ROM + SATA spare + blank 1 GiB NVMe target, typed ERASE]" ;;
+            nvme-write) label="[nvme-write: installed NVMe disk alone, file written]" ;;
+            nvme-verify) label="[nvme-verify: installed NVMe disk alone again, file read back and boot disk refused]" ;;
         esac
         echo "$label"
         cat "$OUT/$name.txt" 2>/dev/null || true

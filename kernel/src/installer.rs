@@ -2,11 +2,10 @@
 //!
 //! The installer is reached from the kernel shell (`install`). It:
 //!
-//!   1. asks the AHCI driver for every implemented port with an ATA device and
-//!      for the model and capacity that IDENTIFY DEVICE reported;
-//!   2. marks every AHCI disk whose ESP carries the AngelOS boot signature and
-//!      the AHCI port the machine booted from, if that is an ATA disk. Those
-//!      disks are refused as targets;
+//!   1. asks the AHCI driver for every implemented ATA port and the NVMe
+//!      driver for its namespace, with the model and capacity each reports;
+//!   2. marks every disk whose ESP carries the AngelOS boot signature and the
+//!      disk the machine booted from, on either bus. Those disks are refused;
 //!   3. reads `EFI/BOOT/BOOTX64.EFI` and `EFI/BOOT/KERNEL.ELF` from the media
 //!      the loader really booted (CD-ROM, USB stick or disk), so the copy is
 //!      the running payload;
@@ -15,10 +14,11 @@
 //!   5. flushes, reads both files and the AngelFS volume back and compares
 //!      their CRC-32 / geometry.
 //!
-//! Whole-disk only: existing partitions and other operating systems are erased.
-//! Secure Boot is not supported because the loader and kernel are unsigned by
-//! UEFI tools. Every write goes through `ahci::write_port`, which refuses any
-//! range past the capacity IDENTIFY reported for that port.
+//! One list holds SATA disks first and NVMe namespaces after them, with stable
+//! indices and a `sata`/`nvme` label. Whole-disk only: existing partitions and
+//! other operating systems are erased. Secure Boot is not supported because
+//! the loader and kernel are unsigned by UEFI tools. Every write is bounded by
+//! the capacity the driver reported for that disk.
 
 #[path = "installer_plan.rs"]
 // Public so the desktop image reader opens the ESP through this one GPT and
@@ -32,24 +32,96 @@ use crate::ahci;
 use crate::block;
 use crate::fs_mount;
 use crate::interrupts;
+use crate::nvme;
 use crate::serial;
 
-use plan::{SectorReader, SectorSink};
+use plan::{DiskKind, SectorReader, SectorSink};
 
 const LINE_BYTES: usize = 96;
 /// One confirmation read is cancelled after this many idle polls. No loop in
 /// the installer waits without a bound.
 const POLL_LIMIT: u32 = 100_000;
-/// The largest single data write; the AHCI driver owns one 4 KiB DMA page.
+/// The largest single data write; both drivers move at most one DMA page.
 const CHUNK_BYTES: usize = 4096;
 
-struct PortSource {
+fn read_device(kind: DiskKind, unit: u8, lba: u64, out: &mut [u8; plan::SECTOR_BYTES]) -> bool {
+    match kind {
+        DiskKind::Sata => ahci::read_port(unit, lba, out).is_ok(),
+        DiskKind::Nvme => unit == 1 && nvme::read_block(lba, out).is_ok(),
+    }
+}
+
+fn write_device(kind: DiskKind, unit: u8, lba: u64, data: &[u8]) -> Result<(), &'static str> {
+    match kind {
+        DiskKind::Sata => ahci::write_port(unit, lba, data)
+            .map(|_| ())
+            .map_err(|error| error.as_str()),
+        DiskKind::Nvme => {
+            if unit != 1 {
+                return Err("NVMe namespace is not namespace 1");
+            }
+            let mut offset = 0usize;
+            let mut sector = [0u8; plan::SECTOR_BYTES];
+            while offset < data.len() {
+                sector.copy_from_slice(&data[offset..offset + plan::SECTOR_BYTES]);
+                nvme::write_block(lba + (offset / plan::SECTOR_BYTES) as u64, &sector)
+                    .map_err(|error| error.as_str())?;
+                offset += plan::SECTOR_BYTES;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn flush_device(target: &plan::DiskEntry) -> Result<(), &'static str> {
+    match target.kind {
+        DiskKind::Sata => {
+            if ahci::flush_port(target.port) {
+                block::invalidate(block::Device::Ahci);
+                Ok(())
+            } else {
+                Err("SATA cache flush failed")
+            }
+        }
+        DiskKind::Nvme => {
+            if target.port == 1 && nvme::flush().is_ok() {
+                block::invalidate(block::Device::Nvme);
+                Ok(())
+            } else {
+                Err("NVMe cache flush failed")
+            }
+        }
+    }
+}
+
+fn invalidate_target(target: &plan::DiskEntry) {
+    match target.kind {
+        DiskKind::Sata => block::invalidate(block::Device::Ahci),
+        DiskKind::Nvme => block::invalidate(block::Device::Nvme),
+    }
+}
+
+struct DeviceReader {
+    kind: DiskKind,
     port: u8,
 }
 
-impl SectorReader for PortSource {
+impl SectorReader for DeviceReader {
     fn read(&mut self, lba: u64, out: &mut [u8; plan::SECTOR_BYTES]) -> bool {
-        ahci::read_port(self.port, lba, out).is_ok()
+        read_device(self.kind, self.port, lba, out)
+    }
+}
+
+struct TargetReader {
+    target: plan::DiskEntry,
+}
+
+impl SectorReader for TargetReader {
+    fn read(&mut self, lba: u64, out: &mut [u8; plan::SECTOR_BYTES]) -> bool {
+        if plan::check_range(lba, 1, self.target.sectors).is_err() {
+            return false;
+        }
+        read_device(self.target.kind, self.target.port, lba, out)
     }
 }
 
@@ -63,33 +135,62 @@ impl SectorReader for BlockSource {
     }
 }
 
-struct PortSink {
-    port: u8,
-    capacity: u64,
+struct TargetSink {
+    target: plan::DiskEntry,
+    failure: &'static str,
 }
 
-impl SectorSink for PortSink {
-    fn write(&mut self, lba: u64, data: &[u8]) -> bool {
-        if data.is_empty() || data.len() > CHUNK_BYTES || data.len() % plan::SECTOR_BYTES != 0 {
-            return false;
+impl TargetSink {
+    fn new(target: &plan::DiskEntry) -> Self {
+        Self {
+            target: *target,
+            failure: "",
         }
-        let count = (data.len() / plan::SECTOR_BYTES) as u64;
-        if plan::check_range(lba, count, self.capacity).is_err() {
-            return false;
-        }
-        ahci::write_port(self.port, lba, data).is_ok()
     }
 }
 
-/// AngelFS block device over one AHCI port, starting at `base`.
+impl SectorSink for TargetSink {
+    fn write(&mut self, lba: u64, data: &[u8]) -> bool {
+        if data.is_empty()
+            || data.len() > CHUNK_BYTES
+            || data.len() % plan::SECTOR_BYTES != 0
+        {
+            self.failure = "invalid sector write length";
+            return false;
+        }
+        let count = (data.len() / plan::SECTOR_BYTES) as u64;
+        if plan::check_range(lba, count, self.target.sectors).is_err() {
+            self.failure = "write outside disk capacity";
+            return false;
+        }
+        match write_device(self.target.kind, self.target.port, lba, data) {
+            Ok(()) => true,
+            Err(reason) => {
+                self.failure = reason;
+                false
+            }
+        }
+    }
+}
+
+fn sink_error(sink: &TargetSink, fallback: &'static str) -> &'static str {
+    if sink.failure.is_empty() {
+        fallback
+    } else {
+        sink.failure
+    }
+}
+
+/// AngelFS block device over one SATA port or NVMe namespace, starting at
+/// `base`.
 #[derive(Clone, Copy)]
-struct PortVolume {
-    port: u8,
+struct TargetVolume {
+    target: plan::DiskEntry,
     base: u64,
     sectors: u64,
 }
 
-impl BlockDevice for PortVolume {
+impl BlockDevice for TargetVolume {
     fn sector_count(&self) -> u64 {
         self.sectors
     }
@@ -99,7 +200,9 @@ impl BlockDevice for PortVolume {
             return Err(FsError::Io);
         }
         let mut sector = [0u8; plan::SECTOR_BYTES];
-        ahci::read_port(self.port, self.base + lba, &mut sector).map_err(|_| FsError::Io)?;
+        if !read_device(self.target.kind, self.target.port, self.base + lba, &mut sector) {
+            return Err(FsError::Io);
+        }
         out.copy_from_slice(&sector);
         Ok(())
     }
@@ -108,18 +211,12 @@ impl BlockDevice for PortVolume {
         if data.len() != plan::SECTOR_BYTES || lba >= self.sectors {
             return Err(FsError::Io);
         }
-        let mut sector = [0u8; plan::SECTOR_BYTES];
-        sector.copy_from_slice(data);
-        ahci::write_port(self.port, self.base + lba, &sector).map_err(|_| FsError::Io)?;
-        Ok(())
+        write_device(self.target.kind, self.target.port, self.base + lba, data)
+            .map_err(|_| FsError::Io)
     }
 
     fn flush(&mut self) -> Result<(), FsError> {
-        if ahci::flush_port(self.port) {
-            Ok(())
-        } else {
-            Err(FsError::Io)
-        }
+        flush_device(&self.target).map_err(|_| FsError::Io)
     }
 }
 
@@ -136,13 +233,15 @@ struct SourceInfo {
     medium: &'static str,
     loader_size: usize,
     kernel_size: usize,
-    port: Option<u8>,
+    fallback: Option<(DiskKind, u8)>,
 }
 
 struct Scan {
     source: Option<SourceInfo>,
     boot_ports: [u8; plan::MAX_DISKS],
-    boot_count: usize,
+    boot_port_count: usize,
+    boot_nvme: [u32; plan::MAX_DISKS],
+    boot_nvme_count: usize,
 }
 
 fn reports() -> ([plan::PortReport; plan::MAX_DISKS], usize) {
@@ -161,6 +260,47 @@ fn reports() -> ([plan::PortReport; plan::MAX_DISKS], usize) {
         index += 1;
     }
     (list, index)
+}
+
+/// Ask the existing NVMe driver for its namespace. The driver brings up
+/// namespace 1 of the first controller; it reports the model, capacity and
+/// block size from Identify Namespace.
+fn nvme_reports() -> ([plan::NvmeReport; plan::MAX_DISKS], usize) {
+    let mut list = [plan::NvmeReport::EMPTY; plan::MAX_DISKS];
+    let info = nvme::info();
+    if !info.found {
+        return (list, 0);
+    }
+    if !info.initialized || info.namespace_size == 0 {
+        kprintln!(
+            "[installer] nvme       unavailable: {}{}",
+            info.error,
+            if info.error.is_empty() { "not initialised" } else { "" }
+        );
+        return (list, 0);
+    }
+    if info.lba_size != plan::SECTOR_BYTES as u32 {
+        kprintln!(
+            "[installer] nvme       namespace 1 has {} byte blocks; only 512 byte blocks are supported",
+            info.lba_size
+        );
+        return (list, 0);
+    }
+    let mut model = [0u8; 40];
+    model.copy_from_slice(&info.model);
+    let mut model_len = 40usize;
+    while model_len > 0 && (model[model_len - 1] == 0 || model[model_len - 1] == b' ') {
+        model_len -= 1;
+    }
+    list[0] = plan::NvmeReport {
+        namespace: 1,
+        present: true,
+        model,
+        model_len: model_len as u8,
+        sectors: info.namespace_size,
+        lba_size: info.lba_size,
+    };
+    (list, 1)
 }
 
 /// Read the primary GPT, its ESP and both boot files through any sector
@@ -230,7 +370,7 @@ fn payload_reader(
 }
 
 /// Read the GPT/ESP metadata from the media the loader reported. This is what
-/// makes a CD-ROM boot work with an AHCI target disk attached.
+/// makes a CD-ROM boot work with an AHCI or NVMe target disk attached.
 fn probe_boot_source() -> Option<SourceInfo> {
     let device = block::boot_device();
     let mut reader = BlockSource { device };
@@ -239,16 +379,16 @@ fn probe_boot_source() -> Option<SourceInfo> {
         medium: block::media_name(),
         loader_size: loader.size as usize,
         kernel_size: kernel.size as usize,
-        port: None,
+        fallback: None,
     })
 }
 
 /// Load the full loader and kernel after confirmation.
 fn load_source(info: &SourceInfo) -> Option<BootSource> {
-    if let Some(port) = info.port {
-        let mut reader = PortSource { port };
+    if let Some((kind, unit)) = info.fallback {
+        let mut reader = DeviceReader { kind, port: unit };
         let (volume, loader, kernel) = probe_reader(&mut reader, 0)?;
-        let mut reader = PortSource { port };
+        let mut reader = DeviceReader { kind, port: unit };
         payload_reader(&mut reader, &volume, &loader, &kernel)
     } else {
         let device = block::boot_device();
@@ -259,52 +399,91 @@ fn load_source(info: &SourceInfo) -> Option<BootSource> {
     }
 }
 
-/// Check one AHCI ATA port for the AngelOS boot signature. Returns the
-/// payload too when it is readable, as a fallback source for older boots.
-fn scan_port(
-    report: &plan::PortReport,
+/// Check one AHCI or NVMe target for the AngelOS boot signature. Returns the
+/// partition metadata too when it is readable, as a fallback source.
+fn scan_target(
+    kind: DiskKind,
+    unit: u8,
+    sectors: u64,
 ) -> Option<(plan::FatVolume, plan::DirEntry, plan::DirEntry)> {
-    let mut reader = PortSource { port: report.port };
-    probe_reader(&mut reader, report.sectors)
+    let mut reader = DeviceReader { kind, port: unit };
+    probe_reader(&mut reader, sectors)
 }
 
-fn scan(reports: &[plan::PortReport]) -> Scan {
+fn scan(ports: &[plan::PortReport], nvme: &[plan::NvmeReport]) -> Scan {
     let mut result = Scan {
         source: None,
         boot_ports: [0u8; plan::MAX_DISKS],
-        boot_count: 0,
+        boot_port_count: 0,
+        boot_nvme: [0u32; plan::MAX_DISKS],
+        boot_nvme_count: 0,
     };
     let boot_device = block::boot_device();
     if boot_device == block::Device::Ahci && ahci::ata_available() {
         let port = ahci::info().port;
-        if port != 0xff && result.boot_count < plan::MAX_DISKS {
-            result.boot_ports[result.boot_count] = port;
-            result.boot_count += 1;
+        if port != 0xff && result.boot_port_count < plan::MAX_DISKS {
+            result.boot_ports[result.boot_port_count] = port;
+            result.boot_port_count += 1;
+        }
+    }
+    if boot_device == block::Device::Nvme {
+        for report in nvme {
+            if report.present
+                && report.namespace != 0
+                && result.boot_nvme_count < plan::MAX_DISKS
+                && !result.boot_nvme[..result.boot_nvme_count].contains(&report.namespace)
+            {
+                result.boot_nvme[result.boot_nvme_count] = report.namespace;
+                result.boot_nvme_count += 1;
+            }
         }
     }
     let mut fallback = None;
-    let mut index = 0usize;
-    while index < reports.len() {
-        let report = reports[index];
-        index += 1;
+    for report in ports {
         if !report.present || report.sectors == 0 {
             continue;
         }
-        let Some((_, loader, kernel)) = scan_port(&report) else {
+        let Some((_, loader, kernel)) = scan_target(DiskKind::Sata, report.port, report.sectors)
+        else {
             continue;
         };
-        if result.boot_count < plan::MAX_DISKS
-            && !result.boot_ports[..result.boot_count].contains(&report.port)
+        if result.boot_port_count < plan::MAX_DISKS
+            && !result.boot_ports[..result.boot_port_count].contains(&report.port)
         {
-            result.boot_ports[result.boot_count] = report.port;
-            result.boot_count += 1;
+            result.boot_ports[result.boot_port_count] = report.port;
+            result.boot_port_count += 1;
         }
         if fallback.is_none() {
             fallback = Some(SourceInfo {
                 medium: "ATA disk",
                 loader_size: loader.size as usize,
                 kernel_size: kernel.size as usize,
-                port: Some(report.port),
+                fallback: Some((DiskKind::Sata, report.port)),
+            });
+        }
+    }
+    for report in nvme {
+        if !report.present || report.sectors == 0 || report.namespace == 0 || report.namespace > u8::MAX as u32 {
+            continue;
+        }
+        let namespace = report.namespace;
+        let Some((_, loader, kernel)) =
+            scan_target(DiskKind::Nvme, namespace as u8, report.sectors)
+        else {
+            continue;
+        };
+        if result.boot_nvme_count < plan::MAX_DISKS
+            && !result.boot_nvme[..result.boot_nvme_count].contains(&namespace)
+        {
+            result.boot_nvme[result.boot_nvme_count] = namespace;
+            result.boot_nvme_count += 1;
+        }
+        if fallback.is_none() {
+            fallback = Some(SourceInfo {
+                medium: "NVMe disk",
+                loader_size: loader.size as usize,
+                kernel_size: kernel.size as usize,
+                fallback: Some((DiskKind::Nvme, namespace as u8)),
             });
         }
     }
@@ -320,26 +499,47 @@ fn print_limits() {
 
 fn print_disks(list: &[plan::DiskEntry], count: usize) {
     kprintln!(
-        "[installer] disks      {} disk(s) on AHCI ports with an ATA device",
+        "[installer] disks      {} disk(s) on AHCI SATA ports and NVMe namespaces",
         count
     );
     let mut index = 0usize;
     while index < count {
         let disk = list[index];
         let model = core::str::from_utf8(plan::model_text(disk.model_str())).unwrap_or("?");
-        kprintln!(
-            "[installer] disk {:<2}    {} | {} MiB | {} sectors | {}{}",
-            disk.index,
-            model,
-            disk.mib(),
-            disk.sectors,
-            if disk.boot { "BOOT DISK" } else { "target candidate" },
-            if !disk.boot && disk.sectors < plan::MIN_DISK_SECTORS {
-                " | too small"
-            } else {
-                ""
-            }
-        );
+        let state = if disk.boot { "BOOT DISK" } else { "target candidate" };
+        let small = if !disk.boot && disk.sectors < plan::MIN_DISK_SECTORS {
+            " | too small"
+        } else {
+            ""
+        };
+        let bytes = disk.bytes();
+        if bytes >= 1024 * 1024 * 1024 {
+            let (gib, mib) = disk.gib_part();
+            kprintln!(
+                "[installer] disk {:<2}    {} | {} | {} GiB {} MiB ({} bytes) | {} sectors | {}{}",
+                disk.index,
+                disk.kind_label(),
+                model,
+                gib,
+                mib,
+                bytes,
+                disk.sectors,
+                state,
+                small
+            );
+        } else {
+            kprintln!(
+                "[installer] disk {:<2}    {} | {} | {} MiB ({} bytes) | {} sectors | {}{}",
+                disk.index,
+                disk.kind_label(),
+                model,
+                disk.mib(),
+                bytes,
+                disk.sectors,
+                state,
+                small
+            );
+        }
         index += 1;
     }
 }
@@ -421,8 +621,8 @@ fn format_angeldata(
     layout: &plan::Plan,
 ) -> Result<(u32, u32), &'static str> {
     let (base, sectors, blocks) = data_geometry(layout)?;
-    let mut disk = PortVolume {
-        port: target.port,
+    let mut disk = TargetVolume {
+        target: *target,
         base,
         sectors,
     };
@@ -439,29 +639,61 @@ fn copy(source: &BootSource, target: &plan::DiskEntry) -> Result<(), &'static st
     let layout = plan::plan(target.sectors).map_err(|_| "target has no room for both partitions")?;
     let fat = plan::fat_plan(source.loader.len(), source.kernel.len())
         .map_err(|_| "loader and kernel do not fit a 64 MiB ESP")?;
-    let guid = plan::disk_guid(target.port, target.sectors, source.crc);
-    let mut sink = PortSink {
-        port: target.port,
-        capacity: target.sectors,
-    };
+    let guid = plan::disk_guid_kind(target.kind, target.port, target.sectors, source.crc);
+    let mut sink = TargetSink::new(target);
+    invalidate_target(target);
 
+    kprintln!(
+        "[installer] progress   1/6 partition table | {} disk {} | protective MBR and GPT",
+        target.kind_label(),
+        target.index
+    );
     kprintln!("[installer] write      protective MBR and primary/backup GPT");
-    plan::write_gpt(&layout, &guid, &mut sink).map_err(|_| "GPT write failed")?;
+    if plan::write_gpt(&layout, &guid, &mut sink).is_err() {
+        return Err(sink_error(&sink, "GPT write failed"));
+    }
+
+    kprintln!(
+        "[installer] progress   2/6 ESP filesystem | FAT32 64 MiB on {} disk {}",
+        target.kind_label(),
+        target.index
+    );
     kprintln!(
         "[installer] write      FAT32 ESP | BOOTX64.EFI {} bytes | KERNEL.ELF {} bytes",
         source.loader.len(),
         source.kernel.len()
     );
-    let volume_id = source.crc ^ ((target.port as u32) << 8);
-    plan::format_esp(
-        &fat,
-        &mut sink,
-        volume_id,
-        &source.loader,
-        &source.kernel,
-    )
-    .map_err(|_| "FAT32 write failed")?;
+    let kind_bits = match target.kind {
+        DiskKind::Sata => 0u32,
+        DiskKind::Nvme => 0x4e56_0000u32,
+    };
+    let volume_id = source.crc ^ ((target.port as u32) << 8) ^ kind_bits;
+    if plan::format_esp_layout(&fat, &mut sink, volume_id).is_err() {
+        return Err(sink_error(&sink, "FAT32 layout write failed"));
+    }
+
+    kprintln!(
+        "[installer] progress   3/6 boot loader | BOOTX64.EFI {} bytes",
+        source.loader.len()
+    );
+    if plan::format_esp_file(&fat, &mut sink, fat.loader_start(), &source.loader).is_err() {
+        return Err(sink_error(&sink, "BOOTX64.EFI write failed"));
+    }
+
+    kprintln!(
+        "[installer] progress   4/6 kernel payload | KERNEL.ELF {} bytes",
+        source.kernel.len()
+    );
+    if plan::format_esp_file(&fat, &mut sink, fat.kernel_start(), &source.kernel).is_err() {
+        return Err(sink_error(&sink, "KERNEL.ELF write failed"));
+    }
+
     let (base, sectors, blocks) = data_geometry(&layout)?;
+    kprintln!(
+        "[installer] progress   5/6 data partition | AngelData AngelFS {} blocks at LBA {}",
+        blocks,
+        base
+    );
     kprintln!(
         "[installer] format     AngelFS on AngelData | {} blocks at LBA {}",
         blocks,
@@ -471,10 +703,11 @@ fn copy(source: &BootSource, target: &plan::DiskEntry) -> Result<(), &'static st
     if formatted_blocks != blocks {
         return Err("AngelFS format geometry mismatch");
     }
-    if !ahci::flush_port(target.port) {
-        return Err("flush after write failed");
+    if let Err(reason) = flush_device(target) {
+        return Err(reason);
     }
     let _ = sectors;
+    kprintln!("[installer] progress   6/6 verify | GPT, ESP files and AngelFS");
     verify(target, &fat, source, &layout, blocks, generation)
 }
 
@@ -486,7 +719,7 @@ fn verify(
     blocks: u32,
     generation: u32,
 ) -> Result<(), &'static str> {
-    let mut reader = PortSource { port: target.port };
+    let mut reader = TargetReader { target: *target };
     let mut header = [0u8; plan::SECTOR_BYTES];
     if !reader.read(1, &mut header) || &header[..8] != b"EFI PART" {
         return Err("primary GPT header readback failed");
@@ -518,8 +751,8 @@ fn verify(
         kernel_crc
     );
     let (base, sectors, expected) = data_geometry(layout)?;
-    let disk = PortVolume {
-        port: target.port,
+    let disk = TargetVolume {
+        target: *target,
         base,
         sectors,
     };
@@ -545,8 +778,9 @@ fn install(info: &SourceInfo, target: &plan::DiskEntry, confirmed: bool) {
         );
         let model = core::str::from_utf8(plan::model_text(target.model_str())).unwrap_or("?");
         kprintln!(
-            "[installer] target     disk {} | {} | {} MiB | {} bytes",
+            "[installer] target     disk {} | {} | {} | {} MiB ({} bytes)",
             target.index,
+            target.kind_label(),
             model,
             target.mib(),
             target.bytes()
@@ -591,11 +825,15 @@ fn resolve<'a>(session: &'a Session, index: usize) -> Result<&'a plan::DiskEntry
             Err(())
         }
         Err(plan::PickError::TooSmall { sectors, needed }) => {
+            let bytes = sectors.saturating_mul(plan::SECTOR_BYTES as u64);
+            let needed_bytes = needed.saturating_mul(plan::SECTOR_BYTES as u64);
             kprintln!(
-                "[installer] error      disk {} has {} sectors; {} are needed",
+                "[installer] error      disk {} is too small: {} MiB ({} bytes); need at least {} MiB ({} bytes)",
                 index,
-                sectors,
-                needed
+                bytes / (1024 * 1024),
+                bytes,
+                needed_bytes / (1024 * 1024),
+                needed_bytes
             );
             Err(())
         }
@@ -613,10 +851,15 @@ struct Session {
 }
 
 fn prepare() -> Session {
-    let (reports, count) = reports();
-    let scanned = scan(&reports[..count]);
-    let (list, list_count) =
-        plan::disk_list(&reports[..count], &scanned.boot_ports[..scanned.boot_count]);
+    let (ports, port_count) = reports();
+    let (nvme, nvme_count) = nvme_reports();
+    let scanned = scan(&ports[..port_count], &nvme[..nvme_count]);
+    let (list, list_count) = plan::mixed_disk_list(
+        &ports[..port_count],
+        &scanned.boot_ports[..scanned.boot_port_count],
+        &nvme[..nvme_count],
+        &scanned.boot_nvme[..scanned.boot_nvme_count],
+    );
     Session {
         list,
         count: list_count,
