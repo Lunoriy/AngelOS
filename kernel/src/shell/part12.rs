@@ -627,12 +627,48 @@ fn command_tone(args: &[&str]) {
     }
 }
 
-fn execute(text: &str) {
-    let expanded = match config::expand_alias(&shell_ref().config.as_ref().cloned().unwrap_or_default(), text) {
-        Ok(expanded) => expanded,
-        Err(error) => { crate::kprintln!("angel: {}", error); return; }
+fn command_alias(command: &str, text: &str, args: &[&str]) -> i64 {
+    let config = shell().config.get_or_insert_with(config::Config::default);
+    if command == "unalias" {
+        if let [name] = args {
+            if let Some(index) = config.aliases.iter().position(|entry| &entry.0 == name) {
+                config.aliases.remove(index);
+                return 0;
+            }
+            crate::kprintln!("alias not found: {name}");
+            return 1;
+        }
+        crate::kprintln!("usage: unalias <name>");
+        return 2;
+    }
+    let definition = text.trim_start().strip_prefix("alias").unwrap_or("").trim();
+    if definition.is_empty() {
+        for (name, expansion) in &config.aliases {
+            crate::kprintln!("{name} = {expansion:?}");
+        }
+        return 0;
+    }
+    let Some((name, expansion)) = definition.split_once('=') else {
+        crate::kprintln!("usage: alias <name>=<command>");
+        return 2;
     };
-    let text = expanded.as_str();
+    let expansion = expansion.trim();
+    let expansion = expansion.strip_prefix('"').and_then(|value| value.strip_suffix('"'))
+        .unwrap_or(expansion);
+    match config.set_alias(name.trim(), String::from(expansion)) {
+        Ok(()) => 0,
+        Err(error) => { crate::kprintln!("alias: {error}"); 2 }
+    }
+}
+
+fn execute(text: &str, aliases: bool) -> Option<i64> {
+    let expanded;
+    let text = if let Some(config) = shell_ref().config.as_ref().filter(|_| aliases) {
+        match config::expand_alias(config, text) {
+            Ok(value) => { expanded = value; expanded.as_ref() }
+            Err(error) => { crate::kprintln!("angel: {error}"); return Some(2); }
+        }
+    } else { text };
     let mut args = [""; 8];
     let mut count = 0usize;
     let mut words = text.split_whitespace();
@@ -660,7 +696,7 @@ fn execute(text: &str) {
             command,
             denied = Ink(ERROR, "angel: permission denied")
         );
-        return;
+        return Some(126);
     }
 
     match command {
@@ -682,12 +718,42 @@ fn execute(text: &str) {
             }
             _ => crate::kprintln!("{}", Ink(ERROR, "usage: banner [on|off]")),
         },
-        "reload" => {
-            if reload_config(false) { crate::kprintln!("[shell] config    reloaded"); }
-        },
-        "config" if args == ["reload"] => {
-            if reload_config(false) { crate::kprintln!("[shell] config    reloaded"); }
-        },
+        "reload" | "config" | "source" => {
+            let home = users::shell_account();
+            let mut path = FixedText::<{ vfs::PATH_MAX }>::new();
+            let home_path = write!(path, "{}/.angelrc", home.home().trim_end_matches('/')).is_ok();
+            let allowed = match (command, args) {
+                ("reload", []) | ("config", ["reload"]) | ("source", ["~/.angelrc"]) => true,
+                ("source", [name]) => home_path && *name == path.as_str(),
+                _ => false,
+            };
+            if !allowed {
+                crate::kprintln!("usage: config reload | source ~/.angelrc");
+                return Some(2);
+            }
+            if !reload_config(false) { return Some(1); }
+            crate::kprintln!("[shell] config    reloaded");
+            return Some(0);
+        }
+        "theme" => {
+            let config = shell().config.get_or_insert_with(config::Config::default);
+            match args {
+                [] => crate::kprintln!("{}{} (themes: {})", config.theme.name(),
+                    if config.custom_prompt { " with custom prompt" } else { "" },
+                    config::Theme::NAMES.join(", ")),
+                [name] => {
+                    let Some(theme) = config::Theme::parse(name) else {
+                        crate::kprintln!("usage: theme [studio|classic|compact|diagnostic]");
+                        return Some(2);
+                    };
+                    config.theme = theme;
+                    config.custom_prompt = false;
+                }
+                _ => return Some(2),
+            }
+            return Some(0);
+        }
+        "alias" | "unalias" => return Some(command_alias(command, text, args)),
         "sysinfo" | "info" => print_sysinfo(),
         "hw" | "cpu" => print_hardware(),
         "arch" => print_arch(),
@@ -782,7 +848,7 @@ fn execute(text: &str) {
                 crate::kprintln!("[run] usage      run <name> [args...]  (boot-volume ELF, built-in image or VFS path)");
             } else {
                 let account = users::shell_account();
-                let _ = user::run_command(name, &args[1..], account.uid, account.gid);
+                return Some(user::run_command(name, &args[1..], account.uid, account.gid));
             }
         }
         "linux-run" => command_linux_run(args),
@@ -793,8 +859,12 @@ fn execute(text: &str) {
         "pkg" => crate::pkg_shell::command(args),
         "vfs" => command_vfs(args),
         "angelfs" => command_angelfs(args),
-        "git" => crate::git_cmd::command(text),
-        "ls" => command_ls(args),
+        "git" => {
+            let (code, dirty) = crate::git_cmd::command(text);
+            shell().checked_dirty = dirty;
+            return Some(code);
+        }
+        "ls" => return Some(vfs_list(args)),
         "stat" => command_stat(args),
         "chmod" => command_chmod(args),
         "chown" => command_chown(args),
@@ -806,7 +876,7 @@ fn execute(text: &str) {
         "browser" => crate::browser::run_session(),
         "edit" => command_edit(args),
         "rm" => command_rm(args),
-        "cd" => command_cd(args),
+        "cd" => return Some(command_cd(args)),
         "pwd" => command_pwd(),
         "whoami" => command_whoami(),
         "id" => command_id(),
@@ -858,11 +928,17 @@ fn execute(text: &str) {
         "install" => crate::installer::command(args),
         other => {
             if crate::pkg_shell::run_if_installed(other, args) {
-                return;
+                return None;
             }
             crate::kprintln!("{}", Ink(ERROR, format_args!("angel: command not found: {}", other)));
             crate::kprintln!("{}", Ink(DIM, "       type 'help' for the command list"));
+            return Some(127);
         }
+    }
+    match command {
+        "pwd" | "help" | "?" | "echo" | "clear" | "history" | "version" => Some(0),
+        "fly" | "sudo" => shell_ref().exit,
+        _ => None,
     }
 }
 
@@ -879,23 +955,33 @@ pub fn run() -> ! {
         let lines = shell_ref().config.as_ref().map(|config| config.startup.clone()).unwrap_or_default();
         for line in lines {
             let command = line.split_whitespace().next().unwrap_or("");
-            if matches!(command, "help" | "pwd" | "ls" | "date" | "echo") { execute(&line); }
+            if matches!(command, "help" | "pwd" | "ls" | "date" | "echo") { execute(&line, false); }
         }
     }
+    refresh_repository();
     loop {
         if crate::gfx::desktop::take_logout_request() {
             logout_session();
         }
-        print_prompt();
+        print_prompt(true);
         let len = match shell().read_line() {
             Some(len) => len,
-            None => continue,
+            None => { shell().exit = Some(130); continue; }
         };
-        if len == 0 {
-            continue;
-        }
+        if line_text(len).trim().is_empty() { continue; }
         shell().history_add(len);
-        execute(line_text(len));
+        // Password prompts use LINE too. Keep the dispatched text separate.
+        let mut command = [0u8; LINE_MAX];
+        command[..len].copy_from_slice(&line_slice()[..len]);
+        let uid = users::shell_uid();
+        shell().checked_dirty = None;
+        shell().exit = None;
+        let exit = execute(core::str::from_utf8(&command[..len]).unwrap_or(""), true);
+        if uid != users::shell_uid() {
+            reload_config(true);
+        }
+        shell().exit = exit;
+        refresh_repository();
     }
 }
 
@@ -918,11 +1004,7 @@ fn logout_session() {
             }
         }
     }
-    shell().history = [[0; HISTORY_LEN]; HISTORY_MAX];
-    shell().history_len = [0; HISTORY_MAX];
-    shell().history_count = 0;
-    shell().history_pos = 0;
-    shell().config = None;
+    *shell() = Shell::new();
     line_slice().fill(0);
     let _ = vfs::chdir("/", 0, 0);
     let _ = users::switch_shell("root");
@@ -941,4 +1023,5 @@ fn logout_session() {
     crate::auth_gate::unlock_after_login();
     if !crate::gfx::desktop::start() { let _ = crate::terminal::platform::init(); }
     reload_config(true);
+    refresh_repository();
 }

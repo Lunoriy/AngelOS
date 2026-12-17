@@ -11,6 +11,8 @@
 
 mod ui;
 mod config;
+mod prompt;
+mod repo;
 use crate::terminal::palette::*;
 use ui::{Ink, status};
 

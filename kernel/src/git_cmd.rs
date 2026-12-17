@@ -129,33 +129,33 @@ fn split_args(text: &str) -> Result<Vec<String>, &'static str> {
     Ok(args)
 }
 
-pub fn command(text: &str) {
+pub fn command(text: &str) -> (i64, Option<bool>) {
     let args = match split_args(text) {
         Ok(args) => args,
         Err(error) => {
             crate::kprintln!("[git] error     {}", error);
-            return;
+            return (2, None);
         }
     };
     if args.len() < 2 {
         crate::kprintln!(
             "[git] usage     git <init|status|add|commit|log|diff|checkout|branch|rev-parse>"
         );
-        return;
+        return (2, None);
     }
     let mut cwd = [0u8; crate::vfs::PATH_MAX];
     let cwd_len = match crate::vfs::cwd_into(&mut cwd) {
         Some(len) => len,
         None => {
             crate::kprintln!("[git] error     current directory has no path");
-            return;
+            return (1, None);
         }
     };
     let root = match core::str::from_utf8(&cwd[..cwd_len]) {
         Ok(root) => root,
         Err(_) => {
             crate::kprintln!("[git] error     current directory is not UTF-8");
-            return;
+            return (1, None);
         }
     };
     let account = crate::users::shell_account();
@@ -169,12 +169,17 @@ pub fn command(text: &str) {
     let mut repo = Repo::new(&mut fs, root);
     match repo.run(&args[1..], now, account.name(), &email) {
         Ok(output) => {
+            let dirty = if args[1] == "status" {
+                Some(output.lines().nth(1) != Some("nothing to commit, working tree clean"))
+            } else { None };
             if !output.is_empty() {
                 crate::kprint!("{}", output);
             }
+            (0, dirty)
         }
         Err(error) => {
             crate::kprintln!("[git] error     {}: {}", args[1], error.message());
+            (1, None)
         }
     }
 }

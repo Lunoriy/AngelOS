@@ -21,7 +21,7 @@ OVMF_VARS = os.environ["OVMF_VARS"]
 OUT_DIR = os.environ["SMP_OUT_DIR"]
 os.makedirs(OUT_DIR, exist_ok=True)
 ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
-PROMPT = r"root@angelos:/root# "
+PROMPT = r"root@angelos:(?:~|/root)# "
 
 def check(condition, message):
     if not condition:

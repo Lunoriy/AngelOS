@@ -71,7 +71,7 @@ fn command_elevate(text: &str, name: &str) {
         crate::kprintln!("[users] {:<9} root account unavailable", name);
         return;
     }
-    execute(command);
+    shell().exit = execute(command, false);
     if !current.is_root() {
         let _ = users::switch_shell(current.name());
     }

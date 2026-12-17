@@ -1,6 +1,28 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt::Write;
+
+struct FixedText<const N: usize> {
+    bytes: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> FixedText<N> {
+    const fn new() -> Self { Self { bytes: [0; N], len: 0 } }
+    fn clear(&mut self) { self.len = 0; }
+    fn as_str(&self) -> &str { core::str::from_utf8(&self.bytes[..self.len]).unwrap_or("") }
+}
+
+impl<const N: usize> Write for FixedText<N> {
+    fn write_str(&mut self, text: &str) -> core::fmt::Result {
+        let end = self.len + text.len();
+        let target = self.bytes.get_mut(self.len..end).ok_or(core::fmt::Error)?;
+        target.copy_from_slice(text.as_bytes());
+        self.len = end;
+        Ok(())
+    }
+}
 
 use crate::users::useradmin;
 
@@ -15,6 +37,11 @@ static mut LINE: [u8; LINE_MAX] = [0; LINE_MAX];
 struct Shell {
     show_banner: bool,
     config: Option<config::Config>,
+    exit: Option<i64>,
+    repository: Option<repo::Repository>,
+    checked_dirty: Option<bool>,
+    draft: [u8; LINE_MAX],
+    draft_len: usize,
     history: [[u8; HISTORY_LEN]; HISTORY_MAX],
     history_len: [usize; HISTORY_MAX],
     history_count: usize,
@@ -26,6 +53,11 @@ impl Shell {
         Shell {
             show_banner: true,
             config: None,
+            exit: None,
+            repository: None,
+            checked_dirty: None,
+            draft: [0; LINE_MAX],
+            draft_len: 0,
             history: [[0; HISTORY_LEN]; HISTORY_MAX],
             history_len: [0; HISTORY_MAX],
             history_count: 0,
@@ -75,46 +107,51 @@ impl Shell {
         len
     }
 
-    fn complete(&mut self, len: usize) -> usize {
-        let prefix = line_text(len);
-        let mut found: [&'static str; 8] = [""; 8];
-        let mut found_len = 0usize;
-        for command in COMMANDS {
-            if !prefix.is_empty() && command.name.starts_with(prefix) {
-                if found_len < found.len() {
-                    found[found_len] = command.name;
-                    found_len += 1;
-                }
-            }
-        }
-
-        if found_len == 1 {
-            let name = found[0];
-            let mut out = 0usize;
-            for byte in name.bytes() {
-                write_line_byte(out, byte);
-                out += 1;
-            }
-            if let Some(argument) = COMMANDS.iter().find(|c| c.name == name).and_then(|c| c.argument) {
-                if !argument.is_empty() {
-                    write_line_byte(out, b' ');
-                    out += 1;
-                }
-            }
-            serial::write_byte(b' ');
-            return out;
-        }
-
-        if found_len > 1 {
-            serial::write_str("\n");
-            for index in 0..found_len {
-                serial::write_str(found[index]);
-                serial::write_str("  ");
-            }
-            serial::write_str("\n");
+    fn complete(&self, len: usize) -> usize {
+        let input = line_text(len);
+        let (offset, prefix, themes) = if let Some(prefix) = input.strip_prefix("theme ") {
+            (input.len() - prefix.len(), prefix, true)
+        } else if !input.is_empty() && !input.contains(char::is_whitespace) {
+            (0, input, false)
         } else {
-            serial::write_byte(0x07); // bell
+            return len;
+        };
+        let names = COMMANDS.iter().map(|command| command.name);
+        let aliases = self.config.iter().flat_map(|config| config.aliases.iter())
+            .map(|(name, _)| name.as_str())
+            .filter(|name| !COMMANDS.iter().any(|command| command.name == *name));
+        let candidates = names.chain(aliases).filter(|_| !themes)
+            .chain(config::Theme::NAMES.iter().copied().filter(|_| themes))
+            .filter(|name| name.starts_with(prefix));
+
+        let mut matches = candidates.clone();
+        let Some(first) = matches.next() else {
+            serial::write_byte(7);
+            return len;
+        };
+        let mut common = first.len();
+        let mut count = 1;
+        for name in matches {
+            common = first.bytes().zip(name.bytes()).take(common)
+                .take_while(|(a, b)| a == b).count();
+            count += 1;
         }
+        if count == 1 || common > prefix.len() {
+            let end = offset + common;
+            if end + usize::from(count == 1) >= LINE_MAX { return len; }
+            line_slice()[offset..end].copy_from_slice(&first.as_bytes()[..common]);
+            if count == 1 {
+                write_line_byte(end, b' ');
+                return end + 1;
+            }
+            return end;
+        }
+        serial::write_str("\n");
+        for name in candidates.take(12) {
+            crate::kprint!("{}  ", Ink(DIM, name));
+        }
+        if count > 12 { crate::kprint!("(+{} more)", count - 12); }
+        serial::write_str("\n");
         len
     }
 
@@ -124,6 +161,10 @@ impl Shell {
         }
         match input::read_byte() {
             b'A' => {
+                if self.history_pos == self.history_count {
+                    self.draft[..*len].copy_from_slice(&line_slice()[..*len]);
+                    self.draft_len = *len;
+                }
                 if self.history_pos > 0 {
                     self.history_pos -= 1;
                     *len = self.load_history(self.history_pos);
@@ -133,9 +174,10 @@ impl Shell {
                 if self.history_pos + 1 < self.history_count {
                     self.history_pos += 1;
                     *len = self.load_history(self.history_pos);
-                } else {
+                } else if self.history_pos < self.history_count {
                     self.history_pos = self.history_count;
-                    *len = 0;
+                    line_slice()[..self.draft_len].copy_from_slice(&self.draft[..self.draft_len]);
+                    *len = self.draft_len;
                 }
             }
             // Home, End, PageUp, PageDown and Delete arrive as `ESC [ number ~`.
@@ -189,6 +231,7 @@ impl Shell {
         let mut len = 0usize;
         let mut utf8 = crate::keymap::text::Utf8Decoder::new();
         self.history_pos = self.history_count;
+        self.draft_len = 0;
 
         loop {
             #[cfg(feature = "desktop-pet")]
@@ -310,8 +353,8 @@ fn line_text(len: usize) -> &'static str {
 }
 
 fn redraw(len: usize) {
-    serial::write_str("\r\x1b[2K");
-    print_prompt();
+    serial::write_str("\r\x1b[K");
+    print_prompt(false);
     for index in 0..len {
         serial::write_byte(read_line_byte(index));
     }
@@ -330,38 +373,90 @@ fn prompt<'a>(account: &'a users::Account, cwd: &'a mut [u8; vfs::PATH_MAX], ush
     }
 }
 
-fn print_prompt() {
+fn refresh_repository() {
+    let mut cwd = [0; vfs::PATH_MAX];
+    let repository = vfs::cwd_into(&mut cwd)
+        .and_then(|len| core::str::from_utf8(&cwd[..len]).ok())
+        .and_then(|path| repo::find(path, users::shell_credentials(), shell_ref().checked_dirty));
+    shell().repository = repository;
+}
+
+fn print_prompt(full: bool) {
     let account = users::shell_account();
     let mut cwd = [0; vfs::PATH_MAX];
     let path = vfs::cwd_into(&mut cwd)
         .and_then(|len| core::str::from_utf8(&cwd[..len]).ok()).unwrap_or("/");
-    let config = shell_ref().config.as_ref().cloned().unwrap_or_default();
-    if config.theme == config::Theme::Classic && !config.custom_prompt {
-        crate::kprint!("{}", prompt(&account, &mut cwd, false));
-        return;
+    let shell = shell_ref();
+    let config = shell.config.as_ref();
+    let clock = clock::format(clock::now());
+    let time = if clock::anchored() {
+        core::str::from_utf8(&clock[11..16]).unwrap_or("--:--")
+    } else { "--:--" };
+    let columns = crate::terminal::platform::terminal().map_or(80, |term| term.columns() as usize);
+    let prompt = prompt::Prompt {
+        theme: config.map_or(config::Theme::Studio, |config| config.theme),
+        template: config.filter(|config| config.custom_prompt).map(|config| config.prompt.as_str()),
+        layout: crate::keymap::current().label(),
+        user: account.name(),
+        path,
+        home: account.home(),
+        root: account.is_root(),
+        columns,
+        time,
+        exit: shell.exit,
+        git: shell.repository.as_ref().map(|repo| (repo.label(), repo.dirty)),
+    };
+    if full {
+        let mut metadata = FixedText::<80>::new();
+        if prompt.metadata(&mut metadata).is_ok() {
+            serial::write_str(metadata.as_str());
+        }
     }
-    let text = config::render_prompt(&config, "US", account.name(), "angelos", path, account.is_root());
-    crate::kprint!("{}", Ink(ACCENT, text));
+    crate::kprint!("{prompt}");
 }
 
-fn reload_config(initial: bool) -> bool {
+fn read_config() -> Result<config::Config, ()> {
     let account = users::shell_account();
     let creds = users::shell_credentials();
+    let home = alloc::format!("{}/.angelrc", account.home().trim_end_matches('/'));
     let mut next = config::Config::default();
-    for path in [String::from("/etc/shell.conf"), alloc::format!("{}/.angelrc", account.home())] {
-        let bytes = match vfs::read_file_as(&path, creds) {
-            Ok(bytes) => bytes,
-            Err(_) => continue,
+    let mut buffer = alloc::vec![0; config::MAX_BYTES + 1];
+    for path in ["/etc/shell.conf", home.as_str()] {
+        let result = vfs::read_at_as(path, 0, &mut buffer, creds);
+        let count = match result {
+            Ok(count) => count,
+            Err(error) if error.code == crate::permissions::ENOENT => continue, // ENOENT
+            Err(error) => {
+                crate::kprintln!("[shell] config    {path}: {error}");
+                return Err(());
+            }
         };
-        match config::parse(&next, &bytes) {
+        if path == "/etc/shell.conf" {
+            match vfs::stat_as(path, creds) {
+                Ok(entry) if entry.uid == 0 && entry.mode & 0o022 == 0 => {}
+                _ => {
+                    crate::kprintln!("[shell] config    {path}: expected a root-owned file without group or other write access");
+                    return Err(());
+                }
+            }
+        }
+        match config::parse(&next, &buffer[..count]) {
             Ok(parsed) => next = parsed,
             Err(error) => {
                 crate::kprintln!("[shell] config    {}:{}: {}", path, error.line, error.reason);
-                if initial { next = config::Config::default(); break; }
-                return false;
+                return Err(());
             }
         }
     }
+    Ok(next)
+}
+
+fn reload_config(initial: bool) -> bool {
+    let next = match read_config() {
+        Ok(next) => next,
+        Err(()) if initial => config::Config::default(),
+        Err(()) => return false,
+    };
     shell().show_banner = next.banner;
     if let Some(terminal) = crate::terminal::platform::terminal() {
         let mut style = terminal.style();
@@ -411,7 +506,7 @@ impl login::Console for ShellConsole {
 fn print_welcome() {
     crate::kprint!("{}", ui::Banner(VERSION, "angel"));
     crate::kprintln!(
-        "  layout   \x1b[38;5;213m{}\x1b[0m (Ctrl+Alt+L switches; layout [us|de])",
-        crate::keymap::current().label()
+        "  layout   {} (Ctrl+Alt+L switches; layout [us|de])",
+        Ink(ACCENT, crate::keymap::current().label())
     );
 }

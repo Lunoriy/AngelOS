@@ -122,7 +122,7 @@ import time
 # The shell prompt is the proof that a login went through. The boot banner also
 # says "to shell prompt", and it is printed before the gate, so it is no use as
 # a trigger.
-PROMPT = re.compile(r"^root@angelos:[^ ]*#", re.M)
+PROMPT = re.compile(r"^(\[[A-Z]{2}\] )?root@angelos:[^ ]*#", re.M)
 boot_wait = float(boot_wait)
 shell_seconds = float(shell_seconds)
 interval = float(interval)
@@ -456,7 +456,7 @@ BOOT_LINES="$(awk '
     /\[ boot \] ready/ { ready = $0 }
     /AngelOS! 0\.1\.0  \(release build/ { block = $0 ORS; in_block = 1; next }
     in_block && /^  (kernel|profile|uptime|boot|cpu|memory|interrupts|cpus)/ { block = block $0 ORS; next }
-    in_block && /^root@angelos:/ { block = block $0 ORS; in_block = 0 }
+    in_block && /^(\[[A-Z]{2}\] )?root@angelos:/ { block = block $0 ORS; in_block = 0 }
     END {
         if (ready != "") print ready
         printf "%s", block
@@ -787,7 +787,7 @@ grep -q '\[login\] screen     card' "$LOGIN_LOG.txt" ||
     { echo "[video] the card was not drawn in the login run" >&2; exit 1; }
 grep -q '\[login\] failure' "$LOGIN_LOG.txt" ||
     { echo "[video] the wrong password was not refused in the login run" >&2; exit 1; }
-grep -qE '^root@angelos:[^ ]*#' "$LOGIN_LOG.txt" ||
+grep -qE '^(\[[A-Z]{2}\] )?root@angelos:[^ ]*#' "$LOGIN_LOG.txt" ||
     { echo "[video] the login run did not reach the shell prompt" >&2; exit 1; }
 
 encode_clip "$LOGIN_LIST" "$LOGIN_MP4" "the login clip" || exit 1
