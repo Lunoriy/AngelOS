@@ -53,6 +53,9 @@ IMG="$ROOT/build/AngelOS-baremetal.img"
 EFI="$ROOT/build/esp/EFI/BOOT/BOOTX64.EFI"
 KERNEL="$ROOT/build/esp/EFI/BOOT/KERNEL.ELF"
 WALLPAPER="$ROOT/build/esp/WALL.BMP"
+R3HELLO="$ROOT/build/esp/R3HELLO.ELF"
+R3FAULT="$ROOT/build/esp/R3FAULT.ELF"
+R3PRIV="$ROOT/build/esp/R3PRIV.ELF"
 if [ ! -f "$EFI" ] || [ ! -f "$KERNEL" ]; then
     echo "[image] missing loader or kernel file in build/esp/EFI/BOOT" >&2
     exit 1
@@ -61,6 +64,12 @@ if [ ! -f "$WALLPAPER" ]; then
     echo "[image] missing desktop image in build/esp/WALL.BMP" >&2
     exit 1
 fi
+for bootuser in "$R3HELLO" "$R3FAULT" "$R3PRIV"; do
+    if [ ! -f "$bootuser" ]; then
+        echo "[image] missing Ring-3 boot-volume program $bootuser" >&2
+        exit 1
+    fi
+done
 
 # Keep the FAT filesystem strictly inside the partition.  The last 33 sectors
 # are the GPT backup; the partition ends at 95% of a 96 MiB image.
@@ -88,8 +97,13 @@ mcopy -i "$IMG@@$OFFSET_BYTES" "$EFI" ::/EFI/BOOT/BOOTX64.EFI
 mcopy -i "$IMG@@$OFFSET_BYTES" "$KERNEL" ::/EFI/BOOT/KERNEL.ELF
 # The desktop image sits in the ESP root, where the kernel looks for it.
 mcopy -i "$IMG@@$OFFSET_BYTES" "$WALLPAPER" ::/WALL.BMP
+# Ring-3 demo programs loaded from the boot volume by the shell `run` command.
+mcopy -i "$IMG@@$OFFSET_BYTES" "$R3HELLO" ::/R3HELLO.ELF
+mcopy -i "$IMG@@$OFFSET_BYTES" "$R3FAULT" ::/R3FAULT.ELF
+mcopy -i "$IMG@@$OFFSET_BYTES" "$R3PRIV" ::/R3PRIV.ELF
 mdir -i "$IMG@@$OFFSET_BYTES" ::/EFI/BOOT
 mdir -i "$IMG@@$OFFSET_BYTES" ::/WALL.BMP
+mdir -i "$IMG@@$OFFSET_BYTES" ::/R3HELLO.ELF
 
 SHA="$(sha256sum "$IMG" | cut -d' ' -f1)"
 SIZE="$(stat -c%s "$IMG")"

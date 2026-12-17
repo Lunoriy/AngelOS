@@ -59,6 +59,12 @@ cp "$ROOT/build/kernel.elf" "$ESP/EFI/BOOT/KERNEL.ELF"
 # where the kernel opens it at boot. A missing file at runtime is only a log
 # line, but a broken generator is a build error, so it runs here.
 python3 "$ROOT/scripts/gen-wallpaper.py"
+# Tiny ring-3 demo programs read from the boot volume by the shell `run`
+# command. They are not embedded in the kernel image: the FAT reader opens
+# these 8.3 names on the ESP, then the normal ELF loader maps them.
+cp "$ROOT/build/user/r3hello.elf" "$ESP/R3HELLO.ELF"
+cp "$ROOT/build/user/r3fault.elf" "$ESP/R3FAULT.ELF"
+cp "$ROOT/build/user/r3priv.elf" "$ESP/R3PRIV.ELF"
 
 # The installer embeds the real loader and kernel above, so it must be built
 # after both files have been copied into build/esp.
@@ -76,4 +82,5 @@ echo "[build] kernel   $ROOT/build/kernel.elf ($(stat -c%s "$ROOT/build/kernel.e
 echo "[build] loader   $BIN ($(stat -c%s "$BIN") bytes)"
 echo "[build] installer $INSTALLER ($(stat -c%s "$INSTALLER") bytes)"
 echo "[build] wallpaper $ESP/WALL.BMP ($(stat -c%s "$ESP/WALL.BMP") bytes)"
+echo "[build] bootuser  $ESP/R3HELLO.ELF $ESP/R3FAULT.ELF $ESP/R3PRIV.ELF"
 echo "[build] esp      $ESP"
