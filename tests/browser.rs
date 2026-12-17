@@ -147,9 +147,9 @@ fn a_bad_port_makes_the_line_a_search() {
 fn the_search_url_is_the_documented_template() {
     assert_eq!(
         address::search_url("angel os"),
-        "http://html.duckduckgo.com/html/?q=angel+os"
+        "https://html.duckduckgo.com/html/?q=angel+os"
     );
-    assert_eq!(address::SEARCH_TEMPLATE, "http://html.duckduckgo.com/html/?q=");
+    assert_eq!(address::SEARCH_TEMPLATE, "https://html.duckduckgo.com/html/?q=");
 }
 
 #[test]
@@ -927,4 +927,34 @@ fn a_resize_rewraps_the_kept_text() {
     session.resize(10, 3, "alpha beta gamma delta");
     assert!(session.lines().len() > before);
     assert_eq!(session.lines().join(" ").replace("  ", " "), "alpha beta gamma delta");
+}
+
+#[test]
+fn strict_response_framing() {
+    for headers in ["Content-Length: 1\r\nContent-Length: 1","Content-Length: 1\r\nTransfer-Encoding: chunked","Transfer-Encoding: notchunked","Content-Length : 1"]{
+        let data=format!("HTTP/1.1 200 OK\r\n{headers}\r\n\r\n0\r\n\r\n");
+        assert!(http::parse(data.as_bytes()).is_err());
+        assert!(!http::is_complete(data.as_bytes()));
+    }
+    for body in ["FFFFFFFFFFFFFFFF\r\n","0\r\n","1\r\na0\r\n\r\n","1\ra\r\n0\r\n\r\n"]{
+        let data=format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{body}");
+        assert!(!http::is_complete(data.as_bytes()));
+    }
+}
+
+#[test]
+fn bounded_fixture_mutations(){
+    let seed=b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+    let mut state=17u32;
+    for i in 0..16384{
+        let mut data=*seed;
+        for _ in 0..1+i%8{
+            state=state.wrapping_mul(1664525).wrapping_add(1013904223);
+            data[state as usize%seed.len()]=(state>>24) as u8;
+        }
+        let input=&data[..if i%2==0{seed.len()}else{i%(seed.len()+1)}];
+        if let Ok(r)=http::parse(input){assert!(r.body.len()<=http::MAX_BODY);}
+        let _=dns::parse_address(input,0x4854);
+        let _=tcp::parse(input);
+    }
 }

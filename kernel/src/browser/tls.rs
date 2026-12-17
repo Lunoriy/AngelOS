@@ -19,16 +19,8 @@
 //! renewed stops working until its pin is updated. That is deliberate. It is
 //! certificate pinning, not public-key infrastructure.
 //!
-//! The `CertificateVerify` message is parsed and its scheme is checked against
-//! the advertised list, but the signature itself is **not verified**. With a
-//! pinned certificate this is still safe against an attacker who does not hold
-//! the pinned key: the `Finished` check below is a MAC over the whole handshake
-//! transcript, including the certificate, under a secret derived from the
-//! server's ephemeral key share. An attacker who cannot produce a valid
-//! CertificateVerify for the pinned key cannot produce that Finished either.
-//! What is missing is the check that the server really holds the private key of
-//! the pinned certificate independently of the transcript; see
-//! `docs/architecture/browser.md` for the honest list.
+//! Only pinned Ed25519 leaves are supported. CertificateVerify binds the
+//! transcript through Certificate to the pinned leaf's public key.
 //!
 //! # Records and keys
 //!
@@ -496,14 +488,10 @@ pub fn client_hello(host: &str, random: &[u8; 32], public: &[u8; 32]) -> Vec<u8>
     push_u16(&mut extensions, GROUP_X25519 as usize);
 
     // signature_algorithms (13): what the server may use for CertificateVerify.
-    // The signature is recorded and not checked, but sending an empty list would
-    // make a conforming server stop with a handshake failure.
     push_u16(&mut extensions, 13);
-    push_u16(&mut extensions, 8);
-    push_u16(&mut extensions, 6);
-    for scheme in [0x0804u16, 0x0403, 0x0807] {
-        push_u16(&mut extensions, scheme as usize);
-    }
+    push_u16(&mut extensions, 4);
+    push_u16(&mut extensions, 2);
+    push_u16(&mut extensions, 0x0807);
 
     // supported_versions (43): TLS 1.3
     push_u16(&mut extensions, 43);
@@ -676,6 +664,10 @@ impl Client {
     /// Run the handshake. On success the client holds application keys and the
     /// transport is ready for one request.
     pub fn connect<T: Transport>(&mut self, transport: &mut T, pins: &[Pin]) -> Result<(), TlsError> {
+        if self.write_keys.is_some() || self.closed {
+            self.certificate_sha256 = None;
+            return Err(TlsError::BadHandshake);
+        }
         let mut zero = true;
         for byte in self.private_key.iter() {
             zero &= *byte == 0;
@@ -729,14 +721,14 @@ impl Client {
         let leaf = self.parse_certificate(&body[4..])?;
         verify_certificate(pins, &self.server_name, leaf)?;
         let digest = sha256(leaf);
-        self.certificate_sha256 = Some(digest);
+        let public_key = pinned_ed25519_key(leaf).ok_or(TlsError::Unsupported)?;
 
         let (kind, body) = self.read_handshake_message(transport, Some(TlsError::BadHandshake))?;
         if kind != HANDSHAKE_CERTIFICATE_VERIFY {
             return Err(TlsError::BadHandshake);
         }
+        self.parse_certificate_verify(&body[4..], &public_key)?;
         self.transcript.update(&body);
-        self.parse_certificate_verify(&body[4..])?;
 
         let (kind, body) = self.read_handshake_message(transport, Some(TlsError::BadHandshake))?;
         if kind != HANDSHAKE_FINISHED {
@@ -759,11 +751,12 @@ impl Client {
         finished.push(HANDSHAKE_FINISHED);
         push_u24(&mut finished, 32);
         finished.extend_from_slice(&verify);
-        self.transcript.update(&finished);
         self.send_encrypted(transport, CONTENT_HANDSHAKE, &finished)?;
 
+        self.certificate_sha256 = Some(digest);
+        // RFC 8446 section 7.1 ends the application traffic transcript at
+        // server Finished, before the client Finished message.
         let master = master_secret(&handshake.handshake_secret);
-        let transcript_hash = self.transcript.clone().finish();
         let (client_app, server_app) = application_secrets(&master, &transcript_hash);
         self.write_keys = Some(Keys::new(&client_app));
         self.read_keys = Some(Keys::new(&server_app));
@@ -781,6 +774,9 @@ impl Client {
         stop: &dyn Fn(&[u8]) -> bool,
         max: usize,
     ) -> Result<Vec<u8>, TlsError> {
+        if self.certificate_sha256.is_none() || self.closed {
+            return Err(TlsError::BadHandshake);
+        }
         let host = self.host.clone();
         let request = alloc::format!(
             "GET {} HTTP/1.0\r\nHost: {}\r\nUser-Agent: AngelOS-Browser/0.1\r\nAccept: text/html,text/plain\r\nConnection: close\r\n\r\n",
@@ -991,18 +987,52 @@ impl Client {
         Ok(leaf)
     }
 
-    fn parse_certificate_verify(&self, body: &[u8]) -> Result<(), TlsError> {
+    fn parse_certificate_verify(&self, body: &[u8], key: &[u8; 32]) -> Result<(), TlsError> {
         let mut reader = Reader::new(body);
         let scheme = reader.u16()?;
         let signature = reader.vec16()?;
         if signature.is_empty() || reader.remaining() != 0 {
             return Err(TlsError::BadHandshake);
         }
-        if !matches!(scheme, 0x0804 | 0x0403 | 0x0807) {
+        if scheme != 0x0807 {
             return Err(TlsError::Unsupported);
         }
-        // The signature is not verified. See the module comment: the pinned
-        // certificate and the Finished MAC are what this client relies on.
+        let sig = signature.try_into().map_err(|_| TlsError::BadHandshake)?;
+        // RFC 8446 section 4.4.3, including the zero separator.
+        let mut signed = [0x20; 130];
+        signed[64..98].copy_from_slice(b"TLS 1.3, server CertificateVerify\0");
+        signed[98..].copy_from_slice(&self.transcript.clone().finish());
+        if !crate::pkg_sig::ed25519_verify(key, &signed, sig) {
+            return Err(TlsError::CertificateRejected);
+        }
         Ok(())
     }
+}
+
+// Read a definite-length DER field only after the complete leaf matched a pin.
+fn field<'a>(input: &mut &'a [u8], tag: u8) -> Option<&'a [u8]> {
+    let [kind, length, rest @ ..] = *input else { return None };
+    if *kind != tag { return None; }
+    let (size, data) = match *length {
+        n @ 0..=127 => (n as usize, rest),
+        0x81 if *rest.first()? >= 128 => (rest[0] as usize, &rest[1..]),
+        0x82 if *rest.first()? != 0 => (u16::from_be_bytes(rest.get(..2)?.try_into().ok()?) as usize, &rest[2..]),
+        _ => return None,
+    };
+    *input = data.get(size..)?;
+    data.get(..size)
+}
+
+fn pinned_ed25519_key(mut leaf: &[u8]) -> Option<[u8; 32]> {
+    let mut cert = field(&mut leaf, 0x30)?;
+    if !leaf.is_empty() { return None; }
+    let mut tbs = field(&mut cert, 0x30)?;
+    if tbs.first() == Some(&0xa0) { field(&mut tbs, 0xa0)?; }
+    // serial, signature, issuer, validity, subject
+    for tag in [2, 0x30, 0x30, 0x30, 0x30] { field(&mut tbs, tag)?; }
+    let mut spki = field(&mut tbs, 0x30)?;
+    if field(&mut spki, 0x30)? != [6, 3, 0x2b, 0x65, 0x70] { return None; }
+    let bits = field(&mut spki, 3)?;
+    if !spki.is_empty() || bits.first() != Some(&0) { return None; }
+    bits[1..].try_into().ok()
 }

@@ -623,6 +623,10 @@ fn drain(ctl: &mut Controller) {
 
 /// One key byte from the USB keyboard, if it has delivered any.
 pub fn try_read() -> Option<u8> {
+    try_event().map(|e| e.0)
+}
+
+pub fn try_event() -> Option<(u8, bool, bool, bool)> {
     let ctl = controller();
     if !ctl.ready {
         return None;
@@ -631,10 +635,10 @@ pub fn try_read() -> Option<u8> {
     if !ctl.ready {
         return None;
     }
-    let mut byte = ctl.decoder.pop();
+    let mut byte = ctl.decoder.pop_event();
     if byte.is_none() {
         drain(ctl);
-        byte = ctl.decoder.pop();
+        byte = ctl.decoder.pop_event();
     }
     if let Some(byte) = byte {
         if !ctl.live {

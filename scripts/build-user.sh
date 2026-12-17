@@ -74,6 +74,10 @@ rustc --edition 2021 --target x86_64-unknown-linux-gnu -O -C panic=abort \
     -o "$OUT/hello_rust.o" "$ROOT/user/hello_rust.rs"
 gcc "${LDFLAGS[@]}" "$OUT/hello_rust.o" -o "$OUT/hello_rust.elf"
 
+rustc --edition 2021 --target x86_64-unknown-none -O -C panic=abort \
+    -C relocation-model=static -C code-model=large -C strip=symbols -C link-arg=-T"$ROOT/user/browser/browser.ld" \
+    -o "$OUT/browser.elf" "$ROOT/user/browser/main.rs"
+
 # A deliberately malformed ELF for loader validation tests: valid header magic,
 # truncated program-header table / impossible segment.
 printf '\177ELF\002\001\001\000' >"$OUT/bad.elf"

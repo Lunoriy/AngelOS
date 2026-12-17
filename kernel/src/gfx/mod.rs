@@ -960,6 +960,16 @@ impl Compositor {
         self.present()
     }
 
+    /// Reacquire scanout from a direct writer. Even unchanged pixels need
+    /// copying because the previous owner could have overwritten any of them.
+    pub fn reclaim_display(&mut self) {
+        self.invalidate_all();
+        self.compose();
+        self.repaint.clear();
+        self.repaint.push(self.bounds());
+        self.present();
+    }
+
     /// Request a complete frame next time. Used after a compose that was never
     /// presented, so the first present is not limited to stale damage.
     pub fn invalidate_all(&mut self) {
