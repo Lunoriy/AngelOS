@@ -816,6 +816,107 @@ pub fn exec_linux_path(
     exec_linux_bytes(index, &bytes, name, argv, envp)
 }
 
+/// Find a Ring-3 ELF on the boot volume (the FAT32 ESP) by 8.3 name. The name
+/// may be typed with or without `.ELF`; a leading `/` is ignored because the
+/// FAT path walker starts at the root. Returns the resolved 8.3 name and the
+/// bytes, or `None` when the file is absent or unreadable.
+fn boot_image(name: &str) -> Option<(alloc::string::String, alloc::vec::Vec<u8>)> {
+    let trimmed = name.trim_start_matches('/');
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return None;
+    }
+    let mut candidates: [alloc::string::String; 2] =
+        [alloc::string::String::new(), alloc::string::String::new()];
+    candidates[0].push_str(trimmed);
+    let mut count = 1usize;
+    if !trimmed.contains('.') {
+        candidates[1].push_str(trimmed);
+        candidates[1].push_str(".ELF");
+        count = 2;
+    }
+    for candidate in candidates.iter().take(count) {
+        if let Some(bytes) = crate::wallpaper::boot::boot_volume_file(candidate.as_str()) {
+            return Some((candidate.clone(), bytes));
+        }
+    }
+    None
+}
+
+/// Shell `run <name>`: load a Ring-3 ELF from the boot volume, the built-in
+/// program set or the VFS, wait for it to finish and always print the exit
+/// status. A fault kills only the child: the kernel prints the fault report
+/// and this call returns a negative status.
+pub fn run_command(name: &str, uid: u32, gid: u32) -> bool {
+    let creds = crate::permissions::Credentials::from_uid_gid(uid, gid)
+        .with_umask(crate::users::shell_umask());
+    let argv = [name.as_bytes()];
+    let envp: [&[u8]; 0] = [];
+    let spawn = if let Some((file, bytes)) = boot_image(name) {
+        crate::kprintln!(
+            "[run] boot       {} | {} bytes from the boot volume",
+            file,
+            bytes.len()
+        );
+        spawn_bytes_credentials_affinity(
+            &bytes,
+            name,
+            0,
+            smp::current_index(),
+            creds,
+            &argv,
+            &envp,
+            0,
+            true,
+            false,
+            false,
+        )
+    } else if let Some(bytes) = image(name) {
+        spawn_bytes_credentials_affinity(
+            bytes,
+            name,
+            0,
+            smp::current_index(),
+            creds,
+            &argv,
+            &envp,
+            0,
+            true,
+            false,
+            false,
+        )
+    } else {
+        match crate::vfs::execute_file_as(name, creds) {
+            Ok(bytes) => spawn_bytes_credentials_affinity(
+                &bytes,
+                name,
+                0,
+                smp::current_index(),
+                creds,
+                &argv,
+                &envp,
+                0,
+                true,
+                false,
+                false,
+            ),
+            Err(error) => {
+                crate::kprintln!("[run] rejected   {}: {}", name, error.message);
+                return false;
+            }
+        }
+    };
+    let pid = match spawn {
+        Ok(pid) => pid,
+        Err(error) => {
+            crate::kprintln!("[run] rejected   {}: {}", name, error.as_str());
+            return false;
+        }
+    };
+    let code = process::wait(0, pid);
+    crate::kprintln!("[run] {} pid {} exit status {}", name, pid, code);
+    code == 0
+}
+
 /// Run a user image under a shell login identity.
 pub fn run_as(name: &str, uid: u32, gid: u32) -> bool {
     let Some(pid) = spawn_as(name, 0, smp::current_index(), uid, gid, &[], &[]) else {
