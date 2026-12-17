@@ -84,8 +84,8 @@ fn image(name: &str) -> Option<&'static [u8]> {
     }
 }
 
-const MAX_ARGS: usize = crate::linux_syscall::MAX_EXEC_ARGS;
-const MAX_ARG_BYTES: usize = crate::linux_syscall::MAX_EXEC_ARG_BYTES;
+const MAX_ARGS: usize = crate::pipes::ring3::MAX_STACK_ARGS;
+const MAX_ARG_BYTES: usize = crate::pipes::ring3::MAX_STACK_ARG_BYTES;
 
 fn write_user(root: u64, address: u64, bytes: &[u8]) -> bool {
     let mut offset = 0usize;
@@ -141,73 +141,92 @@ fn build_stack(
     // Build strings and pointer tables at the bottom of the mapped stack, far
     // below the normal main frame. Placing them directly under the bootstrap
     // words lets the child's own stack frame overwrite them.
-    let top = stack_top - 32;
-    let mut cursor = bottom;
-    let mut arg_pointers = [0u64; MAX_ARGS];
-    let mut env_pointers = [0u64; MAX_ARGS];
+    let mut arg_lengths = [0usize; MAX_ARGS];
+    let mut env_lengths = [0usize; MAX_ARGS];
+    for index in 0..argv.len() {
+        if argv[index].len() + 1 > MAX_ARG_BYTES {
+            return None;
+        }
+        arg_lengths[index] = argv[index].len();
+    }
+    for index in 0..envp.len() {
+        if envp[index].len() + 1 > MAX_ARG_BYTES {
+            return None;
+        }
+        env_lengths[index] = envp[index].len();
+    }
+    let layout = crate::pipes::ring3::layout_native_stack(
+        bottom,
+        stack_top,
+        &arg_lengths[..argv.len()],
+        &env_lengths[..envp.len()],
+    )?;
 
     for index in 0..argv.len() {
         let string = argv[index];
-        if string.len() + 1 > MAX_ARG_BYTES {
+        let pointer = layout.arg_pointers[index];
+        if !write_user(root, pointer, string)
+            || !write_user(root, pointer + string.len() as u64, &[0])
+        {
             return None;
         }
-        arg_pointers[index] = cursor;
-        if !write_user(root, cursor, string) || !write_user(root, cursor + string.len() as u64, &[0]) {
-            return None;
-        }
-        cursor = cursor.checked_add((string.len() + 1) as u64)?;
     }
     for index in 0..envp.len() {
         let string = envp[index];
-        if string.len() + 1 > MAX_ARG_BYTES {
+        let pointer = layout.env_pointers[index];
+        if !write_user(root, pointer, string)
+            || !write_user(root, pointer + string.len() as u64, &[0])
+        {
             return None;
         }
-        env_pointers[index] = cursor;
-        if !write_user(root, cursor, string) || !write_user(root, cursor + string.len() as u64, &[0]) {
-            return None;
-        }
-        cursor = cursor.checked_add((string.len() + 1) as u64)?;
     }
-    if cursor >= top - 1024 {
-        return None;
-    }
-
-    let env_array = cursor;
     for index in 0..envp.len() {
-        if !write_user(root, env_array + (index * 8) as u64, &env_pointers[index].to_le_bytes()) {
+        if !write_user(
+            root,
+            layout.env_array + (index * 8) as u64,
+            &layout.env_pointers[index].to_le_bytes(),
+        ) {
             return None;
         }
     }
-    if !write_user(root, env_array + (envp.len() * 8) as u64, &0u64.to_le_bytes()) {
+    if !write_user(
+        root,
+        layout.env_array + (envp.len() * 8) as u64,
+        &0u64.to_le_bytes(),
+    ) {
         return None;
     }
-    cursor += ((envp.len() + 1) * 8) as u64;
-
-    let arg_array = cursor;
     for index in 0..argv.len() {
-        if !write_user(root, arg_array + (index * 8) as u64, &arg_pointers[index].to_le_bytes()) {
+        if !write_user(
+            root,
+            layout.arg_array + (index * 8) as u64,
+            &layout.arg_pointers[index].to_le_bytes(),
+        ) {
             return None;
         }
     }
-    if !write_user(root, arg_array + (argv.len() * 8) as u64, &0u64.to_le_bytes()) {
+    if !write_user(
+        root,
+        layout.arg_array + (argv.len() * 8) as u64,
+        &0u64.to_le_bytes(),
+    ) {
         return None;
     }
-    cursor += ((argv.len() + 1) * 8) as u64;
-    if cursor >= top - 1024 {
-        return None;
-    }
-
     let bootstrap = [
         argv.len() as u64,
-        if argv.is_empty() { 0 } else { arg_array },
-        if envp.is_empty() { 0 } else { env_array },
+        if argv.is_empty() { 0 } else { layout.arg_array },
+        if envp.is_empty() { 0 } else { layout.env_array },
     ];
     for (index, word) in bootstrap.iter().enumerate() {
-        if !write_user(root, top + (index * 8) as u64, &word.to_le_bytes()) {
+        if !write_user(
+            root,
+            layout.bootstrap + (index * 8) as u64,
+            &word.to_le_bytes(),
+        ) {
             return None;
         }
     }
-    Some(top)
+    Some(layout.bootstrap)
 }
 
 /// Standard x86-64 Linux initial stack: 16-byte aligned RSP points at argc,
@@ -846,10 +865,20 @@ fn boot_image(name: &str) -> Option<(alloc::string::String, alloc::vec::Vec<u8>)
 /// program set or the VFS, wait for it to finish and always print the exit
 /// status. A fault kills only the child: the kernel prints the fault report
 /// and this call returns a negative status.
-pub fn run_command(name: &str, uid: u32, gid: u32) -> bool {
+pub fn run_command(name: &str, args: &[&str], uid: u32, gid: u32) -> bool {
     let creds = crate::permissions::Credentials::from_uid_gid(uid, gid)
         .with_umask(crate::users::shell_umask());
-    let argv = [name.as_bytes()];
+    let mut argv: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
+    let mut argc = 1usize;
+    argv[0] = name.as_bytes();
+    for arg in args {
+        if argc == MAX_ARGS {
+            break;
+        }
+        argv[argc] = arg.as_bytes();
+        argc += 1;
+    }
+    let argv = &argv[..argc];
     let envp: [&[u8]; 0] = [];
     let spawn = if let Some((file, bytes)) = boot_image(name) {
         crate::kprintln!(
