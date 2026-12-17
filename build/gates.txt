@@ -12,3 +12,6 @@ main.rs: no conflict
 commit code=0
 head is now e6d8970
 e6d8970 feat(desktop): glass polish pass for terminals, tiling and top bar
+stage gates
+gate check=0 build=0 docs=0 smoke=0
+stage record
