@@ -150,6 +150,20 @@ impl Browser {
             104.. => {
                 let p = self.current().page();
                 let is_error = self.current().is_error();
+                if p == Page::Remote && !is_error {
+                    let hit = {
+                        let t = self.current();
+                        let scroll_y = (t.scroll as i32).saturating_mul(24);
+                        let page_y = (y - 104) + scroll_y;
+                        t.remote_layout
+                            .as_ref()
+                            .and_then(|layout| layout.hit_node(x, page_y))
+                    };
+                    if let Some(node) = hit {
+                        self.page_click_node(node);
+                        return true;
+                    }
+                }
                 if p == Page::Start && (l.search.x..l.search.right()).contains(&x) {
                     if (l.search.y..l.search.bottom()).contains(&y) {
                         if self.current().focus != Focus::Search {
@@ -452,14 +466,21 @@ impl Browser {
                         &t.remote_error,
                     );
                 } else if let Some(layout) = &t.remote_layout {
-                    layout.paint(
+                    layout.paint_with_focus(
                         s,
                         0,
                         top,
                         w,
                         h - top,
                         (t.scroll as i32).saturating_mul(24),
+                        t.focus_node,
                     );
+                    if !t.remote_script_error.is_empty() {
+                        let banner_y = h - 24;
+                        fill(s, 0, banner_y, w, 24, 0xff8b_1a1a);
+                        let message = alloc::format!("JS error: {}", t.remote_script_error);
+                        text(s, 8, banner_y + 4, w - 16, &message, 0xffff_ffff);
+                    }
                 } else {
                     use super::local::RemotePhase as Phase;
                     let content = match t.remote_phase {

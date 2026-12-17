@@ -17,6 +17,8 @@ mod css;
 mod html;
 #[path = "../kernel/src/browser/image.rs"]
 mod image;
+#[path = "../kernel/src/browser/js/mod.rs"]
+mod js;
 #[path = "../kernel/src/browser/layout.rs"]
 mod layout;
 #[path = "../kernel/src/browser/local.rs"]

@@ -555,6 +555,19 @@ fn default_style(tag: &str, parent: &Style) -> Style {
             style.color = 0xff00_00ee;
             style.underline = true;
         }
+        "button" | "input" => {
+            style.display = Display::InlineBlock;
+            style.padding_top = 4;
+            style.padding_right = 8;
+            style.padding_bottom = 4;
+            style.padding_left = 8;
+            style.border_top = 1;
+            style.border_right = 1;
+            style.border_bottom = 1;
+            style.border_left = 1;
+            style.border_color = 0xff77_7777;
+            style.background = Some(0xffe8_e8e8);
+        }
         "strong" | "b" => style.bold = true,
         "em" | "i" => style.italic = true,
         _ => {}

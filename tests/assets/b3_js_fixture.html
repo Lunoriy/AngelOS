@@ -1,0 +1,32 @@
+<!doctype html>
+<html><head><title>AngelOS Browser JS Fixture</title>
+<style>
+  body { margin: 16px; background-color: #f4f1ea; color: #202020; font-size: 16px; }
+  h1 { color: #7a1f1f; font-size: 32px; margin: 0 0 8px 0; }
+  .card { width: 560px; max-width: 90%; margin: 16px auto; padding: 12px; border: 2px solid #1f4e79; background-color: #ffffff; }
+  .hot { background-color: #ffe9c7; border-color: #a02020; }
+  #counter { color: #1f4e79; font-size: 24px; font-weight: bold; margin: 8px 0; }
+  button { display: inline-block; padding: 8px; margin: 6px 4px; border: 2px solid #1f4e79; background-color: #e8eef5; color: #202020; }
+  #status { color: #444444; margin: 8px 0 0 0; }
+</style></head>
+<body>
+<h1>AngelOS! Browser JS</h1>
+<div class="card" id="card">
+  <h2>Counter</h2>
+  <p id="counter">Count: 0</p>
+  <button id="inc" onclick="bump()">Click or press Enter</button>
+  <p id="status">Waiting for script</p>
+</div>
+<script>
+  var clicks = 0;
+  function render() {
+    document.getElementById('counter').textContent = 'Count: ' + clicks;
+    document.getElementById('counter').style.color = clicks % 2 === 0 ? '#1f4e79' : '#a02020';
+    document.getElementById('card').className = clicks % 2 === 0 ? 'card' : 'card hot';
+    document.getElementById('status').textContent = window.location.host + ' | inline+src ok';
+  }
+  render();
+  console.log('inline ready');
+</script>
+<script src="b3_js_app.js"></script>
+</body></html>
