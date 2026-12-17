@@ -71,7 +71,7 @@ static mut FRAME_FREE: usize = 0;
 // read for diagnostics. All metadata (per-order free maps) comes from the boot
 // allocator, so no heap is needed.
 
-const MAX_ORDER: usize = 10; // 2^10 frames = 4 MiB blocks
+const MAX_ORDER: usize = 12; // 2^12 frames = 16 MiB blocks (multi-output canvas)
 const NONE: u32 = u32::MAX;
 
 static mut BUDDY_READY: bool = false;
@@ -592,7 +592,7 @@ unsafe fn buddy_alloc(order: usize) -> Option<u64> {
 
 /// Boot-time handover: allocate the free maps from the bitmap allocator, then
 /// release every free frame into the buddy. Each released block ends up in the
-/// largest order it can form, so a 512 MiB machine ends up with 4 MiB blocks.
+/// largest order it can form, so a 512 MiB machine ends up with 16 MiB blocks.
 unsafe fn seed_buddy() -> bool {
     let frames = unsafe { FRAME_TOTAL };
     for order in 0..=MAX_ORDER {

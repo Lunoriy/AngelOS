@@ -1,5 +1,5 @@
 use super::{platform, Compositor, Rect};
-use super::wm::{AppHost, AppKind, Axis, Direction, InputEvent, MinSize, Mode, WindowId};
+use super::wm::{AppHost, AppKind, Axis, Direction, InputEvent, MinSize, Mode, WindowId, WORKSPACES};
 use crate::{auth_gate, files_ui, terminal};
 
 struct Desktop {
@@ -25,13 +25,16 @@ pub fn start() -> bool {
     let Ok(terminal_id) = host.open_tiled(compositor, AppKind::Terminal,
         MinSize::new(320, 240), None) else { return false; };
     let terminal_surface = host.app(terminal_id).unwrap().surface;
-    let terminal_rect = host.wm.layout().ok().and_then(|layout| layout.rect(terminal_id)).unwrap();
+    let terminal_rect = host.wm.visible_rect(terminal_id).unwrap();
     if !terminal::platform::bind_tile(compositor, terminal_surface, terminal_rect) { return false; }
     let files = if auth_gate::authorize(auth_gate::Scope::UserFiles).is_ok() {
         host.open_tiled(compositor, AppKind::Files, MinSize::new(320, 240), Some(Axis::LeftRight))
             .ok().map(|id| (id, files_ui::Session::new()))
     } else { None };
     let _ = host.wm.focus(terminal_id);
+    if !platform::init_native(&mut host, compositor) {
+        crate::kprintln!("[ gfx ] output     native discovery unavailable");
+    }
     let mut desktop = Desktop { host, terminal: terminal_id, files,
         files_rect: None, files_dirty: true };
     desktop.refresh(compositor);
@@ -42,8 +45,7 @@ pub fn start() -> bool {
 impl Desktop {
     fn refresh(&mut self, compositor: &mut Compositor) {
         if !self.host.sync(compositor) { return; }
-        let Ok(layout) = self.host.wm.layout() else { return; };
-        if let Some(rect) = layout.rect(self.terminal) {
+        if let Some(rect) = self.host.wm.visible_rect(self.terminal) {
             if let Some(app) = self.host.app(self.terminal) {
                 let floating = self.host.wm.window(self.terminal)
                     .is_some_and(|window| matches!(window.mode, Mode::Floating(_)));
@@ -51,7 +53,7 @@ impl Desktop {
             }
         }
         if let Some((id, session)) = &self.files {
-            if let Some(rect) = layout.rect(*id) {
+            if let Some(rect) = self.host.wm.visible_rect(*id) {
                 if let Some(app) = self.host.app(*id) {
                     if self.files_dirty || self.files_rect != Some(rect) {
                         if let Some(surface) = compositor.surface_mut(app.surface) {
@@ -83,7 +85,11 @@ impl Desktop {
 pub fn route_key(byte: u8) -> Option<u8> {
     let Some(desktop) = state().as_mut() else { return Some(byte); };
     let Some(compositor) = platform::compositor() else { return None; };
-    let owner = desktop.host.route(compositor, InputEvent::Key).ok().flatten()?;
+    let Some(owner) = desktop.host.route(compositor, InputEvent::Key).ok().flatten() else {
+        // Serial is the host console, not a keyboard on a hidden window: it
+        // still reaches the shell when the active output has no focused app.
+        return if crate::input::from_serial() { Some(byte) } else { None };
+    };
     match owner.kind {
         AppKind::Terminal => Some(byte),
         AppKind::Files => {
@@ -109,11 +115,9 @@ pub fn pointer_click(x: i32, y: i32) -> bool {
     let owner = desktop.host.route(compositor, InputEvent::PointerPress { x, y }).ok().flatten();
     if let Some(app) = owner {
         if app.kind == AppKind::Files {
-            if let (Some((_, session)), Ok(layout)) = (&mut desktop.files, desktop.host.wm.layout()) {
-                if let Some(rect) = layout.rect(app.id) {
-                    if let Some(surface) = compositor.surface_mut(app.surface) {
-                        if session.click(surface, rect, x, y) { desktop.files_dirty = true; }
-                    }
+            if let (Some((_, session)), Some(rect)) = (&mut desktop.files, desktop.host.wm.visible_rect(app.id)) {
+                if let Some(surface) = compositor.surface_mut(app.surface) {
+                    if session.click(surface, rect, x, y) { desktop.files_dirty = true; }
                 }
             }
         }
@@ -213,6 +217,62 @@ pub fn toggle_float() -> bool {
     true
 }
 
+/// Previous or next output. The active output changes and each output keeps
+/// its own focus; hotplug and this shortcut never move window contents.
+pub fn cycle_output(forward: bool) -> bool {
+    let Some(desktop) = state().as_mut() else { return false; };
+    let Some(compositor) = platform::compositor() else { return false; };
+    if desktop.host.cycle_output(compositor, forward).is_some() {
+        desktop.refresh(compositor);
+    }
+    true
+}
+
+/// Previous or next workspace on the active output, no wrap.
+pub fn workspace_step(forward: bool) -> bool {
+    let Some(desktop) = state().as_mut() else { return false; };
+    let Some(compositor) = platform::compositor() else { return false; };
+    let current = desktop.host.wm.active_workspace();
+    let next = if forward {
+        if current >= WORKSPACES as u8 { return true; }
+        current + 1
+    } else {
+        if current <= 1 { return true; }
+        current - 1
+    };
+    if desktop.host.switch_workspace(compositor, next).is_err() { return true; }
+    desktop.refresh(compositor);
+    true
+}
+
+/// Poll for display hotplug from the shell thread's input loop.
+pub fn poll_outputs() {
+    let Some(desktop) = state().as_mut() else { return; };
+    let Some(compositor) = platform::compositor() else { return; };
+    if platform::poll_hotplug(&mut desktop.host, compositor) {
+        desktop.refresh(compositor);
+    }
+}
+
+/// Program a mode on one native output, then repaint the desktop at the new
+/// workspace geometry.
+pub fn set_output_mode(id: u8, width: i32, height: i32)
+    -> Result<(super::output::Mode, super::output::Mode, Rect), &'static str> {
+    let Some(desktop) = state().as_mut() else { return Err("desktop is not running"); };
+    let Some(compositor) = platform::compositor() else { return Err("no compositor"); };
+    let result = platform::set_output_mode(&mut desktop.host, compositor, id, width, height)?;
+    desktop.refresh(compositor);
+    Ok(result)
+}
+
+pub fn active_output() -> Option<u8> {
+    state().as_ref().map(|desktop| desktop.host.wm.active_output())
+}
+
+pub fn active_workspace() -> Option<u8> {
+    state().as_ref().map(|desktop| desktop.host.wm.active_workspace())
+}
+
 pub fn work_rect() -> Option<Rect> {
-    state().as_ref().and_then(|desktop| desktop.host.wm.layout().ok().map(|layout| layout.work))
+    state().as_ref().and_then(|desktop| Some(desktop.host.wm.work_area()))
 }

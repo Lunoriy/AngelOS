@@ -10,6 +10,7 @@ a new `## [<version>] - <date>` section.
 
 ## [Unreleased]
 
+- P8 native outputs and multi-touch: independent native bochs-display outputs with PCIe hotplug and per-output workspaces, deliberate click and keyboard active-output switching, workspace migration on unplug and stored-mode restore on replug without stealing focus, HID report-protocol tablet/touch parsing with per-finger contacts, and three-finger horizontal swipe gestures with thresholds, cooldown and unplug cancel; host tests in `tests/output.rs`, `tests/multitouch.rs` and `tests/usb_hotplug.rs`, and QEMU proof `scripts/test-p8-display.sh` with 12 screenshots under `docs/media/screens/p8-*.png`.
 - Native ORBITAL boot: render the approved monochrome AngelOS! artwork in the kernel after GOP handoff, preserve a live left-side log, use elapsed-time motion, and release scanout immediately for login or panic.
 
 - DHCP client: boot starts DISCOVER/OFFER/REQUEST/ACK in the background with 1/2/4 s backoff and a 7 s timeout, applies address, netmask, gateway and option 6 DNS servers, renews unicast at half the lease time, falls back to a 169.254 link-local address with a log line; `ip`, `ip renew`, `dns` server list and `dns set`, expanded host tests in `libs/angeldhcp`, and a 30 s QEMU proof in `scripts/test-dhcp.sh`.

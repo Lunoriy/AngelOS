@@ -219,18 +219,22 @@ fn scan_ports(ctl: &mut Controller) -> Info {
     // change bit set. Handle those now, one port at a time.
     ctl.poll_port_changes();
 
+    let report_present = ctl.devices.first_of(Kind::Report).is_some();
     if connected == 0 {
         set_state("running, no device");
         kprintln!("[ xhci ] ports       no device attached to any root port");
-    } else if ctl.keyboard == NO_DEVICE && ctl.mouse_device == NO_DEVICE && !storage_present() {
+    } else if ctl.keyboard == NO_DEVICE && ctl.mouse_device == NO_DEVICE && !storage_present()
+        && !report_present {
         set_state("running, no HID device");
-        kprintln!("[ xhci ] hid         no HID boot keyboard, no boot mouse and no mass storage on any root port");
+        kprintln!("[ xhci ] hid         no HID keyboard, pointer, touch digitizer or mass storage on any root port");
     } else if ctl.keyboard == NO_DEVICE {
         set_state("running, no keyboard");
         kprintln!("[ xhci ] hid         no HID boot keyboard found; serial and PS/2 stay in charge");
-    } else if ctl.mouse_device == NO_DEVICE && !storage_present() {
+    } else if ctl.mouse_device == NO_DEVICE && !storage_present() && !report_present {
         set_state("keyboard armed, no mouse");
         kprintln!("[ xhci ] hid         no HID boot mouse found; the keyboard keeps working");
+    } else if report_present {
+        set_state("keyboard, report HID armed");
     } else {
         set_state("keyboard and mouse armed");
     }
@@ -286,6 +290,8 @@ fn attach_port(ctl: &mut Controller, port: u8) -> Result<Option<Attachment>, &'s
     ctl.msc_lun[index] = 0;
     ctl.report_index[index] = 0;
     ctl.armed_report[index] = 0;
+    ctl.layouts[index] = ReportLayout::EMPTY;
+    ctl.report_bytes[index] = REPORT_BYTES as u16;
     // A detached entry can be reused; drop the removed-stick record so it does
     // not describe the new device.
     // SAFETY: single-threaded boot or polling path.
@@ -321,6 +327,13 @@ fn release_device(ctl: &mut Controller, device: usize) {
     ctl.msc_ready[index] = false;
     ctl.msc_tag[index] = 0;
     ctl.msc_lun[index] = 0;
+    ctl.layouts[index] = ReportLayout::EMPTY;
+    ctl.report_bytes[index] = REPORT_BYTES as u16;
+    if ctl.touch_device == device as u8 {
+        ctl.touch_device = NO_DEVICE;
+        ctl.touch_head = 0;
+        ctl.touch_len = 0;
+    }
     ctl.devices.release(index);
 }
 
@@ -342,6 +355,7 @@ fn attach_hid(
     let kind = match role {
         Role::Keyboard => Kind::Keyboard,
         Role::Mouse => Kind::Mouse,
+        Role::Report => Kind::Report,
     };
     ctl.devices.set_kind(device, kind);
     ctl.request(device, 0x09, interface.config_value as u16, 0, 0)?;
@@ -417,6 +431,88 @@ fn attach_hid(
         );
     }
     Ok(Some(Attachment { device, kind }))
+}
+
+fn attach_report_hid(
+    ctl: &mut Controller,
+    device: usize,
+    slot: u8,
+    speed: u8,
+    port: u8,
+    address: u8,
+    vendor: u16,
+    product: u16,
+    interface: &HidInterface,
+) -> Result<Option<Attachment>, &'static str> {
+    if interface.config_value == 0 {
+        return Err("configuration descriptor has no usable configuration value");
+    }
+    ctl.devices.set_kind(device, Kind::Report);
+    ctl.request(device, 0x09, interface.config_value as u16, 0, 0)?;
+    let request = if interface.report_length == 0 {
+        512
+    } else {
+        (interface.report_length as usize).min(512)
+    };
+    let length = ctl.get_report_descriptor(device, interface.interface, request)?;
+    if length == 0 || length > request {
+        return Err("HID report descriptor came back empty");
+    }
+    let mut descriptor = [0u8; 512];
+    let base = page_address(ptr::addr_of_mut!(DATA));
+    let mut index = 0usize;
+    while index < length {
+        // SAFETY: the control transfer wrote into the shared DATA page, and
+        // `index` stays inside the 512 bytes just moved.
+        descriptor[index] = unsafe { ptr::read_volatile((base + index as u64) as *const u8) };
+        index += 1;
+    }
+    let layout = hid_report::parse(&descriptor[..length])
+        .ok_or("HID report descriptor has no pointer or touch fields")?;
+    if layout.uses_ids {
+        if layout.max_input_bits == 0 || layout.max_input_bits > (REPORT_STRIDE as u16 - 1) * 8 {
+            return Err("HID report does not fit the interrupt buffer");
+        }
+    } else if layout.max_input_bits == 0 || layout.max_input_bits > (REPORT_STRIDE as u16) * 8 {
+        return Err("HID report does not fit the interrupt buffer");
+    }
+    let report_len = ((layout.max_input_bits as usize + 7) / 8 + if layout.uses_ids { 1 } else { 0 })
+        .max(1) as u16;
+    let mut iface = *interface;
+    if iface.max_packet < report_len {
+        iface.max_packet = report_len;
+    }
+    let _ = ctl.class_request(device, 0x0A, 0, interface.interface as u16);
+    let dci = configure_endpoint(ctl, device, slot, speed, port, address, &iface)?;
+    ctl.devices.set_interrupt(device, dci);
+    let device_index = device.min(MAX_DEVICES - 1);
+    ctl.layouts[device_index] = layout;
+    ctl.report_bytes[device_index] = report_len;
+    let description = match layout.kind {
+        ReportKind::Mouse { absolute: true } => "absolute pointer",
+        ReportKind::Mouse { absolute: false } => "relative mouse",
+        ReportKind::Touch if layout.multi_touch => "multi-touch digitizer",
+        ReportKind::Touch => "single-touch digitizer",
+    };
+    if layout.kind == ReportKind::Touch && layout.multi_touch {
+        ctl.touch_device = device as u8;
+        ctl.touch_head = 0;
+        ctl.touch_len = 0;
+    }
+    kprintln!(
+        "[ xhci ] report      slot {} | address {} | {:04x}:{:04x} | endpoint 0x{:02x} | DCI {} | descriptor {} bytes | report {} bytes | {} | {} contact(s)",
+        slot,
+        address,
+        vendor,
+        product,
+        interface.endpoint,
+        dci,
+        length,
+        report_len,
+        description,
+        layout.max_contacts
+    );
+    Ok(Some(Attachment { device, kind: Kind::Report }))
 }
 
 fn attach_device(
@@ -505,6 +601,17 @@ fn attach_device(
             &interface,
             Role::Mouse,
         ),
+        DeviceClass::Report(interface) => attach_report_hid(
+            ctl,
+            device,
+            slot,
+            speed,
+            port,
+            address,
+            vendor,
+            product,
+            &interface,
+        ),
         DeviceClass::Storage(msc) => {
             ctl.devices.set_kind(device, Kind::Storage);
             enumerate_storage(ctl, device, slot, speed, port, address, &msc)?;
@@ -566,15 +673,18 @@ fn drain(ctl: &mut Controller) {
                     arm_endpoint(ctl, device);
                     continue;
                 }
-                // The residual count says how many of the REPORT_BYTES bytes the
-                // device did not use: a boot mouse sends three, a keyboard eight.
+                // The residual count says how many of the armed bytes the
+                // device did not use. Boot reports use 8 bytes; a report HID
+                // pointer or touch report uses the length from its descriptor.
+                let slot_len = ctl.report_bytes[device.min(MAX_DEVICES - 1)]
+                    .clamp(1, REPORT_STRIDE as u16) as usize;
                 let residual = (event.status & 0x00FF_FFFF) as usize;
-                let length = REPORT_BYTES.saturating_sub(residual).min(REPORT_BYTES);
+                let length = slot_len.saturating_sub(residual).min(slot_len);
                 let buffer = device_page(ptr::addr_of_mut!(REPORTS), device)
-                    + ctl.armed_report[device] as u64 * REPORT_BYTES as u64;
-                let mut report = [0u8; REPORT_BYTES];
+                    + ctl.armed_report[device] as u64 * REPORT_STRIDE as u64;
+                let mut report = [0u8; REPORT_STRIDE];
                 let mut index = 0usize;
-                while index < REPORT_BYTES {
+                while index < slot_len {
                     // SAFETY: the buffer is inside this device's own report page
                     // and the controller wrote the report there.
                     let byte = (buffer + index as u64) as *const u8;
@@ -582,7 +692,9 @@ fn drain(ctl: &mut Controller) {
                     index += 1;
                 }
                 if kind == Kind::Keyboard {
-                    ctl.decoder.feed(&report);
+                    let mut boot = [0u8; REPORT_BYTES];
+                    boot.copy_from_slice(&report[..REPORT_BYTES]);
+                    ctl.decoder.feed(&boot);
                 } else if kind == Kind::Mouse {
                     if let Some(mouse) = decode_mouse_report(&report[..length]) {
                         if !ctl.mouse_live {
@@ -601,6 +713,38 @@ fn drain(ctl: &mut Controller) {
                         // cannot trust. Dropping it keeps the pointer where it is.
                         unsafe {
                             INFO.mouse_bad += 1;
+                        }
+                    }
+                } else if kind == Kind::Report {
+                    let index = device.min(MAX_DEVICES - 1);
+                    let layout = ctl.layouts[index];
+                    match hid_report::decode(&layout, &report[..length]) {
+                        Some(Decoded::Mouse { buttons, x, y, absolute }) => {
+                            if absolute {
+                                ctl.abs.push(AbsPointer {
+                                    buttons,
+                                    x,
+                                    y,
+                                    x_min: layout.x_min,
+                                    x_max: layout.x_max,
+                                    y_min: layout.y_min,
+                                    y_max: layout.y_max,
+                                });
+                            } else {
+                                ctl.mouse.push(MouseEvent { buttons, dx: x, dy: y });
+                            }
+                            ctl.mouse_live = true;
+                            unsafe {
+                                INFO.mouse_live = true;
+                            }
+                        }
+                        Some(Decoded::Touch(frame)) => {
+                            ctl.push_touch(frame);
+                        }
+                        None => {
+                            unsafe {
+                                INFO.mouse_bad += 1;
+                            }
                         }
                     }
                 } else {
@@ -679,6 +823,88 @@ pub fn try_mouse() -> Option<MouseEvent> {
         return Some(event);
     }
     None
+}
+
+/// One decoded pointer report from either a boot mouse or a report-protocol
+/// pointer. A tablet sends absolute coordinates; a mouse sends deltas.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PointerReport {
+    Relative(MouseEvent),
+    Absolute(AbsPointer),
+}
+
+/// Take the next pointer report, from a HID boot mouse, a report-protocol
+/// relative mouse or an absolute tablet. Only polls the controller when both
+/// queues are empty, so a burst of reports survives between frames.
+pub fn try_pointer_report() -> Option<PointerReport> {
+    let ctl = controller();
+    if !ctl.ready {
+        return None;
+    }
+    ensure_enumerated(ctl);
+    if let Some(event) = ctl.mouse.pop() {
+        ctl.mouse_live = true;
+        unsafe { INFO.mouse_live = true; }
+        return Some(PointerReport::Relative(event));
+    }
+    if let Some(abs) = ctl.abs.pop() {
+        ctl.mouse_live = true;
+        unsafe { INFO.mouse_live = true; }
+        return Some(PointerReport::Absolute(abs));
+    }
+    drain(ctl);
+    if let Some(event) = ctl.mouse.pop() {
+        ctl.mouse_live = true;
+        unsafe { INFO.mouse_live = true; }
+        return Some(PointerReport::Relative(event));
+    }
+    ctl.abs.pop().map(PointerReport::Absolute)
+}
+
+/// The geometry of the attached multi-touch-capable digitizer, if any. The
+/// gesture tracker arms only when `multi_touch` is true; a single-touch panel
+/// or a pointer never promises the three-finger swipe.
+pub fn touch_geometry() -> Option<TouchGeometry> {
+    let ctl = controller();
+    if !ctl.ready {
+        return None;
+    }
+    ensure_enumerated(ctl);
+    if ctl.touch_device == NO_DEVICE {
+        return None;
+    }
+    let device = ctl.touch_device as usize;
+    let entry = ctl.devices.get(device)?;
+    if !entry.attached {
+        return None;
+    }
+    let layout = ctl.layouts[device.min(MAX_DEVICES - 1)];
+    if !layout.valid || layout.kind != ReportKind::Touch {
+        return None;
+    }
+    Some(layout.geometry())
+}
+
+/// Take the next decoded touch report, draining the controller when the queue
+/// is empty. Unplugging the digitizer clears the queue, so a frame from a
+/// removed device is never delivered.
+pub fn try_touch_frame() -> Option<TouchFrame> {
+    let ctl = controller();
+    if !ctl.ready {
+        return None;
+    }
+    ensure_enumerated(ctl);
+    if ctl.touch_device == NO_DEVICE {
+        return None;
+    }
+    if let Some(frame) = ctl.pop_touch() {
+        return Some(frame);
+    }
+    drain(ctl);
+    if ctl.touch_device == NO_DEVICE {
+        return None;
+    }
+    ctl.pop_touch()
 }
 
 /// True once this keyboard has produced at least one key byte. `input.rs` uses

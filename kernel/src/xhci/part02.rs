@@ -47,9 +47,16 @@ struct Controller {
     events: Consumer,
     decoder: Decoder,
     mouse: MouseQueue,
+    abs: AbsQueue,
     /// Slot id, endpoint indices, port and kind of every device, by device
     /// index. The index picks the device's context page, rings and pages.
     devices: Table,
+    layouts: [ReportLayout; MAX_DEVICES],
+    report_bytes: [u16; MAX_DEVICES],
+    touch_device: u8,
+    touch_frames: [TouchFrame; 4],
+    touch_head: u8,
+    touch_len: u8,
     armed: [bool; MAX_DEVICES],
     report_index: [u8; MAX_DEVICES],
     armed_report: [u8; MAX_DEVICES],
@@ -95,7 +102,14 @@ impl Controller {
             events: Consumer::new(EVT_TRBS),
             decoder: Decoder::new(),
             mouse: MouseQueue::new(),
+            abs: AbsQueue::new(),
             devices: Table::new(),
+            layouts: [ReportLayout::EMPTY; MAX_DEVICES],
+            report_bytes: [REPORT_BYTES as u16; MAX_DEVICES],
+            touch_device: NO_DEVICE,
+            touch_frames: [TouchFrame::EMPTY; 4],
+            touch_head: 0,
+            touch_len: 0,
             armed: [false; MAX_DEVICES],
             report_index: [0; MAX_DEVICES],
             armed_report: [0; MAX_DEVICES],
@@ -452,6 +466,8 @@ impl Controller {
         self.msc_lun[index] = 0;
         self.report_index[index] = 0;
         self.armed_report[index] = 0;
+        self.layouts[index] = ReportLayout::EMPTY;
+        self.report_bytes[index] = REPORT_BYTES as u16;
         // SAFETY: single-threaded polling path. A stale removed-stick record
         // from the previous owner of this index must not survive the new device.
         unsafe {
@@ -538,6 +554,13 @@ impl Controller {
             self.msc_lun[device] = 0;
             self.report_index[device] = 0;
             self.armed_report[device] = 0;
+            self.layouts[device.min(MAX_DEVICES - 1)] = ReportLayout::EMPTY;
+            self.report_bytes[device.min(MAX_DEVICES - 1)] = REPORT_BYTES as u16;
+            if self.touch_device == device as u8 {
+                self.touch_device = NO_DEVICE;
+                self.touch_head = 0;
+                self.touch_len = 0;
+            }
             let kind = self
                 .devices
                 .get(device)
@@ -679,6 +702,51 @@ impl Controller {
             true,
         )?;
         Ok(moved as usize)
+    }
+
+    /// Read the HID report descriptor of an interface (GET_DESCRIPTOR,
+    /// type 0x22) into the shared descriptor page. Returns the bytes moved.
+    fn get_report_descriptor(
+        &mut self,
+        device: usize,
+        interface: u8,
+        length: usize,
+    ) -> Result<usize, &'static str> {
+        let mut setup = [0u8; 8];
+        setup[0] = 0x81; // device to host, standard, interface
+        setup[1] = 0x06; // GET_DESCRIPTOR
+        setup[2] = 0x00;
+        setup[3] = 0x22; // HID report
+        setup[4] = interface;
+        setup[6] = (length & 0xFF) as u8;
+        setup[7] = (length >> 8) as u8;
+        let moved = self.control(
+            device,
+            setup,
+            page_address(ptr::addr_of_mut!(DATA)),
+            length,
+            true,
+        )?;
+        Ok(moved as usize)
+    }
+
+    fn push_touch(&mut self, frame: TouchFrame) {
+        if self.touch_len as usize >= self.touch_frames.len() {
+            return;
+        }
+        let tail = (self.touch_head as usize + self.touch_len as usize) % self.touch_frames.len();
+        self.touch_frames[tail] = frame;
+        self.touch_len += 1;
+    }
+
+    fn pop_touch(&mut self) -> Option<TouchFrame> {
+        if self.touch_len == 0 {
+            return None;
+        }
+        let frame = self.touch_frames[self.touch_head as usize];
+        self.touch_head = (self.touch_head + 1) % self.touch_frames.len() as u8;
+        self.touch_len -= 1;
+        Some(frame)
     }
 
     fn request(

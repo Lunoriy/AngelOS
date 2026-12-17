@@ -1,6 +1,6 @@
 use alloc::vec::Vec;
 
-use super::{Axis, InputEvent, MinSize, OutputUi, WindowId, WindowManager, WmError};
+use super::{Axis, InputEvent, MinSize, OutputLayout, OutputUi, WindowId, WindowManager, WmError};
 use crate::gfx::{tokens, Compositor, Rect, Surface, OPAQUE};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,9 +80,12 @@ impl AppHost {
 
     pub fn route(&mut self, compositor: &mut Compositor,
         event: InputEvent) -> Result<Option<AppSurface>, WmError> {
-        let before = self.wm.active_workspace();
+        let before_workspace = self.wm.active_workspace();
+        let before_output = self.wm.active_output();
         let owner = self.wm.route_input(event)?;
-        if before != self.wm.active_workspace() || matches!(event, InputEvent::PointerPress { .. }) {
+        if before_workspace != self.wm.active_workspace()
+            || before_output != self.wm.active_output()
+            || matches!(event, InputEvent::PointerPress { .. }) {
             self.sync(compositor);
         }
         Ok(owner.and_then(|id| self.app(id)))
@@ -108,11 +111,78 @@ impl AppHost {
         Ok(())
     }
 
+    pub fn add_output(&mut self, compositor: &mut Compositor, id: u8,
+        rect: Rect) -> Result<(), WmError> {
+        let before = self.wm.clone();
+        self.wm.add_output(id, rect)?;
+        if !self.sync(compositor) {
+            self.wm = before;
+            self.sync(compositor);
+            return Err(WmError::NoSpace);
+        }
+        Ok(())
+    }
+
+    pub fn remove_output(&mut self, compositor: &mut Compositor, id: u8) -> Result<(), WmError> {
+        let before = self.wm.clone();
+        self.wm.remove_output(id)?;
+        if !self.sync(compositor) {
+            self.wm = before;
+            self.sync(compositor);
+            return Err(WmError::NoSpace);
+        }
+        Ok(())
+    }
+
+    pub fn set_output_rect(&mut self, compositor: &mut Compositor, id: u8,
+        rect: Rect) -> Result<(), WmError> {
+        let before = self.wm.clone();
+        self.wm.set_output_rect(id, rect)?;
+        if !self.sync(compositor) {
+            self.wm = before;
+            self.sync(compositor);
+            return Err(WmError::NoSpace);
+        }
+        Ok(())
+    }
+
+    pub fn cycle_output(&mut self, compositor: &mut Compositor, forward: bool) -> Option<u8> {
+        let id = self.wm.cycle_output(forward)?;
+        self.sync(compositor);
+        Some(id)
+    }
+
+    fn layouts(&self) -> Option<Vec<OutputLayout>> {
+        let mut layouts = Vec::new();
+        for output in self.wm.outputs() {
+            layouts.push(self.wm.output_layout(output.id).ok()?);
+        }
+        Some(layouts)
+    }
+
+    fn canvas_size(&self) -> Option<(i32, i32)> {
+        let mut width = 0;
+        let mut height = 0;
+        for output in self.wm.outputs() {
+            width = width.max(output.rect.right());
+            height = height.max(output.rect.bottom());
+        }
+        if width <= 0 || height <= 0 { return None; }
+        Some((width, height))
+    }
+
     pub fn sync(&mut self, compositor: &mut Compositor) -> bool {
-        let Ok(layout) = self.wm.layout() else { return false; };
+        let Some((width, height)) = self.canvas_size() else { return false; };
+        if compositor.width() != width || compositor.height() != height {
+            if !compositor.set_canvas(width, height) { return false; }
+        }
+        let Some(layouts) = self.layouts() else { return false; };
         for app in &self.apps {
             let Some(window) = self.wm.window(app.id) else { return false; };
-            let Some(rect) = layout.rect(app.id) else {
+            let rect = self.wm.window_output(app.id)
+                .and_then(|output| layouts.iter().find(|layout| layout.output == output))
+                .and_then(|layout| layout.rect(app.id).map(|rect| (layout, rect)));
+            let Some((layout, rect)) = rect else {
                 if let Some(surface) = compositor.surface_mut(app.surface) { surface.visible = false; }
                 continue;
             };
@@ -141,11 +211,13 @@ impl AppHost {
 
     pub fn draw<F>(&mut self, compositor: &mut Compositor, mut paint: F)
     where F: FnMut(AppKind, WindowId, Rect, bool, &mut Surface) {
-        let Ok(layout) = self.wm.layout() else { return; };
-        for app in &self.apps {
-            let Some(rect) = layout.rect(app.id) else { continue; };
-            if let Some(surface) = compositor.surface_mut(app.surface) {
-                paint(app.kind, app.id, rect, layout.focused == Some(app.id), surface);
+        let Some(layouts) = self.layouts() else { return; };
+        for layout in &layouts {
+            for app in &self.apps {
+                let Some(rect) = layout.rect(app.id) else { continue; };
+                if let Some(surface) = compositor.surface_mut(app.surface) {
+                    paint(app.kind, app.id, rect, layout.focused == Some(app.id), surface);
+                }
             }
         }
     }

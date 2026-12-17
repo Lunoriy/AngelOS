@@ -1,3 +1,5 @@
+use alloc::vec::Vec;
+
 use super::{OutputLayout, WindowManager, WORKSPACES};
 use crate::gfx::{tokens, Compositor, Rect, OPAQUE};
 
@@ -18,8 +20,8 @@ pub struct OutputUi {
     surface: u32,
     width: i32,
     height: i32,
-    last_layout: Option<OutputLayout>,
-    last_occupied: [bool; WORKSPACES],
+    last_layouts: Vec<OutputLayout>,
+    last_occupied: Vec<[bool; WORKSPACES]>,
 }
 
 impl OutputUi {
@@ -30,46 +32,66 @@ impl OutputUi {
         let layer = compositor.surface_mut(surface)?;
         layer.z = BAR_Z;
         layer.opacity = OPAQUE;
-        Some(Self { surface, width, height, last_layout: None,
-            last_occupied: [false; WORKSPACES] })
+        Some(Self { surface, width, height,
+            last_layouts: Vec::new(), last_occupied: Vec::new() })
     }
 
     pub fn surface(&self) -> u32 { self.surface }
 
     pub fn paint(&mut self, wm: &WindowManager, compositor: &mut Compositor) -> bool {
-        if wm.output().width != self.width || wm.output().height != self.height
-            || compositor.width() != self.width || compositor.height() != self.height {
-            return false;
+        if compositor.width() != self.width || compositor.height() != self.height {
+            let width = compositor.width();
+            let height = compositor.height();
+            if !compositor.resize_surface(self.surface, width, height) { return false; }
+            if let Some(layer) = compositor.surface_mut(self.surface) {
+                layer.z = BAR_Z;
+                layer.opacity = OPAQUE;
+            }
+            self.width = width;
+            self.height = height;
+            self.last_layouts.clear();
+            self.last_occupied.clear();
         }
-        let Ok(layout) = wm.layout() else { return false; };
-        let occupied = core::array::from_fn(|index| {
-            let workspace = wm.workspace(index as u8 + 1).expect("workspace number");
-            workspace.tree.root.is_some() || !workspace.floats.is_empty()
-        });
-        if self.last_layout.as_ref() == Some(&layout) && self.last_occupied == occupied {
+        let mut layouts = Vec::new();
+        let mut occupied = Vec::new();
+        for output in wm.outputs() {
+            let Ok(layout) = wm.output_layout(output.id) else { return false; };
+            let mut flags = [false; WORKSPACES];
+            for index in 0..WORKSPACES {
+                let workspace = output.workspaces[index].clone();
+                flags[index] = workspace.tree.root.is_some() || !workspace.floats.is_empty();
+            }
+            layouts.push(layout);
+            occupied.push(flags);
+        }
+        if self.last_layouts == layouts && self.last_occupied == occupied {
             return true;
         }
         let Some(surface) = compositor.surface_mut(self.surface) else { return false; };
         surface.pixels.fill(0);
-        surface.fill_rect(layout.bar, tokens::TOPBAR);
-        surface.fill_rect(Rect::new(0, layout.bar.bottom() - 1, self.width, 1), tokens::RULE);
-        for number in 1..=WORKSPACES {
-            let x = 8 + (number as i32 - 1) * 28;
-            if x + 28 > self.width { break; }
-            let occupied = occupied[number - 1];
-            let ink = if number as u8 == layout.workspace { tokens::PRIMARY }
-                else if occupied { tokens::SECONDARY } else { tokens::DISABLED };
-            draw_digit(surface, number - 1, x + 11, 8, ink);
-            if occupied {
-                surface.fill_rect(Rect::new(x + 12, 25, 3, 3), ink);
+        for (layout_index, layout) in layouts.iter().enumerate() {
+            let bar = layout.bar;
+            surface.fill_rect(bar, tokens::TOPBAR);
+            surface.fill_rect(Rect::new(bar.x, bar.bottom() - 1, bar.width, 1), tokens::RULE);
+            let flags = &occupied[layout_index];
+            for number in 1..=WORKSPACES {
+                let x = bar.x + 8 + (number as i32 - 1) * 28;
+                if x + 28 > bar.right() { break; }
+                let occupied = flags[number - 1];
+                let ink = if number as u8 == layout.workspace { tokens::PRIMARY }
+                    else if occupied { tokens::SECONDARY } else { tokens::DISABLED };
+                draw_digit(surface, number - 1, x + 11, bar.y + 8, ink);
+                if occupied {
+                    surface.fill_rect(Rect::new(x + 12, bar.y + 25, 3, 3), ink);
+                }
+                if number as u8 == layout.workspace {
+                    surface.fill_rect(Rect::new(x, bar.y + 30, 28, 2), tokens::FOCUS);
+                }
             }
-            if number as u8 == layout.workspace {
-                surface.fill_rect(Rect::new(x, 30, 28, 2), tokens::FOCUS);
-            }
+            paint_boundaries(surface, layout);
         }
-        paint_boundaries(surface, &layout);
         surface.invalidate_all();
-        self.last_layout = Some(layout);
+        self.last_layouts = layouts;
         self.last_occupied = occupied;
         true
     }

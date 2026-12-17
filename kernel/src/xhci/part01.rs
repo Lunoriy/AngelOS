@@ -23,6 +23,7 @@ use crate::paging;
 use crate::pci;
 use self::usb_block::Geometry;
 use self::usb_class::{classify, DeviceClass, HidInterface, MscInterface, Role};
+use crate::hid_report::{self, Decoded, Kind as ReportKind, ReportLayout, TouchFrame, TouchGeometry};
 use self::usb_endpoints::{Kind, Table, MAX_DEVICES, NO_DEVICE};
 use self::usb_hotplug::{
     arm_after_connect, event_port, plan_connect, plan_disconnect, port_action, slot_target,
@@ -31,8 +32,8 @@ use self::usb_hotplug::{
 use self::usb_msc::{Exchange, Link};
 use crate::xhci_core::{
     command_completion, command_ring_crcr, command_trb_control, decode_mouse_report,
-    event_trb_ready, register_window_bytes, wait_until, Consumer, Deadline, Decoder, MouseEvent,
-    MouseQueue, Ring, PORT_BASE, PORT_STRIDE, REPORT_BYTES,
+    event_trb_ready, register_window_bytes, wait_until, AbsPointer, AbsQueue, Consumer, Deadline,
+    Decoder, MouseEvent, MouseQueue, Ring, PORT_BASE, PORT_STRIDE, REPORT_BYTES,
 };
 
 
@@ -127,6 +128,10 @@ const EP0_TRBS: u16 = 32;
 const EPIN_TRBS: u16 = 16;
 const MSC_TRBS: u16 = 32;
 const REPORT_BUFFERS: usize = 4;
+/// Stride of one report buffer inside the per-device report page. Boot
+/// reports use 8 bytes; a report-protocol pointer or touch report can use up
+/// to this many bytes.
+const REPORT_STRIDE: usize = 64;
 const MAX_SCRATCHPAD: usize = 8;
 
 const RESET_TIMEOUT_US: u64 = 100_000;

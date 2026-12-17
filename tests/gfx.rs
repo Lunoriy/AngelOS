@@ -721,3 +721,80 @@ fn damage_and_grayscale_oracles_cover_overlapping_glass() {
     compositor.surface_mut(lower).unwrap().put(15, 15, gfx::tokens::PRIMARY);
     assert_frame_oracles(&mut compositor, &before);
 }
+
+#[test]
+fn two_independent_outputs_receive_only_their_own_region() {
+    let mut compositor = Compositor::new(2304, 800, BACKGROUND).unwrap();
+    let mut left = vec![0xDEAD_BEEFu32; 1280 * 800];
+    let mut right = vec![0xBEEF_CAFEu32; 1032 * 768]; // padded stride, format 0
+    let left_target = gfx::Framebuffer {
+        base: left.as_mut_ptr() as u64,
+        stride: 1280,
+        format: 1,
+        mask: [0; 3],
+    };
+    let right_target = gfx::Framebuffer {
+        base: right.as_mut_ptr() as u64,
+        stride: 1032,
+        format: 0,
+        mask: [0; 3],
+    };
+    let outputs = [
+        gfx::Scanout { rect: Rect::new(0, 0, 1280, 800), target: left_target },
+        gfx::Scanout { rect: Rect::new(1280, 0, 1024, 768), target: right_target },
+    ];
+    assert!(compositor.configure_outputs(&outputs));
+    assert_eq!(compositor.outputs().len(), 2);
+    assert_eq!(compositor.width(), 2304);
+    assert_eq!(compositor.height(), 800);
+
+    let a = compositor.add_surface(1280, 800).unwrap();
+    let b = compositor.add_surface(1024, 768).unwrap();
+    {
+        let sa = compositor.surface_mut(a).unwrap();
+        sa.x = 0;
+        sa.y = 0;
+        sa.fill_rect(Rect::new(0, 0, 1280, 800), 0xFF11_2233);
+    }
+    {
+        let sb = compositor.surface_mut(b).unwrap();
+        sb.x = 1280;
+        sb.y = 0;
+        sb.fill_rect(Rect::new(0, 0, 1024, 768), 0xFF44_5566);
+    }
+    assert!(compositor.compose() > 0);
+    let presented = compositor.present();
+    assert_eq!(presented, 1280 * 800 + 1024 * 768);
+    // Left output: every pixel, no padding in its stride.
+    assert_eq!(left[0], 0xFF11_2233);
+    assert_eq!(left[1280 * 799 + 1279], 0xFF11_2233);
+    assert!(left.iter().all(|pixel| *pixel == 0xFF11_2233));
+    // Right output: BGR memory layout (format 0), padded columns untouched.
+    assert_eq!(right[0], gfx::encode_pixel(0, 0xFF44_5566));
+    assert_eq!(right[767 * 1032 + 1023], gfx::encode_pixel(0, 0xFF44_5566));
+    for y in 0..768 {
+        for x in 1024..1032 {
+            assert_eq!(right[y * 1032 + x], 0xBEEF_CAFE, "padding at {},{}", x, y);
+        }
+    }
+
+    // A change confined to the right output leaves the left buffer alone.
+    {
+        let sb = compositor.surface_mut(b).unwrap();
+        sb.fill_rect(Rect::new(10, 10, 20, 20), 0xFFFF_FFFF);
+    }
+    assert!(compositor.compose() > 0);
+    assert_eq!(compositor.present(), 20 * 20);
+    assert_eq!(right[10 * 1032 + 10], gfx::encode_pixel(0, 0xFFFF_FFFF));
+    assert!(left.iter().all(|pixel| *pixel == 0xFF11_2233));
+
+    // Removing the second output shrinks the canvas and rejects an empty set.
+    assert!(compositor.configure_outputs(&outputs[..1]));
+    assert_eq!(compositor.width(), 1280);
+    assert_eq!(compositor.outputs().len(), 1);
+    assert!(!compositor.configure_outputs(&[]));
+    assert!(!compositor.configure_outputs(&outputs[..1].iter().copied().map(|o| gfx::Scanout {
+        rect: Rect::new(-1, 0, o.rect.width, o.rect.height),
+        target: o.target,
+    }).collect::<Vec<_>>()));
+}

@@ -242,6 +242,33 @@ pub fn run(args: &[&str], sink: &mut dyn fmt::Write) -> fmt::Result {
                 ),
             }
         }
+        "output" => platform::output_info(sink),
+        "mode" => {
+            let id = args.get(1).and_then(|value| value.parse::<u8>().ok());
+            let width = args.get(2).and_then(|value| value.parse::<i32>().ok());
+            let height = args.get(3).and_then(|value| value.parse::<i32>().ok());
+            let (Some(id), Some(width), Some(height)) = (id, width, height) else {
+                return writeln!(
+                    sink,
+                    "[gfx] usage        gfx mode <output> <width> <height>  (native bochs-display mode switch)"
+                );
+            };
+            match crate::gfx::desktop::set_output_mode(id, width, height) {
+                Ok((old, new, rect)) => writeln!(
+                    sink,
+                    "[gfx] mode         output {} {}x{} -> {}x{} at {},{} | bochs-display readback ok | active output {}",
+                    id,
+                    old.width,
+                    old.height,
+                    new.width,
+                    new.height,
+                    rect.x,
+                    rect.y,
+                    crate::gfx::desktop::active_output().unwrap_or(0)
+                ),
+                Err(error) => writeln!(sink, "[gfx] mode         output {} {}x{} refused: {}", id, width, height, error),
+            }
+        }
         "selftest" => {
             let (checks, failures) = self_test();
             writeln!(
@@ -254,7 +281,7 @@ pub fn run(args: &[&str], sink: &mut dyn fmt::Write) -> fmt::Result {
         }
         other => writeln!(
             sink,
-            "[gfx] usage        gfx [info|stat|demo|move <dx> <dy>|pixel <x> <y>|selftest]  (got '{}')",
+            "[gfx] usage        gfx [info|stat|demo|move <dx> <dy>|pixel <x> <y>|output|mode <id> <w> <h>|selftest]  (got '{}')",
             other
         ),
     }
