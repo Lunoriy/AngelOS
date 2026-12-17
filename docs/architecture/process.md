@@ -1,6 +1,14 @@
 # Processes
 
-Read from commit `e091c09`. Line numbers refer to that tree.
+> **Ring-3 userland note.** The shell command `run <name>` starts a Ring-3 ELF
+> from the boot volume, the built-in set or the VFS, waits for it and prints
+> its exit status. A ring-3 page fault, general protection fault or other
+> handled exception terminates only that process (`[user] fault ... reason=...`)
+> and the shell continues; `R3FAULT.ELF` and `R3PRIV.ELF` prove this in QEMU
+> with `scripts/ring3-proof.sh`. The pure page-table flags, kernel-PDPT clone
+> and user-pointer range rules live in `kernel/src/ring3.rs` with host tests in
+> `tests/ring3_userland.rs`. The line-by-line notes below read from commit
+> `e091c09`.
 
 A process is an identity, a page root, credentials and an exit code. It is not a
 scheduled object: the scheduler owns the thread, and one user process has
