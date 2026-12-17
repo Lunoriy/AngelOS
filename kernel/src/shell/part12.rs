@@ -742,6 +742,15 @@ fn execute(text: &str) {
             }
             _ => crate::kprintln!("[video] usage       video [demo|bad|malformed|drop|lowmem|crash|attack|pause|resume|stat|mp4 <path|boot>|stop]"),
         },
+        "run" => {
+            let name = args.first().copied().unwrap_or("");
+            if name.is_empty() {
+                crate::kprintln!("[run] usage      run <name>  (boot-volume ELF, built-in image or VFS path)");
+            } else {
+                let account = users::shell_account();
+                let _ = user::run_command(name, account.uid, account.gid);
+            }
+        }
         "linux-run" => command_linux_run(args),
         "users" => command_users(args),
         "ps" => command_ps(),
