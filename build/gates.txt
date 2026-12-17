@@ -1,24 +1,15 @@
-branch=p7-browser-b4-web2
-base=805fab149af00b8663ceef825074bccb30444614
+branch=ci/dom2-transfer
+base=2df8f89bd374a3ca06cdfa22f89e449b0fce57ca
 reapply=false
-Switched to a new branch 'integrate/p7-browser-b4-web2'
+Switched to a new branch 'integrate/ci/dom2-transfer'
 M	build/gates.txt
-branch 'integrate/p7-browser-b4-web2' set up to track 'origin/main'.
+branch 'integrate/ci/dom2-transfer' set up to track 'origin/main'.
 checkout code=0
-Auto-merging CHANGELOG.md
-CONFLICT (content): Merge conflict in CHANGELOG.md
-Automatic merge failed; fix conflicts and then commit the result.
-merge code=1
-unmerged: CHANGELOG.md
+Automatic merge went well; stopped before committing as requested
+merge code=0
+unmerged: 
 main.rs: no conflict
-md union CHANGELOG.md code=0
 commit code=0
-head is now 5d17b79
-5d17b79 Browser B4 part 2: render real HTTPS sites
-stage gates
-gate check=0 build=0 docs=0 smoke=0
-stage record
-stage prep
-stage gates
-gate check=0 build=0 docs=0 smoke=0
+head is now d96c25e
+d96c25e Browser B4 DOM2: publish source branch from bundle
 stage record
