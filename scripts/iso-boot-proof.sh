@@ -335,8 +335,10 @@ try:
                 scan = len(text)
                 login_stage = "prompt"
         match = prompt_re.search(text)
-        if match and login_stage in ("prompt", "boot", "login") and marker_seen and escape_count:
+        if match and login_stage in ("prompt", "boot", "login") and marker_seen:
             # A prompt only appears after login; require Welcome or a fresh prompt.
+            # Some fast boots show the login screen before the Files-window
+            # Escape keys are sent, so do not require an Escape count here.
             if "Welcome, root." in text or "angelos login: " not in text:
                 shell_at = time.monotonic() - started
                 prompt = match.group(0)
@@ -572,7 +574,11 @@ COMMIT="${GITHUB_SHA:-$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unknow
     echo "sha256     $HASH"
     echo "firmware   $OVMF_CODE"
     echo "qemu       $ANGEL_QEMU"
-    echo "signed     no: no release signing key is available to this workflow"
+    if [ -f "$ISO.minisig" ] && [ -f "$ISO.sha256" ]; then
+        echo "signed     yes: detached minisign signature and checksum next to the ISO"
+    else
+        echo "signed     no: no detached signature next to the ISO"
+    fi
     echo
     echo "[cdrom: QEMU -cdrom, no disk, write refused]"
     cat "$OUT/cdrom.txt"

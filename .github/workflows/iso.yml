@@ -5,11 +5,10 @@ name: iso
 # dd keeps a file across a reboot, and upload the ISO, its checksum, the serial
 # logs, the shell screenshots, iso-layout.txt and proof.txt as one artifact.
 #
-# The ISO is not signed: no release signing key is available to this workflow.
-#
-# TODO(WP-71-ISO): when the release signing key is available as a protected
-# secret, add a signature step (the same key and format as releases) and upload
-# the matching public key next to the ISO. Do not generate a throwaway key here.
+# When the ANGELOS_SIGN_KEY secret holds the minisign private key, the job runs
+# scripts/release-iso.sh to sign and verify the ISO and uploads the .minisig
+# file and public key next to it. Without the secret it builds an unsigned ISO
+# with scripts/make-iso.sh and says so. Never generate a throwaway key here.
 
 on:
   workflow_dispatch:
@@ -21,7 +20,11 @@ on:
     paths:
       - '.github/workflows/iso.yml'
       - 'scripts/make-iso.sh'
+      - 'scripts/release-iso.sh'
+      - 'scripts/sign-release.sh'
+      - 'scripts/verify-release.sh'
       - 'scripts/iso-boot-proof.sh'
+      - 'docs/keys/**'
       - 'scripts/make-image.sh'
       - 'scripts/build.sh'
       - 'scripts/build-user.sh'
@@ -89,15 +92,28 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            python3-pil gcc g++ parted dosfstools mtools xorriso \
+            python3-pil gcc g++ parted dosfstools mtools xorriso minisign \
             qemu-system-x86 ovmf
 
-      - name: build the hybrid ISO
+      - name: build the hybrid ISO (sign and verify when the key is configured)
         id: build
         timeout-minutes: 35
+        env:
+          ANGELOS_SIGN_KEY_DATA: ${{ secrets.ANGELOS_SIGN_KEY }}
         run: |
           set -euo pipefail
-          timeout 1800s bash scripts/make-iso.sh
+          if [ -n "${ANGELOS_SIGN_KEY_DATA:-}" ]; then
+            key="$(mktemp "${RUNNER_TEMP:-/tmp}/angelos-release.XXXXXX.key")"
+            chmod 600 "$key"
+            trap 'rm -f "$key"' EXIT
+            printf '%s\n' "$ANGELOS_SIGN_KEY_DATA" >"$key"
+            ANGELOS_SIGN_KEY="$key" timeout 1800s bash scripts/release-iso.sh
+            rm -f "$key"
+            trap - EXIT
+          else
+            echo "::warning::ANGELOS_SIGN_KEY is not set; building an unsigned ISO"
+            timeout 1800s bash scripts/make-iso.sh
+          fi
 
       - name: check the ISO layout
         timeout-minutes: 2
@@ -155,7 +171,11 @@ jobs:
               echo '```'
               echo
             fi
-            echo "Signed: no. No release signing key is available in this repository, so the ISO is unsigned and no public key is published with it."
+            if ls dist/AngelOS-*-x86_64.iso.minisig >/dev/null 2>&1; then
+              echo "Signed: yes. Detached minisign signature next to the ISO; public key docs/keys/angelos-release.pub (key ID 528903C2D3F6CC92)."
+            else
+              echo "Signed: no. The ANGELOS_SIGN_KEY secret is not configured, so this ISO is unsigned."
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: upload the ISO and the boot proof
@@ -166,7 +186,9 @@ jobs:
           name: angelos-iso
           path: |
             dist/AngelOS-*-x86_64.iso
+            dist/AngelOS-*-x86_64.iso.minisig
             dist/AngelOS-*-x86_64.iso.sha256
+            dist/angelos-release.pub
             dist/SHA256SUMS
             dist/iso-layout.txt
             dist/serial.log

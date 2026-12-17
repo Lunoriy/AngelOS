@@ -44,6 +44,33 @@ Layout: GPT, a FAT32 EFI System Partition labelled `ANGELOS`
 `EFI/BOOT/KERNEL.ELF` (`scripts/make-image.sh:82`-`83`), then an `AngelData`
 partition (`scripts/make-image.sh:74`) for the persistent store.
 
+## ISO release
+
+`bash scripts/release-iso.sh` (or `make release-iso`) builds the hybrid UEFI ISO
+from `main`, adds `README.md` and `LICENSE` when present, writes the SHA-256
+checksum, signs the ISO with the project Ed25519 minisign key and verifies the
+result. The private key is read from `keys/angelos/angelos-release.key` (ignored
+by git) or from `ANGELOS_SIGN_KEY`. Output in `dist/`:
+
+```
+AngelOS-<version>-x86_64.iso
+AngelOS-<version>-x86_64.iso.minisig
+AngelOS-<version>-x86_64.iso.sha256
+SHA256SUMS
+angelos-release.pub
+iso-layout.txt
+```
+
+Verify a downloaded or built ISO with:
+
+```
+bash scripts/verify-release.sh dist/AngelOS-<version>-x86_64.iso
+```
+
+It checks the checksum and the signature against `docs/keys/angelos-release.pub`
+(key ID `528903C2D3F6CC92`). The signing workflow, key policy and limits are in
+[`../SIGNING.md`](../SIGNING.md) and [`../ISO.md`](../ISO.md).
+
 ## The checksum file
 
 Two files, two names, two formats. This matters when you verify a build.
@@ -134,7 +161,8 @@ NVRAM boot entry, so the firmware must use the removable-media fallback path
 
 ## Limits
 
-- No signature and no Secure Boot support. The only supported state is Secure
+- The ISO has a detached minisign release signature, but there is no Secure
+  Boot support; the loader is not signed and the only supported state is Secure
   Boot disabled.
 - x86-64 only. The loader, the installer and the kernel are all
   `x86_64-unknown-uefi` / `x86_64-unknown-none` artifacts.

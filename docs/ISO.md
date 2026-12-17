@@ -24,7 +24,9 @@ holds:
 | File | Purpose |
 | --- | --- |
 | `AngelOS-<version>-x86_64.iso` | the hybrid ISO |
-| `AngelOS-<version>-x86_64.iso.sha256` | digest only, for a quick comparison |
+| `AngelOS-<version>-x86_64.iso.minisig` | detached Ed25519 minisign signature (when the signing secret is configured) |
+| `AngelOS-<version>-x86_64.iso.sha256` | checksum: `sha256sum -c` format when signed, digest only for an unsigned `make-iso.sh` build |
+| `angelos-release.pub` | public key for the release signature |
 | `SHA256SUMS` | `sha256sum -c` format |
 | `iso-layout.txt` | GPT partitions, the `AngelData` label and size, and the El Torito boot entry |
 | `proof.txt` | ISO size, hash, boot times and the three QEMU + OVMF results |
@@ -147,7 +149,8 @@ size       17.0 MiB (34816 sectors x 512 bytes)
 
 A CD-ROM drive reads the El Torito entry. A USB stick written with `dd` is
 seen as a disk, and UEFI firmware reads the GPT and finds the EFI System
-Partition. The ISO tree itself only contains a short `README.TXT`.
+Partition. The ISO tree contains a short `README.TXT`, plus `README.md` and
+`LICENSE` when those files exist in the repository.
 
 The build needs Rust with the `x86_64-unknown-none` and `x86_64-unknown-uefi`
 targets, `gcc`, `g++`, `python3` with Pillow, `parted`, `dosfstools`, `mtools`,
@@ -158,16 +161,20 @@ sudo apt-get install -y --no-install-recommends \
     python3-pil gcc g++ parted dosfstools mtools xorriso util-linux
 ```
 
-Then run:
+Then run the release command:
 
 ```
-bash scripts/make-iso.sh
+bash scripts/release-iso.sh
 bash scripts/iso-boot-proof.sh dist/AngelOS-<version>-x86_64.iso
 ```
 
-The scripts write the ISO and checksums to `dist/` and remove the temporary
-FAT image, AngelData image and ISO tree under `build/` when they finish. The
-checksum files are written by:
+`scripts/release-iso.sh` runs `scripts/make-iso.sh`, signs the ISO with
+`scripts/sign-release.sh` and checks the result with `scripts/verify-release.sh`.
+It needs the minisign private key at `keys/angelos/angelos-release.key` (ignored
+by git) or at the path in `ANGELOS_SIGN_KEY`. The private key is not in this
+repository. An unsigned ISO can still be built with `bash scripts/make-iso.sh`.
+
+For an unsigned `make-iso.sh` run, the checksum files are written by:
 
 ```
 cd dist
@@ -346,24 +353,41 @@ Compare the printed value with the `SHA256SUMS` file in the same artifact.
 Windows `certutil -hashfile AngelOS-<version>-x86_64.iso SHA256` prints the
 same digest.
 
-### Signature
+### Build, sign and verify
 
-There is no signature to check yet. No release signing key exists in this
-repository or in its Actions secrets, and the existing release workflow does
-not sign either. The `iso` workflow therefore signs nothing and publishes no
-`.asc` file or public key. Do not trust a signature or key from anywhere else.
-
-When a release signing key is configured, the check will use the public key
-published next to the ISO and the same armored detached signature as the
-releases:
+A signed release ISO comes from one command on the release machine, with the
+private key at `keys/angelos/angelos-release.key` or in `ANGELOS_SIGN_KEY`:
 
 ```
-gpg --import AngelOS-release-key.asc
-gpg --verify AngelOS-<version>-x86_64.iso.asc AngelOS-<version>-x86_64.iso
+bash scripts/release-iso.sh
 ```
 
-The workflow carries one TODO for that step. Until it is done, verify the
-checksum only and remember that the download is unsigned.
+It writes `dist/AngelOS-<version>-x86_64.iso`, its detached Ed25519 minisign
+signature `.minisig`, its `.sha256` checksum and `dist/angelos-release.pub`.
+The private key is never copied to `dist/` and is ignored by git. The `iso`
+workflow runs the same script when the `ANGELOS_SIGN_KEY` secret is configured;
+without that secret it builds an unsigned ISO and says so.
+
+To verify an ISO, its signature and its checksum:
+
+```
+bash scripts/verify-release.sh dist/AngelOS-<version>-x86_64.iso
+```
+
+The script checks the SHA-256, then runs `minisign -V` with
+`docs/keys/angelos-release.pub` (key ID `528903C2D3F6CC92`). The same checks by
+hand:
+
+```
+(cd dist && sha256sum -c AngelOS-<version>-x86_64.iso.sha256)
+minisign -V -p docs/keys/angelos-release.pub \
+    -x dist/AngelOS-<version>-x86_64.iso.minisig \
+    -m dist/AngelOS-<version>-x86_64.iso
+```
+
+The signature proves that the ISO bytes match the project release key. It does
+not enable Secure Boot: the loader and kernel are still not signed for UEFI
+firmware. See [Signing releases](SIGNING.md) for the key policy and limits.
 
 ## Write the ISO to a USB stick
 
@@ -415,9 +439,9 @@ device, but Rufus in DD mode is the simpler path.
 
 ## What it does not do yet
 
-- **Not signed and no Secure Boot.** No release key is available to the
-  workflow, so there is no `.asc` signature and no public key. The loader and
-  kernel are unsigned, so Secure Boot must be disabled in firmware.
+- **No Secure Boot.** The ISO has a detached minisign signature when the
+  release key is available, but the loader and kernel are not signed for UEFI
+  Secure Boot. Secure Boot must stay disabled in firmware.
 - **Not proven on physical firmware.** The boot proof runs under QEMU with
   OVMF. No physical UEFI machine has booted this ISO yet. Real hardware still
   needs a test for GOP modes, memory map layout, the fixed kernel load address

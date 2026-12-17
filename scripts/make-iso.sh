@@ -131,10 +131,16 @@ AngelOS! $VERSION x86_64 hybrid UEFI ISO
 Write the .iso file to a USB stick with dd, or attach it as a CD-ROM.
 The FAT16 EFI boot image is appended to the image and exposed as both a GPT
 EFI System Partition and an El Torito EFI boot image.
-Secure Boot must be off. The loader and kernel are not signed.
-The AngelData partition is not present in this ISO, so the persistent store is
-not available when the machine boots from it.
+The AngelData partition is appended to the image. On a CD-ROM it is read-only;
+a USB stick written with dd keeps files across reboots.
+Secure Boot must be off: the loader and kernel are not signed by UEFI tools.
+An ISO release signature covers the .iso file, not Secure Boot.
 EOF
+for doc in README.md LICENSE; do
+    if [ -f "$ROOT/$doc" ]; then
+        cp "$ROOT/$doc" "$ISO_ROOT/$doc"
+    fi
+done
 
 # One FAT image, two views of it:
 #   -append_partition 2 0xef  puts it in the GPT as an EFI System Partition
@@ -313,6 +319,6 @@ echo "[iso] output  $ISO"
 echo "[iso] bytes   $BYTES ($MIB MiB)"
 echo "[iso] sha256  $HASH"
 echo "[iso] layout  $DIST/iso-layout.txt"
-echo "[iso] signed  no: no release signing key is available to this workflow"
+echo "[iso] signed  no: make-iso.sh builds unsigned; use scripts/release-iso.sh to sign and verify"
 echo "[iso] write   sudo dd if=$ISO of=/dev/sdX bs=4M status=progress oflag=sync"
 echo "[iso] note    Secure Boot must be off; the loader is not signed."
