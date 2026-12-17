@@ -21,7 +21,12 @@ if ! . "$ROOT/scripts/emulator-env.sh"; then
     exit 1
 fi
 
+# The Firefox proof uses the same login and prompt handling with a GPT ESP.
+DISK="${1:-}"
 OUT="$ROOT/build/linux-probe-proof"
+if [ -n "$DISK" ]; then
+    OUT="$ROOT/build/firefox-proof"
+fi
 LOG="$OUT/serial.log"
 CLEAN="$OUT/serial-clean.log"
 MON="$OUT/monitor.sock"
@@ -44,7 +49,7 @@ rm -f "$MON" "$VARS" "$LOG" "$CLEAN"
 cp -f "$OVMF_VARS" "$VARS"
 
 set +e
-python3 - "$ROOT" "$LOG" "$MON" "$VARS" "$ANGEL_QEMU" "$OVMF_CODE" <<'PY'
+python3 - "$ROOT" "$LOG" "$MON" "$VARS" "$ANGEL_QEMU" "$OVMF_CODE" "$DISK" <<'PY'
 import pathlib
 import re
 import socket
@@ -52,7 +57,8 @@ import subprocess
 import sys
 import time
 
-root, log_path, mon_path, vars_fd, qemu, ovmf_code = sys.argv[1:7]
+root, log_path, mon_path, vars_fd, qemu, ovmf_code, disk = sys.argv[1:]
+drive = "format=raw,file=" + (disk or "fat:rw:" + root + "/build/esp")
 boot_wait = 120.0
 log_file = open(log_path, "wb")
 command = [
@@ -69,7 +75,7 @@ command = [
     "-no-reboot",
     "-drive", "if=pflash,format=raw,readonly=on,file=" + ovmf_code,
     "-drive", "if=pflash,format=raw,file=" + vars_fd,
-    "-drive", "format=raw,file=fat:rw:" + root + "/build/esp",
+    "-drive", drive,
     "-monitor", "unix:" + mon_path + ",server=on,wait=off",
 ]
 vm = subprocess.Popen(
@@ -141,7 +147,6 @@ def serial():
 monitor = Monitor(mon_path)
 started = time.monotonic()
 marker_at = None
-files_closed = False
 login_step = 0
 serial_offset = 0
 command_sent = False
@@ -183,7 +188,17 @@ commands = (
     ("linux-run /system/bin/linux-probe", base_required),
     ("linux-run /system/bin/linux-probe mmap", mmap_required),
 )
-all_required = base_required + mmap_required
+if disk:
+    commands = (
+        ("browser firefox --headless --version", (
+            "[firefox] ELF entry",
+            "entering /lib64/ld-linux-x86-64.so.2",
+            "firefox: error while loading shared libraries: libstdc++.so.6",
+            "exited with status 127",
+        )),
+        ("echo firefox-proof-shell-ok", ("\nfirefox-proof-shell-ok\n",)),
+    )
+all_required = tuple(marker for _, markers in commands for marker in markers)
 
 try:
     while True:
@@ -206,16 +221,6 @@ try:
                     vm.stdin.write(keys)
                     vm.stdin.flush()
                 login_step += 1
-        if login_step == len(login_steps) and not files_closed:
-            # The Files window opens after login and waits for Escape; close
-            # it so the shell can print its prompt.
-            try:
-                vm.stdin.write(b"\x1b")
-                vm.stdin.flush()
-            except (BrokenPipeError, ValueError) as error:
-                reason = "could not close the Files window: %s" % error
-                break
-            files_closed = True
         if login_step == len(login_steps) and not command_sent:
             match = prompt_re.search(text, serial_offset)
             if match:
@@ -234,6 +239,15 @@ try:
                 command_index += 1
                 command_sent = False
             else:
+                if disk:
+                    # Wait for the terminal to present the result before capture.
+                    time.sleep(0.5)
+                    frame = pathlib.Path(log_path).with_name("firefox-loader.ppm")
+                    frame.unlink(missing_ok=True)
+                    monitor.run(f'screendump "{frame}"')
+                    from PIL import Image
+                    with Image.open(frame) as screenshot:
+                        screenshot.save(frame.with_suffix(".png"))
                 break
         if now - started > boot_wait:
             if marker_at is None:
@@ -287,27 +301,5 @@ if [ "$STATUS" -ne 0 ]; then
     fi
     exit "$STATUS"
 fi
-for marker in \
-    "linux-probe: hello" \
-    "linux-probe: pid=" \
-    "linux-probe: clock_gettime CLOCK_MONOTONIC" \
-    "linux-probe: write 20" \
-    "linux-probe: read 20" \
-    "linux-probe: lseek 0" \
-    "linux-probe: fstat size=20" \
-    "linux-probe: getdents64 / bytes=" \
-    "linux-probe: exit 0" \
-    "linux-probe: mmap private read " \
-    "linux-probe: mmap private write 1" \
-    "linux-probe: mmap file unchanged" \
-    "linux-probe: mmap shared write 1" \
-    "linux-probe: mmap file updated" \
-    "linux-probe: mmap exit 0" \
-    "[linux] /system/bin/linux-probe PASS"; do
-    if ! grep -qF -- "$marker" "$CLEAN"; then
-        echo "[linux-probe-proof] FAIL: missing serial marker: $marker" >&2
-        exit 1
-    fi
-done
 echo "[linux-probe-proof] serial log: $LOG"
 echo "[linux-probe-proof] PASS"

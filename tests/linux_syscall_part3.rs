@@ -553,3 +553,47 @@ fn gettid_tgkill_futex_and_sched_yield_dispatch() {
         Outcome::Return(-EFAULT)
     );
 }
+
+fn pie_fixture(interpreter_path: Option<&str>) -> Vec<u8> {
+    let mut image = vec![0; 512];
+    image[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+    image[16..18].copy_from_slice(&3u16.to_le_bytes());
+    image[18..20].copy_from_slice(&62u16.to_le_bytes());
+    image[24..32].copy_from_slice(&400u64.to_le_bytes());
+    image[32..40].copy_from_slice(&64u64.to_le_bytes());
+    image[52..54].copy_from_slice(&64u16.to_le_bytes());
+    image[54..56].copy_from_slice(&56u16.to_le_bytes());
+    image[56..58].copy_from_slice(&(2 + u16::from(interpreter_path.is_some())).to_le_bytes());
+    image[64..68].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+    image[68..72].copy_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
+    image[96..104].copy_from_slice(&512u64.to_le_bytes()); // p_filesz
+    image[104..112].copy_from_slice(&512u64.to_le_bytes()); // p_memsz
+    image[112..120].copy_from_slice(&4096u64.to_le_bytes()); // p_align
+    image[120..124].copy_from_slice(&2u32.to_le_bytes()); // PT_DYNAMIC
+    if let Some(path) = interpreter_path {
+        image[176..180].copy_from_slice(&3u32.to_le_bytes()); // PT_INTERP
+        image[184..192].copy_from_slice(&256u64.to_le_bytes()); // p_offset
+        image[208..216].copy_from_slice(&(path.len() as u64 + 1).to_le_bytes());
+        image[256..256 + path.len()].copy_from_slice(path.as_bytes());
+    }
+    image
+}
+
+#[test]
+fn explicit_pie_launch_validates_both_images_before_mapping() {
+    let executable = pie_fixture(Some(elf::LINUX_INTERPRETER_PATH));
+    let linker = pie_fixture(None);
+    assert_eq!(elf::validate(&executable), Err(elf::Error::NotStatic));
+    // This host test deliberately has no page allocator.
+    assert_eq!(elf::load_linux_pie(0, &executable, &linker).err(), Some(elf::Error::OutOfMemory));
+    assert_eq!(
+        elf::load_linux_pie(0, &executable, &executable).err(),
+        Some(elf::Error::Interpreter)
+    );
+    let unknown_loader = pie_fixture(Some("/lib/other-ld.so"));
+    assert_eq!(elf::load_linux_pie(0, &unknown_loader, &linker).err(), Some(elf::Error::Interpreter));
+
+    let mut out_of_range = executable;
+    out_of_range[104..112].copy_from_slice(&(1u64 << 30).to_le_bytes());
+    assert_eq!(elf::load_linux_pie(0, &out_of_range, &linker).err(), Some(elf::Error::BadAddress));
+}

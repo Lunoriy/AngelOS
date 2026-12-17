@@ -873,7 +873,11 @@ fn execute(text: &str, aliases: bool) -> Option<i64> {
         "rmdir" => command_rmdir(args),
         "write" => command_write(args),
         "cat" => command_cat(args),
-        "browser" => crate::browser::run_session(),
+        "browser" => match args.first() {
+            Some(&"firefox") => return Some(crate::user::run_firefox(&args[1..])),
+            _ => crate::browser::run_session(),
+        },
+        "firefox" => return Some(crate::user::run_firefox(args)),
         "edit" => command_edit(args),
         "rm" => command_rm(args),
         "cd" => return Some(command_cd(args)),

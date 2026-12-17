@@ -136,7 +136,7 @@ fn build_stack(
     }
     let bottom = map_stack(root, stack_top)?;
     if linux {
-        return build_linux_stack(root, stack_top, bottom, argv, envp);
+        return build_linux_stack(root, stack_top, bottom, argv, envp, None);
     }
     // Build strings and pointer tables at the bottom of the mapped stack, far
     // below the normal main frame. Placing them directly under the bootstrap
@@ -230,15 +230,19 @@ fn build_stack(
 }
 
 /// Standard x86-64 Linux initial stack: 16-byte aligned RSP points at argc,
-/// followed by argv pointers, NULL, envp pointers, NULL and one AT_NULL auxv
-/// pair. Strings sit below the frame in the Linux stack region.
+/// followed by argv pointers, NULL, envp pointers, NULL and the auxiliary
+/// vector. Interpreter launches also get the ELF metadata and AT_RANDOM.
 fn build_linux_stack(
     root: u64,
     stack_top: u64,
     bottom: u64,
     argv: &[&[u8]],
     envp: &[&[u8]],
+    image: Option<(&elf::LinuxImage, crate::permissions::Credentials)>,
 ) -> Option<u64> {
+    if argv.len() > MAX_ARGS || envp.len() > MAX_ARGS {
+        return None;
+    }
     let mut string_bytes = 0u64;
     for string in argv.iter().chain(envp.iter()) {
         if string.len() + 1 > MAX_ARG_BYTES {
@@ -246,7 +250,36 @@ fn build_linux_stack(
         }
         string_bytes = string_bytes.checked_add((string.len() + 1) as u64)?;
     }
-    let frame_words = 1 + (argv.len() + 1) + (envp.len() + 1) + 2;
+    let mut random_bytes = [0; 16];
+    let mut pairs = [(0u64, 0u64); 14];
+    let auxv = if let Some((image, creds)) = image {
+        if argv.is_empty()
+            || !crate::cpu::info().has(crate::cpu::F_RDRAND)
+            || !crate::browser::entropy(&mut random_bytes)
+        {
+            return None;
+        }
+        pairs = [
+            (3, image.phdr),                 // AT_PHDR
+            (4, image.phent),                // AT_PHENT
+            (5, image.phnum),                // AT_PHNUM
+            (6, memmap::PAGE_SIZE),          // AT_PAGESZ
+            (7, image.interpreter_base),     // AT_BASE
+            (9, image.entry),                // AT_ENTRY
+            (11, creds.uid as u64),          // AT_UID
+            (12, creds.uid as u64),          // AT_EUID
+            (13, creds.gid as u64),          // AT_GID
+            (14, creds.gid as u64),          // AT_EGID
+            (23, 0),                         // AT_SECURE (same real/effective IDs)
+            (25, stack_top - 16),            // AT_RANDOM
+            (31, stack_top - 16 - string_bytes), // AT_EXECFN (argv[0])
+            (0, 0),                          // AT_NULL
+        ];
+        &pairs[..]
+    } else {
+        &pairs[..1]
+    };
+    let frame_words = 1 + (argv.len() + 1) + (envp.len() + 1) + 2 * auxv.len();
     let frame_bytes = (frame_words * 8) as u64;
     let frame_span = (frame_bytes.checked_add(15)?) & !15;
     let stack_bytes = stack_top.checked_sub(bottom)?;
@@ -262,6 +295,9 @@ fn build_linux_stack(
     // frame sits below them, 16-byte aligned, so the program grows its stack
     // downward into the remaining mapped pages.
     let strings_end = stack_top.checked_sub(16)?;
+    if image.is_some() && !write_user(root, strings_end, &random_bytes) {
+        return None;
+    }
     let strings_start = strings_end.checked_sub(string_bytes)?;
     let frame_end = strings_start & !15;
     let frame_start = frame_end.checked_sub(frame_span)?;
@@ -316,13 +352,13 @@ fn build_linux_stack(
         return None;
     }
     pointer += 8;
-    // AT_NULL auxv pair.
-    if !write_user(root, pointer, &0u64.to_le_bytes()) {
-        return None;
-    }
-    pointer += 8;
-    if !write_user(root, pointer, &0u64.to_le_bytes()) {
-        return None;
+    for &(key, value) in auxv {
+        if !write_user(root, pointer, &key.to_le_bytes())
+            || !write_user(root, pointer + 8, &value.to_le_bytes())
+        {
+            return None;
+        }
+        pointer += 16;
     }
     Some(frame_start)
 }
@@ -512,6 +548,26 @@ fn spawn_bytes_credentials_affinity(
             return Err(SpawnError::Stack);
         }
     };
+    let renderer = core::ptr::eq(bytes, crate::browser::worker::IMAGE);
+    start_image(
+        root, loaded.entry, user_rsp, name, parent_pid, cpu, creds, priority, pinned,
+        abi.is_linux(), renderer,
+    )
+}
+
+fn start_image(
+    root: u64,
+    entry: u64,
+    stack: u64,
+    name: &str,
+    parent_pid: u32,
+    cpu: usize,
+    creds: crate::permissions::Credentials,
+    priority: u8,
+    pinned: bool,
+    linux: bool,
+    renderer: bool,
+) -> Result<u32, SpawnError> {
     let index = match process::allocate_credentials(parent_pid, root, name, creds) {
         Some(index) => index,
         None => {
@@ -521,18 +577,17 @@ fn spawn_bytes_credentials_affinity(
     };
     // Bind the filter before publishing a runnable thread. Neither a process
     // name nor a user-supplied ELF can request a renderer result channel.
-    let renderer = core::ptr::eq(bytes, crate::browser::worker::IMAGE);
     if renderer && !crate::browser::worker::reserve(index) {
         process::release(index);
         return Err(SpawnError::Process);
     }
-    process::set_linux_abi(index, abi.is_linux());
+    process::set_linux_abi(index, linux);
     let pid = process::pid(index);
     let Some(_sched_id) = sched::spawn_user_affinity(
         cpu,
         priority,
-        loaded.entry,
-        user_rsp,
+        entry,
+        stack,
         root,
         index,
         "user",
@@ -545,6 +600,72 @@ fn spawn_bytes_credentials_affinity(
     // The kernel thread id of the leader is its process id.
     process::set_thread(index, pid as u64);
     Ok(pid)
+}
+
+/// Launch the Firefox PIE and its PT_INTERP from the boot volume. Library
+/// lookup after the handoff runs in ring 3 through the Linux syscall table.
+pub fn run_firefox(args: &[&str]) -> i64 {
+    let Some((_, executable)) = boot_image("FIREFOX.ELF") else {
+        crate::kprintln!("[firefox] FIREFOX.ELF is missing from the boot volume");
+        return 126;
+    };
+    let Some((_, interpreter)) = boot_image("LDLINUX.ELF") else {
+        crate::kprintln!("[firefox] LDLINUX.ELF is missing from the boot volume");
+        return 126;
+    };
+    let mut argv: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
+    if args.len() >= MAX_ARGS {
+        crate::kprintln!("[firefox] too many arguments");
+        return 2;
+    }
+    argv[0] = b"firefox";
+    for (slot, arg) in argv[1..].iter_mut().zip(args) {
+        *slot = arg.as_bytes();
+    }
+    let account = crate::users::shell_account();
+    let creds = crate::permissions::Credentials::from_uid_gid(account.uid, account.gid)
+        .with_umask(crate::users::shell_umask());
+    let child = spawn_firefox(&executable, &interpreter, &argv[..args.len() + 1], creds);
+    drop((executable, interpreter));
+    match child {
+        Ok(pid) => {
+            let status = process::wait(0, pid);
+            crate::kprintln!("[firefox] pid {} exited with status {}", pid, status);
+            i64::from(status)
+        }
+        Err(error) => {
+            crate::kprintln!("[firefox] launch failed: {}", error.as_str());
+            126
+        }
+    }
+}
+
+fn spawn_firefox(
+    bytes: &[u8],
+    interpreter: &[u8],
+    argv: &[&[u8]],
+    creds: crate::permissions::Credentials,
+) -> Result<u32, SpawnError> {
+    let root = paging::create_user_root().ok_or(SpawnError::OutOfMemory)?;
+    let setup = (|| {
+        let (entry, image) = elf::load_linux_pie(root, bytes, interpreter).map_err(SpawnError::Elf)?;
+        let bottom = map_stack(root, LINUX_STACK_TOP).ok_or(SpawnError::Stack)?;
+        let stack = build_linux_stack(root, LINUX_STACK_TOP, bottom, argv, &[], Some((&image, creds)))
+            .ok_or(SpawnError::Stack)?;
+        Ok((entry, image.entry, stack))
+    })();
+    let (entry, main_entry, stack) = match setup {
+        Ok(setup) => setup,
+        Err(error) => {
+            paging::destroy_user_root(root);
+            return Err(error);
+        }
+    };
+    crate::kprintln!(
+        "[firefox] ELF entry {:#x}; entering {} at {:#x}",
+        main_entry, elf::LINUX_INTERPRETER_PATH, entry,
+    );
+    start_image(root, entry, stack, "firefox", 0, smp::current_index(), creds, 0, true, true, false)
 }
 
 /// Shell-side synchronous execution: spawn, wait for the child, return status.

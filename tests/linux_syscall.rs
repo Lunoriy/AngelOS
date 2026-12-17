@@ -813,6 +813,44 @@ fn write_maps_descriptor_buffer_and_count_in_linux_order() {
     assert_eq!(fake.console_out, b"hello linux\nerr");
 }
 
+#[test]
+fn writev_reports_progress_before_a_fault_and_rejects_bad_vectors() {
+    let mut fake = Fake::new();
+    let data = fake.address(DATA_OFFSET);
+    let vector = fake.address(128);
+    fake.write_memory(DATA_OFFSET, b"abcdef");
+    fake.write_memory(128, &data.to_le_bytes());
+    fake.write_memory(136, &3u64.to_le_bytes());
+    fake.write_memory(144, &(data + 3).to_le_bytes());
+    fake.write_memory(152, &3u64.to_le_bytes());
+    let writev = linux_syscall::SYS_WRITEV;
+    assert_eq!(fake.call(writev, [2, vector, 2, 0, 0, 0]), Outcome::Return(6));
+    assert_eq!(fake.console_out, b"abcdef");
+
+    fake.write_memory(144, &USER_LIMIT.to_le_bytes());
+    assert_eq!(fake.call(writev, [2, vector, 2, 0, 0, 0]), Outcome::Return(3));
+    assert_eq!(fake.console_out, b"abcdefabc");
+    assert_eq!(fake.call(writev, [2, USER_LIMIT, 1, 0, 0, 0]), Outcome::Return(-EFAULT));
+    assert_eq!(fake.call(writev, [2, vector, 1025, 0, 0, 0]), Outcome::Return(-EINVAL));
+}
+
+#[test]
+fn openat_accepts_linux_int_dirfd_and_ignores_it_for_absolute_paths() {
+    let mut fake = Fake::new();
+    fake.add_file("/libdemo.so", b"demo", 0o644);
+    let address = fake.address(PATH_OFFSET);
+    let openat = linux_syscall::SYS_OPENAT;
+    put_cstr(&mut fake, PATH_OFFSET, "/libdemo.so");
+    assert_eq!(fake.call(openat, [42, address, 0, 0, 0, 0]), Outcome::Return(3));
+
+    put_cstr(&mut fake, PATH_OFFSET, "libdemo.so");
+    // The simplest fake serves absolute paths only, but this must reach
+    // open_file (ENOENT) through AT_FDCWD rather than reject the fd (EBADF).
+    let dirfd = (-100i32) as u32 as u64;
+    assert_eq!(fake.call(openat, [dirfd, address, 0, 0, 0, 0]), Outcome::Return(-ENOENT));
+    assert_eq!(fake.call(openat, [42, address, 0, 0, 0, 0]), Outcome::Return(-EBADF));
+}
+
 /// read is Linux number 0, not the native number 1, and writes into the
 /// writable user buffer. An empty input queue reports -EAGAIN.
 #[test]

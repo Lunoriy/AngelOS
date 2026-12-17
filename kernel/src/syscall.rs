@@ -524,6 +524,24 @@ impl linux_syscall::Services for LinuxServices {
         process::linux_fd_set_offset(self.index, fd, offset)
     }
 
+    fn open_at(&mut self, dirfd: u64, path: &str, flags: u32, mode: u32) -> Result<u64, i64> {
+        if path.is_empty() {
+            return Err(linux_syscall::ENOENT);
+        }
+        if path.starts_with('/') || dirfd == linux_syscall::AT_FDCWD {
+            return self.open_file(path, flags, mode);
+        }
+        let (base, is_dir) = self.open_path(dirfd)?;
+        if !is_dir {
+            return Err(linux_syscall::ENOTDIR);
+        }
+        let joined = alloc::format!("{}/{}", base.trim_end_matches('/'), path);
+        if joined.len() > linux_syscall::PATH_MAX {
+            return Err(linux_syscall::ENAMETOOLONG);
+        }
+        self.open_file(&joined, flags, mode)
+    }
+
     fn open_file(&mut self, path: &str, flags: u32, mode: u32) -> Result<u64, i64> {
         let (uid, gid) = self.credentials();
         let existing = crate::vfs::stat(path);

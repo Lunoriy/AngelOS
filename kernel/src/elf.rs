@@ -1,11 +1,9 @@
 //! ANGEL ELF — strict ELF64 executable loader for ring-3 processes.
 //!
-//! Only static `ET_EXEC`/`EM_X86_64` images are accepted. Program headers are
-//! fully validated before any page is mapped; no trusted pointer from the image
-//! is ever followed by the kernel. Dynamic executables, `PT_INTERP` and
-//! `PT_DYNAMIC` requests are rejected cleanly instead of being mapped. OSABI 3
-//! (Linux) and OSABI 0 (native, or Linux with the documented marker) are the
-//! only accepted ABI identities.
+//! Native and static Linux programs use the fixed-address ET_EXEC loader.
+//! An explicit Linux PIE launch also maps an ET_DYN interpreter and supplies
+//! its entry with the executable's program headers. User-space ld.so owns
+//! relocation and shared library resolution.
 
 use crate::{memmap, paging};
 
@@ -141,6 +139,39 @@ pub struct LoadInfo {
     pub bytes: u64,
 }
 
+#[derive(Clone, Copy)]
+enum ImageKind {
+    Static,
+    LinuxPie,
+    LinuxInterpreter,
+}
+
+pub struct LinuxImage {
+    pub entry: u64,
+    pub phdr: u64,
+    pub phent: u64,
+    pub phnum: u64,
+    pub interpreter_base: u64,
+}
+
+// Keep both images below the native stack, brk and mmap regions. Ranges are
+// disjoint even for malformed input and both biases are 2 MiB aligned.
+const LINUX_PIE_BASE: u64 = paging::USER_BASE + 0x0200_0000;
+const LINUX_INTERPRETER_BASE: u64 = paging::USER_BASE + 0x0600_0000;
+const LINUX_IMAGE_LIMIT: u64 = paging::USER_BASE + 0x0800_0000;
+pub const LINUX_INTERPRETER_PATH: &str = "/lib64/ld-linux-x86-64.so.2";
+
+struct Image<'a> {
+    bytes: &'a [u8],
+    bias: u64,
+    entry: u64,
+    phoff: usize,
+    phentsize: usize,
+    phnum: usize,
+    phdr: Option<u64>,
+}
+
+
 fn read_u16(bytes: &[u8], offset: usize) -> Option<u16> {
     let slice = bytes.get(offset..offset + 2)?;
     Some(u16::from_le_bytes([slice[0], slice[1]]))
@@ -167,6 +198,16 @@ fn valid_user_range(start: u64, length: u64) -> bool {
 
 /// Validate the ELF header and every PT_LOAD before allocating a single frame.
 pub fn validate(bytes: &[u8]) -> Result<u64, Error> {
+    Ok(parse(bytes, ImageKind::Static)?.entry)
+}
+
+fn parse(bytes: &[u8], mode: ImageKind) -> Result<Image<'_>, Error> {
+    let (bias, limit) = match mode {
+        ImageKind::Static => (0, paging::USER_LIMIT),
+        ImageKind::LinuxPie => (LINUX_PIE_BASE, LINUX_INTERPRETER_BASE),
+        ImageKind::LinuxInterpreter => (LINUX_INTERPRETER_BASE, LINUX_IMAGE_LIMIT),
+    };
+    let is_static = matches!(mode, ImageKind::Static);
     if bytes.len() < 64 {
         return Err(Error::TooShort);
     }
@@ -184,10 +225,10 @@ pub fn validate(bytes: &[u8]) -> Result<u64, Error> {
         return Err(Error::UnsupportedOsabi);
     }
     let kind = read_u16(bytes, 16).ok_or(Error::TooShort)?;
-    if kind == ET_DYN {
+    if is_static && kind == ET_DYN {
         return Err(Error::NotStatic);
     }
-    if kind != ET_EXEC {
+    if kind != if is_static { ET_EXEC } else { ET_DYN } {
         return Err(Error::WrongType);
     }
     if read_u16(bytes, 18).ok_or(Error::TooShort)? != EM_X86_64 {
@@ -196,11 +237,13 @@ pub fn validate(bytes: &[u8]) -> Result<u64, Error> {
     if read_u16(bytes, 52).ok_or(Error::TooShort)? as usize != 64 {
         return Err(Error::BadHeaderSize);
     }
-    let entry = read_u64(bytes, 24).ok_or(Error::TooShort)?;
+    let entry = read_u64(bytes, 24)
+        .and_then(|entry| entry.checked_add(bias))
+        .ok_or(Error::BadAddress)?;
     let phoff = read_u64(bytes, 32).ok_or(Error::TooShort)? as usize;
     let phentsize = read_u16(bytes, 54).ok_or(Error::TooShort)? as usize;
     let phnum = read_u16(bytes, 56).ok_or(Error::TooShort)? as usize;
-    if phnum == 0 || phentsize < 56 {
+    if phnum == 0 || phentsize < 56 || (!is_static && phentsize != 56) {
         return Err(Error::BadProgramHeaders);
     }
     let table_end = phoff
@@ -211,6 +254,9 @@ pub fn validate(bytes: &[u8]) -> Result<u64, Error> {
     }
 
     let mut saw_load = false;
+    let mut saw_interp = false;
+    let mut saw_dynamic = false;
+    let mut phdr = None;
     let mut entry_mapped = false;
     let mut ranges: [(u64, u64); 16] = [(0, 0); 16];
     let mut range_count = 0usize;
@@ -224,10 +270,21 @@ pub fn validate(bytes: &[u8]) -> Result<u64, Error> {
         let p_memsz = read_u64(bytes, offset + 40).ok_or(Error::BadProgramHeaders)?;
         let p_align = read_u64(bytes, offset + 48).ok_or(Error::BadProgramHeaders)?;
         if p_type == PT_INTERP {
-            return Err(Error::Interpreter);
+            let matches_path = || {
+                let end = p_offset.checked_add(p_filesz)?;
+                let path = bytes.get(p_offset as usize..end as usize)?;
+                Some(path.strip_suffix(&[0])? == LINUX_INTERPRETER_PATH.as_bytes())
+            };
+            if !matches!(mode, ImageKind::LinuxPie) || saw_interp || matches_path() != Some(true) {
+                return Err(Error::Interpreter);
+            }
+            saw_interp = true;
         }
         if p_type == PT_DYNAMIC {
-            return Err(Error::Dynamic);
+            if is_static || saw_dynamic {
+                return Err(Error::Dynamic);
+            }
+            saw_dynamic = true;
         }
         if p_type != PT_LOAD {
             continue;
@@ -236,6 +293,7 @@ pub fn validate(bytes: &[u8]) -> Result<u64, Error> {
         if p_filesz > p_memsz || p_align == 0 || !p_align.is_power_of_two() {
             return Err(Error::BadAlignment);
         }
+        let p_vaddr = p_vaddr.checked_add(bias).ok_or(Error::BadAddress)?;
         if p_offset % PAGE != p_vaddr % PAGE || p_vaddr % p_align != p_offset % p_align {
             return Err(Error::BadAlignment);
         }
@@ -243,7 +301,7 @@ pub fn validate(bytes: &[u8]) -> Result<u64, Error> {
         if file_end > bytes.len() as u64 {
             return Err(Error::BadSegment);
         }
-        if !valid_user_range(p_vaddr, p_memsz) || p_memsz == 0 {
+        if !valid_user_range(p_vaddr, p_memsz) || p_memsz == 0 || p_vaddr + p_memsz > limit {
             return Err(Error::BadAddress);
         }
         if p_flags & PF_W != 0 && p_flags & PF_X != 0 {
@@ -253,17 +311,21 @@ pub fn validate(bytes: &[u8]) -> Result<u64, Error> {
             return Err(Error::BadSegment);
         }
         let end = p_vaddr + p_memsz;
-        for previous in 0..range_count {
-            let (start, previous_end) = ranges[previous];
-            if p_vaddr < previous_end && start < end {
+        let first_page = p_vaddr & !(PAGE - 1);
+        let end_page = (end + PAGE - 1) & !(PAGE - 1);
+        for &(start, previous_end) in &ranges[..range_count] {
+            if first_page < previous_end && start < end_page {
                 return Err(Error::Overlap);
             }
         }
         if range_count >= ranges.len() {
             return Err(Error::BadSegment);
         }
-        ranges[range_count] = (p_vaddr, end);
+        ranges[range_count] = (first_page, end_page);
         range_count += 1;
+        if p_offset <= phoff as u64 && table_end as u64 <= file_end && p_flags & PF_R != 0 {
+            phdr = Some(p_vaddr + (phoff as u64 - p_offset));
+        }
         if entry >= p_vaddr && entry < end && p_flags & PF_X != 0 {
             entry_mapped = true;
         }
@@ -274,16 +336,37 @@ pub fn validate(bytes: &[u8]) -> Result<u64, Error> {
     if !entry_mapped || !valid_user_range(entry, 1) {
         return Err(Error::EntryNotExecutable);
     }
-    Ok(entry)
+    if !is_static && !saw_dynamic {
+        return Err(Error::Dynamic);
+    }
+    if matches!(mode, ImageKind::LinuxPie) && (!saw_interp || phdr.is_none()) {
+        return Err(if saw_interp { Error::BadProgramHeaders } else { Error::Interpreter });
+    }
+    Ok(Image { bytes, bias, entry, phoff, phentsize, phnum, phdr })
 }
 
-/// Map a validated image into `root`. On error every page mapped so far is
-/// reclaimed by `destroy_user_root` (the caller owns the root).
+/// The caller owns the fresh root and destroys it on any mapping error.
 pub fn load(root: u64, bytes: &[u8]) -> Result<LoadInfo, Error> {
-    let entry = validate(bytes)?;
-    let phoff = read_u64(bytes, 32).ok_or(Error::TooShort)? as usize;
-    let phentsize = read_u16(bytes, 54).ok_or(Error::TooShort)? as usize;
-    let phnum = read_u16(bytes, 56).ok_or(Error::TooShort)? as usize;
+    map_image(root, parse(bytes, ImageKind::Static)?)
+}
+
+pub fn load_linux_pie(root: u64, bytes: &[u8], interpreter: &[u8]) -> Result<(u64, LinuxImage), Error> {
+    let main = parse(bytes, ImageKind::LinuxPie)?;
+    let linker = parse(interpreter, ImageKind::LinuxInterpreter)?;
+    let info = LinuxImage {
+        entry: main.entry,
+        phdr: main.phdr.ok_or(Error::BadProgramHeaders)?,
+        phent: main.phentsize as u64,
+        phnum: main.phnum as u64,
+        interpreter_base: linker.bias,
+    };
+    map_image(root, main)?;
+    let linked = map_image(root, linker)?;
+    Ok((linked.entry, info))
+}
+
+fn map_image(root: u64, image: Image<'_>) -> Result<LoadInfo, Error> {
+    let Image { bytes, bias, entry, phoff, phentsize, phnum, .. } = image;
     let mut pages = 0u64;
     let mut copied = 0u64;
 
@@ -295,7 +378,7 @@ pub fn load(root: u64, bytes: &[u8]) -> Result<LoadInfo, Error> {
         }
         let p_flags = read_u32(bytes, offset + 4).ok_or(Error::BadProgramHeaders)?;
         let p_offset = read_u64(bytes, offset + 8).ok_or(Error::BadProgramHeaders)? as usize;
-        let p_vaddr = read_u64(bytes, offset + 16).ok_or(Error::BadProgramHeaders)?;
+        let p_vaddr = read_u64(bytes, offset + 16).ok_or(Error::BadProgramHeaders)? + bias;
         let p_filesz = read_u64(bytes, offset + 32).ok_or(Error::BadProgramHeaders)?;
         let p_memsz = read_u64(bytes, offset + 40).ok_or(Error::BadProgramHeaders)?;
         let writable = p_flags & PF_W != 0;
