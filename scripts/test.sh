@@ -19,6 +19,13 @@ LOG="$ROOT/build/serial.log"
 mkdir -p "$ROOT/build"
 export PATH="$HOME/.cargo/bin:$PATH"
 
+# Live serial log and the prompt-aware wait helpers for the QEMU driver.
+TEST_LOG="$LOG"
+TEST_CLEAN="$ROOT/build/serial-live.log"
+TEST_WINDOW="$ROOT/build/serial-live.window"
+# shellcheck source=scripts/testlib.sh
+. "$ROOT/scripts/testlib.sh"
+
 # Native Git crate on the AngelFS test harness: init, two commits, index bytes,
 # checkout and error paths. The test also exports build/git-test-repo for the
 # real host git check below.
@@ -110,7 +117,7 @@ fi
 VARS="$ROOT/build/OVMF_VARS.fd"
 cp -f "$OVMF_VARS" "$VARS"
 MON="$ROOT/build/qemu-monitor.sock"
-rm -f "$MON"
+rm -f "$MON" "$LOG" "$TEST_CLEAN" "$TEST_WINDOW"
 
 CPUS="${ANGEL_TEST_CPUS:-2}"
 APS=$((CPUS - 1))
@@ -118,22 +125,15 @@ APS=$((CPUS - 1))
 echo "[test] booting AngelOS! (headless, scripted shell input, $CPUS vCPUs)"
 
 (
-    # Wait for the first-boot or login prompt instead of a fixed sleep: OVMF
+    # The image is fresh, so the one-time root password screen comes first and
+    # the login prompt after it. Wait for each prompt instead of sleeping: OVMF
     # and TCG boot time varies across hosts, and typing before the prompt loses
     # the first password characters.
-    for _ in $(seq 1 240); do
-        if grep -qF "New password:" "$LOG" 2>/dev/null ||
-            grep -qF "angelos login:" "$LOG" 2>/dev/null; then
-            break
-        fi
-        sleep 0.25
-    done
-    sleep 0.5
-    # The first boot asks for the root password once, then for the login.
-    # `angelos` is the test value from scripts/login-input.sh.
-    angel_set_root_password
-    angel_login
-    sleep 2
+    first_boot_login || {
+        quit_qemu "$MON"
+        exit 1
+    }
+    sleep 1
     printf 'sysinfo\r'
     sleep 2
     printf 'hw\r'
@@ -227,7 +227,14 @@ echo "[test] booting AngelOS! (headless, scripted shell input, $CPUS vCPUs)"
     printf 'kill 9999 15\r'
     sleep 1
     printf 'user run ipc_test\r'
-    sleep 22
+    wait_for '\[user\] ipc_test (PASS|FAIL)' 180 || {
+        quit_qemu "$MON"
+        exit 1
+    }
+    wait_for_prompt || {
+        quit_qemu "$MON"
+        exit 1
+    }
     printf 'linux-run /system/bin/linux-probe --threads\r'
     sleep 20
     printf 'linux-run /system/bin/linux-probe --exit-group\r'
@@ -514,7 +521,7 @@ echo "[test] compositor host test"
 GFX_HOST_LOG="$ROOT/build/gfx-host.log"
 if "$RUSTC" --edition 2021 --test "$ROOT/tests/gfx.rs" -o "$ROOT/build/gfx_test" \
     >"$GFX_HOST_LOG" 2>&1 && "$ROOT/build/gfx_test" >>"$GFX_HOST_LOG" 2>&1; then
-    if ! host_result "compositor host test" "$GFX_HOST_LOG" "$ROOT/tests/gfx.rs"; then
+    if ! host_result "compositor host test" "$GFX_HOST_LOG" "$ROOT/tests/gfx.rs" "$ROOT"/kernel/src/wallpaper/h264/*.rs; then
         FAILED_HOST=1
     fi
 else
@@ -636,6 +643,21 @@ for name in crypto login; do
         FAILED_HOST=1
     fi
 done
+
+# Host test for the pre-auth gate and the serial path beside it. It compiles
+# kernel/src/auth_gate.rs and the real kernel/src/serial.rs with the kernel
+# sinks stubbed, so a broken gate or serial path fails on the host.
+AUTH_HOST_LOG="$ROOT/build/auth-gate-host.log"
+echo "[test] auth gate host test"
+if "$RUSTC" --edition 2021 --test "$ROOT/tests/auth_gate.rs" -o "$ROOT/build/auth_gate_test" \
+    >"$AUTH_HOST_LOG" 2>&1 && "$ROOT/build/auth_gate_test" >>"$AUTH_HOST_LOG" 2>&1; then
+    if ! host_result "auth gate host test" "$AUTH_HOST_LOG" "$ROOT/tests/auth_gate.rs"; then
+        FAILED_HOST=1
+    fi
+else
+    echo "  FAIL  auth gate host test did not build or run, see build/auth-gate-host.log"
+    FAILED_HOST=1
+fi
 
 # Host test for the permission matrix, root bypass, umask, errno values,
 # Linux stat layout and symbolic mode formatting used by `ls -l`.

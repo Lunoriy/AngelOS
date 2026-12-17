@@ -29,15 +29,22 @@ testlib_timeout() {
 }
 
 # Poll TEST_LOG until the pattern appears; return 1 after the timeout with the last 20 lines.
+# The cursor advances only past the matched text, so later output that arrived
+# in the same poll window (for example the login prompt right after a status
+# line) stays in the next window instead of being skipped.
 wait_for() {
-    local pattern="$1" timeout="$2" deadline now
+    local pattern="$1" timeout="$2" deadline now hit offset text bytes
     deadline=$(( $(date +%s) + timeout ))
     while :; do
         if [ -f "$TEST_LOG" ]; then
             sed 's/\x1b\[[0-9;]*m//g' "$TEST_LOG" >"$TEST_CLEAN"
             tail -c "+$((TEST_WAIT_CURSOR + 1))" "$TEST_CLEAN" >"$TEST_WINDOW"
-            if grep -qE -- "$pattern" "$TEST_WINDOW"; then
-                TEST_WAIT_CURSOR=$(wc -c <"$TEST_CLEAN")
+            hit="$(LC_ALL=C grep -aboE -m 1 -- "$pattern" "$TEST_WINDOW" 2>/dev/null | sed -n '1p')"
+            if [ -n "$hit" ]; then
+                offset="${hit%%:*}"
+                text="${hit#*:}"
+                bytes="$(printf '%s' "$text" | wc -c)"
+                TEST_WAIT_CURSOR=$((TEST_WAIT_CURSOR + offset + bytes))
                 return 0
             fi
         fi
@@ -116,7 +123,7 @@ for _ in range(50):
         monitor.sendall(b"quit\r\n")
         time.sleep(0.5)
         monitor.close()
-        return
+        break
     except OSError:
         time.sleep(0.1)
 PY

@@ -22,14 +22,18 @@ if [ "${1:-}" = "--driver" ]; then
         printf '%s\r' "$1"
     }
     wait_for() {
-        local pattern="$1" timeout="$2" deadline now
+        local pattern="$1" timeout="$2" deadline now hit offset text bytes
         deadline=$(( $(date +%s) + timeout ))
         while :; do
             if [ -f "$TEST_LOG" ]; then
                 sed 's/\x1b\[[0-9;]*m//g' "$TEST_LOG" >"$TEST_CLEAN"
                 tail -c "+$((WAIT_CURSOR + 1))" "$TEST_CLEAN" >"$TEST_WINDOW"
-                if grep -qE -- "$pattern" "$TEST_WINDOW"; then
-                    WAIT_CURSOR=$(wc -c <"$TEST_CLEAN")
+                hit="$(LC_ALL=C grep -aboE -m 1 -- "$pattern" "$TEST_WINDOW" 2>/dev/null | sed -n '1p')"
+                if [ -n "$hit" ]; then
+                    offset="${hit%%:*}"
+                    text="${hit#*:}"
+                    bytes="$(printf '%s' "$text" | wc -c)"
+                    WAIT_CURSOR=$((WAIT_CURSOR + offset + bytes))
                     return 0
                 fi
             fi

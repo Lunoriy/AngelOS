@@ -229,7 +229,7 @@ static int child_watchdog(char **argv) {
     if (parent <= 0) {
         return 1;
     }
-    user_sleep(30000);
+    user_sleep(60000);
     i64 result = user_kill(parent, SIGKILL);
     return result == 0 ? 0 : 2;
 }
@@ -667,9 +667,11 @@ int main(int argc, char **argv, char **envp) {
     report("both sides block no deadlock", test_both_block(), &failures);
 
     if (watchdog > 0) {
+        // Kill the watchdog and reap it before the summary or exit, so it
+        // cannot fire later and turn a finished run into signal -1.
         user_kill(watchdog, SIGKILL);
         int status = 0;
-        wait_pid_retry(watchdog, &status, 2000);
+        user_wait4(watchdog, &status, 0, 0);
     }
 
     puts("[ipc] summary ");

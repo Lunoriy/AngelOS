@@ -51,6 +51,16 @@ else
     echo "  ok    wait_for returned 1 after $(( $(date +%s) - START ))s"
 fi
 
+# Two lines printed together: the first wait must consume only its own match,
+# so the second wait still sees the prompt that followed in the same window.
+printf 'Password set for root.\r\nangelos login: ' >>"$TEST_LOG"
+if wait_for 'Password set for root\.' 2 && wait_for 'angelos login: ' 2; then
+    echo '  ok    wait_for kept later output in the same window'
+else
+    echo '  FAIL  wait_for skipped output after its match'
+    FAILED=$((FAILED + 1))
+fi
+
 wait "$GROW_PID" 2>/dev/null || true
 
 if [ "$FAILED" -ne 0 ]; then

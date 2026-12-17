@@ -129,10 +129,10 @@ environment strings, each at most 127 bytes
 
 ### wait
 
-Waits only for a direct child (`kernel/src/process.rs:205`). The loop pumps
-`interrupts::idle()` with a 5-second TSC deadline
-(`kernel/src/process.rs:209`). On success it releases the child slot, so the pid
-can be reused (`kernel/src/process.rs:221`). A timeout or a foreign pid returns
+Waits only for a direct child (`kernel/src/process.rs`). The kernel shell pumps
+`interrupts::idle()` until the child becomes a zombie or not responding, and a
+ring-3 parent blocks in the scheduler until the child exit wakes it. On success
+it releases the child slot, so the pid can be reused. A foreign pid returns
 `-1`.
 
 ### proc_list

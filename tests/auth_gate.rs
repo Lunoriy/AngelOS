@@ -64,6 +64,10 @@ mod splash {
     pub fn console_byte(byte: u8) {
         crate::capture_byte(byte);
     }
+
+    pub fn panic_takeover() {}
+
+    pub fn orbital_tick() {}
 }
 
 mod log {

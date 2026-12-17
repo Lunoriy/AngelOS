@@ -1394,9 +1394,10 @@ fn find_child(parent_pid: u32, child_pid: i64) -> Option<usize> {
 }
 
 /// Wait for a direct child to become a zombie. Returns the child exit code, or
-/// -1 for an invalid/foreign pid or a timeout. The kernel-shell caller uses
-/// pid 0 and keeps the bounded idle poll; a ring-3 parent blocks in the
-/// scheduler and is woken by the child exit path.
+/// -1 for an invalid/foreign pid. The kernel-shell caller uses pid 0 and idles
+/// until the child exits; a ring-3 parent blocks in the scheduler and is woken
+/// by the child exit path. A fixed deadline would report -1 for a child that is
+/// still running a slow self-test, while that test keeps printing to the log.
 pub fn wait(parent_pid: u32, child_pid: u32) -> i32 {
     if parent_pid == 0 {
         let Some(index) = index_for_pid(child_pid) else {
@@ -1405,19 +1406,17 @@ pub fn wait(parent_pid: u32, child_pid: u32) -> i32 {
         if parent(index) != parent_pid {
             return -1;
         }
-        let deadline = unsafe { core::arch::x86_64::_rdtsc() }
-            + crate::cpu::info().tsc_hz.max(1) * 5; // 5 s
-        while state(index) != ZOMBIE && state(index) != NOT_RESPONDING {
-            if unsafe { core::arch::x86_64::_rdtsc() } > deadline {
-                return -1;
+        loop {
+            let current = state(index);
+            if current == ZOMBIE || current == NOT_RESPONDING {
+                let code = exit_code(index);
+                release(index);
+                return code;
             }
             // The syscall entered with IF=0. `idle` enables interrupts and halts
             // until the next timer, which lets the scheduler run the child.
             crate::interrupts::idle();
         }
-        let code = exit_code(index);
-        release(index);
-        return code;
     }
     let child = child_pid as i64;
     loop {
