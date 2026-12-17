@@ -1,23 +1,18 @@
-branch=p6-h264-ready
-base=8ec1d82ce29aa5c81ad8794881b2363286483d20
+branch=p7-browser-b3-js
+base=409ba0f38b1d4a574b92aa3aac5c9f679aced6df
 reapply=false
-Switched to a new branch 'integrate/p6-h264-ready'
+Switched to a new branch 'integrate/p7-browser-b3-js'
 M	build/gates.txt
-branch 'integrate/p6-h264-ready' set up to track 'origin/main'.
+branch 'integrate/p7-browser-b3-js' set up to track 'origin/main'.
 checkout code=0
-Auto-merging kernel/src/shell/part12.rs
-Auto-merging kernel/src/wallpaper/boot.rs
-Auto-merging kernel/src/wallpaper/mod.rs
-Auto-merging scripts/test.sh
+Auto-merging CHANGELOG.md
 Automatic merge went well; stopped before committing as requested
 merge code=0
 unmerged: 
 main.rs: no conflict
 commit code=0
-head is now 31ce831
-31ce831 feat(wallpaper): merge p6-h264 baseline H.264 MP4 wallpaper
+head is now 42cc4ca
+42cc4ca Browser B3 part 2: JavaScript subset, DOM bridge and events
 stage gates
 gate check=0 build=0 docs=0 smoke=0
 stage record
-stage gates
-gate check=0 build=0 docs=0 smoke=0
