@@ -151,6 +151,7 @@ fn stale_display_and_stride() {
         base: target.as_mut_ptr() as u64,
         stride: 32,
         format: 1,
+        mask: [0, 0, 0],
     });
     c.frame();
     target.fill(0xdeadbeef);

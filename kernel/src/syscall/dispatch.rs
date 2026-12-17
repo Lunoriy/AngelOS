@@ -274,6 +274,30 @@ pub(super) fn dispatch_inner(frame: *mut SyscallFrame) -> u64 {
                 None => ERROR,
             }
         }
+        SYS_IPC => {
+            let Some(root) = current_root() else { return ERROR; };
+            let Some(index) = process::current_index() else { return ERROR; };
+            if rsi < crate::ipc::HEADER as u64 || rsi > crate::ipc::MAX_MESSAGE as u64
+                || r10 < crate::ipc::HEADER as u64 || r10 > crate::ipc::MAX_MESSAGE as u64 {
+                return ERROR;
+            }
+            let mut request = [0u8; crate::ipc::MAX_MESSAGE];
+            let mut response = [0u8; crate::ipc::MAX_MESSAGE];
+            let Some(source) = copy_user_bytes(root, rdi, rsi, false) else { return ERROR; };
+            if !paging::user_range_ok(root, rdx, r10, true, false) { return ERROR; }
+            paging::user_access_begin();
+            request[..rsi as usize].copy_from_slice(source);
+            paging::user_access_end();
+            let result = crate::ipc::TABLE.lock().transact(
+                process::pid(index), &request[..rsi as usize], &mut response[..r10 as usize], &crate::ipc::KernelServices
+            );
+            let Ok(length) = result else { return ERROR; };
+            let Some(destination) = copy_user_bytes_mut(root, rdx, length as u64) else { return ERROR; };
+            paging::user_access_begin();
+            destination.copy_from_slice(&response[..length]);
+            paging::user_access_end();
+            length as u64
+        }
         SYS_MUNMAP => {
             let Some(index) = process::current_index() else {
                 return ERROR;
@@ -469,6 +493,42 @@ pub(super) fn dispatch_inner(frame: *mut SyscallFrame) -> u64 {
             destination.copy_from_slice(&data);
             paging::user_access_end();
             data.len() as u64
+        }
+        SYS_VIDEO_FRAME => {
+            let pid = process::current_pid();
+            if !crate::wallpaper::runtime::authorized(pid) { return ERROR; }
+            let (width, height) = (rsi as u32, rdx as u32);
+            let count = match width.checked_mul(height) {
+                Some(value) if width > 0 && height > 0
+                    && width <= crate::wallpaper::video::MAX_WIDTH
+                    && height <= crate::wallpaper::video::MAX_HEIGHT => value as usize,
+                _ => return ERROR,
+            };
+            let bytes = count * 4;
+            if r8 != bytes as u64 || rdi & 3 != 0 { return ERROR; }
+            let Some(root) = current_root() else { return ERROR; };
+            if !paging::user_range_ok(root, rdi, bytes as u64, false, false) { return ERROR; }
+            let mut copy = alloc::vec::Vec::<u32>::new();
+            if copy.try_reserve_exact(count).is_err() { return ERROR; }
+            copy.resize(count, 0);
+            paging::user_access_begin();
+            // SAFETY: the full user range was validated above, and the private
+            // address space remains mapped for this process's syscall.
+            unsafe { core::ptr::copy_nonoverlapping(rdi as *const u32, copy.as_mut_ptr(), count); }
+            paging::user_access_end();
+            match crate::wallpaper::runtime::submit(pid, width, height, r10, &copy) {
+                Ok(()) => 0,
+                Err(_) => ERROR,
+            }
+        }
+        SYS_VIDEO_FAIL => {
+            let reason = match rdi {
+                1 => "unsupported codec",
+                2 => "malformed video file",
+                3 => "low video memory",
+                _ => return ERROR,
+            };
+            if crate::wallpaper::runtime::fail(process::current_pid(), reason) { 0 } else { ERROR }
         }
         SYS_INIT_CTL => {
             if process::current_credentials().0 != 0 {
