@@ -228,9 +228,9 @@ pub fn dispatch(
             }
         }
         SYS_NEWFSTATAT => {
-            let dirfd = args[0];
+            let dirfd = args[0] as i32 as i64 as u64;
             let flags = args[3];
-            if flags > u32::MAX as u64 || (flags as u32) & !AT_SYMLINK_NOFOLLOW != 0 {
+            if flags > u32::MAX as u64 || (flags as u32) & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
                 return error(EINVAL);
             }
             let mut path_buffer = [0u8; PATH_MAX + 1];
@@ -369,6 +369,7 @@ pub fn dispatch(
             }
         }
         SYS_MMAP => {
+            let address = args[0];
             let length = args[1];
             let prot = args[2];
             let flags = args[3];
@@ -384,21 +385,41 @@ pub fn dispatch(
             if offset % PAGE_SIZE != 0 {
                 return error(EINVAL);
             }
+            const IGNORED: u64 = MAP_GROWSDOWN
+                | MAP_DENYWRITE
+                | MAP_NORESERVE
+                | MAP_POPULATE
+                | MAP_STACK;
+            let fixed = flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0;
+            if fixed && (address == 0 || address % PAGE_SIZE != 0) {
+                return error(EINVAL);
+            }
             if flags & MAP_ANONYMOUS != 0 {
                 if flags & MAP_PRIVATE == 0 {
                     return error(EINVAL);
                 }
-                if flags & !(MAP_PRIVATE | MAP_ANONYMOUS) != 0 {
+                if flags & !(MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_FIXED_NOREPLACE | IGNORED)
+                    != 0
+                {
                     return error(EINVAL);
                 }
-                match services.mmap(length, prot) {
-                    Ok(address) => Outcome::Return(address as i64),
+                let result = if fixed || address != 0 {
+                    services.mmap_at(address, length, prot, fixed)
+                } else {
+                    services.mmap(length, prot)
+                };
+                match result {
+                    Ok(value) => Outcome::Return(value as i64),
                     Err(errno) => error(errno),
                 }
             } else {
                 let private = flags & MAP_PRIVATE != 0;
                 let shared = flags & MAP_SHARED != 0;
-                if private == shared || flags & !(MAP_PRIVATE | MAP_SHARED) != 0 {
+                if private == shared
+                    || flags
+                        & !(MAP_PRIVATE | MAP_SHARED | MAP_FIXED | MAP_FIXED_NOREPLACE | IGNORED)
+                        != 0
+                {
                     return error(EINVAL);
                 }
                 let fd = args[4];
@@ -407,8 +428,13 @@ pub fn dispatch(
                     FdKind::Closed if fd < MAX_FDS as u64 => return error(EBADF),
                     _ => return error(EINVAL),
                 }
-                match services.mmap_file(fd, length, prot, shared, offset) {
-                    Ok(address) => Outcome::Return(address as i64),
+                let result = if fixed || address != 0 {
+                    services.mmap_file_at(fd, address, length, prot, shared, offset, fixed)
+                } else {
+                    services.mmap_file(fd, length, prot, shared, offset)
+                };
+                match result {
+                    Ok(value) => Outcome::Return(value as i64),
                     Err(errno) => error(errno),
                 }
             }
@@ -449,10 +475,53 @@ pub fn dispatch(
             }
         }
         SYS_MSYNC => Outcome::Return(0),
-        SYS_ARCH_PRCTL => {
-            // arch_prctl needs an FS base store that AngelOS does not have.
-            error(ENOSYS)
+        SYS_MADVISE => Outcome::Return(0),
+        SYS_RT_SIGACTION => {
+            let signal = args[0];
+            if signal == 0 || signal > 64 {
+                return error(EINVAL);
+            }
+            let oldact = args[2];
+            if oldact != 0 {
+                if !buffer_ok(bounds, services, oldact, 32, true) {
+                    return error(EFAULT);
+                }
+                if !services.write_user_bytes(oldact, &[0u8; 32]) {
+                    return error(EFAULT);
+                }
+            }
+            Outcome::Return(0)
         }
+        SYS_RT_SIGPROCMASK => {
+            let oldset = args[2];
+            if oldset != 0 {
+                if !buffer_ok(bounds, services, oldset, 8, true) {
+                    return error(EFAULT);
+                }
+                if !services.write_user_bytes(oldset, &[0u8; 8]) {
+                    return error(EFAULT);
+                }
+            }
+            Outcome::Return(0)
+        }
+        SYS_SIGALTSTACK => {
+            let old = args[1];
+            if old != 0 {
+                if !buffer_ok(bounds, services, old, 24, true) {
+                    return error(EFAULT);
+                }
+                let mut buffer = [0u8; 24];
+                buffer[8..12].copy_from_slice(&2u32.to_le_bytes()); // SS_DISABLE
+                if !services.write_user_bytes(old, &buffer) {
+                    return error(EFAULT);
+                }
+            }
+            Outcome::Return(0)
+        }
+        SYS_ARCH_PRCTL => match services.arch_prctl(args[0], args[1]) {
+            Ok(value) => Outcome::Return(value as i64),
+            Err(errno) => error(errno),
+        },
         SYS_NANOSLEEP => {
             let request = match copy_user_timespec(bounds, services, args[0]) {
                 Ok(timespec) => timespec,
@@ -473,7 +542,9 @@ pub fn dispatch(
         }
         SYS_CLOCK_GETTIME => {
             let clock = args[0];
-            if clock != CLOCK_REALTIME as u64 && clock != CLOCK_MONOTONIC as u64 {
+            // REALTIME/MONOTONIC plus the coarse, raw and boottime variants;
+            // the kernel maps them onto its two clocks.
+            if !matches!(clock, 0 | 1 | 4 | 5 | 6 | 7) {
                 return error(EINVAL);
             }
             if !buffer_ok(bounds, services, args[1], TIMESPEC_SIZE as u64, true) {
@@ -760,8 +831,8 @@ pub fn dispatch(
             let flags = args[0];
             let child_stack = args[1];
             let parent_tid = args[2];
-            if flags & CLONE_SETTLS != 0
-                || flags & CLONE_THREAD_REQUIRED != CLONE_THREAD_REQUIRED
+            let child_tid = args[3];
+            if flags & CLONE_THREAD_REQUIRED != CLONE_THREAD_REQUIRED
                 || flags & !CLONE_ALLOWED != 0
             {
                 return error(EINVAL);
@@ -774,7 +845,13 @@ pub fn dispatch(
             {
                 return error(EFAULT);
             }
-            let tid = match services.clone_thread(flags, child_stack, parent_tid, args[3], args[4]) {
+            if flags & (CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID) != 0
+                && child_tid != 0
+                && !buffer_ok(bounds, services, child_tid, 4, true)
+            {
+                return error(EFAULT);
+            }
+            let tid = match services.clone_thread(flags, child_stack, parent_tid, child_tid, args[4]) {
                 Ok(tid) => tid,
                 Err(errno) => return error(errno),
             };
@@ -786,6 +863,7 @@ pub fn dispatch(
             }
             Outcome::Return(tid as i64)
         }
+        SYS_CLONE3 => error(ENOSYS),
         SYS_TGKILL => {
             let signal = args[2];
             if signal > 64 {
@@ -803,7 +881,8 @@ pub fn dispatch(
             if address % 4 != 0 {
                 return error(EINVAL);
             }
-            if operation & !FUTEX_PRIVATE_FLAG == FUTEX_WAIT {
+            let op = operation & !(FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME);
+            if op == FUTEX_WAIT || op == FUTEX_WAIT_BITSET {
                 if !buffer_ok(bounds, services, address, 4, false) {
                     return error(EFAULT);
                 }
@@ -811,7 +890,7 @@ pub fn dispatch(
                     Ok(()) => Outcome::Return(0),
                     Err(errno) => error(errno),
                 }
-            } else if operation & !FUTEX_PRIVATE_FLAG == FUTEX_WAKE {
+            } else if op == FUTEX_WAKE || op == FUTEX_WAKE_BITSET {
                 match services.futex_wake(address, value) {
                     Ok(count) => Outcome::Return(count as i64),
                     Err(errno) => error(errno),
@@ -820,7 +899,118 @@ pub fn dispatch(
                 error(ENOSYS)
             }
         }
+        SYS_ACCESS => {
+            let mut path_buffer = [0u8; PATH_MAX + 1];
+            let length = match copy_user_path(bounds, services, args[0], &mut path_buffer) {
+                Ok(length) => length,
+                Err(errno) => return error(errno),
+            };
+            let Ok(path) = core::str::from_utf8(&path_buffer[..length]) else {
+                return error(EINVAL);
+            };
+            if args[1] & 2 != 0 {
+                return error(EACCES);
+            }
+            match services.stat_at(AT_FDCWD, path, 0) {
+                Ok(_) => Outcome::Return(0),
+                Err(errno) => error(errno),
+            }
+        }
+        SYS_READAHEAD => Outcome::Return(0),
+        SYS_SET_TID_ADDRESS => Outcome::Return(services.gettid() as i64),
+        SYS_SET_ROBUST_LIST => Outcome::Return(0),
+        SYS_RSEQ => error(ENOSYS),
+        SYS_READLINK => {
+            let mut path_buffer = [0u8; PATH_MAX + 1];
+            let length = match copy_user_path(bounds, services, args[0], &mut path_buffer) {
+                Ok(length) => length,
+                Err(errno) => return error(errno),
+            };
+            let Ok(path) = core::str::from_utf8(&path_buffer[..length]) else {
+                return error(EINVAL);
+            };
+            let count = args[2].min(PATH_MAX as u64);
+            if count == 0 || !buffer_ok(bounds, services, args[1], count, true) {
+                return error(EFAULT);
+            }
+            let mut buffer = [0u8; PATH_MAX + 1];
+            match services.read_link(path, &mut buffer[..count as usize]) {
+                Ok(amount) => {
+                    if amount > count as usize
+                        || !services.write_user_bytes(args[1], &buffer[..amount])
+                    {
+                        return error(EFAULT);
+                    }
+                    Outcome::Return(amount as i64)
+                }
+                Err(errno) => error(errno),
+            }
+        }
+        SYS_GETRANDOM => {
+            let address = args[0];
+            let count = args[1];
+            if args[2] & !3 != 0 {
+                return error(EINVAL);
+            }
+            if count == 0 {
+                return Outcome::Return(0);
+            }
+            if !buffer_ok(bounds, services, address, count, true) {
+                return error(EFAULT);
+            }
+            let mut written = 0u64;
+            while written < count {
+                let chunk = (count - written).min(PATH_MAX as u64) as usize;
+                let mut buffer = [0u8; PATH_MAX];
+                match services.get_random(&mut buffer[..chunk]) {
+                    Ok(()) => {
+                        if !services.write_user_bytes(address + written, &buffer[..chunk]) {
+                            return error(EFAULT);
+                        }
+                    }
+                    Err(errno) => return error(errno),
+                }
+                written += chunk as u64;
+            }
+            Outcome::Return(count as i64)
+        }
+        SYS_PRCTL => {
+            match args[0] {
+                16 => {
+                    let mut name = [0u8; 17];
+                    name[..8].copy_from_slice(b"firefox\0");
+                    if args[1] != 0 && !services.write_user_bytes(args[1], &name[..16]) {
+                        return error(EFAULT);
+                    }
+                }
+                _ => {}
+            }
+            Outcome::Return(0)
+        }
+        SYS_PRLIMIT64 => {
+            let old_limit = args[3];
+            if old_limit != 0 {
+                if !buffer_ok(bounds, services, old_limit, 16, true) {
+                    return error(EFAULT);
+                }
+                let limit = match args[1] {
+                    3 => 8 * 1024 * 1024u64, // RLIMIT_STACK
+                    7 => 1024,               // RLIMIT_NOFILE
+                    _ => u64::MAX,
+                };
+                let mut bytes = [0u8; 16];
+                bytes[..8].copy_from_slice(&limit.to_le_bytes());
+                bytes[8..16].copy_from_slice(&limit.to_le_bytes());
+                if !services.write_user_bytes(old_limit, &bytes) {
+                    return error(EFAULT);
+                }
+            }
+            Outcome::Return(0)
+        }
         SYS_EXIT | SYS_EXIT_GROUP => Outcome::Exit(args[0] as i32),
-        _ => error(ENOSYS),
+        _ => {
+            services.unknown_syscall(number);
+            error(ENOSYS)
+        }
     }
 }

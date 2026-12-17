@@ -34,17 +34,22 @@ pub const SYS_FSTAT: u64 = 5;
 pub const SYS_LSEEK: u64 = 8;
 pub const SYS_MMAP: u64 = 9;
 pub const SYS_MPROTECT: u64 = 10;
+pub const SYS_RT_SIGACTION: u64 = 13;
+pub const SYS_RT_SIGPROCMASK: u64 = 14;
 pub const SYS_MUNMAP: u64 = 11;
 pub const SYS_BRK: u64 = 12;
 pub const SYS_IOCTL: u64 = 16;
 pub const SYS_PREAD64: u64 = 17;
 pub const SYS_PWRITE64: u64 = 18;
 pub const SYS_WRITEV: u64 = 20;
+pub const SYS_ACCESS: u64 = 21;
 pub const SYS_SCHED_YIELD: u64 = 24;
 pub const SYS_MSYNC: u64 = 26;
+pub const SYS_MADVISE: u64 = 28;
 pub const SYS_NANOSLEEP: u64 = 35;
 pub const SYS_GETPID: u64 = 39;
 pub const SYS_CLONE: u64 = 56;
+pub const SYS_CLONE3: u64 = 435;
 pub const SYS_SOCKET: u64 = 41;
 pub const SYS_CONNECT: u64 = 42;
 pub const SYS_ACCEPT: u64 = 43;
@@ -56,8 +61,17 @@ pub const SYS_EXECVE: u64 = 59;
 pub const SYS_EXIT: u64 = 60;
 pub const SYS_MKDIR: u64 = 83;
 pub const SYS_UNLINK: u64 = 87;
+pub const SYS_READLINK: u64 = 89;
+pub const SYS_SIGALTSTACK: u64 = 131;
 pub const SYS_ARCH_PRCTL: u64 = 158;
+pub const SYS_PRCTL: u64 = 157;
+pub const SYS_READAHEAD: u64 = 187;
 pub const SYS_GETTID: u64 = 186;
+pub const SYS_SET_TID_ADDRESS: u64 = 218;
+pub const SYS_SET_ROBUST_LIST: u64 = 273;
+pub const SYS_PRLIMIT64: u64 = 302;
+pub const SYS_GETRANDOM: u64 = 318;
+pub const SYS_RSEQ: u64 = 334;
 pub const SYS_FUTEX: u64 = 202;
 pub const SYS_GETDENTS64: u64 = 217;
 pub const SYS_CLOCK_GETTIME: u64 = 228;
@@ -70,16 +84,29 @@ pub const SYS_NEWFSTATAT: u64 = 262;
 pub const CLONE_VM: u64 = 0x0000_0100;
 pub const CLONE_FS: u64 = 0x0000_0200;
 pub const CLONE_FILES: u64 = 0x0000_0400;
+pub const CLONE_SIGHAND: u64 = 0x0000_0800;
 pub const CLONE_THREAD: u64 = 0x0001_0000;
+pub const CLONE_SYSVSEM: u64 = 0x0004_0000;
 pub const CLONE_SETTLS: u64 = 0x0008_0000;
 pub const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
+pub const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
+pub const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
 pub const CLONE_THREAD_REQUIRED: u64 = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_THREAD;
-pub const CLONE_ALLOWED: u64 = CLONE_THREAD_REQUIRED | CLONE_PARENT_SETTID;
+pub const CLONE_ALLOWED: u64 = CLONE_THREAD_REQUIRED
+    | CLONE_SIGHAND
+    | CLONE_SYSVSEM
+    | CLONE_SETTLS
+    | CLONE_PARENT_SETTID
+    | CLONE_CHILD_CLEARTID
+    | CLONE_CHILD_SETTID;
 
 /// futex(2) operations supported for the common wait/wake case.
 pub const FUTEX_WAIT: u64 = 0;
 pub const FUTEX_WAKE: u64 = 1;
+pub const FUTEX_WAIT_BITSET: u64 = 9;
+pub const FUTEX_WAKE_BITSET: u64 = 10;
 pub const FUTEX_PRIVATE_FLAG: u64 = 128;
+pub const FUTEX_CLOCK_REALTIME: u64 = 256;
 
 /// Positive errno values. A syscall returns them negated.
 pub const EPERM: i64 = 1;
@@ -185,6 +212,7 @@ pub const SEEK_CUR: u32 = 1;
 pub const SEEK_END: u32 = 2;
 
 pub const AT_FDCWD: u64 = (-100i64) as u64;
+pub const AT_EMPTY_PATH: u32 = 0x1000;
 pub const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
 
 pub const PAGE_SIZE: u64 = 4096;
@@ -195,6 +223,15 @@ pub const MAP_SHARED: u64 = 0x01;
 pub const MAP_PRIVATE: u64 = 0x02;
 pub const MAP_FIXED: u64 = 0x10;
 pub const MAP_ANONYMOUS: u64 = 0x20;
+pub const MAP_GROWSDOWN: u64 = 0x0100;
+pub const MAP_DENYWRITE: u64 = 0x0800;
+pub const MAP_NORESERVE: u64 = 0x4000;
+pub const MAP_POPULATE: u64 = 0x8000;
+pub const MAP_STACK: u64 = 0x20000;
+pub const MAP_FIXED_NOREPLACE: u64 = 0x100000;
+
+pub const ARCH_SET_FS: u64 = 0x1002;
+pub const ARCH_GET_FS: u64 = 0x1003;
 
 pub const CLOCK_REALTIME: u8 = 0;
 pub const CLOCK_MONOTONIC: u8 = 1;
@@ -761,10 +798,47 @@ pub trait Services {
     ) -> Result<u64, i64> {
         Err(ENOSYS)
     }
+    /// Anonymous mapping with an address hint; `fixed` selects MAP_FIXED.
+    fn mmap_at(
+        &mut self,
+        _address: u64,
+        length: u64,
+        prot: u64,
+        _fixed: bool,
+    ) -> Result<u64, i64> {
+        self.mmap(length, prot)
+    }
+    /// File-backed mapping with an address hint; `fixed` selects MAP_FIXED.
+    fn mmap_file_at(
+        &mut self,
+        fd: u64,
+        _address: u64,
+        length: u64,
+        prot: u64,
+        shared: bool,
+        offset: u64,
+        _fixed: bool,
+    ) -> Result<u64, i64> {
+        self.mmap_file(fd, length, prot, shared, offset)
+    }
     /// Change permissions of every mapped page in the range.
     fn mprotect(&mut self, _address: u64, _length: u64, _prot: u64) -> Result<(), i64> {
         Err(ENOSYS)
     }
+    /// arch_prctl(2): set or read the calling thread's FS base.
+    fn arch_prctl(&mut self, _code: u64, _address: u64) -> Result<u64, i64> {
+        Err(ENOSYS)
+    }
+    /// Read the target of a symbolic link such as `/proc/self/exe`.
+    fn read_link(&mut self, _path: &str, _out: &mut [u8]) -> Result<usize, i64> {
+        Err(ENOSYS)
+    }
+    /// Fill `out` with random bytes for getrandom(2).
+    fn get_random(&mut self, _out: &mut [u8]) -> Result<(), i64> {
+        Err(ENOSYS)
+    }
+    /// Diagnostic hook for syscall numbers that have no handler.
+    fn unknown_syscall(&mut self, _number: u64) {}
     /// Unmap one complete mapping, or fail with -EINVAL without changing it.
     fn munmap(&mut self, address: u64, length: u64) -> Result<(), i64>;
     fn clock_gettime(&mut self, clock: u8) -> Result<TimeSpec, i64>;

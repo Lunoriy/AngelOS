@@ -64,7 +64,7 @@ log_file = open(log_path, "wb")
 command = [
     qemu,
     "-machine", "q35",
-    "-m", "512M",
+    "-m", "1536M" if disk else "512M",
     "-cpu", "max",
     "-smp", "1",
     "-vga", "std",
@@ -191,10 +191,11 @@ commands = (
 if disk:
     commands = (
         ("browser firefox --headless --version", (
+            "[firefox] LinuxRuntime mounted",
             "[firefox] ELF entry",
-            "entering /lib64/ld-linux-x86-64.so.2",
-            "firefox: error while loading shared libraries: libstdc++.so.6",
-            "exited with status 127",
+            "Mozilla Firefox 140.12.0esr",
+            "[firefox] pid ",
+            "exited with status 0",
         )),
         ("echo firefox-proof-shell-ok", ("\nfirefox-proof-shell-ok\n",)),
     )

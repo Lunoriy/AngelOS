@@ -15,7 +15,7 @@ pub const PAGE_SIZE: u64 = 4096;
 pub const PROT_READ: u64 = 1;
 pub const PROT_WRITE: u64 = 2;
 pub const PROT_EXEC: u64 = 4;
-pub const MAX_MAPS: usize = 32;
+pub const MAX_MAPS: usize = 2048;
 
 /// A file kept by a mapping after the descriptor is closed. `size` is the
 /// file length seen at mmap time; pages past it are zero-filled and writeback
@@ -136,6 +136,33 @@ impl MmapTable {
             .iter()
             .position(|mapping| mapping.start == start && mapping.end == end)?;
         Some(self.maps.remove(index))
+    }
+
+    /// Trim or drop every mapping overlapping `[start, end)` without touching
+    /// page tables. MAP_FIXED replacement uses this before recording the new
+    /// mapping over the same range.
+    pub fn remove_range(&mut self, start: u64, end: u64) {
+        if start >= end {
+            return;
+        }
+        let mut kept: Vec<Mapping> = Vec::new();
+        for mapping in &self.maps {
+            if mapping.end <= start || mapping.start >= end {
+                kept.push(mapping.clone());
+                continue;
+            }
+            if mapping.start < start {
+                let mut left = mapping.clone();
+                left.end = start;
+                kept.push(left);
+            }
+            if mapping.end > end {
+                let mut right = mapping.clone();
+                right.start = end;
+                kept.push(right);
+            }
+        }
+        self.maps = kept;
     }
 
     /// Record an already mapped anonymous range.

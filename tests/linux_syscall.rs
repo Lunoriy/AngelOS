@@ -1066,11 +1066,9 @@ fn unsupported_syscalls_and_arch_prctl_return_enosys() {
     let mut fake = Fake::new();
     let address = fake.buffer_address();
     let unsupported = [
-        21,   // access
         63,   // uname
         102,  // getuid
         202,  // futex
-        318,  // getrandom
         SYS_ARCH_PRCTL,
         0x1002, // ARCH_SET_FS passed as a call number would still be unknown
         0x7FFF_FFFF,

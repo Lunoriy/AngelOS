@@ -470,7 +470,6 @@ fn clone_flags_tid_and_errors_are_validated() {
     let bad_flags = [
         CLONE_VM,
         CLONE_VM | CLONE_FS | CLONE_FILES,
-        base | CLONE_SETTLS,
         base | (1 << 30),
         base | CLONE_PARENT_SETTID | 0x8000,
     ];

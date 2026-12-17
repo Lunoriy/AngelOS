@@ -13,11 +13,11 @@ AngelOS! UEFI loader
 [loader] bootmenu   choice  normal "AngelOS!" | countdown expired | 5000 ms
 [loader] boot mode  normal (5000 ms in menu)
 [loader] rsdp       0x1fb7e000
-[loader] file       KERNEL.ELF (3861512 bytes)
-[loader] kernel     18148 KiB at 0x4000000, entry 0x4000000
+[loader] file       KERNEL.ELF (3876144 bytes)
+[loader] kernel     18160 KiB at 0x4000000, entry 0x4000000
 [loader] bootinfo   v3 168 bytes, 121 regions, 121 descriptors, 449 MiB usable
 [loader] handoff    ExitBootServices
-[loader] jump       bootinfo 0x1e03e000, magic 0x414e47454c424f4f, size 168
+[loader] jump       bootinfo 0x1e03f000, magic 0x414e47454c424f4f, size 168
 
 AngelOS!
 Built for Performance. Engineered for Control.
@@ -26,12 +26,12 @@ Version 0.1.0 :: UEFI-native bring-up
 [ core ] loader       UEFI loader released firmware; kernel entry reached
 [ core ] ownership    firmware released; AngelOS! owns CPU, memory and devices
 [ mem  ] bootinfo     memory map re-parsed from handoff | 121 regions / 121 descriptors
-[ core ] bootinfo     validated | medium disk | framebuffer yes | rsdp 0x1fb7e000 | map 5808 bytes | kernel 18148 KiB
-[ mem  ] allocator    131072 frames (512 MiB) | 115124 free | bitmap 16 KiB at 0x51b9000
+[ core ] bootinfo     validated | medium disk | framebuffer yes | rsdp 0x1fb7e000 | map 5808 bytes | kernel 18160 KiB
+[ mem  ] allocator    131072 frames (512 MiB) | 115121 free | bitmap 16 KiB at 0x51bd000
 [ gop  ] runtime      framebuffer mapped for live console: yes
 [ mem ] paging       4-level, own CR3 0x1feda000, 512 MiB identity-mapped, NX/W^X active
 [ mem ] hardening    CR4.SMEP=yes | CR4.SMAP=yes | AC cleared outside user copies
-[ mem ] w^x          text RX 2628 KiB | rodata 764 KiB + data 14756 KiB NX | image 18148 KiB at 0x4000000 | CR0.WP on
+[ mem ] w^x          text RX 2640 KiB | rodata 764 KiB + data 14760 KiB NX | image 18164 KiB at 0x4000000 | CR0.WP on
 [ mem ] heap         slab 8..1024 B | 8 classes | 4 KiB in 1 slab pages | GlobalAlloc: Box, Vec
 [ gfx ] compositor  back buffer 1280x800 | 4000 KiB | 1 surfaces | cursor 634,391 | first compose 0 us | damage tracking on | present: damaged rectangles only
 [ acpi ] tables       RSDT | MADT cpus=1 | MCFG ecam=0xb0000000 | IOAPIC 0xfec00000
@@ -43,27 +43,27 @@ Version 0.1.0 :: UEFI-native bring-up
 [ pci ] ecam       segment 0 buses 0-255 | 6 devices, 11 functions | 8199 config pages
 [ ahci ] controller  BAR5=0xc1060000 | version 0x10000 | PI=0x3f | port 0
 [ ahci ] sector 0    read 512 bytes | signature 0xaa55 | first 00 00 00 00
-[ ahci ] dma        sector 0 DMA wrote 0 bytes | verified | VA=0x438a000 PA=0x438a000
+[ ahci ] dma        sector 0 DMA wrote 0 bytes | verified | VA=0x438d000 PA=0x438d000
 [ nvme ] storage    unavailable: no NVMe controller in PCI scan
 [ ehci ] storage    unavailable: no EHCI controller in PCI scan
 [ gpt ] unavailable  no protective MBR entry (type 0xEE)
 [ gfx ] wallpaper    static monochrome 1280x800 | one surface behind every window
-[ arch ] gdt/tss      cs=0x08 ss=0x10 tr=0x18 | gdt 0x4923080/0x37 | ist1 0x47e7080
+[ arch ] gdt/tss      cs=0x08 ss=0x10 tr=0x18 | gdt 0x4926080/0x37 | ist1 0x47ea080
 [ core ] interrupts   own IDT, PIC remapped to 0x20, PIT bootstrap 250 Hz, idle path sti;hlt
 [ irq  ] router       device vectors 0x60-0xfe | IOAPIC INTx + PIRQ | dispatcher lock-free
-[ bench] tsc          3613 MHz | measured against the PIT
+[ bench] tsc          3655 MHz | measured against the PIT
 [ xhci ] error      no xHCI function (class 0x0C/0x03/0x30) in the PCI device list
-[ core ] clock        LAPIC timer 250 Hz (measured 251 Hz) | LAPIC 0xfee00000 | IOAPIC 0xfec00000, 24 redirections masked
-[clock] rtc         2026-12-17 14:26:34 UTC | 250 Hz tick layer | local time from /etc/settings.conf
+[ core ] clock        LAPIC timer 250 Hz (measured 250 Hz) | LAPIC 0xfee00000 | IOAPIC 0xfec00000, 24 redirections masked
+[clock] rtc         2026-12-17 23:18:41 UTC | 250 Hz tick layer | local time from /etc/settings.conf
 [ smp ] cpus       1 discovered | BSP apic 0 | APs online 0/0
 [ smp ] online     1 CPU online | single-CPU fallback | boot CPU apic 0
 [vm ] high frame    no free frame above 1 GiB (machine has 512 MiB)
-[vm ] ist stacks  cpu 0 df 0x47e7080 pf 0x46e7080 | cpu 1 df 0x0 pf 0x0
+[vm ] ist stacks  cpu 0 df 0x47ea080 pf 0x46ea080 | cpu 1 df 0x0 pf 0x0
 [vm ] self test   RAM 512 MiB | identity-mapped 512 MiB
-[vm ] user space   root 0x1bf43000 | page 0x8000000000 mapped in the user window
+[vm ] user space   root 0x1bfa6000 | page 0x8000000000 mapped in the user window
 [vm ] high memory test 4 checks: PASS
-[ boot ] phases       gdt 0 ms | irq 6 ms | tsc-cal 55 ms | apic 341 ms
-[ boot ] ready        835 ms to shell prompt | profile ANGEL MAX PERFORMANCE
+[ boot ] phases       gdt 0 ms | irq 5 ms | tsc-cal 54 ms | apic 119 ms
+[ boot ] ready        590 ms to shell prompt | profile ANGEL MAX PERFORMANCE
 [ vfs ] tree       13 directories, 0 files | root/owner/mode checks: PASS
 [ vfs ] angelfs    no AngelData partition with room for a volume
 [ vfs ] store      unavailable: no GPT partition named AngelData
@@ -73,7 +73,7 @@ Version 0.1.0 :: UEFI-native bring-up
 [ net ] link       mac 52:54:00:12:34:56 | link yes | interrupts masked, receive polled
 [ net ] config     0.0.0.0/0 gw 0.0.0.0 (default)
 [ net ] stack      ethernet + arp + ipv4 + icmp echo | ready
-[dhcp] start      DISCOVER xid 0xdfdf1e35 | retry 1/2/4 s | timeout 7000 ms | background
+[dhcp] start      DISCOVER xid 0xdfef25e9 | retry 1/2/4 s | timeout 7000 ms | background
 [net] self-test  93 checks, 0 failures: PASS
 [audio] controller  none | no Intel HDA controller (PCI class 04/03)
 [web ] self-test  18 checks, 0 failures: PASS
@@ -83,7 +83,7 @@ Kernel initialization successful.
 
   AngelOS! first boot. No password is set for root.
   Set one now; the shell starts after the next login.
-New password: [dhcp] lease      10.0.2.15/24 gw 10.0.2.2 dns 10.0.2.3 | server 10.0.2.2 | lease 86400 s | mask option 1 | 1077 ms
+New password: [dhcp] lease      10.0.2.15/24 gw 10.0.2.2 dns 10.0.2.3 | server 10.0.2.2 | lease 86400 s | mask option 1 | 1072 ms
 *******
 Retype new password: *******
   Password set for root.
@@ -103,14 +103,6 @@ Welcome, root.
               .#####   #    #  #    #  #####+  #   #     .#      #+
               +.   #.  #    #  #   .#  #       #   #.    ++ ..   .#
               #    ++  #    #  ++  ##  ++  #.  #   .#.  .#   #.  ++
-[init] pid=1
-[init] angel-init service supervisor
-[init] config     /etc/init.conf missing; using built-in default service
-[init] start attempt=1
-[svc] start attempt=1
-[svc] simulated failure
-[init] child pid=2
-
              .+     #  #    #   +##.#   +##.   #+   .###+    .###+
                                #   .#
                                ++  ++
@@ -119,25 +111,32 @@ AngelOS 0.1.0  |  x86-64  |  release  |  angel
 Type help for commands or banner off to hide the welcome.
   layout   US (Ctrl+Alt+L switches; layout [us|de])
 [?]
-[US] root@angelos:~# [init] child exit=1
+[US] root@angelos:~# [init] pid=1
+[init] angel-init service supervisor
+[init] config     /etc/init.conf missing; using built-in default service
+[init] start attempt=1
+[init] child pid=2
+[svc] start attempt=1
+[svc] simulated failure
+version
+AngelOS! 0.1.0[init] child exit=1
 [init] restart policy: starting next attempt
 [init] start attempt=2
 [init] child pid=2
 [svc] start attempt=2
 [svc] heartbeat
-version
-AngelOS! 0.1.0
+
   target      x86_64-unknown-none
   build       release / no_std / panic=abort
   ownership   firmware released; no firmware services after handoff
 [0]
 [US] root@angelos:~# [svc] heartbeat
 [svc] heartbeat
+[svc] clean stop
 vfs test
 [vfs] self-test 85 checks, 0 failures: PASS
 [?]
-[US] root@angelos:~# [svc] clean stop
-[init] child exit=0
+[US] root@angelos:~# [init] child exit=0
 [init] restart policy: starting next attempt
 [init] start attempt=3
 [init] child pid=2
@@ -155,9 +154,10 @@ heap test
 [US] root@angelos:~# user run ipc_probe
 [ipc] handle protocol, malformed input, mmap quota: PASS
 [user] ipc_probe PASS
+[init] supervisor alive
+
 [?]
-[US] root@angelos:~# [init] supervisor alive
-user run ipc_exchange
+[US] root@angelos:~# user run ipc_exchange
 [ipc] peer PTY and channel: PASS
 [ipc] cross-app PTY and channel: PASS
 [user] ipc_exchange PASS
@@ -166,8 +166,9 @@ user run ipc_exchange
 [ipc] TCP socket through IPC: PASS
 [user] ipc_net_probe PASS
 [?]
-[US] root@angelos:~# [init] supervisor alive
-user run ipc_crash
+[init] supervisor alive
+
+[US] root@angelos:~# user run ipc_crash
 [ipc] crash probe has open PTY and socket handles
 [user] fault     cpu=0 vector 14 error=0x7 rip=0x80000002cf cr2=0x0 pid=3 reason=page fault: protection write state=killed
   user        'ipc_crash' exited with status -1
@@ -203,7 +204,8 @@ user run ipc_crash
   user        'ipc_crash' exited with status -1
 [user] ipc_crash FAIL
 [?]
-[US] root@angelos:~# user run ipc_crash
+[US] root@angelos:~# [init] supervisor alive
+user run ipc_crash
 [ipc] crash probe has open PTY and socket handles
 [user] fault     cpu=0 vector 14 error=0x7 rip=0x80000002cf cr2=0x0 pid=3 reason=page fault: protection write state=not responding
   user        'ipc_crash' exited with status -1
@@ -215,20 +217,17 @@ user run ipc_crash
   user        'ipc_crash' exited with status -1
 [user] ipc_crash FAIL
 [?]
-[init] supervisor alive
-
 [US] root@angelos:~# user run ipc_exchange
 [ipc] peer PTY and channel: PASS
 [ipc] cross-app PTY and channel: PASS
 [user] ipc_exchange PASS
 [?]
-[US] root@angelos:~# user run ipc_net_probe
+[US] root@angelos:~# user run ipc_ne[init] supervisor alive
+t_probe
 [ipc] TCP socket through IPC: PASS
 [user] ipc_net_probe PASS
 [?]
 [US] root@angelos:~# version
-[init] supervisor alive
-
 AngelOS! 0.1.0
   target      x86_64-unknown-none
   build       release / no_std / panic=abort
@@ -246,6 +245,8 @@ AngelOS! 0.1.0
               .#####   #    #  #    #  #####+  #   #     .#      #+
               +.   #.  #    #  #   .#  #       #   #.    ++ ..   .#
               #    ++  #    #  ++  ##  ++  #.  #   .#.  .#   #.  ++
+[init] supervisor alive
+
              .+     #  #    #   +##.#   +##.   #+   .###+    .###+
                                #   .#
                                ++  ++
@@ -255,7 +256,6 @@ Type help for commands or banner off to hide the welcome.
 ush [US] root@angelos:/root# [init] supervisor alive
 [init] supervisor alive
 Hello AngelOS! from Ring 3
-ush [US] root@angelos:/root# [init] supervisor alive
-[user] ush PASS
+ush [US] root@angelos:/root# [user] ush PASS
 [?]
 [US] root@angelos:~#

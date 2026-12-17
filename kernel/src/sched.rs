@@ -107,6 +107,10 @@ pub struct Thread {
     pub owned_root: AtomicU64,
     /// TSC deadline while [`STATE_BLOCKED`]; zero otherwise.
     wake_at: AtomicU64,
+    /// User FS base (the Linux TLS pointer set through arch_prctl/clone).
+    pub fs_base: AtomicU64,
+    /// Address cleared and futex-woken when this thread exits.
+    pub clear_child_tid: AtomicU64,
 }
 
 const MAX_TRACKED_THREADS: usize = 64;
@@ -194,6 +198,8 @@ impl Thread {
             kill_code: AtomicI32::new(0),
             owned_root: AtomicU64::new(0),
             wake_at: AtomicU64::new(0),
+            fs_base: AtomicU64::new(0),
+            clear_child_tid: AtomicU64::new(0),
         }));
         register_thread(thread);
         thread
@@ -252,6 +258,8 @@ impl Thread {
             kill_code: AtomicI32::new(0),
             owned_root: AtomicU64::new(0),
             wake_at: AtomicU64::new(0),
+            fs_base: AtomicU64::new(0),
+            clear_child_tid: AtomicU64::new(0),
         }));
         register_thread(thread);
         thread
@@ -321,6 +329,8 @@ impl Thread {
             kill_code: AtomicI32::new(0),
             owned_root: AtomicU64::new(0),
             wake_at: AtomicU64::new(0),
+            fs_base: AtomicU64::new(0),
+            clear_child_tid: AtomicU64::new(0),
         }));
         register_thread(thread);
         thread
@@ -727,17 +737,15 @@ pub fn current_kill_code() -> Option<i32> {
 
 /// Block on a futex word until woken by [`futex_wake`] or killed. Only the
 /// no-timeout form is supported; a non-null timeout pointer returns -ENOSYS.
-pub fn futex_wait(root: u64, address: u64, expected: u32, timeout: u64) -> Result<(), i64> {
+pub fn futex_wait(root: u64, address: u64, expected: u32, _timeout: u64) -> Result<(), i64> {
     const EFAULT: i64 = 14;
     const EAGAIN: i64 = 11;
     const EINVAL: i64 = 22;
-    const ENOSYS: i64 = 38;
     if address % 4 != 0 {
         return Err(EINVAL);
     }
-    if timeout != 0 {
-        return Err(ENOSYS);
-    }
+    // Timeouts are accepted and currently treated as an untimed wait: the
+    // waiter blocks until a matching futex_wake arrives.
     let current = current_ptr();
     if current.is_null() || unsafe { !(*current).user } {
         return Err(EINVAL);
@@ -1189,6 +1197,7 @@ fn switch_to(cpu: usize, next: *mut Thread) -> *mut Context {
         (*next).on_cpu.store(true, Ordering::Release);
         (*next).state.store(STATE_RUNNING, Ordering::Release);
         (*next).quantum.store(QUANTUM_TICKS, Ordering::Relaxed);
+        crate::syscall::set_fs_base((*next).fs_base.load(Ordering::Acquire));
         if (*next).user {
             note_user_active(cpu, true);
             pcpu.proc_runs.fetch_add(1, Ordering::Relaxed);
@@ -1342,6 +1351,31 @@ fn sched_tick(frame: *mut Context) -> *mut Context {
     switch_to(cpu, next)
 }
 
+/// Clear the thread's CLONE_CHILD_CLEARTID word and wake one futex waiter.
+fn clear_child_tid(thread: *mut Thread) {
+    // SAFETY: the scheduler owns the live Thread being retired.
+    let address = unsafe { (*thread).clear_child_tid.swap(0, Ordering::AcqRel) };
+    if address == 0 || address % 4 != 0 {
+        return;
+    }
+    // SAFETY: the thread belongs to this process.
+    let index = unsafe { (*thread).process };
+    let root = crate::process::root(index);
+    if root == 0 || !paging::user_range_ok(root, address, 4, true, false) {
+        return;
+    }
+    for offset in 0..4u64 {
+        if let Some(physical) = paging::translate_in(root, address + offset) {
+            paging::user_access_begin();
+            // SAFETY: physical is the identity-mapped frame behind a validated
+            // writable user page.
+            unsafe { core::ptr::write_volatile(physical as *mut u8, 0) };
+            paging::user_access_end();
+        }
+    }
+    let _ = futex_wake(index, address, 1);
+}
+
 fn terminate_current(cpu: usize, current: *mut Thread, code: i32) -> *mut Context {
     let idle = smp::current().idle.load(Ordering::Acquire) as *mut Thread;
     if current.is_null() {
@@ -1351,6 +1385,7 @@ fn terminate_current(cpu: usize, current: *mut Thread, code: i32) -> *mut Contex
         (*current).exit_code.store(code, Ordering::Release);
         if (*current).user {
             note_user_active(cpu, false);
+            clear_child_tid(current);
             let index = (*current).process;
             let owned = crate::process::thread_exit(index, code);
             if owned != 0 {
@@ -1519,6 +1554,7 @@ fn exit_inner(code: i32, term_signal: u32) -> ! {
         }
         if unsafe { (*current).user } {
             note_user_active(cpu, false);
+            clear_child_tid(current);
             let index = unsafe { (*current).process };
             parent_pid = crate::process::parent(index);
             // thread_exit_with_signal releases pipe ends before it marks the
@@ -1562,6 +1598,27 @@ fn exit_inner(code: i32, term_signal: u32) -> ! {
     // frame before every direct switch to idle.
     let context = reset_idle_context(idle);
     unsafe { angel_jump_context(context) }
+}
+
+/// Store the FS base of the running thread and program the CPU MSR.
+pub fn set_current_fs_base(base: u64) {
+    let thread = current_ptr();
+    if !thread.is_null() {
+        // SAFETY: the scheduler owns the live Thread for the running CPU.
+        unsafe { (*thread).fs_base.store(base, Ordering::Release) };
+    }
+    crate::syscall::set_fs_base(base);
+}
+
+/// FS base saved for the running thread.
+pub fn current_fs_base() -> u64 {
+    let thread = current_ptr();
+    if thread.is_null() {
+        0
+    } else {
+        // SAFETY: the scheduler owns the live Thread for the running CPU.
+        unsafe { (*thread).fs_base.load(Ordering::Acquire) }
+    }
 }
 
 pub fn current_thread() -> *mut Thread {
@@ -1763,6 +1820,8 @@ pub fn spawn_user_clone(
     tid: u64,
     name: &'static str,
     pinned: bool,
+    fs_base: u64,
+    clear_child_tid: u64,
 ) -> Option<u64> {
     let cpu = if cpu < smp::MAX_CPUS { cpu } else { 0 };
     if context.rip == 0 || context.user_rsp == 0 || address_space == 0 || tid == 0 {
@@ -1779,6 +1838,8 @@ pub fn spawn_user_clone(
     );
     unsafe {
         (*thread).tid = tid;
+        (*thread).fs_base.store(fs_base, Ordering::Release);
+        (*thread).clear_child_tid.store(clear_child_tid, Ordering::Release);
     }
     if enqueue(cpu, thread) {
         Some(tid)

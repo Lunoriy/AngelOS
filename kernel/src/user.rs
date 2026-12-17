@@ -18,6 +18,9 @@ pub const LINUX_STACK_TOP: u64 = paging::USER_BASE + 0x3F00_0000;
 pub const LINUX_PROBE_PATH: &str = "/system/bin/linux-probe";
 pub const LINUX_PROBE_CHILD_PATH: &str = "/system/bin/linux-probe-child";
 const STACK_PAGES: u64 = 15;
+/// Linux threads get the conventional 8 MiB stack; glibc and the dynamic
+/// loader use far more than the small native stack.
+const LINUX_STACK_PAGES: u64 = 2048;
 
 #[derive(Clone, Copy, Debug)]
 pub enum SpawnError {
@@ -109,8 +112,8 @@ fn write_user(root: u64, address: u64, bytes: &[u8]) -> bool {
     true
 }
 
-fn map_stack(root: u64, stack_top: u64) -> Option<u64> {
-    let guard = stack_top.checked_sub((STACK_PAGES + 1) * memmap::PAGE_SIZE)?;
+fn map_stack(root: u64, stack_top: u64, pages: u64) -> Option<u64> {
+    let guard = stack_top.checked_sub((pages + 1) * memmap::PAGE_SIZE)?;
     let bottom = guard + memmap::PAGE_SIZE;
     let mut page = bottom;
     while page < stack_top {
@@ -134,7 +137,7 @@ fn build_stack(
     if argv.len() > MAX_ARGS || envp.len() > MAX_ARGS {
         return None;
     }
-    let bottom = map_stack(root, stack_top)?;
+    let bottom = map_stack(root, stack_top, if linux { LINUX_STACK_PAGES } else { STACK_PAGES })?;
     if linux {
         return build_linux_stack(root, stack_top, bottom, argv, envp, None);
     }
@@ -602,23 +605,26 @@ fn start_image(
     Ok(pid)
 }
 
-/// Launch the Firefox PIE and its PT_INTERP from the boot volume. Library
-/// lookup after the handoff runs in ring 3 through the Linux syscall table.
+/// Launch the Firefox PIE and its PT_INTERP from the Linux runtime partition.
 pub fn run_firefox(args: &[&str]) -> i64 {
-    let Some((_, executable)) = boot_image("FIREFOX.ELF") else {
-        crate::kprintln!("[firefox] FIREFOX.ELF is missing from the boot volume");
-        return 126;
-    };
-    let Some((_, interpreter)) = boot_image("LDLINUX.ELF") else {
-        crate::kprintln!("[firefox] LDLINUX.ELF is missing from the boot volume");
-        return 126;
+    use crate::linux_runtime as runtime;
+    let (executable, interpreter) = match (|| {
+        let files = runtime::mount()?;
+        crate::kprintln!("[firefox] LinuxRuntime mounted at {} ({} files)", runtime::PREFIX, files);
+        Ok::<_, i64>((runtime::read_image(runtime::FIREFOX)?, runtime::read_image(runtime::INTERPRETER)?))
+    })() {
+        Ok(images) => images,
+        Err(errno) => {
+            crate::kprintln!("[firefox] cannot read Firefox runtime: errno {}", errno);
+            return 126;
+        }
     };
     let mut argv: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
     if args.len() >= MAX_ARGS {
         crate::kprintln!("[firefox] too many arguments");
         return 2;
     }
-    argv[0] = b"firefox";
+    argv[0] = runtime::FIREFOX.as_bytes();
     for (slot, arg) in argv[1..].iter_mut().zip(args) {
         *slot = arg.as_bytes();
     }
@@ -649,8 +655,11 @@ fn spawn_firefox(
     let root = paging::create_user_root().ok_or(SpawnError::OutOfMemory)?;
     let setup = (|| {
         let (entry, image) = elf::load_linux_pie(root, bytes, interpreter).map_err(SpawnError::Elf)?;
-        let bottom = map_stack(root, LINUX_STACK_TOP).ok_or(SpawnError::Stack)?;
-        let stack = build_linux_stack(root, LINUX_STACK_TOP, bottom, argv, &[], Some((&image, creds)))
+        let bottom = map_stack(root, LINUX_STACK_TOP, LINUX_STACK_PAGES).ok_or(SpawnError::Stack)?;
+        let stack = build_linux_stack(
+            root, LINUX_STACK_TOP, bottom, argv, &[crate::linux_runtime::LIBRARY_PATH],
+            Some((&image, creds)),
+        )
             .ok_or(SpawnError::Stack)?;
         Ok((entry, image.entry, stack))
     })();
@@ -1144,15 +1153,23 @@ pub fn clone_thread(
     tls: u64,
 ) -> Result<u64, i64> {
     use crate::linux_syscall::{
-        CLONE_ALLOWED, CLONE_SETTLS, CLONE_THREAD_REQUIRED, EAGAIN, EFAULT, EINVAL, ESRCH,
+        CLONE_ALLOWED, CLONE_CHILD_CLEARTID, CLONE_CHILD_SETTID, CLONE_SETTLS,
+        CLONE_THREAD_REQUIRED, EAGAIN, EFAULT, EINVAL, ESRCH,
     };
-    let _ = (parent_tid, child_tid, tls);
-    if flags & CLONE_SETTLS != 0
-        || flags & CLONE_THREAD_REQUIRED != CLONE_THREAD_REQUIRED
+    let _ = parent_tid;
+    if flags & CLONE_THREAD_REQUIRED != CLONE_THREAD_REQUIRED
         || flags & !CLONE_ALLOWED != 0
     {
         return Err(EINVAL);
     }
+    let fs_base = if flags & CLONE_SETTLS != 0 {
+        if tls < paging::USER_BASE || tls >= paging::USER_LIMIT {
+            return Err(EINVAL);
+        }
+        tls
+    } else {
+        sched::current_fs_base()
+    };
     if process::state(index) != process::RUNNING || process::kill_requested(index) {
         return Err(ESRCH);
     }
@@ -1198,9 +1215,22 @@ pub fn clone_thread(
         return Err(EAGAIN);
     }
     let tid = process::allocate_tid();
+    if flags & CLONE_CHILD_SETTID != 0 && child_tid != 0 {
+        if !write_user(root, child_tid, &(tid as u32).to_le_bytes()) {
+            process::cancel_thread(index);
+            return Err(EFAULT);
+        }
+    }
+    let clear_child_tid = if flags & CLONE_CHILD_CLEARTID != 0 {
+        child_tid
+    } else {
+        0
+    };
     let cpu = smp::current_index();
     let priority = sched::current_priority();
-    match sched::spawn_user_clone(cpu, priority, &context, root, index, tid, "thread", true) {
+    match sched::spawn_user_clone(
+        cpu, priority, &context, root, index, tid, "thread", true, fs_base, clear_child_tid,
+    ) {
         Some(tid) => Ok(tid),
         None => {
             process::cancel_thread(index);

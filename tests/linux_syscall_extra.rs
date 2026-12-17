@@ -484,7 +484,7 @@ fn newfstatat_stats_paths_and_validates_arguments() {
         Outcome::Return(0)
     );
     assert_eq!(
-        fake.call(SYS_NEWFSTATAT, [AT_FDCWD, path_address, stat_address, 0x1000, 0, 0]),
+        fake.call(SYS_NEWFSTATAT, [AT_FDCWD, path_address, stat_address, 0x2000, 0, 0]),
         Outcome::Return(-EINVAL)
     );
 
