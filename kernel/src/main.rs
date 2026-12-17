@@ -347,7 +347,8 @@ fn kernel_main() -> usize {
     }
     bootinfo::adopt_acpi_root();
     kprintln!(
-        "[ core ] bootinfo     validated | framebuffer {} | rsdp {:#x} | map {} bytes | kernel {} KiB",
+        "[ core ] bootinfo     validated | medium {} | framebuffer {} | rsdp {:#x} | map {} bytes | kernel {} KiB",
+        bootinfo::medium_name(handoff.boot_medium),
         if handoff.framebuffer.valid { "yes" } else { "none" },
         handoff.rsdp,
         handoff.memory_map_bytes,
@@ -485,7 +486,7 @@ fn kernel_main() -> usize {
 
     // A single-sector path is the prerequisite for the GPT parser and the store. A
     // missing disk is reported honestly and does not abort the boot.
-    let ahci = ahci::init();
+    let ahci = ahci::init_for(bootinfo::info().boot_medium);
     if ahci.found {
         kprintln!(
             "[ ahci ] controller  BAR5={:#x} | version {:#x} | PI={:#x} | port {}",

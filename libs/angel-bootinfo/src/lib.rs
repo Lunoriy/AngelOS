@@ -8,7 +8,23 @@
 #![no_std]
 
 pub const MAGIC: u64 = 0x414E_4745_4C42_4F4F; // "ANGELBOO"
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
+
+/// Media the loader was started from. The kernel uses this to keep reading the
+/// boot volume (for example the ISO) instead of the first ATA disk.
+pub const MEDIUM_UNKNOWN: u32 = 0;
+pub const MEDIUM_DISK: u32 = 1;
+pub const MEDIUM_CD: u32 = 2;
+pub const MEDIUM_USB: u32 = 3;
+
+pub const fn medium_name(medium: u32) -> &'static str {
+    match medium {
+        MEDIUM_DISK => "disk",
+        MEDIUM_CD => "CD-ROM",
+        MEDIUM_USB => "USB",
+        _ => "unknown",
+    }
+}
 
 /// Framebuffer geometry captured from GOP. The surface itself is firmware RAM
 /// and remains valid after the handoff; the kernel maps it read/write only.
@@ -47,7 +63,7 @@ impl Screen {
     }
 }
 
-/// Version 2 handoff. Keep this layout append-only: both binaries check `size`
+/// Version 3 handoff. Keep this layout append-only: both binaries check `size`
 /// and the checksum, so an accidental layout change fails closed.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -67,6 +83,7 @@ pub struct BootInfo {
     pub kernel_base: u64,
     pub kernel_size: u64,
     pub kernel_entry: u64,
+    pub boot_medium: u32,
     pub checksum: u64,
 }
 
@@ -87,6 +104,7 @@ impl BootInfo {
         kernel_base: 0,
         kernel_size: 0,
         kernel_entry: 0,
+        boot_medium: MEDIUM_UNKNOWN,
         checksum: 0,
     };
 
@@ -111,7 +129,8 @@ impl BootInfo {
             ^ self.usable_bytes
             ^ self.kernel_base
             ^ self.kernel_size
-            ^ self.kernel_entry;
+            ^ self.kernel_entry
+            ^ ((self.boot_medium as u64) << 32);
         value = value.rotate_left(17) ^ 0xA5A5_5A5A_0123_4567;
         value
     }

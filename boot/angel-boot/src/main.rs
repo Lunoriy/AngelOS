@@ -21,7 +21,10 @@ use core::ffi::c_void;
 use core::panic::PanicInfo;
 use core::ptr;
 
-use angel_bootinfo::{BootInfo, Screen, MAGIC, VERSION};
+use angel_bootinfo::{
+    medium_name, BootInfo, Screen, MAGIC, MEDIUM_CD, MEDIUM_DISK, MEDIUM_UNKNOWN, MEDIUM_USB,
+    VERSION,
+};
 
 mod menu;
 
@@ -162,6 +165,14 @@ struct GopModeInfo {
     pixel_information: PixelBitmask,
     pixels_per_scanline: u32,
 }
+
+const DEVICE_PATH_GUID: Guid = Guid {
+    // 09576E91-6D3F-11D2-8E39-00A0C969723B, EFI mixed-endian byte order.
+    bytes: [
+        0x91, 0x6e, 0x57, 0x09, 0x3f, 0x6d, 0xd2, 0x11, 0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69,
+        0x72, 0x3b,
+    ],
+};
 
 const GOP_GUID: Guid = Guid {
     // 9042A9DE-23DC-4A38-96FB-7ADED080516A, EFI mixed-endian byte order.
@@ -357,6 +368,56 @@ fn handle_protocol(boot: &BootServices, handle: Handle, guid: &Guid) -> Option<*
         Some(interface)
     } else {
         None
+    }
+}
+
+/// Classify the media the loaded image came from by walking its device path.
+/// USB is checked first because a USB stick also carries a hard-drive node.
+fn boot_medium(boot: &BootServices, image: Handle) -> u32 {
+    let Some(loaded) = handle_protocol(boot, image, &LOADED_IMAGE_GUID) else {
+        return MEDIUM_UNKNOWN;
+    };
+    let device = unsafe { (*(loaded as *const LoadedImage)).device_handle };
+    if device.is_null() {
+        return MEDIUM_UNKNOWN;
+    }
+    let Some(path) = handle_protocol(boot, device, &DEVICE_PATH_GUID) else {
+        return MEDIUM_UNKNOWN;
+    };
+    let mut node = path as *const u8;
+    let mut nodes = 0usize;
+    let mut usb = false;
+    let mut cd = false;
+    let mut disk = false;
+    while nodes < 64 {
+        let ty = unsafe { ptr::read(node) };
+        let sub = unsafe { ptr::read(node.add(1)) };
+        let len = u16::from_le_bytes(unsafe {
+            [ptr::read(node.add(2)), ptr::read(node.add(3))]
+        }) as usize;
+        if len < 4 {
+            break;
+        }
+        if ty == 0x7f && sub == 0xff {
+            break;
+        }
+        match (ty, sub) {
+            (0x03, 0x05) | (0x03, 0x0d) | (0x03, 0x0e) => usb = true,
+            (0x04, 0x01) => disk = true,
+            (0x04, 0x02) => cd = true,
+            _ => {}
+        }
+        node = unsafe { node.add(len) };
+        nodes += 1;
+    }
+    if usb {
+        MEDIUM_USB
+    } else if cd {
+        MEDIUM_CD
+    } else if disk {
+        MEDIUM_DISK
+    } else {
+        MEDIUM_UNKNOWN
     }
 }
 
@@ -988,6 +1049,8 @@ pub extern "efiapi" fn efi_main(image: Handle, system_table: *mut SystemTable) -
         screen.stride,
         screen.base
     );
+    let medium = boot_medium(boot, image);
+    bootln!("[loader] medium     {}", medium_name(medium));
     let (screen, _mode) = boot_menu(boot, table, image, screen);
     let rsdp = acpi_rsdp(table);
     bootln!("[loader] rsdp       {:#x}", rsdp);
@@ -1031,6 +1094,7 @@ pub extern "efiapi" fn efi_main(image: Handle, system_table: *mut SystemTable) -
         kernel_base: kernel.base,
         kernel_size: kernel.size,
         kernel_entry: kernel.entry,
+        boot_medium: medium,
         checksum: 0,
     };
     info.seal();

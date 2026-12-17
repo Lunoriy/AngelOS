@@ -855,7 +855,7 @@ fn execute(text: &str) {
         "dhcp" => command_dhcp(),
         #[cfg(feature = "desktop-pet")]
         "mai" => crate::gfx::desktop_pet::command(args),
-        "install" => installer::run(),
+        "install" => crate::installer::command(args),
         other => {
             if crate::pkg_shell::run_if_installed(other, args) {
                 return;

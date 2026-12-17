@@ -263,6 +263,30 @@ pub fn plan(sectors: u64) -> Result<Plan, PlanError> {
     })
 }
 
+/// AngelFS volume placement inside the `AngelData` partition: the first
+/// `offset_sectors` stay reserved for the legacy store, the rest holds 4 KiB
+/// blocks up to `max_blocks`.
+pub fn data_volume(
+    layout: &Plan,
+    offset_sectors: u64,
+    max_blocks: u32,
+    min_blocks: u32,
+) -> Option<(u64, u64, u32)> {
+    let total = layout
+        .data_end
+        .checked_sub(layout.data_start)
+        .and_then(|value| value.checked_add(1))?;
+    if total <= offset_sectors + 64 {
+        return None;
+    }
+    let sectors = total - offset_sectors;
+    let blocks = (sectors / 8).min(max_blocks as u64) as u32;
+    if blocks < min_blocks {
+        return None;
+    }
+    Some((layout.data_start + offset_sectors, sectors, blocks))
+}
+
 pub fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for byte in bytes {
@@ -775,24 +799,42 @@ fn write_chain(
     Ok(())
 }
 
-/// Read-side view of a FAT32 volume.
+/// Read-side view of a FAT volume (FAT16 and FAT32).
 pub trait SectorReader {
     fn read(&mut self, lba: u64, out: &mut [u8; SECTOR_BYTES]) -> bool;
 }
+
+/// Marker for the fixed root directory of a FAT16 volume, which is not a
+/// cluster. FAT32 roots are clusters and use `root_cluster`.
+pub const FAT16_ROOT: u32 = 0xFFFF_FFFE;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FatVolume {
     pub part_lba: u64,
     pub total_sectors: u32,
     pub fat_lba: u64,
+    pub root_lba: u64,
+    pub root_sectors: u32,
+    pub root_cluster: u32,
     pub data_lba: u64,
     pub spc: u32,
     pub fat_sectors: u32,
     pub clusters: u32,
+    pub fat16: bool,
 }
 
-/// Parse the BPB of an existing ESP. Any field that is outside the small set
-/// this reader supports returns None rather than a guess.
+/// Directory marker for the root of this volume.
+pub fn root_directory(volume: &FatVolume) -> u32 {
+    if volume.fat16 {
+        FAT16_ROOT
+    } else {
+        volume.root_cluster
+    }
+}
+
+/// Parse the BPB of an existing ESP. FAT16 (the ISO El Torito image) and FAT32
+/// (a bare-metal or installed ESP) are read; FAT12 and inconsistent fields
+/// return None rather than a guess.
 pub fn parse_fat(sector: &[u8; SECTOR_BYTES], part_lba: u64) -> Option<FatVolume> {
     if sector[510] != 0x55 || sector[511] != 0xAA {
         return None;
@@ -806,30 +848,77 @@ pub fn parse_fat(sector: &[u8; SECTOR_BYTES], part_lba: u64) -> Option<FatVolume
     }
     let reserved = get_u16(sector, 14) as u32;
     let fats = sector[16] as u32;
-    let fat_sectors = get_u32(sector, 36);
-    let total = get_u32(sector, 32);
-    if reserved == 0 || fats == 0 || fat_sectors == 0 || total == 0 {
+    if reserved == 0 || fats == 0 {
         return None;
     }
-    if get_u16(sector, 17) != 0 {
-        return None;
-    }
-    let overhead = reserved as u64 + fats as u64 * fat_sectors as u64;
-    if total as u64 <= overhead {
-        return None;
-    }
-    let clusters = ((total as u64 - overhead) / spc as u64) as u32;
-    if clusters < 100 {
+    let root_entries = get_u16(sector, 17) as u32;
+    let total16 = get_u16(sector, 19) as u32;
+    let fat16_sectors = get_u16(sector, 22) as u32;
+    let total32 = get_u32(sector, 32);
+    let fat32_sectors = get_u32(sector, 36);
+    let fat16 = fat16_sectors != 0 && root_entries != 0;
+    let (total, fat_sectors, root_sectors, root_cluster, root_lba, data_lba, clusters) = if fat16 {
+        // Offsets 36..44 hold the FAT16 drive number and extended signature,
+        // which overlap the FAT32 fields; only the FAT16 fields apply here.
+        let _ = fat32_sectors;
+        let total = if total16 != 0 { total16 } else { total32 };
+        if total == 0 || (total16 != 0 && total32 != 0 && total32 != total16) {
+            return None;
+        }
+        let root_bytes = root_entries.checked_mul(32)?;
+        let root_sectors = (root_bytes + SECTOR_BYTES as u32 - 1) / SECTOR_BYTES as u32;
+        let overhead = reserved as u64 + fats as u64 * fat16_sectors as u64;
+        if total as u64 <= overhead + root_sectors as u64 {
+            return None;
+        }
+        let clusters = ((total as u64 - overhead - root_sectors as u64) / spc as u64) as u32;
+        if !(4085..65_525).contains(&clusters) {
+            return None;
+        }
+        let root_lba = part_lba + overhead;
+        (
+            total,
+            fat16_sectors,
+            root_sectors,
+            0,
+            root_lba,
+            root_lba + root_sectors as u64,
+            clusters,
+        )
+    } else {
+        if root_entries != 0 || fat16_sectors != 0 || fat32_sectors == 0 || total32 == 0 {
+            return None;
+        }
+        let root_cluster = get_u32(sector, 44);
+        if root_cluster < 2 {
+            return None;
+        }
+        let overhead = reserved as u64 + fats as u64 * fat32_sectors as u64;
+        if total32 as u64 <= overhead {
+            return None;
+        }
+        let clusters = ((total32 as u64 - overhead) / spc as u64) as u32;
+        if clusters < 65_525 {
+            return None;
+        }
+        (total32, fat32_sectors, 0, root_cluster, 0, part_lba + overhead, clusters)
+    };
+    let entry_bytes = if fat16 { 2u64 } else { 4u64 };
+    if (fat_sectors as u64) * (SECTOR_BYTES as u64) < ((clusters as u64) + 2) * entry_bytes {
         return None;
     }
     Some(FatVolume {
         part_lba,
         total_sectors: total,
         fat_lba: part_lba + reserved as u64,
-        data_lba: part_lba + overhead,
+        root_lba,
+        root_sectors,
+        root_cluster,
+        data_lba,
         spc,
         fat_sectors,
         clusters,
+        fat16,
     })
 }
 
@@ -848,18 +937,59 @@ fn next_cluster(
     if cluster < 2 || cluster >= volume.clusters + 2 {
         return None;
     }
-    let offset = cluster as u64 * 4;
+    let offset = if volume.fat16 {
+        cluster as u64 * 2
+    } else {
+        cluster as u64 * 4
+    };
     let sector = volume.fat_lba + offset / SECTOR_BYTES as u64;
     let mut data = [0u8; SECTOR_BYTES];
     if !reader.read(sector, &mut data) {
         return None;
     }
-    let value = get_u32(&data, (offset % SECTOR_BYTES as u64) as usize) & 0x0FFF_FFFF;
-    if value == 0 || value == 0x0FFF_FFFF {
+    let value = if volume.fat16 {
+        get_u16(&data, (offset % SECTOR_BYTES as u64) as usize) as u32
+    } else {
+        get_u32(&data, (offset % SECTOR_BYTES as u64) as usize) & 0x0FFF_FFFF
+    };
+    let end = if volume.fat16 { 0xFFF8 } else { 0x0FFF_FFF8 };
+    if value == 0 || value >= end {
         None
     } else {
         Some(value)
     }
+}
+
+fn entry_at(sector: &[u8; SECTOR_BYTES], offset: usize) -> DirEntry {
+    let mut name = [0u8; 11];
+    name.copy_from_slice(&sector[offset..offset + 11]);
+    DirEntry {
+        name,
+        attr: sector[offset + 11],
+        cluster: ((get_u16(sector, offset + 20) as u32) << 16)
+            | get_u16(sector, offset + 26) as u32,
+        size: get_u32(sector, offset + 28),
+    }
+}
+
+fn lookup_sector(
+    sector: &[u8; SECTOR_BYTES],
+    name: &[u8; 11],
+) -> Result<Option<DirEntry>, ()> {
+    let mut slot = 0usize;
+    while slot < 16 {
+        let offset = slot * 32;
+        if sector[offset] == 0 {
+            return Err(());
+        }
+        if sector[offset] != 0xE5 && sector[offset + 11] != 0x0F {
+            if sector[offset..offset + 11] == name[..] {
+                return Ok(Some(entry_at(sector, offset)));
+            }
+        }
+        slot += 1;
+    }
+    Ok(None)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -915,13 +1045,30 @@ pub fn short_name(segment: &[u8]) -> Option<[u8; 11]> {
 }
 
 /// Find one 8.3 name in one directory. The cluster loop is bounded by the
-/// volume's cluster count and the entry loop by 16 entries per sector.
+/// volume's cluster count and the entry loop by 16 entries per sector. A FAT16
+/// root is read from its fixed sector range.
 pub fn lookup(
     volume: &FatVolume,
     reader: &mut impl SectorReader,
     dir_cluster: u32,
     name: &[u8; 11],
 ) -> Option<DirEntry> {
+    if volume.fat16 && dir_cluster == FAT16_ROOT {
+        let mut sector_index = 0u32;
+        let mut sector = [0u8; SECTOR_BYTES];
+        while sector_index < volume.root_sectors {
+            if !reader.read(volume.root_lba + sector_index as u64, &mut sector) {
+                return None;
+            }
+            match lookup_sector(&sector, name) {
+                Ok(Some(entry)) => return Some(entry),
+                Ok(None) => {}
+                Err(()) => return None,
+            }
+            sector_index += 1;
+        }
+        return None;
+    }
     let mut cluster = dir_cluster;
     let mut hops = 0u32;
     while hops < volume.clusters {
@@ -930,26 +1077,10 @@ pub fn lookup(
         if !reader.read(lba, &mut sector) {
             return None;
         }
-        let mut slot = 0usize;
-        while slot < 16 {
-            let offset = slot * 32;
-            if sector[offset] == 0 {
-                return None;
-            }
-            if sector[offset] != 0xE5 && sector[offset + 11] != 0x0F {
-                if sector[offset..offset + 11] == name[..] {
-                    let mut entry_name = [0u8; 11];
-                    entry_name.copy_from_slice(&sector[offset..offset + 11]);
-                    return Some(DirEntry {
-                        name: entry_name,
-                        attr: sector[offset + 11],
-                        cluster: ((get_u16(&sector, offset + 20) as u32) << 16)
-                            | get_u16(&sector, offset + 26) as u32,
-                        size: get_u32(&sector, offset + 28),
-                    });
-                }
-            }
-            slot += 1;
+        match lookup_sector(&sector, name) {
+            Ok(Some(entry)) => return Some(entry),
+            Ok(None) => {}
+            Err(()) => return None,
         }
         cluster = next_cluster(volume, reader, cluster)?;
         hops += 1;
@@ -963,7 +1094,7 @@ pub fn open_path(
     reader: &mut impl SectorReader,
     path: &str,
 ) -> Option<DirEntry> {
-    let mut dir_cluster = FAT_ROOT_CLUSTER;
+    let mut dir_cluster = root_directory(volume);
     let mut first = true;
     let mut start = 0usize;
     let bytes = path.as_bytes();
@@ -1111,6 +1242,19 @@ pub fn read_dir(
     out: &mut [DirEntry; MAX_DIR_READ],
 ) -> usize {
     let mut count = 0usize;
+    if volume.fat16 && dir_cluster == FAT16_ROOT {
+        let mut index = 0u32;
+        let mut sector = [0u8; SECTOR_BYTES];
+        let mut finished = false;
+        while index < volume.root_sectors && count < out.len() && !finished {
+            if !reader.read(volume.root_lba + index as u64, &mut sector) {
+                break;
+            }
+            collect_dir_sector(&sector, out, &mut count, &mut finished);
+            index += 1;
+        }
+        return count;
+    }
     let mut cluster = dir_cluster;
     let mut hops = 0u32;
     while hops < volume.clusters && count < out.len() {
@@ -1121,30 +1265,8 @@ pub fn read_dir(
         if !reader.read(lba, &mut sector) {
             break;
         }
-        let mut slot = 0usize;
         let mut finished = false;
-        while slot < 16 && count < out.len() {
-            let offset = slot * 32;
-            // A zero first byte marks the end of the directory, not a gap.
-            if sector[offset] == 0 {
-                finished = true;
-                break;
-            }
-            let attr = sector[offset + 11];
-            if sector[offset] != 0xE5 && attr != 0x0F && attr & 0x08 == 0 {
-                let mut name = [0u8; 11];
-                name.copy_from_slice(&sector[offset..offset + 11]);
-                out[count] = DirEntry {
-                    name,
-                    attr,
-                    cluster: ((get_u16(&sector, offset + 20) as u32) << 16)
-                        | get_u16(&sector, offset + 26) as u32,
-                    size: get_u32(&sector, offset + 28),
-                };
-                count += 1;
-            }
-            slot += 1;
-        }
+        collect_dir_sector(&sector, out, &mut count, &mut finished);
         if finished {
             break;
         }
@@ -1157,15 +1279,38 @@ pub fn read_dir(
     count
 }
 
+fn collect_dir_sector(
+    sector: &[u8; SECTOR_BYTES],
+    out: &mut [DirEntry; MAX_DIR_READ],
+    count: &mut usize,
+    finished: &mut bool,
+) {
+    let mut slot = 0usize;
+    while slot < 16 && *count < out.len() {
+        let offset = slot * 32;
+        // A zero first byte marks the end of the directory, not a gap.
+        if sector[offset] == 0 {
+            *finished = true;
+            break;
+        }
+        let attr = sector[offset + 11];
+        if sector[offset] != 0xE5 && attr != 0x0F && attr & 0x08 == 0 {
+            out[*count] = entry_at(sector, offset);
+            *count += 1;
+        }
+        slot += 1;
+    }
+}
+
 /// Resolve a directory path on the volume and return its first cluster. `""`
 /// and `"/"` name the root. `open_path` refuses a directory as its last
 /// component, so a listing needs this separate walk with the same bounds.
 pub fn open_dir(volume: &FatVolume, reader: &mut impl SectorReader, path: &str) -> Option<u32> {
     let bytes = path.as_bytes();
     if bytes.is_empty() || (bytes.len() == 1 && bytes[0] == b'/') {
-        return Some(FAT_ROOT_CLUSTER);
+        return Some(root_directory(volume));
     }
-    let mut dir_cluster = FAT_ROOT_CLUSTER;
+    let mut dir_cluster = root_directory(volume);
     let mut start = 0usize;
     let mut index = 0usize;
     while index <= bytes.len() {
@@ -1221,6 +1366,40 @@ impl GptError {
             Self::BadRange => "a partition entry lies outside the usable range",
         }
     }
+}
+
+/// Size in bytes of the partition-entry table a primary GPT header describes.
+/// Bounded so a damaged header cannot ask for an unbounded allocation.
+pub fn gpt_table_bytes(header: &[u8; SECTOR_BYTES]) -> Option<usize> {
+    if &header[0..8] != b"EFI PART" {
+        return None;
+    }
+    let header_size = get_u32(header, 12) as usize;
+    if !(92..=SECTOR_BYTES).contains(&header_size) {
+        return None;
+    }
+    let count = get_u32(header, 80) as usize;
+    let size = get_u32(header, 84) as usize;
+    if count == 0 || size < GPT_ENTRY_BYTES {
+        return None;
+    }
+    let total = count.checked_mul(size)?;
+    if total > 64 * 1024 {
+        return None;
+    }
+    Some(total)
+}
+
+/// LBA of the primary partition-entry table.
+pub fn gpt_entries_lba(header: &[u8; SECTOR_BYTES]) -> Option<u64> {
+    if &header[0..8] != b"EFI PART" {
+        return None;
+    }
+    let lba = get_u64(header, 72);
+    if lba < 2 || lba > 4096 {
+        return None;
+    }
+    Some(lba)
 }
 
 /// Check a primary GPT header and its entry table and return the entry

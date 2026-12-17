@@ -9,7 +9,9 @@
 //! frame allocator exists, then validates magic, version, size, checksum and
 //! the non-zero ranges. No UEFI service is touched on this path.
 
-pub use angel_bootinfo::{BootInfo, MAGIC, VERSION};
+pub use angel_bootinfo::{
+    medium_name, BootInfo, MAGIC, MEDIUM_CD, MEDIUM_UNKNOWN, MEDIUM_USB, VERSION,
+};
 use crate::acpi;
 #[cfg(target_os = "uefi")]
 use crate::memmap;
@@ -87,6 +89,7 @@ pub fn capture(framebuffer: crate::splash::Screen, rsdp: u64) -> bool {
         kernel_base,
         kernel_size,
         kernel_entry: kernel_base,
+        boot_medium: MEDIUM_UNKNOWN,
         checksum: 0,
     };
     info.seal();

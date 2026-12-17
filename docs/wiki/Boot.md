@@ -8,7 +8,7 @@ The boot path has three stages: UEFI firmware, the `angel-boot` loader, then the
 
 The loader refuses a kernel larger than 64 MiB and fails if the firmware memory map does not fit the 128 KiB buffer it reserved for it. Before jumping it calls `ExitBootServices` once, then enters the kernel with `RDI` pointing at a `BootInfo` structure. The loader never calls `SetMode`: it takes the GOP mode the firmware already selected, checks the geometry and the pixel format, and passes the framebuffer description on.
 
-`BootInfo` is version 2, 160 bytes, magic `0x414E_4745_4C42_4F4F`. It carries:
+`BootInfo` is version 3, 168 bytes, magic `0x414E_4745_4C42_4F4F`. It carries:
 
 | Field group | Content |
 | --- | --- |
@@ -17,9 +17,10 @@ The loader refuses a kernel larger than 64 MiB and fails if the firmware memory 
 | ACPI | RSDP physical address |
 | Memory map | map address, byte length, key, descriptor size, region count, usable bytes |
 | Kernel | physical base, byte size, entry address |
+| Boot medium | 0 unknown, 1 disk, 2 CD-ROM, 3 USB |
 | Checksum | XOR fold over the block with rotate-left 17, then XOR with `0xA5A5_5A5A_0123_4567` |
 
-The checksum does not cover the valid flags or the masks; those are checked separately. The kernel re-validates the whole block before it uses it: magic, version 2, exact size, checksum, that the kernel entry lies inside the kernel image, that the framebuffer range is sane, RSDP alignment and the memory map metadata.
+The checksum does not cover the valid flags or the masks; those are checked separately. The kernel re-validates the whole block before it uses it: magic, version 3, exact size, checksum, that the kernel entry lies inside the kernel image, that the framebuffer range is sane, RSDP alignment and the memory map metadata.
 
 The old in-kernel `efi_main` entry still exists under a `target_os = "uefi"` cfg as a diagnostic path. The shipped boot chain does not use it; the loader hands off to the normal kernel entry, which sets up its own page tables, GDT and IDT.
 
