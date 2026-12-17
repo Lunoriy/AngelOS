@@ -9,6 +9,7 @@ pub mod ast;
 mod interp;
 pub mod lexer;
 pub mod parser;
+pub mod regex;
 pub mod value;
 
 use alloc::format;

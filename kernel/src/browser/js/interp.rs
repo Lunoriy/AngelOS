@@ -3,6 +3,7 @@
 use super::super::{css, html};
 use super::ast::*;
 use super::parser;
+use super::regex;
 use super::value::*;
 use super::{JsError, Script, MAX_DEPTH, MAX_LOG_LINES, MAX_SCRIPT_BYTES, MAX_STEPS, MAX_TIMERS};
 use alloc::format;
@@ -15,6 +16,31 @@ struct Handler {
     node: usize,
     event: String,
     function: Rc<Function>,
+}
+
+#[derive(Clone)]
+struct FetchResource {
+    body: String,
+    status: f64,
+    ok: bool,
+}
+
+struct Microtask {
+    handler: Option<Value>,
+    arg: Value,
+    is_reject: bool,
+    next: PromiseRef,
+}
+
+struct PromiseResolver {
+    promise: PromiseRef,
+    is_reject: bool,
+}
+
+struct PromiseAllState {
+    target: PromiseRef,
+    values: Vec<Option<Value>>,
+    remaining: usize,
 }
 
 enum TimerCallback {
@@ -41,6 +67,11 @@ pub struct Runtime {
     env: EnvRef,
     handlers: Vec<Handler>,
     timers: Vec<Timer>,
+    microtasks: Vec<Microtask>,
+    responses: Vec<FetchResource>,
+    resolvers: Vec<PromiseResolver>,
+    promise_all: Vec<PromiseAllState>,
+    fetch_map: Vec<(String, FetchResource)>,
     next_timer_id: u64,
     logs: Vec<String>,
     steps_left: usize,
@@ -58,6 +89,11 @@ impl Runtime {
             env: Env::root(),
             handlers: Vec::new(),
             timers: Vec::new(),
+            microtasks: Vec::new(),
+            responses: Vec::new(),
+            resolvers: Vec::new(),
+            promise_all: Vec::new(),
+            fetch_map: Vec::new(),
             next_timer_id: 1,
             logs: Vec::new(),
             steps_left: MAX_STEPS,
@@ -68,6 +104,18 @@ impl Runtime {
         };
         runtime.setup_globals();
         runtime
+    }
+
+    /// Supply a fetchable resource for offline pages and tests.
+    pub fn add_fetch_resource(&mut self, url: &str, body: &str, status: u16) {
+        self.fetch_map.push((
+            url.to_string(),
+            FetchResource {
+                body: body.to_string(),
+                status: status as f64,
+                ok: (200..300).contains(&status),
+            },
+        ));
     }
 
     pub fn set_viewport(&mut self, width: usize, height: usize) {
@@ -118,8 +166,17 @@ impl Runtime {
                 break;
             }
         }
+        errors.extend(self.run_microtasks());
         let timer_errors = self.run_timers();
         errors.extend(timer_errors);
+        errors.extend(self.run_microtasks());
+        let root = self.document.root;
+        for event in ["DOMContentLoaded", "load"] {
+            if let Err(error) = self.dispatch_event_inner(root, event, Vec::new()) {
+                self.push_log(format!("ERROR: {}", error.message));
+            }
+        }
+        errors.extend(self.run_microtasks());
         errors
     }
 
@@ -183,33 +240,203 @@ impl Runtime {
 
     /// Run click handlers for `node`, bubbling up through its ancestors.
     pub fn dispatch_click(&mut self, node: usize) -> Vec<JsError> {
+        self.dispatch_event(node, "click", None)
+    }
+
+    /// Dispatch an arbitrary event on `node` (bubbles to ancestors).
+    pub fn dispatch_event(&mut self, node: usize, event: &str, value: Option<&str>) -> Vec<JsError> {
         self.steps_left = MAX_STEPS;
         self.depth = 0;
         let mut errors = Vec::new();
-        if let Err(error) = self.dispatch_click_inner(node) {
+        let mut extra = Vec::new();
+        if let Some(value) = value {
+            extra.push(("value".to_string(), Value::String(value.to_string())));
+            if event == "input" || event == "change" {
+                extra.push(("data".to_string(), Value::String(value.to_string())));
+            }
+        }
+        if let Err(error) = self.dispatch_event_inner(node, event, extra) {
             self.push_log(format!("ERROR: {}", error.message));
             errors.push(error);
         }
-        let timer_errors = self.run_timers();
-        errors.extend(timer_errors);
+        errors.extend(self.run_microtasks());
+        errors.extend(self.run_timers());
         errors
     }
 
+    pub fn node_is_editable(&self, node: usize) -> bool {
+        self.document
+            .nodes
+            .get(node)
+            .map(|entry| entry.is_element && matches!(entry.tag.as_str(), "input" | "textarea"))
+            .unwrap_or(false)
+    }
+
+    /// Handle a key while a DOM node has focus (form editing and activation).
+    pub fn press_key(&mut self, node: usize, key: u8, _shift: bool) -> Vec<JsError> {
+        self.steps_left = MAX_STEPS;
+        self.depth = 0;
+        let mut errors = Vec::new();
+        let key_name = match key {
+            8 | 127 => "Backspace".to_string(),
+            13 => "Enter".to_string(),
+            27 => "Escape".to_string(),
+            9 => "Tab".to_string(),
+            b if (32..=126).contains(&b) => (b as char).to_string(),
+            _ => String::new(),
+        };
+        let editable = self.node_is_editable(node);
+        if !key_name.is_empty() {
+            let extra = vec![("key".to_string(), Value::String(key_name.clone()))];
+            if let Err(error) = self.dispatch_event_inner(node, "keydown", extra.clone()) {
+                self.push_log(format!("ERROR: {}", error.message));
+                errors.push(error);
+            }
+            if editable {
+                let tag = self
+                    .document
+                    .nodes
+                    .get(node)
+                    .map(|entry| entry.tag.clone())
+                    .unwrap_or_default();
+                let input_type = self
+                    .document
+                    .attr(node, "type")
+                    .unwrap_or("text")
+                    .to_ascii_lowercase();
+                let is_text_field = tag == "textarea"
+                    || !matches!(
+                        input_type.as_str(),
+                        "checkbox" | "radio" | "button" | "submit" | "reset" | "file" | "hidden"
+                    );
+                let mut edited = false;
+                let mut new_value = if tag == "textarea" {
+                    self.document.text_content(node)
+                } else {
+                    self.document.attr(node, "value").unwrap_or("").to_string()
+                };
+                if key == 8 || key == 127 {
+                    if is_text_field {
+                        new_value.pop();
+                        edited = true;
+                    }
+                } else if (32..=126).contains(&key) && is_text_field {
+                    new_value.push(key as char);
+                    edited = true;
+                }
+                if edited {
+                    if tag == "textarea" {
+                        self.document.set_text_content(node, &new_value);
+                    } else {
+                        self.document.set_attr(node, "value", &new_value);
+                    }
+                    let extra = vec![
+                        ("value".to_string(), Value::String(new_value.clone())),
+                        ("inputType".to_string(), Value::String("insertText".to_string())),
+                    ];
+                    if let Err(error) = self.dispatch_event_inner(node, "input", extra) {
+                        self.push_log(format!("ERROR: {}", error.message));
+                        errors.push(error);
+                    }
+                }
+                if key == 13 {
+                    let _ = self.dispatch_event_inner(
+                        node,
+                        "change",
+                        vec![("value".to_string(), Value::String(new_value))],
+                    );
+                    if let Some(form) = self.form_ancestor(node) {
+                        let extra = vec![("submitter".to_string(), Value::Element(node))];
+                        if let Err(error) = self.dispatch_event_inner(form, "submit", extra) {
+                            self.push_log(format!("ERROR: {}", error.message));
+                            errors.push(error);
+                        }
+                    }
+                }
+            } else if key == 13 {
+                if let Err(error) = self.dispatch_event_inner(node, "click", Vec::new()) {
+                    self.push_log(format!("ERROR: {}", error.message));
+                    errors.push(error);
+                }
+            }
+        }
+        errors.extend(self.run_microtasks());
+        errors.extend(self.run_timers());
+        errors
+    }
+
+    /// Enter on the focused page element: activates buttons/links or submits fields.
+    pub fn activate_focus(&mut self, node: usize) -> Vec<JsError> {
+        if self.node_is_editable(node) {
+            self.press_key(node, 13, false)
+        } else {
+            self.dispatch_click(node)
+        }
+    }
+
     fn node_has_click_handler(&self, node: usize) -> bool {
+        self.node_has_handler(node, "click")
+    }
+
+    fn node_has_handler(&self, node: usize, event: &str) -> bool {
         if self
             .handlers
             .iter()
-            .any(|handler| handler.node == node && handler.event == "click")
+            .any(|handler| handler.node == node && handler.event == event)
         {
             return true;
         }
+        let attr = format!("on{}", event);
         self.document
-            .attr(node, "onclick")
+            .attr(node, &attr)
             .map(|code| !code.trim().is_empty())
             .unwrap_or(false)
     }
 
-    fn dispatch_click_inner(&mut self, node: usize) -> Result<(), JsError> {
+    fn form_ancestor(&self, node: usize) -> Option<usize> {
+        let mut current = self.document.nodes.get(node).and_then(|entry| entry.parent);
+        let mut guard = 0usize;
+        while let Some(index) = current {
+            guard += 1;
+            if guard > 512 {
+                break;
+            }
+            let entry = self.document.nodes.get(index)?;
+            if entry.is_element && entry.tag == "form" {
+                return Some(index);
+            }
+            current = entry.parent;
+        }
+        None
+    }
+
+    fn make_event(
+        &self,
+        event: &str,
+        target: usize,
+        current: usize,
+        extra: &[(String, Value)],
+    ) -> Value {
+        let mut entries = vec![
+            ("type".to_string(), Value::String(event.to_string())),
+            ("target".to_string(), Value::Element(target)),
+            ("currentTarget".to_string(), Value::Element(current)),
+            ("defaultPrevented".to_string(), Value::Bool(false)),
+            ("preventDefault".to_string(), Value::Native(NativeId::Noop)),
+            ("stopPropagation".to_string(), Value::Native(NativeId::Noop)),
+        ];
+        for (key, value) in extra {
+            entries.push((key.clone(), value.clone()));
+        }
+        Value::object(entries)
+    }
+
+    fn dispatch_event_inner(
+        &mut self,
+        node: usize,
+        event: &str,
+        extra: Vec<(String, Value)>,
+    ) -> Result<(), JsError> {
         let mut chain = Vec::new();
         let mut current = Some(node);
         let mut guard = 0usize;
@@ -225,24 +452,84 @@ impl Runtime {
                 .get(index)
                 .and_then(|entry| entry.parent);
         }
+        let root = self.document.root;
+        let event_attr = format!("on{}", event);
         for index in chain {
-            let Some(entry) = self.document.nodes.get(index) else {
-                continue;
+            let is_root = index == root;
+            let is_element = match self.document.nodes.get(index) {
+                Some(entry) => entry.is_element,
+                None => continue,
             };
-            if !entry.is_element || entry.tag == "#document" {
+            if !is_root && !is_element {
                 continue;
             }
-            let handler = self
+            let event_value = self.make_event(event, node, index, &extra);
+            let handlers: Vec<Rc<Function>> = self
                 .handlers
                 .iter()
-                .rev()
-                .find(|handler| handler.node == index && handler.event == "click")
-                .map(|handler| Rc::clone(&handler.function));
-            if let Some(function) = handler {
-                self.call_function(&function, Value::Element(index), Vec::new())?;
-            } else if let Some(code) = self.document.attr(index, "onclick").map(|s| s.to_string()) {
-                if !code.trim().is_empty() {
-                    self.eval_source_with_this(&code, Value::Element(index))?;
+                .filter(|handler| handler.node == index && handler.event == event)
+                .map(|handler| Rc::clone(&handler.function))
+                .collect();
+            for function in handlers {
+                self.call_function(&function, Value::Element(index), vec![event_value.clone()])?;
+            }
+            if !is_root {
+                if let Some(code) = self.document.attr(index, &event_attr).map(|s| s.to_string()) {
+                    if !code.trim().is_empty() {
+                        self.eval_source_with_event(&code, Value::Element(index), event_value.clone())?;
+                    }
+                }
+            }
+        }
+        if event == "click" {
+            self.click_default(node)?;
+        }
+        Ok(())
+    }
+
+    fn click_default(&mut self, node: usize) -> Result<(), JsError> {
+        let Some(entry) = self.document.nodes.get(node) else {
+            return Ok(());
+        };
+        let tag = entry.tag.clone();
+        if tag == "input" {
+            let input_type = self
+                .document
+                .attr(node, "type")
+                .unwrap_or("text")
+                .to_ascii_lowercase();
+            if matches!(input_type.as_str(), "checkbox" | "radio") {
+                let checked = self.document.attr(node, "checked").is_some();
+                let now = if checked {
+                    self.document.remove_attr(node, "checked");
+                    false
+                } else {
+                    self.document.set_attr(node, "checked", "checked");
+                    true
+                };
+                let extra = vec![
+                    ("checked".to_string(), Value::Bool(now)),
+                    ("value".to_string(), Value::String(self.document.attr(node, "value").unwrap_or("").to_string())),
+                ];
+                self.dispatch_event_inner(node, "input", extra.clone())?;
+                self.dispatch_event_inner(node, "change", extra)?;
+            }
+            if matches!(input_type.as_str(), "submit" | "button" | "image" | "") {
+                if let Some(form) = self.form_ancestor(node) {
+                    let extra = vec![("submitter".to_string(), Value::Element(node))];
+                    self.dispatch_event_inner(form, "submit", extra)?;
+                }
+            }
+        } else if tag == "button" {
+            let button_type = self
+                .document
+                .attr(node, "type")
+                .unwrap_or("submit")
+                .to_ascii_lowercase();
+            if button_type != "button" {
+                if let Some(form) = self.form_ancestor(node) {
+                    let extra = vec![("submitter".to_string(), Value::Element(node))];
+                    self.dispatch_event_inner(form, "submit", extra)?;
                 }
             }
         }
@@ -250,15 +537,32 @@ impl Runtime {
     }
 
     fn eval_source_with_this(&mut self, source: &str, this_value: Value) -> Result<Value, JsError> {
+        self.eval_source_with_event(source, this_value, Value::Undefined)
+    }
+
+    fn eval_source_with_event(
+        &mut self,
+        source: &str,
+        this_value: Value,
+        event_value: Value,
+    ) -> Result<Value, JsError> {
         let statements = parser::parse(source)?;
         let global = self.global_env();
-        let old = global.borrow().vars.get("this").cloned();
+        let old_this = global.borrow().vars.get("this").cloned();
+        let old_event = global.borrow().vars.get("event").cloned();
         Env::declare(&global, "this", this_value);
+        Env::declare(&global, "event", event_value);
         let result = self.eval_program(&statements);
-        match old {
+        match old_this {
             Some(value) => Env::declare(&global, "this", value),
             None => {
                 global.borrow_mut().vars.remove("this");
+            }
+        }
+        match old_event {
+            Some(value) => Env::declare(&global, "event", value),
+            None => {
+                global.borrow_mut().vars.remove("event");
             }
         }
         result
@@ -303,11 +607,20 @@ impl Runtime {
             ("keys".to_string(), Value::Native(NativeId::ObjectKeys)),
             ("values".to_string(), Value::Native(NativeId::ObjectValues)),
             ("entries".to_string(), Value::Native(NativeId::ObjectEntries)),
+            ("assign".to_string(), Value::Native(NativeId::ObjectAssign)),
         ]);
+        let array_ctor = Value::object(vec![(
+            "isArray".to_string(),
+            Value::Native(NativeId::ArrayIsArray),
+        )]);
         Env::declare(&env, "Math", math);
         Env::declare(&env, "console", console);
         Env::declare(&env, "JSON", json);
         Env::declare(&env, "Object", object);
+        Env::declare(&env, "Array", array_ctor);
+        Env::declare(&env, "Promise", Value::Native(NativeId::PromiseCtor));
+        Env::declare(&env, "RegExp", Value::Native(NativeId::RegExpCtor));
+        Env::declare(&env, "fetch", Value::Native(NativeId::Fetch));
         Env::declare(&env, "document", Value::Document);
         Env::declare(&env, "window", Value::Window);
         Env::declare(&env, "innerWidth", Value::Number(self.viewport_width));
@@ -368,12 +681,21 @@ impl Runtime {
 
     fn hoist_functions(&mut self, statements: &[Stmt], env: &EnvRef) {
         for statement in statements {
-            if let Stmt::FunctionDecl { name, params, body } = statement {
-                let function = Function::plain(
+            if let Stmt::FunctionDecl {
+                name,
+                params,
+                body,
+                is_async,
+            } = statement
+            {
+                let function = Function::with_flags(
                     Some(name.clone()),
                     params.clone(),
                     Rc::new(body.clone()),
                     Rc::clone(env),
+                    false,
+                    false,
+                    *is_async,
                 );
                 Env::declare(env, name, Value::Function(function));
             }
@@ -483,18 +805,77 @@ impl Runtime {
                 }
                 Ok(Flow::Normal)
             }
-            Stmt::FunctionDecl { name, params, body } => {
-                let function = Function::plain(
+            Stmt::ForOf {
+                kind,
+                name,
+                iterable,
+                body,
+            } => {
+                let value = self.eval_expr(iterable, env)?;
+                let items: Vec<Value> = match value {
+                    Value::Array(items) => items.borrow().clone(),
+                    Value::String(text) => text
+                        .chars()
+                        .map(|ch| Value::String(ch.to_string()))
+                        .collect(),
+                    other => {
+                        return Err(JsError::new(format!(
+                            "TypeError: {} is not iterable",
+                            other.type_name()
+                        )))
+                    }
+                };
+                for item in items {
+                    self.tick()?;
+                    let loop_env = Env::child(env, false);
+                    if let Some(kind) = kind {
+                        if matches!(kind, VarKind::Var) {
+                            Env::declare_to_function_scope(env, name, item);
+                        } else {
+                            Env::declare(&loop_env, name, item);
+                        }
+                    } else {
+                        Env::assign(env, name, item);
+                    }
+                    match self.exec_stmt(body, &loop_env)? {
+                        Flow::Normal | Flow::Continue => {}
+                        Flow::Break => break,
+                        Flow::Return(value) => return Ok(Flow::Return(value)),
+                    }
+                }
+                Ok(Flow::Normal)
+            }
+            Stmt::FunctionDecl {
+                name,
+                params,
+                body,
+                is_async,
+            } => {
+                let function = Function::with_flags(
                     Some(name.clone()),
                     params.clone(),
                     Rc::new(body.clone()),
                     Rc::clone(env),
+                    false,
+                    false,
+                    *is_async,
                 );
                 Env::declare(env, name, Value::Function(function));
                 Ok(Flow::Normal)
             }
-            Stmt::ClassDecl { name, methods } => {
-                let class = self.make_class(Some(name.clone()), methods, env);
+            Stmt::ClassDecl {
+                name,
+                super_class,
+                methods,
+                fields,
+            } => {
+                let class = self.make_class(
+                    Some(name.clone()),
+                    super_class.as_deref(),
+                    methods,
+                    fields,
+                    env,
+                )?;
                 Env::declare(env, name, class);
                 Ok(Flow::Normal)
             }
@@ -538,26 +919,66 @@ impl Runtime {
                 try_block,
                 catch_name,
                 catch_block,
+                finally_block,
             } => {
-                match self.exec_block(try_block, env) {
+                let mut result = match self.exec_block(try_block, env) {
                     Ok(flow) => Ok(flow),
                     Err(error) => {
-                        let catch_env = Env::child(env, false);
-                        if let Some(name) = catch_name {
-                            Env::declare(&catch_env, name, Value::Error(error.message));
-                        }
-                        self.hoist_functions(catch_block, &catch_env);
-                        for statement in catch_block {
-                            match self.exec_stmt(statement, &catch_env)? {
-                                Flow::Normal => {}
-                                Flow::Break => return Ok(Flow::Break),
-                                Flow::Continue => return Ok(Flow::Continue),
-                                Flow::Return(value) => return Ok(Flow::Return(value)),
+                        if catch_block.is_empty() && catch_name.is_none() {
+                            Err(error)
+                        } else {
+                            let catch_env = Env::child(env, false);
+                            if let Some(name) = catch_name {
+                                Env::declare(&catch_env, name, Value::Error(error.message));
+                            }
+                            self.hoist_functions(catch_block, &catch_env);
+                            let mut flow = Flow::Normal;
+                            let mut caught_error = None;
+                            for statement in catch_block {
+                                match self.exec_stmt(statement, &catch_env) {
+                                    Ok(Flow::Normal) => {}
+                                    Ok(other) => {
+                                        flow = other;
+                                        break;
+                                    }
+                                    Err(failure) => {
+                                        caught_error = Some(failure);
+                                        break;
+                                    }
+                                }
+                            }
+                            match caught_error {
+                                Some(failure) => Err(failure),
+                                None => Ok(flow),
                             }
                         }
-                        Ok(Flow::Normal)
+                    }
+                };
+                if let Some(finally_statements) = finally_block {
+                    let finally_env = Env::child(env, false);
+                    self.hoist_functions(finally_statements, &finally_env);
+                    let mut override_flow = None;
+                    let mut override_error = None;
+                    for statement in finally_statements {
+                        match self.exec_stmt(statement, &finally_env) {
+                            Ok(Flow::Normal) => {}
+                            Ok(flow) => {
+                                override_flow = Some(flow);
+                                break;
+                            }
+                            Err(error) => {
+                                override_error = Some(error);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(error) = override_error {
+                        result = Err(error);
+                    } else if let Some(flow) = override_flow {
+                        result = Ok(flow);
                     }
                 }
+                result
             }
             Stmt::Throw(expr) => {
                 let value = self.eval_expr(expr, env)?;
@@ -580,6 +1001,21 @@ impl Runtime {
         match expr {
             Expr::Number(value) => Ok(Value::Number(*value)),
             Expr::String(value) => Ok(Value::String(value.clone())),
+            Expr::Regex { pattern, flags } => regex::Regex::new(pattern, flags)
+                .map(|compiled| Value::RegExp(Rc::new(compiled)))
+                .map_err(|reason| JsError::new(format!("SyntaxError: {}", reason))),
+            Expr::Template { parts, exprs } => {
+                let mut out = String::new();
+                for (index, part) in parts.iter().enumerate() {
+                    out.push_str(part);
+                    if let Some(expr) = exprs.get(index) {
+                        let value = self.eval_expr(expr, env)?;
+                        out.push_str(&value.to_display());
+                    }
+                }
+                self.charge(out.len() / 64 + 1)?;
+                Ok(Value::String(out))
+            }
             Expr::Bool(value) => Ok(Value::Bool(*value)),
             Expr::Null => Ok(Value::Null),
             Expr::Undefined => Ok(Value::Undefined),
@@ -587,10 +1023,16 @@ impl Runtime {
             Expr::Array(items) => {
                 let mut values = Vec::with_capacity(items.len());
                 for item in items {
-                    values.push(self.eval_expr(item, env)?);
+                    if let Expr::Spread(inner) = item {
+                        let spread = self.eval_expr(inner, env)?;
+                        self.extend_spread(&mut values, spread)?;
+                    } else {
+                        values.push(self.eval_expr(item, env)?);
+                    }
                 }
                 Ok(Value::array(values))
             }
+            Expr::Spread(_) => Err(JsError::new("SyntaxError: unexpected spread")),
             Expr::Object(entries) => {
                 let mut object: Vec<(String, Value)> = Vec::with_capacity(entries.len());
                 for (key, expr) in entries {
@@ -610,11 +1052,16 @@ impl Runtime {
                     UnaryOp::Pos => Value::Number(value.to_number()),
                     UnaryOp::Not => Value::Bool(!value.is_truthy()),
                     UnaryOp::Typeof => Value::String(value.type_name().to_string()),
+                    UnaryOp::Void => Value::Undefined,
+                    UnaryOp::Await => self.await_value(value)?,
                 })
             }
             Expr::Binary { op, left, right } => {
                 let left = self.eval_expr(left, env)?;
                 let right = self.eval_expr(right, env)?;
+                if matches!(op, BinOp::InstanceOf) {
+                    return self.eval_instanceof(&left, &right);
+                }
                 if matches!(op, BinOp::Add) {
                     let extra = match (&left, &right) {
                         (Value::String(a), Value::String(b)) => (a.len() + b.len()) / 64 + 1,
@@ -642,6 +1089,13 @@ impl Runtime {
                             Ok(left)
                         } else {
                             self.eval_expr(right, env)
+                        }
+                    }
+                    LogicalOp::Nullish => {
+                        if matches!(left, Value::Undefined | Value::Null) {
+                            self.eval_expr(right, env)
+                        } else {
+                            Ok(left)
                         }
                     }
                 }
@@ -691,79 +1145,421 @@ impl Runtime {
                     self.eval_expr(else_expr, env)
                 }
             }
-            Expr::Member { object, property } => {
+            Expr::Member {
+                object,
+                property,
+                optional,
+            } => {
                 let receiver = self.eval_expr(object, env)?;
+                if *optional && matches!(receiver, Value::Undefined | Value::Null) {
+                    return Ok(Value::Undefined);
+                }
                 let key = self.member_key(property, env)?;
                 self.get_property(&receiver, &key)
             }
-            Expr::Call { callee, args } => {
-                if let Expr::Member { object, property } = callee.as_ref() {
+            Expr::Call {
+                callee,
+                args,
+                optional,
+            } => {
+                if let Expr::Member {
+                    object,
+                    property,
+                    optional: member_optional,
+                } = callee.as_ref()
+                {
                     let receiver = self.eval_expr(object, env)?;
-                    let key = self.member_key(property, env)?;
-                    let mut values = Vec::with_capacity(args.len());
-                    for arg in args {
-                        values.push(self.eval_expr(arg, env)?);
+                    if *member_optional && matches!(receiver, Value::Undefined | Value::Null) {
+                        return Ok(Value::Undefined);
                     }
+                    let key = self.member_key(property, env)?;
+                    let method = self.get_property(&receiver, &key)?;
+                    if (*optional || *member_optional)
+                        && matches!(method, Value::Undefined | Value::Null)
+                    {
+                        return Ok(Value::Undefined);
+                    }
+                    let values = self.eval_args(args, env)?;
                     self.call_method(receiver, &key, values)
+                } else if let Expr::SuperMember {
+                    property,
+                    optional: super_optional,
+                } = callee.as_ref()
+                {
+                    let receiver = Env::get(env, "this").unwrap_or(Value::Undefined);
+                    let method = self.eval_super_member(env, property, *super_optional)?;
+                    if *optional && matches!(method, Value::Undefined | Value::Null) {
+                        return Ok(Value::Undefined);
+                    }
+                    let values = self.eval_args(args, env)?;
+                    self.call_value(method, receiver, values)
                 } else {
                     let callable = self.eval_expr(callee, env)?;
-                    let mut values = Vec::with_capacity(args.len());
-                    for arg in args {
-                        values.push(self.eval_expr(arg, env)?);
+                    if *optional && matches!(callable, Value::Undefined | Value::Null) {
+                        return Ok(Value::Undefined);
                     }
+                    let values = self.eval_args(args, env)?;
                     self.call_value(callable, Value::Undefined, values)
                 }
             }
-            Expr::Function { name, params, body } => Ok(Value::Function(Function::plain(
+            Expr::Function {
+                name,
+                params,
+                body,
+                is_async,
+                is_arrow,
+            } => Ok(Value::Function(Function::with_flags(
                 name.clone(),
                 params.clone(),
                 Rc::new(body.clone()),
                 Rc::clone(env),
+                false,
+                *is_arrow,
+                *is_async,
             ))),
-            Expr::Class { name, methods } => {
-                Ok(self.make_class(name.clone(), methods, env))
+            Expr::Class {
+                name,
+                super_class,
+                methods,
+                fields,
+            } => self.make_class(
+                name.clone(),
+                super_class.as_deref(),
+                methods,
+                fields,
+                env,
+            ),
+            Expr::Await(inner) => {
+                let value = self.eval_expr(inner, env)?;
+                self.await_value(value)
             }
+            Expr::SuperCall(args) => {
+                let values = self.eval_args(args, env)?;
+                let receiver = Env::get(env, "this").unwrap_or(Value::Undefined);
+                let super_ctor = match Env::get(env, "__super_ctor") {
+                    Some(Value::Function(function)) => function,
+                    _ => return Err(JsError::new("ReferenceError: super() outside derived class")),
+                };
+                let result = self.call_function(&super_ctor, receiver, values)?;
+                match result {
+                    Value::Undefined | Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+                    other => return Ok(other),
+                }
+                Ok(Value::Undefined)
+            }
+            Expr::SuperMember {
+                property,
+                optional,
+            } => self.eval_super_member(env, property, *optional),
             Expr::New { callee, args } => {
                 let callable = self.eval_expr(callee, env)?;
-                let mut values = Vec::with_capacity(args.len());
-                for arg in args {
-                    values.push(self.eval_expr(arg, env)?);
-                }
+                let values = self.eval_args(args, env)?;
                 self.construct_value(callable, values)
             }
         }
     }
 
-    fn make_class(&mut self, name: Option<String>, methods: &[ClassMethod], env: &EnvRef) -> Value {
+    fn eval_args(&mut self, args: &[Expr], env: &EnvRef) -> Result<Vec<Value>, JsError> {
+        let mut values = Vec::with_capacity(args.len());
+        for arg in args {
+            if let Expr::Spread(inner) = arg {
+                let spread = self.eval_expr(inner, env)?;
+                self.extend_spread(&mut values, spread)?;
+            } else {
+                values.push(self.eval_expr(arg, env)?);
+            }
+        }
+        Ok(values)
+    }
+
+    fn extend_spread(&mut self, values: &mut Vec<Value>, spread: Value) -> Result<(), JsError> {
+        match spread {
+            Value::Array(items) => {
+                let snapshot = items.borrow().clone();
+                if values.len() + snapshot.len() > 4096 {
+                    return Err(JsError::new("spread limit reached"));
+                }
+                values.extend(snapshot);
+            }
+            Value::String(text) => {
+                for ch in text.chars() {
+                    if values.len() >= 4096 {
+                        return Err(JsError::new("spread limit reached"));
+                    }
+                    values.push(Value::String(ch.to_string()));
+                }
+            }
+            other => {
+                return Err(JsError::new(format!(
+                    "TypeError: {} is not spreadable",
+                    other.type_name()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn eval_super_member(
+        &mut self,
+        env: &EnvRef,
+        property: &Expr,
+        optional: bool,
+    ) -> Result<Value, JsError> {
+        let key = self.member_key(property, env)?;
+        let Some(Value::Object(proto)) = Env::get(env, "__super_proto") else {
+            if optional {
+                return Ok(Value::Undefined);
+            }
+            return Err(JsError::new("ReferenceError: super outside derived class"));
+        };
+        let mut current = Some(proto);
+        let mut guard = 0usize;
+        while let Some(object) = current {
+            guard += 1;
+            if guard > 64 {
+                break;
+            }
+            let borrowed = object.borrow();
+            if let Some((_, value)) = borrowed.iter().rev().find(|(name, _)| name == &key) {
+                return Ok(value.clone());
+            }
+            current = borrowed.iter().rev().find(|(name, _)| name == "__proto__").and_then(
+                |(_, value)| match value {
+                    Value::Object(parent) => Some(Rc::clone(parent)),
+                    _ => None,
+                },
+            );
+        }
+        if optional {
+            Ok(Value::Undefined)
+        } else {
+            Err(JsError::new(format!(
+                "TypeError: super has no method '{}'",
+                key
+            )))
+        }
+    }
+
+    fn eval_instanceof(&mut self, left: &Value, right: &Value) -> Result<Value, JsError> {
+        if let Value::Function(function) = right {
+            let wanted = Rc::clone(&function.prototype.borrow());
+            let mut current = match left {
+                Value::Instance { prototype, .. } => Some(Rc::clone(prototype)),
+                _ => None,
+            };
+            let mut guard = 0usize;
+            while let Some(proto) = current {
+                guard += 1;
+                if guard > 64 {
+                    break;
+                }
+                if Rc::ptr_eq(&proto, &wanted) {
+                    return Ok(Value::Bool(true));
+                }
+                let next = proto
+                    .borrow()
+                    .iter()
+                    .rev()
+                    .find(|(name, _)| name == "__proto__")
+                    .and_then(|(_, value)| match value {
+                        Value::Object(parent) => Some(Rc::clone(parent)),
+                        _ => None,
+                    });
+                current = next;
+            }
+            return Ok(Value::Bool(false));
+        }
+        if let Value::Native(id) = right {
+            let result = match id {
+                NativeId::ErrorFn => matches!(left, Value::Error(_)),
+                NativeId::RegExpCtor => matches!(left, Value::RegExp(_)),
+                NativeId::PromiseCtor => matches!(left, Value::Promise(_)),
+                NativeId::ArrayIsArray => matches!(left, Value::Array(_)),
+                _ => false,
+            };
+            return Ok(Value::Bool(result));
+        }
+        if let Value::Object(entries) = right {
+            let entries = entries.borrow();
+            let is_array_ctor = entries.iter().any(|(name, value)| {
+                name == "isArray" && matches!(value, Value::Native(NativeId::ArrayIsArray))
+            });
+            if is_array_ctor {
+                return Ok(Value::Bool(matches!(left, Value::Array(_))));
+            }
+            let is_object_ctor = entries.iter().any(|(name, _)| name == "keys");
+            if is_object_ctor {
+                return Ok(Value::Bool(matches!(
+                    left,
+                    Value::Array(_)
+                        | Value::Object(_)
+                        | Value::Instance { .. }
+                        | Value::Function(_)
+                        | Value::RegExp(_)
+                        | Value::Promise(_)
+                        | Value::Error(_)
+                )));
+            }
+        }
+        Ok(Value::Bool(false))
+    }
+
+    fn await_value(&mut self, value: Value) -> Result<Value, JsError> {
+        if let Value::Promise(promise) = value {
+            let mut guard = 0usize;
+            loop {
+                let state = promise.borrow().state.clone();
+                match state {
+                    PromiseState::Fulfilled(value) => return Ok(value),
+                    PromiseState::Rejected(error) => {
+                        return Err(JsError::new(error.to_display()))
+                    }
+                    PromiseState::Pending => {
+                        guard += 1;
+                        if guard > 64 {
+                            return Err(JsError::new("await: promise never settled"));
+                        }
+                        if self.microtasks.is_empty() {
+                            if self.timers.is_empty() {
+                                return Err(JsError::new("await: promise is still pending"));
+                            }
+                            let errors = self.run_timers();
+                            if let Some(error) = errors.into_iter().next() {
+                                return Err(error);
+                            }
+                        } else {
+                            let errors = self.run_microtasks();
+                            if let Some(error) = errors.into_iter().next() {
+                                return Err(error);
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            Ok(value)
+        }
+    }
+
+    fn make_class(
+        &mut self,
+        name: Option<String>,
+        super_class: Option<&Expr>,
+        methods: &[ClassMethod],
+        fields: &[ClassField],
+        env: &EnvRef,
+    ) -> Result<Value, JsError> {
+        let mut super_ctor = None;
+        let mut super_proto = None;
+        if let Some(expr) = super_class {
+            let value = self.eval_expr(expr, env)?;
+            match value {
+                Value::Function(function) => {
+                    super_proto = Some(Rc::clone(&function.prototype.borrow()));
+                    super_ctor = Some(function);
+                }
+                _ => {
+                    return Err(JsError::new(
+                        "TypeError: class extends value is not a constructor",
+                    ))
+                }
+            }
+        }
         let mut params = Vec::new();
         let mut body = Rc::new(Vec::new());
-        let mut prototype = Vec::new();
+        let mut prototype: Vec<(String, Value)> = Vec::new();
+        if let Some(parent) = &super_proto {
+            prototype.push(("__proto__".to_string(), Value::Object(Rc::clone(parent))));
+        }
+        let mut statics = Vec::new();
+        let class_label = name.clone().unwrap_or_else(|| "class".to_string());
         for method in methods {
-            if method.name == "constructor" {
+            let mut function = Function::with_flags(
+                Some(format!("{}.{}", class_label, method.name)),
+                method.params.clone(),
+                Rc::new(method.body.clone()),
+                Rc::clone(env),
+                false,
+                false,
+                method.is_async,
+            );
+            if let Some(inner) = Rc::get_mut(&mut function) {
+                inner.super_ctor = super_ctor.clone();
+                inner.super_proto = super_proto.clone();
+            }
+            if method.is_static {
+                statics.push((method.name.clone(), Value::Function(function)));
+            } else if method.name == "constructor" {
                 params = method.params.clone();
                 body = Rc::new(method.body.clone());
             } else {
-                let function = Function::plain(
-                    Some(method.name.clone()),
-                    method.params.clone(),
-                    Rc::new(method.body.clone()),
-                    Rc::clone(env),
-                );
                 prototype.push((method.name.clone(), Value::Function(function)));
             }
         }
-        Value::Function(Function::class(
+        for field in fields.iter().filter(|field| field.is_static) {
+            let value = match &field.value {
+                Some(expr) => self.eval_expr(expr, env)?,
+                None => Value::Undefined,
+            };
+            statics.retain(|(key, _)| key != &field.name);
+            statics.push((field.name.clone(), value));
+        }
+        let instance_fields: Vec<ClassField> = fields
+            .iter()
+            .filter(|field| !field.is_static)
+            .cloned()
+            .collect();
+        let prototype = Rc::new(core::cell::RefCell::new(prototype));
+        let function = Function::class_full(
             name,
             params,
             body,
             Rc::clone(env),
             prototype,
-        ))
+            statics,
+            super_ctor,
+            super_proto,
+            instance_fields,
+        );
+        function.prototype.borrow().borrow_mut().push((
+            "constructor".to_string(),
+            Value::Function(Rc::clone(&function)),
+        ));
+        Ok(Value::Function(function))
+    }
+
+    fn init_instance_fields(
+        &mut self,
+        function: &Rc<Function>,
+        this: &Value,
+        env: &EnvRef,
+    ) -> Result<(), JsError> {
+        if function.instance_fields.is_empty() {
+            return Ok(());
+        }
+        if let Value::Instance { props, .. } = this {
+            for field in &function.instance_fields {
+                let value = match &field.value {
+                    Some(expr) => self.eval_expr(expr, env)?,
+                    None => Value::Undefined,
+                };
+                let mut entries = props.borrow_mut();
+                if let Some(pair) = entries.iter_mut().find(|(name, _)| name == &field.name) {
+                    pair.1 = value;
+                } else {
+                    entries.push((field.name.clone(), value));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn construct_value(&mut self, callable: Value, args: Vec<Value>) -> Result<Value, JsError> {
         match callable {
             Value::Function(function) => {
+                if function.is_arrow {
+                    return Err(JsError::new("TypeError: arrow functions cannot be constructors"));
+                }
                 if self.depth >= MAX_DEPTH {
                     return Err(JsError::depth_limit());
                 }
@@ -775,7 +1571,36 @@ impl Runtime {
                     prototype,
                 };
                 self.depth += 1;
-                let result = self.call_function_body(&function, instance.clone(), args);
+                let result = if function.is_class && function.body.is_empty() {
+                    let mut outcome = Ok(Value::Undefined);
+                    if let Some(parent) = function.super_ctor.clone() {
+                        match self.call_function_body(&parent, instance.clone(), args) {
+                            Ok(value) => {
+                                if !matches!(
+                                    value,
+                                    Value::Undefined
+                                        | Value::Null
+                                        | Value::Bool(_)
+                                        | Value::Number(_)
+                                        | Value::String(_)
+                                ) {
+                                    outcome = Ok(value);
+                                }
+                            }
+                            Err(error) => outcome = Err(error),
+                        }
+                    }
+                    if outcome.is_ok() {
+                        let field_env = Env::child(&function.closure, true);
+                        Env::declare(&field_env, "this", instance.clone());
+                        if let Err(error) = self.init_instance_fields(&function, &instance, &field_env) {
+                            outcome = Err(error);
+                        }
+                    }
+                    outcome
+                } else {
+                    self.call_function_body(&function, instance.clone(), args)
+                };
                 self.depth -= 1;
                 let result = result?;
                 match result {
@@ -786,6 +1611,10 @@ impl Runtime {
                 }
             }
             Value::Native(NativeId::ErrorFn) => self.call_native(NativeId::ErrorFn, Value::Undefined, args),
+            Value::Native(NativeId::PromiseCtor) => self.construct_promise(args),
+            Value::Native(NativeId::RegExpCtor) => {
+                self.call_native(NativeId::RegExpCtor, Value::Undefined, args)
+            }
             other => Err(JsError::new(format!(
                 "TypeError: {} is not a constructor",
                 other.to_display()
@@ -805,7 +1634,9 @@ impl Runtime {
     fn read_target(&mut self, target: &Expr, env: &EnvRef) -> Result<Value, JsError> {
         match target {
             Expr::Ident(name) => Ok(Env::get(env, name).unwrap_or(Value::Undefined)),
-            Expr::Member { object, property } => {
+            Expr::Member {
+                object, property, ..
+            } => {
                 let receiver = self.eval_expr(object, env)?;
                 let key = self.member_key(property, env)?;
                 self.get_property(&receiver, &key)
@@ -825,7 +1656,9 @@ impl Runtime {
                 Env::assign(env, name, value.clone());
                 Ok(value)
             }
-            Expr::Member { object, property } => {
+            Expr::Member {
+                object, property, ..
+            } => {
                 let receiver = self.eval_expr(object, env)?;
                 let key = self.member_key(property, env)?;
                 self.set_property(&receiver, &key, value)
@@ -878,19 +1711,77 @@ impl Runtime {
         this: Value,
         args: Vec<Value>,
     ) -> Result<Value, JsError> {
+        if function.is_async {
+            let promise = PromiseData::new_ref();
+            let result = self.call_function_sync(function, this, args);
+            match result {
+                Ok(value) => self.resolve_promise(&promise, value),
+                Err(error) => self.reject_promise(&promise, Value::Error(error.message)),
+            }
+            return Ok(Value::Promise(promise));
+        }
+        self.call_function_sync(function, this, args)
+    }
+
+    fn call_function_sync(
+        &mut self,
+        function: &Rc<Function>,
+        this: Value,
+        args: Vec<Value>,
+    ) -> Result<Value, JsError> {
         let call_env = Env::child(&function.closure, true);
-        Env::declare(&call_env, "this", this);
+        let effective_this = if function.is_arrow {
+            Env::get(&function.closure, "this").unwrap_or(this)
+        } else {
+            this
+        };
+        Env::declare(&call_env, "this", effective_this.clone());
         if let Some(name) = &function.name {
             Env::declare(&call_env, name, Value::Function(Rc::clone(function)));
         }
-        for (index, param) in function.params.iter().enumerate() {
-            Env::declare(
-                &call_env,
-                param,
-                args.get(index).cloned().unwrap_or(Value::Undefined),
-            );
+        let argc = args.len();
+        let mut arg_index = 0usize;
+        for param in function.params.iter() {
+            if param.rest {
+                let rest = if arg_index < argc {
+                    args[arg_index..].to_vec()
+                } else {
+                    Vec::new()
+                };
+                Env::declare(&call_env, &param.name, Value::array(rest));
+                arg_index = argc;
+            } else {
+                let mut value = args
+                    .get(arg_index)
+                    .cloned()
+                    .unwrap_or(Value::Undefined);
+                arg_index += 1;
+                if matches!(value, Value::Undefined) {
+                    if let Some(default) = &param.default {
+                        value = self.eval_expr(default, &call_env)?;
+                    }
+                }
+                Env::declare(&call_env, &param.name, value);
+            }
         }
         Env::declare(&call_env, "arguments", Value::array(args));
+        if let Some(super_ctor) = &function.super_ctor {
+            Env::declare(
+                &call_env,
+                "__super_ctor",
+                Value::Function(Rc::clone(super_ctor)),
+            );
+        }
+        if let Some(super_proto) = &function.super_proto {
+            Env::declare(
+                &call_env,
+                "__super_proto",
+                Value::Object(Rc::clone(super_proto)),
+            );
+        }
+        if function.is_class && !function.is_arrow {
+            self.init_instance_fields(function, &effective_this, &call_env)?;
+        }
         let body = Rc::clone(&function.body);
         self.hoist_functions(&body, &call_env);
         for statement in body.iter() {
@@ -901,6 +1792,228 @@ impl Runtime {
             }
         }
         Ok(Value::Undefined)
+    }
+
+    fn construct_promise(&mut self, args: Vec<Value>) -> Result<Value, JsError> {
+        let promise = PromiseData::new_ref();
+        let executor = arg_at(&args, 0);
+        if matches!(executor, Value::Function(_) | Value::Native(_)) {
+            let resolve_id = self.resolvers.len() as u32;
+            self.resolvers.push(PromiseResolver {
+                promise: Rc::clone(&promise),
+                is_reject: false,
+            });
+            let reject_id = self.resolvers.len() as u32;
+            self.resolvers.push(PromiseResolver {
+                promise: Rc::clone(&promise),
+                is_reject: true,
+            });
+            let result = self.call_value(
+                executor,
+                Value::Undefined,
+                vec![
+                    Value::Native(NativeId::PromiseResolveFn(resolve_id)),
+                    Value::Native(NativeId::PromiseRejectFn(reject_id)),
+                ],
+            );
+            if let Err(error) = result {
+                self.reject_promise(&promise, Value::Error(error.message));
+            }
+        } else if !matches!(executor, Value::Undefined) {
+            return Err(JsError::new("TypeError: Promise resolver is not a function"));
+        }
+        Ok(Value::Promise(promise))
+    }
+
+    fn fulfill_promise(&mut self, promise: &PromiseRef, value: Value) {
+        let reactions = {
+            let mut data = promise.borrow_mut();
+            if !matches!(data.state, PromiseState::Pending) {
+                return;
+            }
+            data.state = PromiseState::Fulfilled(value.clone());
+            core::mem::take(&mut data.reactions)
+        };
+        for reaction in reactions {
+            self.enqueue_reaction(reaction, value.clone(), false);
+        }
+    }
+
+    fn reject_promise(&mut self, promise: &PromiseRef, value: Value) {
+        let reactions = {
+            let mut data = promise.borrow_mut();
+            if !matches!(data.state, PromiseState::Pending) {
+                return;
+            }
+            data.state = PromiseState::Rejected(value.clone());
+            core::mem::take(&mut data.reactions)
+        };
+        for reaction in reactions {
+            self.enqueue_reaction(reaction, value.clone(), true);
+        }
+    }
+
+    fn enqueue_reaction(&mut self, reaction: PromiseReaction, value: Value, is_reject: bool) {
+        let handler = if is_reject {
+            reaction.on_rejected
+        } else {
+            reaction.on_fulfilled
+        };
+        self.microtasks.push(Microtask {
+            handler,
+            arg: value,
+            is_reject,
+            next: reaction.next,
+        });
+    }
+
+    fn resolve_promise(&mut self, promise: &PromiseRef, value: Value) {
+        if let Value::Promise(other) = &value {
+            if Rc::ptr_eq(promise, other) {
+                self.fulfill_promise(promise, Value::Undefined);
+                return;
+            }
+            let state = other.borrow().state.clone();
+            match state {
+                PromiseState::Fulfilled(inner) => self.resolve_promise(promise, inner),
+                PromiseState::Rejected(error) => self.reject_promise(promise, error),
+                PromiseState::Pending => {
+                    let mut data = other.borrow_mut();
+                    if matches!(data.state, PromiseState::Pending) {
+                        data.reactions.push(PromiseReaction {
+                            on_fulfilled: None,
+                            on_rejected: None,
+                            next: Rc::clone(promise),
+                        });
+                        return;
+                    }
+                    drop(data);
+                    let state = other.borrow().state.clone();
+                    match state {
+                        PromiseState::Fulfilled(inner) => self.resolve_promise(promise, inner),
+                        PromiseState::Rejected(error) => self.reject_promise(promise, error),
+                        PromiseState::Pending => {}
+                    }
+                }
+            }
+            return;
+        }
+        self.fulfill_promise(promise, value);
+    }
+
+    fn promise_then(
+        &mut self,
+        promise: &PromiseRef,
+        on_fulfilled: Value,
+        on_rejected: Value,
+    ) -> Value {
+        let next = PromiseData::new_ref();
+        let reaction = PromiseReaction {
+            on_fulfilled: match on_fulfilled {
+                Value::Undefined | Value::Null => None,
+                other => Some(other),
+            },
+            on_rejected: match on_rejected {
+                Value::Undefined | Value::Null => None,
+                other => Some(other),
+            },
+            next: Rc::clone(&next),
+        };
+        let state = promise.borrow().state.clone();
+        match state {
+            PromiseState::Pending => {
+                promise.borrow_mut().reactions.push(reaction);
+            }
+            PromiseState::Fulfilled(value) => self.enqueue_reaction(reaction, value, false),
+            PromiseState::Rejected(error) => self.enqueue_reaction(reaction, error, true),
+        }
+        Value::Promise(next)
+    }
+
+    fn run_microtasks(&mut self) -> Vec<JsError> {
+        let errors = Vec::new();
+        let mut ran = 0usize;
+        while !self.microtasks.is_empty() && ran < 256 {
+            let task = self.microtasks.remove(0);
+            ran += 1;
+            self.steps_left = MAX_STEPS;
+            self.depth = 0;
+            if let Some(handler) = task.handler {
+                match self.call_value(handler, Value::Undefined, vec![task.arg.clone()]) {
+                    Ok(value) => self.resolve_promise(&task.next, value),
+                    Err(error) => {
+                        let message = error.message.clone();
+                        self.reject_promise(&task.next, Value::Error(message));
+                    }
+                }
+            } else if task.is_reject {
+                self.reject_promise(&task.next, task.arg);
+            } else {
+                self.resolve_promise(&task.next, task.arg);
+            }
+        }
+        errors
+    }
+
+    fn construct_fetch(&mut self, args: Vec<Value>) -> Result<Value, JsError> {
+        let promise = PromiseData::new_ref();
+        if args.is_empty() {
+            self.reject_promise(&promise, Value::Error("TypeError: fetch requires a URL".to_string()));
+            return Ok(Value::Promise(promise));
+        }
+        let url = arg_at(&args, 0).to_display();
+        match self.fetch_resource(&url) {
+            Ok(resource) => {
+                let id = self.responses.len() as u32;
+                self.responses.push(resource.clone());
+                let response = Value::object(vec![
+                    ("ok".to_string(), Value::Bool(resource.ok)),
+                    ("status".to_string(), Value::Number(resource.status)),
+                    (
+                        "statusText".to_string(),
+                        Value::String(if resource.ok {
+                            "OK".to_string()
+                        } else {
+                            "Error".to_string()
+                        }),
+                    ),
+                    ("json".to_string(), Value::Native(NativeId::ResponseJson(id))),
+                    ("text".to_string(), Value::Native(NativeId::ResponseText(id))),
+                ]);
+                self.resolve_promise(&promise, response);
+            }
+            Err(error) => {
+                self.reject_promise(&promise, Value::Error(error.message));
+            }
+        }
+        Ok(Value::Promise(promise))
+    }
+
+    fn fetch_resource(&self, url: &str) -> Result<FetchResource, JsError> {
+        let resolved = resolve_url(&self.url, url);
+        if let Some(rest) = resolved.strip_prefix("data:") {
+            let Some((meta, payload)) = rest.split_once(',') else {
+                return Err(JsError::new("TypeError: malformed data URL"));
+            };
+            let body = if meta.contains(";base64") {
+                decode_base64(payload)
+            } else {
+                percent_decode(payload)
+            };
+            return Ok(FetchResource {
+                body,
+                status: 200.0,
+                ok: true,
+            });
+        }
+        if let Some((_, resource)) = self
+            .fetch_map
+            .iter()
+            .find(|(key, _)| key == &resolved || key == url)
+        {
+            return Ok(resource.clone());
+        }
+        Err(JsError::new(format!("Failed to fetch: {}", resolved)))
     }
 
     fn call_native(
@@ -1059,6 +2172,216 @@ impl Runtime {
             } else {
                 arg_at(&args, 0).to_display()
             }),
+            NativeId::PromiseCtor => return self.construct_promise(args),
+            NativeId::PromiseResolve => {
+                let value = arg_at(&args, 0);
+                if matches!(value, Value::Promise(_)) {
+                    value
+                } else {
+                    let promise = PromiseData::new_ref();
+                    self.resolve_promise(&promise, value);
+                    Value::Promise(promise)
+                }
+            }
+            NativeId::PromiseReject => {
+                let promise = PromiseData::new_ref();
+                self.reject_promise(&promise, arg_at(&args, 0));
+                Value::Promise(promise)
+            }
+            NativeId::PromiseAll => {
+                let target = PromiseData::new_ref();
+                let items = match arg_at(&args, 0) {
+                    Value::Array(items) => items.borrow().clone(),
+                    Value::String(text) => text
+                        .chars()
+                        .map(|ch| Value::String(ch.to_string()))
+                        .collect(),
+                    other => vec![other],
+                };
+                if items.is_empty() {
+                    self.resolve_promise(&target, Value::array(Vec::new()));
+                    return Ok(Value::Promise(target));
+                }
+                let group_id = self.promise_all.len() as u32;
+                let mut state = PromiseAllState {
+                    target: Rc::clone(&target),
+                    values: vec![None; items.len()],
+                    remaining: items.len(),
+                };
+                for (index, item) in items.into_iter().enumerate() {
+                    match item {
+                        Value::Promise(promise) => {
+                            let reaction = PromiseReaction {
+                                on_fulfilled: Some(Value::Native(NativeId::PromiseAllFulfill(
+                                    group_id,
+                                    index as u32,
+                                ))),
+                                on_rejected: Some(Value::Native(NativeId::PromiseAllReject(group_id))),
+                                next: PromiseData::new_ref(),
+                            };
+                            let current = promise.borrow().state.clone();
+                            match current {
+                                PromiseState::Pending => {
+                                    promise.borrow_mut().reactions.push(reaction);
+                                }
+                                PromiseState::Fulfilled(value) => {
+                                    self.enqueue_reaction(reaction, value, false);
+                                }
+                                PromiseState::Rejected(error) => {
+                                    self.enqueue_reaction(reaction, error, true);
+                                }
+                            }
+                        }
+                        other => {
+                            state.values[index] = Some(other);
+                            state.remaining -= 1;
+                        }
+                    }
+                }
+                let ready = state.remaining == 0;
+                let initial = if ready {
+                    Some(state.values.clone())
+                } else {
+                    None
+                };
+                self.promise_all.push(state);
+                if let Some(values) = initial {
+                    let values: Vec<Value> = values
+                        .into_iter()
+                        .map(|value| value.unwrap_or(Value::Undefined))
+                        .collect();
+                    self.resolve_promise(&target, Value::array(values));
+                }
+                Value::Promise(target)
+            }
+            NativeId::PromiseAllFulfill(group, index) => {
+                let mut ready = None;
+                if let Some(state) = self.promise_all.get_mut(group as usize) {
+                    if let Some(slot) = state.values.get_mut(index as usize) {
+                        *slot = Some(arg_at(&args, 0));
+                    }
+                    if state.remaining > 0 {
+                        state.remaining -= 1;
+                    }
+                    if state.remaining == 0 {
+                        ready = Some((Rc::clone(&state.target), state.values.clone()));
+                    }
+                }
+                if let Some((target, values)) = ready {
+                    let values: Vec<Value> = values
+                        .into_iter()
+                        .map(|value| value.unwrap_or(Value::Undefined))
+                        .collect();
+                    self.resolve_promise(&target, Value::array(values));
+                }
+                Value::Undefined
+            }
+            NativeId::PromiseAllReject(group) => {
+                let target = self
+                    .promise_all
+                    .get_mut(group as usize)
+                    .map(|state| {
+                        state.remaining = 0;
+                        Rc::clone(&state.target)
+                    });
+                if let Some(target) = target {
+                    self.reject_promise(&target, arg_at(&args, 0));
+                }
+                Value::Undefined
+            }
+            NativeId::Fetch => return self.construct_fetch(args),
+            NativeId::ResponseJson(id) => {
+                let body = self
+                    .responses
+                    .get(id as usize)
+                    .map(|resource| resource.body.clone())
+                    .unwrap_or_default();
+                match json_parse(&body) {
+                    Ok(value) => value,
+                    Err(reason) => {
+                        return Err(JsError::new(format!("SyntaxError: JSON.parse: {}", reason)));
+                    }
+                }
+            }
+            NativeId::ResponseText(id) => Value::String(
+                self.responses
+                    .get(id as usize)
+                    .map(|resource| resource.body.clone())
+                    .unwrap_or_default(),
+            ),
+            NativeId::ResponseOk(id) => Value::Bool(
+                self.responses
+                    .get(id as usize)
+                    .map(|resource| resource.ok)
+                    .unwrap_or(false),
+            ),
+            NativeId::ResponseStatus(id) => Value::Number(
+                self.responses
+                    .get(id as usize)
+                    .map(|resource| resource.status)
+                    .unwrap_or(0.0),
+            ),
+            NativeId::PromiseResolveFn(id) => {
+                let target = self
+                    .resolvers
+                    .get(id as usize)
+                    .map(|resolver| (Rc::clone(&resolver.promise), resolver.is_reject));
+                if let Some((promise, reject)) = target {
+                    if reject {
+                        self.reject_promise(&promise, arg_at(&args, 0));
+                    } else {
+                        self.resolve_promise(&promise, arg_at(&args, 0));
+                    }
+                }
+                Value::Undefined
+            }
+            NativeId::PromiseRejectFn(id) => {
+                let target = self
+                    .resolvers
+                    .get(id as usize)
+                    .map(|resolver| Rc::clone(&resolver.promise));
+                if let Some(promise) = target {
+                    self.reject_promise(&promise, arg_at(&args, 0));
+                }
+                Value::Undefined
+            }
+            NativeId::RegExpCtor => {
+                let first = arg_at(&args, 0);
+                if let Value::RegExp(existing) = &first {
+                    if args.len() < 2 || matches!(arg_at(&args, 1), Value::Undefined) {
+                        return Ok(Value::RegExp(Rc::clone(existing)));
+                    }
+                }
+                let pattern = match &first {
+                    Value::Undefined => String::new(),
+                    _ => first.to_display(),
+                };
+                let flags = match arg_at(&args, 1) {
+                    Value::Undefined => String::new(),
+                    value => value.to_display(),
+                };
+                match regex::Regex::new(&pattern, &flags) {
+                    Ok(compiled) => Value::RegExp(Rc::new(compiled)),
+                    Err(reason) => {
+                        return Err(JsError::new(format!("SyntaxError: {}", reason)));
+                    }
+                }
+            }
+            NativeId::ArrayIsArray => Value::Bool(matches!(arg_at(&args, 0), Value::Array(_))),
+            NativeId::ObjectAssign => {
+                let target = arg_at(&args, 0);
+                if args.len() > 1 {
+                    for source in args.iter().skip(1) {
+                        if let Value::Object(entries) | Value::Instance { props: entries, .. } = source {
+                            for (key, value) in entries.borrow().iter() {
+                                self.set_property(&target, key, value.clone())?;
+                            }
+                        }
+                    }
+                }
+                target
+            }
+            NativeId::Noop => Value::Undefined,
         };
         Ok(value)
     }
@@ -1112,15 +2435,27 @@ impl Runtime {
                 {
                     Ok(value.clone())
                 } else {
-                    Ok(prototype
-                        .borrow()
-                        .iter()
-                        .rev()
-                        .find(|(name, _)| name == key)
-                        .map(|(_, value)| value.clone())
-                        .unwrap_or(Value::Undefined))
+                    Ok(prototype_lookup(prototype, key).unwrap_or(Value::Undefined))
                 }
             }
+            Value::RegExp(compiled) => Ok(match key {
+                "source" => Value::String(compiled.source().to_string()),
+                "flags" => Value::String(compiled.flags.clone()),
+                "global" => Value::Bool(compiled.global()),
+                "ignoreCase" => Value::Bool(compiled.case_insensitive()),
+                "lastIndex" => Value::Number(0.0),
+                _ => Value::Undefined,
+            }),
+            Value::Promise(_) => Ok(Value::Undefined),
+            Value::Native(id) => Ok(match id {
+                NativeId::PromiseCtor => match key {
+                    "resolve" => Value::Native(NativeId::PromiseResolve),
+                    "reject" => Value::Native(NativeId::PromiseReject),
+                    "all" => Value::Native(NativeId::PromiseAll),
+                    _ => Value::Undefined,
+                },
+                _ => Value::Undefined,
+            }),
             Value::ClassList(node) => Ok(match key {
                 "length" => Value::Number(class_tokens(&self.document, *node).len() as f64),
                 "value" => Value::String(
@@ -1189,9 +2524,17 @@ impl Runtime {
                     "innerHTML" => Ok(Value::String(self.document.inner_html(node))),
                     "classList" => Ok(Value::ClassList(node)),
                     "style" => Ok(Value::Style(node)),
-                    "value" => Ok(Value::String(
-                        self.document.attr(node, "value").unwrap_or("").to_string(),
-                    )),
+                    "value" => {
+                        let value = if entry.tag == "textarea" {
+                            self.document
+                                .attr(node, "value")
+                                .map(|text| text.to_string())
+                                .unwrap_or_else(|| self.document.text_content(node))
+                        } else {
+                            self.document.attr(node, "value").unwrap_or("").to_string()
+                        };
+                        Ok(Value::String(value))
+                    }
                     "href" => Ok(Value::String(
                         self.document.attr(node, "href").unwrap_or("").to_string(),
                     )),
@@ -1209,6 +2552,27 @@ impl Runtime {
                         .iter()
                         .rev()
                         .find(|handler| handler.node == node && handler.event == "click")
+                        .map(|handler| Value::Function(Rc::clone(&handler.function)))
+                        .unwrap_or(Value::Null)),
+                    "oninput" => Ok(self
+                        .handlers
+                        .iter()
+                        .rev()
+                        .find(|handler| handler.node == node && handler.event == "input")
+                        .map(|handler| Value::Function(Rc::clone(&handler.function)))
+                        .unwrap_or(Value::Null)),
+                    "onchange" => Ok(self
+                        .handlers
+                        .iter()
+                        .rev()
+                        .find(|handler| handler.node == node && handler.event == "change")
+                        .map(|handler| Value::Function(Rc::clone(&handler.function)))
+                        .unwrap_or(Value::Null)),
+                    "onsubmit" => Ok(self
+                        .handlers
+                        .iter()
+                        .rev()
+                        .find(|handler| handler.node == node && handler.event == "submit")
                         .map(|handler| Value::Function(Rc::clone(&handler.function)))
                         .unwrap_or(Value::Null)),
                     "children" => {
@@ -1286,9 +2650,16 @@ impl Runtime {
                 "length" => Value::Number(function.params.len() as f64),
                 "name" => Value::String(function.name.clone().unwrap_or_default()),
                 "prototype" => Value::Object(Rc::clone(&function.prototype.borrow())),
-                _ => Value::Undefined,
+                _ => {
+                    if let Some(value) = function.get_static(key) {
+                        value
+                    } else if let Some(parent) = &function.super_ctor {
+                        parent.get_static(key).unwrap_or(Value::Undefined)
+                    } else {
+                        Value::Undefined
+                    }
+                }
             }),
-            _ => Ok(Value::Undefined),
         }
     }
 
@@ -1353,21 +2724,24 @@ impl Runtime {
                             }
                         }
                     }
-                    "onclick" => match value.clone() {
-                        Value::Function(function) => {
-                            self.set_handler(node, "click", Some(function));
-                            self.document.remove_attr(node, "onclick");
+                    key if key.starts_with("on") && key.len() > 2 => {
+                        let event = key[2..].to_string();
+                        match value.clone() {
+                            Value::Function(function) => {
+                                self.set_handler(node, &event, Some(function));
+                                self.document.remove_attr(node, key);
+                            }
+                            Value::String(code) => {
+                                self.set_handler(node, &event, None);
+                                self.document.set_attr(node, key, &code);
+                            }
+                            Value::Null | Value::Undefined => {
+                                self.set_handler(node, &event, None);
+                                self.document.remove_attr(node, key);
+                            }
+                            _ => {}
                         }
-                        Value::String(code) => {
-                            self.set_handler(node, "click", None);
-                            self.document.set_attr(node, "onclick", &code);
-                        }
-                        Value::Null | Value::Undefined => {
-                            self.set_handler(node, "click", None);
-                            self.document.remove_attr(node, "onclick");
-                        }
-                        _ => {}
-                    },
+                    }
                     "id" | "title" | "href" | "src" | "type" | "name" | "value" | "placeholder"
                     | "alt" => {
                         let text = value.to_display();
@@ -1467,6 +2841,8 @@ impl Runtime {
                     if let Value::Object(entries) = &value {
                         *function.prototype.borrow_mut() = Rc::clone(entries);
                     }
+                } else if key != "name" && key != "length" {
+                    function.set_static(key, value.clone());
                 }
                 Ok(value)
             }
@@ -1475,7 +2851,9 @@ impl Runtime {
             | Value::Bool(_)
             | Value::Native(_)
             | Value::ClassList(_)
-            | Value::Error(_) => Ok(value),
+            | Value::Error(_)
+            | Value::RegExp(_)
+            | Value::Promise(_) => Ok(value),
         }
     }
 
@@ -1577,6 +2955,54 @@ impl Runtime {
                     ))),
                 }
             }
+            Value::Promise(promise) => {
+                let promise = Rc::clone(promise);
+                match name {
+                    "then" => Ok(self.promise_then(&promise, arg_at(&args, 0), arg_at(&args, 1))),
+                    "catch" => Ok(self.promise_then(&promise, Value::Undefined, arg_at(&args, 0))),
+                    "finally" => Ok(self.promise_then(&promise, Value::Undefined, Value::Undefined)),
+                    _ => Err(JsError::new(format!(
+                        "TypeError: promise has no method '{}'",
+                        name
+                    ))),
+                }
+            }
+            Value::RegExp(compiled) => {
+                let compiled = Rc::clone(compiled);
+                match name {
+                    "test" => Ok(Value::Bool(compiled.is_match(&arg_at(&args, 0).to_display()))),
+                    "exec" => {
+                        let text = arg_at(&args, 0).to_display();
+                        match compiled.find_from(&text, 0) {
+                            Some((start, end, groups)) => {
+                                let chars: Vec<char> = text.chars().collect();
+                                let mut out = vec![Value::String(chars[start..end].iter().collect())];
+                                for group in groups {
+                                    out.push(match group {
+                                        Some(text) => Value::String(text),
+                                        None => Value::Undefined,
+                                    });
+                                }
+                                Ok(Value::array(out))
+                            }
+                            None => Ok(Value::Null),
+                        }
+                    }
+                    "toString" => Ok(Value::String(format!(
+                        "/{}/{}",
+                        compiled.source(),
+                        compiled.flags
+                    ))),
+                    _ => Err(JsError::new(format!(
+                        "TypeError: regexp has no method '{}'",
+                        name
+                    ))),
+                }
+            }
+            Value::Window if name == "addEventListener" || name == "removeEventListener" => {
+                let root = self.document.root;
+                self.event_listener_method(root, name, &args)
+            }
             Value::Window | Value::Object(_) | Value::Instance { .. } => {
                 let member = self.get_property(&receiver, name)?;
                 if matches!(member, Value::Undefined) {
@@ -1609,24 +3035,99 @@ impl Runtime {
                 ))),
             },
             Value::Function(_) => match name {
+                "call" => {
+                    let this = arg_at(&args, 0);
+                    let rest = if args.len() > 1 {
+                        args[1..].to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    self.call_value(receiver.clone(), this, rest)
+                }
+                "apply" => {
+                    let this = arg_at(&args, 0);
+                    let rest = match arg_at(&args, 1) {
+                        Value::Array(items) => items.borrow().clone(),
+                        _ => Vec::new(),
+                    };
+                    self.call_value(receiver.clone(), this, rest)
+                }
                 "toString" => Ok(Value::String(receiver.to_display())),
-                _ => Err(JsError::new(format!(
-                    "TypeError: function has no method '{}'",
-                    name
-                ))),
+                _ => {
+                    let member = self.get_property(&receiver, name)?;
+                    if !matches!(member, Value::Undefined) {
+                        self.call_value(member, receiver.clone(), args)
+                    } else {
+                        Err(JsError::new(format!(
+                            "TypeError: function has no method '{}'",
+                            name
+                        )))
+                    }
+                }
             },
-            Value::Native(_) => match name {
-                "toString" => Ok(Value::String("function".to_string())),
-                _ => Err(JsError::new(format!(
-                    "TypeError: function has no method '{}'",
-                    name
+            Value::Native(_) => {
+                if name == "toString" {
+                    return Ok(Value::String("function".to_string()));
+                }
+                let member = self.get_property(&receiver, name)?;
+                if !matches!(member, Value::Undefined) {
+                    self.call_value(member, receiver.clone(), args)
+                } else {
+                    Err(JsError::new(format!(
+                        "TypeError: function has no method '{}'",
+                        name
+                    )))
+                }
+            }
+        }
+    }
+
+    fn event_listener_method(
+        &mut self,
+        node: usize,
+        name: &str,
+        args: &[Value],
+    ) -> Result<Value, JsError> {
+        let event = arg_at(args, 0).to_display().to_ascii_lowercase();
+        if name == "addEventListener" {
+            match arg_at(args, 1) {
+                Value::Function(function) => {
+                    self.handlers.push(Handler {
+                        node,
+                        event,
+                        function,
+                    });
+                    Ok(Value::Undefined)
+                }
+                other => Err(JsError::new(format!(
+                    "TypeError: addEventListener callback is {}",
+                    other.type_name()
                 ))),
-            },
+            }
+        } else {
+            match arg_at(args, 1) {
+                Value::Function(function) => {
+                    self.handlers.retain(|handler| {
+                        !(handler.node == node
+                            && handler.event == event
+                            && Rc::ptr_eq(&handler.function, &function))
+                    });
+                }
+                _ => {
+                    self.handlers
+                        .retain(|handler| !(handler.node == node && handler.event == event));
+                }
+            }
+            Ok(Value::Undefined)
         }
     }
 
     fn call_document_method(&mut self, name: &str, args: Vec<Value>) -> Result<Value, JsError> {
         match name {
+            "addEventListener" | "removeEventListener" => {
+                let root = self.document.root;
+                self.event_listener_method(root, name, &args)
+            }
             "getElementById" => {
                 let extra = self.document.nodes.len() / 32 + 1;
                 self.charge(extra)?;
@@ -1764,26 +3265,11 @@ impl Runtime {
                 self.document.remove_attr(node, &key);
                 Ok(Value::Undefined)
             }
-            "addEventListener" => {
-                let event = arg_at(&args, 0).to_display().to_ascii_lowercase();
-                match arg_at(&args, 1) {
-                    Value::Function(function) => {
-                        self.set_handler(node, &event, Some(function));
-                        Ok(Value::Undefined)
-                    }
-                    other => Err(JsError::new(format!(
-                        "TypeError: addEventListener callback is {}",
-                        other.type_name()
-                    ))),
-                }
-            }
-            "removeEventListener" => {
-                let event = arg_at(&args, 0).to_display().to_ascii_lowercase();
-                self.set_handler(node, &event, None);
-                Ok(Value::Undefined)
+            "addEventListener" | "removeEventListener" => {
+                self.event_listener_method(node, name, &args)
             }
             "click" => {
-                self.dispatch_click_inner(node)?;
+                self.dispatch_event_inner(node, "click", Vec::new())?;
                 Ok(Value::Undefined)
             }
             "focus" | "blur" => Ok(Value::Undefined),
@@ -2111,6 +3597,108 @@ fn arg_at(args: &[Value], index: usize) -> Value {
     args.get(index).cloned().unwrap_or(Value::Undefined)
 }
 
+fn prototype_lookup(start: &ObjectRef, key: &str) -> Option<Value> {
+    let mut current = Some(Rc::clone(start));
+    let mut guard = 0usize;
+    while let Some(object) = current {
+        guard += 1;
+        if guard > 64 {
+            break;
+        }
+        let borrowed = object.borrow();
+        if let Some((_, value)) = borrowed.iter().rev().find(|(name, _)| name == key) {
+            return Some(value.clone());
+        }
+        current = borrowed
+            .iter()
+            .rev()
+            .find(|(name, _)| name == "__proto__")
+            .and_then(|(_, value)| match value {
+                Value::Object(parent) => Some(Rc::clone(parent)),
+                _ => None,
+            });
+    }
+    None
+}
+
+fn resolve_url(base: &str, reference: &str) -> String {
+    let reference = reference.trim();
+    if reference.starts_with("https://")
+        || reference.starts_with("http://")
+        || reference.starts_with("data:")
+    {
+        return reference.to_string();
+    }
+    if reference.starts_with("//") {
+        return format!("https:{}", reference);
+    }
+    if let Some(index) = base.find("://") {
+        let scheme = &base[..index];
+        let after = &base[index + 3..];
+        let authority = after.split('/').next().unwrap_or(after);
+        if reference.starts_with('/') {
+            return format!("{}://{}{}", scheme, authority, reference);
+        }
+        let path = after.split(['?', '#']).next().unwrap_or("");
+        let directory = match path.rfind('/') {
+            Some(position) => &path[..=position],
+            None => "/",
+        };
+        return format!("{}://{}{}{}", scheme, authority, directory, reference);
+    }
+    reference.to_string()
+}
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            if let (Some(high), Some(low)) = (hex_digit(bytes[index + 1]), hex_digit(bytes[index + 2])) {
+                out.push(high * 16 + low);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8(out).unwrap_or_default()
+}
+
+fn decode_base64(input: &str) -> String {
+    let mut out = Vec::new();
+    let mut buffer = 0u32;
+    let mut bits = 0u32;
+    for byte in input.bytes() {
+        let value = match byte {
+            b'A'..=b'Z' => (byte - b'A') as u32,
+            b'a'..=b'z' => (byte - b'a' + 26) as u32,
+            b'0'..=b'9' => (byte - b'0' + 52) as u32,
+            b'+' => 62,
+            b'/' => 63,
+            _ => continue,
+        };
+        buffer = (buffer << 6) | value;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buffer >> bits) as u8);
+        }
+    }
+    String::from_utf8(out).unwrap_or_default()
+}
+
 fn push_object_mode(out: &mut Vec<Value>, key: &str, value: Value, mode: u8) {
     match mode {
         0 => out.push(Value::String(key.to_string())),
@@ -2199,6 +3787,7 @@ fn apply_binary(op: BinOp, left: &Value, right: &Value) -> Value {
         BinOp::Ne => Value::Bool(!left.loose_eq(right)),
         BinOp::StrictEq => Value::Bool(left.strict_eq(right)),
         BinOp::StrictNe => Value::Bool(!left.strict_eq(right)),
+        BinOp::InstanceOf => Value::Bool(false),
         BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
             let result = if let (Value::String(a), Value::String(b)) = (left, right) {
                 match op {
@@ -2389,6 +3978,18 @@ fn call_string_method(text: &str, name: &str, args: &[Value]) -> Result<Value, J
             let separator = arg_at(&args, 0);
             match separator {
                 Value::Undefined => Ok(Value::array(vec![Value::String(text.to_string())])),
+                Value::RegExp(compiled) => {
+                    let mut out = Vec::new();
+                    let mut last = 0usize;
+                    for (start, end) in compiled.find_all(text) {
+                        if start >= last {
+                            out.push(Value::String(chars[last..start].iter().collect()));
+                            last = end;
+                        }
+                    }
+                    out.push(Value::String(chars[last..].iter().collect()));
+                    Ok(Value::array(out))
+                }
                 _ => {
                     let separator = separator.to_display();
                     if separator.is_empty() {
@@ -2408,22 +4009,96 @@ fn call_string_method(text: &str, name: &str, args: &[Value]) -> Result<Value, J
                 }
             }
         }
-        "replace" => {
-            let needle = arg_at(&args, 0).to_display();
-            let replacement = arg_at(&args, 1).to_display();
-            let out = if needle.is_empty() {
-                format!("{}{}", replacement, text)
-            } else if let Some(position) = text.find(&needle) {
-                format!(
-                    "{}{}{}",
-                    &text[..position],
-                    replacement,
-                    &text[position + needle.len()..]
-                )
-            } else {
-                text.to_string()
+        "match" => {
+            let compiled = match arg_at(&args, 0) {
+                Value::RegExp(compiled) => compiled,
+                other => {
+                    let pattern = other.to_display();
+                    match regex::Regex::new(&pattern, "") {
+                        Ok(compiled) => Rc::new(compiled),
+                        Err(reason) => {
+                            return Err(JsError::new(format!("SyntaxError: {}", reason)));
+                        }
+                    }
+                }
             };
-            Ok(Value::String(out))
+            if compiled.global() {
+                let mut out = Vec::new();
+                for (start, end) in compiled.find_all(text) {
+                    out.push(Value::String(chars[start..end].iter().collect()));
+                }
+                if out.is_empty() {
+                    Ok(Value::Null)
+                } else {
+                    Ok(Value::array(out))
+                }
+            } else if let Some((start, end, groups)) = compiled.find_from(text, 0) {
+                let mut out = vec![Value::String(chars[start..end].iter().collect())];
+                for group in groups {
+                    out.push(match group {
+                        Some(text) => Value::String(text),
+                        None => Value::Undefined,
+                    });
+                }
+                Ok(Value::array(out))
+            } else {
+                Ok(Value::Null)
+            }
+        }
+        "search" => {
+            let compiled = match arg_at(&args, 0) {
+                Value::RegExp(compiled) => compiled,
+                other => {
+                    let pattern = other.to_display();
+                    match regex::Regex::new(&pattern, "") {
+                        Ok(compiled) => Rc::new(compiled),
+                        Err(reason) => {
+                            return Err(JsError::new(format!("SyntaxError: {}", reason)));
+                        }
+                    }
+                }
+            };
+            Ok(Value::Number(
+                compiled.find(text).map(|(start, _)| start as f64).unwrap_or(-1.0),
+            ))
+        }
+        "replace" | "replaceAll" => {
+            let first = arg_at(&args, 0);
+            let replacement = arg_at(&args, 1).to_display();
+            match first {
+                Value::RegExp(compiled) => {
+                    let all = name == "replaceAll" || compiled.global();
+                    Ok(Value::String(regex_replace(text, &compiled, &replacement, all)))
+                }
+                _ => {
+                    let needle = first.to_display();
+                    let out = if name == "replaceAll" {
+                        if needle.is_empty() {
+                            let mut out = String::new();
+                            for ch in &chars {
+                                out.push_str(&replacement);
+                                out.push(*ch);
+                            }
+                            out.push_str(&replacement);
+                            out
+                        } else {
+                            text.replace(&needle, &replacement)
+                        }
+                    } else if needle.is_empty() {
+                        format!("{}{}", replacement, text)
+                    } else if let Some(position) = text.find(&needle) {
+                        format!(
+                            "{}{}{}",
+                            &text[..position],
+                            replacement,
+                            &text[position + needle.len()..]
+                        )
+                    } else {
+                        text.to_string()
+                    };
+                    Ok(Value::String(out))
+                }
+            }
         }
         "toString" | "valueOf" => Ok(Value::String(text.to_string())),
         "concat" => {
@@ -2438,6 +4113,83 @@ fn call_string_method(text: &str, name: &str, args: &[Value]) -> Result<Value, J
             name
         ))),
     }
+}
+
+fn regex_replace(text: &str, compiled: &regex::Regex, replacement: &str, all: bool) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let rep_chars: Vec<char> = replacement.chars().collect();
+    let mut out = String::new();
+    let mut cursor = 0usize;
+    let mut last = 0usize;
+    let mut guard = 0usize;
+    while cursor <= chars.len() && guard < 1024 && (all || guard == 0) {
+        guard += 1;
+        let Some((start, end, groups)) = compiled.find_from(text, cursor) else {
+            break;
+        };
+        for ch in &chars[last..start] {
+            out.push(*ch);
+        }
+        let mut index = 0usize;
+        while index < rep_chars.len() {
+            let ch = rep_chars[index];
+            if ch == '$' && index + 1 < rep_chars.len() {
+                let next = rep_chars[index + 1];
+                match next {
+                    '$' => {
+                        out.push('$');
+                        index += 2;
+                    }
+                    '&' => {
+                        for matched in &chars[start..end] {
+                            out.push(*matched);
+                        }
+                        index += 2;
+                    }
+                    digit if digit.is_ascii_digit() => {
+                        let group = (digit as u8 - b'0') as usize;
+                        if group == 0 {
+                            for matched in &chars[start..end] {
+                                out.push(*matched);
+                            }
+                        } else if let Some(Some(captured)) = groups.get(group - 1) {
+                            out.push_str(captured);
+                        }
+                        index += 2;
+                    }
+                    _ => {
+                        out.push('$');
+                        index += 1;
+                    }
+                }
+            } else {
+                out.push(ch);
+                index += 1;
+            }
+        }
+        last = end;
+        if !all {
+            break;
+        }
+        if end == start {
+            if end < chars.len() {
+                out.push(chars[end]);
+                last = end + 1;
+                cursor = end + 1;
+            } else {
+                last = end;
+                break;
+            }
+        } else {
+            cursor = end;
+        }
+    }
+    if last < chars.len() {
+        for ch in &chars[last..] {
+            out.push(*ch);
+        }
+    }
+    out
 }
 
 fn normalize_slice_index(value: f64, length: usize, default: f64) -> usize {

@@ -1,6 +1,7 @@
 //! Values, scopes, functions and JSON helpers for the JavaScript subset.
 
-use super::ast::Stmt;
+use super::ast::{ClassField, Param, Stmt};
+use super::regex;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::rc::Rc;
@@ -11,6 +12,36 @@ use core::cell::RefCell;
 pub type EnvRef = Rc<RefCell<Env>>;
 pub type ArrayRef = Rc<RefCell<Vec<Value>>>;
 pub type ObjectRef = Rc<RefCell<Vec<(String, Value)>>>;
+pub type PromiseRef = Rc<RefCell<PromiseData>>;
+
+#[derive(Clone)]
+pub enum PromiseState {
+    Pending,
+    Fulfilled(Value),
+    Rejected(Value),
+}
+
+#[derive(Clone)]
+pub struct PromiseReaction {
+    pub on_fulfilled: Option<Value>,
+    pub on_rejected: Option<Value>,
+    pub next: PromiseRef,
+}
+
+#[derive(Clone)]
+pub struct PromiseData {
+    pub state: PromiseState,
+    pub reactions: Vec<PromiseReaction>,
+}
+
+impl PromiseData {
+    pub fn new_ref() -> PromiseRef {
+        Rc::new(RefCell::new(PromiseData {
+            state: PromiseState::Pending,
+            reactions: Vec::new(),
+        }))
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NativeId {
@@ -40,41 +71,86 @@ pub enum NativeId {
     ObjectValues,
     ObjectEntries,
     ErrorFn,
+    PromiseCtor,
+    PromiseResolve,
+    PromiseReject,
+    PromiseAll,
+    Fetch,
+    ResponseJson(u32),
+    ResponseText(u32),
+    ResponseOk(u32),
+    ResponseStatus(u32),
+    PromiseResolveFn(u32),
+    PromiseRejectFn(u32),
+    PromiseAllFulfill(u32, u32),
+    PromiseAllReject(u32),
+    RegExpCtor,
+    ArrayIsArray,
+    ObjectAssign,
+    Noop,
 }
 
 #[derive(Clone)]
 pub struct Function {
     pub name: Option<String>,
-    pub params: Vec<String>,
+    pub params: Vec<Param>,
     pub body: Rc<Vec<Stmt>>,
     pub closure: EnvRef,
     pub is_class: bool,
+    pub is_arrow: bool,
+    pub is_async: bool,
     pub prototype: RefCell<ObjectRef>,
+    pub statics: RefCell<Vec<(String, Value)>>,
+    pub super_ctor: Option<Rc<Function>>,
+    pub super_proto: Option<ObjectRef>,
+    pub instance_fields: Vec<ClassField>,
 }
 
 impl Function {
     pub fn plain(
         name: Option<String>,
-        params: Vec<String>,
+        params: Vec<Param>,
         body: Rc<Vec<Stmt>>,
         closure: EnvRef,
+    ) -> Rc<Function> {
+        Function::with_flags(name, params, body, closure, false, false, false)
+    }
+
+    pub fn with_flags(
+        name: Option<String>,
+        params: Vec<Param>,
+        body: Rc<Vec<Stmt>>,
+        closure: EnvRef,
+        is_class: bool,
+        is_arrow: bool,
+        is_async: bool,
     ) -> Rc<Function> {
         Rc::new(Function {
             name,
             params,
             body,
             closure,
-            is_class: false,
+            is_class,
+            is_arrow,
+            is_async,
             prototype: RefCell::new(Rc::new(RefCell::new(Vec::new()))),
+            statics: RefCell::new(Vec::new()),
+            super_ctor: None,
+            super_proto: None,
+            instance_fields: Vec::new(),
         })
     }
 
-    pub fn class(
+    pub fn class_full(
         name: Option<String>,
-        params: Vec<String>,
+        params: Vec<Param>,
         body: Rc<Vec<Stmt>>,
         closure: EnvRef,
-        methods: Vec<(String, Value)>,
+        prototype: ObjectRef,
+        statics: Vec<(String, Value)>,
+        super_ctor: Option<Rc<Function>>,
+        super_proto: Option<ObjectRef>,
+        instance_fields: Vec<ClassField>,
     ) -> Rc<Function> {
         Rc::new(Function {
             name,
@@ -82,8 +158,32 @@ impl Function {
             body,
             closure,
             is_class: true,
-            prototype: RefCell::new(Rc::new(RefCell::new(methods))),
+            is_arrow: false,
+            is_async: false,
+            prototype: RefCell::new(prototype),
+            statics: RefCell::new(statics),
+            super_ctor,
+            super_proto,
+            instance_fields,
         })
+    }
+
+    pub fn get_static(&self, key: &str) -> Option<Value> {
+        self.statics
+            .borrow()
+            .iter()
+            .rev()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.clone())
+    }
+
+    pub fn set_static(&self, key: &str, value: Value) {
+        let mut statics = self.statics.borrow_mut();
+        if let Some(pair) = statics.iter_mut().find(|(name, _)| name == key) {
+            pair.1 = value;
+        } else {
+            statics.push((key.to_string(), value));
+        }
     }
 }
 
@@ -185,6 +285,8 @@ pub enum Value {
     Window,
     Style(usize),
     Location(String),
+    RegExp(Rc<regex::Regex>),
+    Promise(PromiseRef),
 }
 
 impl Value {
@@ -264,6 +366,8 @@ impl Value {
             Value::Window => "[object Window]".to_string(),
             Value::Style(_) => "[object CSSStyleDeclaration]".to_string(),
             Value::Location(url) => url.clone(),
+            Value::RegExp(re) => format!("/{}/{}", re.source(), re.flags),
+            Value::Promise(_) => "[object Promise]".to_string(),
         }
     }
 
@@ -299,6 +403,8 @@ impl Value {
             (Value::Window, Value::Window) => true,
             (Value::Style(a), Value::Style(b)) => a == b,
             (Value::Location(a), Value::Location(b)) => a == b,
+            (Value::RegExp(a), Value::RegExp(b)) => Rc::ptr_eq(a, b),
+            (Value::Promise(a), Value::Promise(b)) => Rc::ptr_eq(a, b),
             _ => false,
         }
     }
