@@ -3,9 +3,13 @@
 //! request is recorded in the tab and fetched by this module.
 mod address;
 mod chrome;
+mod css;
 pub(crate) mod crypto;
 pub(crate) mod dns;
+mod html;
+mod image;
 pub(crate) mod http;
+mod layout;
 mod local;
 pub(crate) mod netwire;
 pub(crate) mod pk;
@@ -77,6 +81,12 @@ pub fn self_test() -> (usize, usize) {
 
     check!(text::html_to_text("<p>a<b>b</b> c</p>") == "ab c");
     check!(text::wrap("alpha beta gamma", 5) == alloc::vec!["alpha", "beta", "gamma"]);
+    let sheet = css::parse_stylesheet("p { color: #ff0000; }", 0);
+    check!(sheet.rules.len() == 1);
+    let document = html::parse("<p>hello</p>");
+    check!(document.find_tag("p").is_some());
+    let page = layout::Layout::build("<p>hello world</p>", &[], 240);
+    check!(page.find_text("hello"));
     check!(local::Page::resolve("https://example.com") == local::Page::Remote);
     check!(local::Page::resolve("http://example.com") == local::Page::WebDenied);
     check!(dns::build_query("example.com", 7).is_ok());
@@ -145,10 +155,18 @@ pub fn run_session() {
             // the loop waits for the next key, so serial screenshots see it.
             if let Some((index, generation, request)) = browser.pending_request() {
                 crate::kprintln!("[web ] GET {}", request.url);
-                let result = match web::fetch(&request) {
+                match web::fetch(&request) {
                     Ok(page) => {
                         crate::kprintln!("[web ] HTTPS OK {} | {}", request.url, page.summary);
-                        Ok((page.title, page.text))
+                        browser.finish_page(
+                            index,
+                            generation,
+                            page.title,
+                            page.text,
+                            page.html,
+                            page.images,
+                            w,
+                        );
                     }
                     Err(detail) => {
                         crate::kprintln!("[web ] HTTPS REFUSED {} | {}", request.url, detail);
@@ -157,10 +175,13 @@ pub fn run_session() {
                         } else {
                             "Fetch failed"
                         };
-                        Err((String::from(title), detail))
+                        browser.finish_request(
+                            index,
+                            generation,
+                            Err((String::from(title), detail)),
+                        );
                     }
-                };
-                browser.finish_request(index, generation, result);
+                }
                 let c = platform::compositor().unwrap();
                 browser.paint(c.surface_mut(id).unwrap(), crate::keymap::current().label());
                 c.frame();

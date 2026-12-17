@@ -451,6 +451,15 @@ impl Browser {
                         &t.remote_url,
                         &t.remote_error,
                     );
+                } else if let Some(layout) = &t.remote_layout {
+                    layout.paint(
+                        s,
+                        0,
+                        top,
+                        w,
+                        h - top,
+                        (t.scroll as i32).saturating_mul(24),
+                    );
                 } else {
                     use super::local::RemotePhase as Phase;
                     let content = match t.remote_phase {

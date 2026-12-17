@@ -14,10 +14,11 @@
 //! and the page proceeds, so public HTTPS stays usable when revocation data is
 //! unavailable.
 
+use super::address::{self, Target};
 use super::local::HttpRequest;
 use super::trust_store;
-use super::{http, netwire, revocation, tcp, text, tls};
-use alloc::string::String;
+use super::{html, http, image, netwire, revocation, tcp, text, tls};
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 pub const ARP_BUDGET_MS: u64 = 1_500;
@@ -25,11 +26,17 @@ pub const FETCH_BUDGET_MS: u64 = 10_000;
 pub const OCSP_BUDGET_MS: u64 = 2_500;
 pub const OCSP_ARP_BUDGET_MS: u64 = 750;
 pub const MAX_TEXT: usize = 16 * 1024;
+pub const MAX_IMAGES: usize = 4;
+pub const IMAGE_BUDGET_MS: u64 = 5_000;
 
 pub struct FetchedPage {
     pub title: String,
     pub text: Vec<u8>,
     pub summary: String,
+    /// Raw HTML for the layout engine, when the response is HTML.
+    pub html: Option<String>,
+    /// Decoded images keyed by the `src` string from the page.
+    pub images: Vec<(String, image::Image)>,
 }
 
 fn tcp_error(error: tcp::TcpError) -> &'static str {
@@ -125,13 +132,10 @@ fn fetch_ocsp_body(
     Ok(parsed.body)
 }
 
-/// Fetch one HTTPS URL and return its visible text.
-///
-/// The trusted clock is read from the kernel RTC layer; without it this returns
-/// an error before any packet is sent. Certificate and host name failures come
-/// from `tls::Client::connect` and are returned verbatim so the error page can
-/// name the reason. Revocation follows the policy at the top of this file.
-pub fn fetch(request: &HttpRequest) -> Result<FetchedPage, String> {
+/// Fetch one HTTPS URL and return its parsed HTTP response. This is the shared
+/// path for the page and for each image resource; every connection runs the
+/// same DNS, ARP, TCP, TLS, certificate and OCSP checks.
+fn fetch_response(request: &HttpRequest, budget_ms: u64) -> Result<http::Response, String> {
     if !request.url.starts_with("https://") {
         return Err(String::from("Only HTTPS is allowed; plain HTTP is blocked"));
     }
@@ -156,7 +160,7 @@ pub fn fetch(request: &HttpRequest) -> Result<FetchedPage, String> {
     };
     let wire = netwire::KernelWire::new(peer, mac);
     let local_port = 50000u16.wrapping_add((crate::net::now_ms() & 0x3FFF) as u16);
-    let mut connection = tcp::Connection::open(wire, peer, request.port, local_port, FETCH_BUDGET_MS)
+    let mut connection = tcp::Connection::open(wire, peer, request.port, local_port, budget_ms)
         .map_err(|error| alloc::format!("TCP: {}", tcp_error(error)))?;
     let mut random = [0u8; 32];
     let mut private = [0u8; 32];
@@ -225,9 +229,103 @@ pub fn fetch(request: &HttpRequest) -> Result<FetchedPage, String> {
         .get(&mut connection, &request.path, &stop, max)
         .map_err(|error| String::from(error.text()))?;
     connection.close();
-    let parsed = http::parse(&response).map_err(|error| {
-        alloc::format!("Not an HTTP answer ({:?})", error)
-    })?;
+    http::parse(&response).map_err(|error| alloc::format!("Not an HTTP answer ({:?})", error))
+}
+
+fn normalize_path(path: &str) -> String {
+    let (path_part, query) = match path.find('?') {
+        Some(index) => (&path[..index], &path[index..]),
+        None => (path, ""),
+    };
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in path_part.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            other => segments.push(other),
+        }
+    }
+    let mut out = String::from("/");
+    for (index, segment) in segments.iter().enumerate() {
+        if index > 0 {
+            out.push('/');
+        }
+        out.push_str(segment);
+    }
+    out.push_str(query);
+    out
+}
+
+fn resolve_relative(base_path: &str, src: &str) -> String {
+    let base = base_path.split('?').next().unwrap_or(base_path);
+    let directory = match base.rfind('/') {
+        Some(index) => &base[..=index],
+        None => "/",
+    };
+    normalize_path(&alloc::format!("{}{}", directory, src))
+}
+
+fn resolve_image_request(base: &HttpRequest, src: &str) -> Option<HttpRequest> {
+    let src = src.trim();
+    if src.is_empty()
+        || src.starts_with("data:")
+        || src.starts_with("http://")
+        || src.starts_with("javascript:")
+    {
+        return None;
+    }
+    if src.starts_with("https://") {
+        if let Some(Target::SecureUrl { host, port, path }) = address::classify(src) {
+            return Some(HttpRequest {
+                url: src.to_string(),
+                host,
+                port,
+                path,
+            });
+        }
+        return None;
+    }
+    if let Some(rest) = src.strip_prefix("//") {
+        let url = alloc::format!("https://{}", rest);
+        if let Some(Target::SecureUrl { host, port, path }) = address::classify(&url) {
+            return Some(HttpRequest {
+                url,
+                host,
+                port,
+                path,
+            });
+        }
+        return None;
+    }
+    let path = if src.starts_with('/') {
+        normalize_path(src)
+    } else {
+        resolve_relative(&base.path, src)
+    };
+    let authority = if base.port == 443 {
+        base.host.clone()
+    } else {
+        alloc::format!("{}:{}", base.host, base.port)
+    };
+    let url = alloc::format!("https://{}{}", authority, path);
+    Some(HttpRequest {
+        url,
+        host: base.host.clone(),
+        port: base.port,
+        path,
+    })
+}
+
+/// Fetch one HTTPS URL and return its rendered text, raw HTML and images.
+///
+/// The trusted clock is read from the kernel RTC layer; without it this returns
+/// an error before any packet is sent. Certificate and host name failures come
+/// from `tls::Client::connect` and are returned verbatim so the error page can
+/// name the reason. Revocation follows the policy at the top of this file.
+pub fn fetch(request: &HttpRequest) -> Result<FetchedPage, String> {
+    let parsed = fetch_response(request, FETCH_BUDGET_MS)?;
     if !(200..300).contains(&parsed.status) {
         let location = parsed
             .header("location")
@@ -247,16 +345,59 @@ pub fn fetch(request: &HttpRequest) -> Result<FetchedPage, String> {
     }
     let media = parsed.media_type();
     let body = parsed.body_text();
-    let (raw, title) = if media == "text/html" || media == "application/xhtml+xml" {
+    let is_html = media == "text/html" || media == "application/xhtml+xml";
+    let (raw, title) = if is_html {
         let title = extract_title(&body).unwrap_or_else(|| request.host.clone());
         (text::html_to_text(&body), title)
     } else {
-        (body, request.host.clone())
+        (body.clone(), request.host.clone())
     };
+    let mut images: Vec<(String, image::Image)> = Vec::new();
+    if is_html {
+        let document = html::parse(&body);
+        for (src, _alt) in document.image_sources().into_iter().take(MAX_IMAGES) {
+            if images.iter().any(|(key, _)| key == &src) {
+                continue;
+            }
+            let Some(image_request) = resolve_image_request(request, &src) else {
+                crate::kprintln!("[web ] image {} skipped (not HTTPS)", src);
+                continue;
+            };
+            match fetch_response(&image_request, IMAGE_BUDGET_MS) {
+                Ok(response) if (200..300).contains(&response.status) => {
+                    match image::decode(&response.body) {
+                        Ok(decoded) => {
+                            crate::kprintln!(
+                                "[web ] image {} {}x{}",
+                                src,
+                                decoded.width,
+                                decoded.height
+                            );
+                            images.push((src, decoded));
+                        }
+                        Err(error) => crate::kprintln!(
+                            "[web ] image {} decode failed: {}",
+                            src,
+                            error.text()
+                        ),
+                    }
+                }
+                Ok(response) => crate::kprintln!(
+                    "[web ] image {} failed: HTTP {} {}",
+                    src,
+                    response.status,
+                    response.media_type()
+                ),
+                Err(error) => crate::kprintln!("[web ] image {} failed: {}", src, error),
+            }
+        }
+    }
     Ok(FetchedPage {
         title,
         text: clean_text(&raw),
         summary: parsed.summary(),
+        html: if is_html { Some(body) } else { None },
+        images,
     })
 }
 

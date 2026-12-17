@@ -6,9 +6,11 @@ public web: HTTPS is fetched only after real certificate chain, host name and
 validity checks succeed against a compiled trust store and a trusted clock.
 B2 adds certificate revocation with OCSP (stapling plus best-effort HTTP
 fetching), ChaCha20-Poly1305, the P-256 key exchange group and RSA-PSS
-SHA-384/512 `CertificateVerify` support. Failure refuses the page; there is no
-accept-all path and no plain-HTTP fallback. Ring-3 isolation of the network and
-renderer, CSS and JavaScript stay in B3.
+SHA-384/512 `CertificateVerify` support. B3 part 1 adds a CSS parser/cascade,
+a block/inline layout engine and BMP/PNG image decoding, still in `no_std` Rust
+with no external crates. Failure refuses the page; there is no accept-all path
+and no plain-HTTP fallback. JavaScript and Ring-3 isolation of the network and
+renderer remain for the next B3 part.
 
 `TASK_QUEUE.md` calls this M7e, task `WP-22-BROWSER-1`.
 
@@ -25,9 +27,12 @@ renderer, CSS and JavaScript stay in B3.
 | TLS 1.3 client and `CertificateVerify` | `kernel/src/browser/tls.rs` | both SHA-256 suites and X25519/P-256 groups, host-tested |
 | OCSP revocation | `kernel/src/browser/revocation.rs` | request/response DER, signature/CertID/time checks, stapling and best-effort fetch, host- and local-server-tested |
 | DNS A, ARP next hop, TCP, HTTP `GET` | `kernel/src/browser/{netwire,tcp,http}.rs` | implemented, host-tested; QEMU proofs below |
-| HTML to text, entities, wrapping | `kernel/src/browser/text.rs`, `web.rs` | implemented, host-tested |
+| HTML to text, entities, wrapping | `kernel/src/browser/text.rs`, `web.rs` | implemented, host-tested; text fallback kept |
+| HTML DOM, CSS parser/cascade, inline styles | `kernel/src/browser/{html,css}.rs` | implemented, host-tested |
+| Block/inline layout, lists, tables, images | `kernel/src/browser/layout.rs` | implemented, host-tested; QEMU proof below |
+| BMP/PNG decoding and zlib inflate | `kernel/src/browser/image.rs` | implemented, host-tested |
 | Trusted clock for certificate dates | `kernel/src/rtc.rs` (`clock`) | implemented, host-tested |
-| CSS, layout engine, images, JavaScript | — | not implemented (B3) |
+| JavaScript, Ring-3 isolation | — | not implemented (next B3 part) |
 
 ## Search and scheme policy
 
@@ -107,11 +112,50 @@ response without `nextUpdate` is accepted for at most 24 hours.
 
 Not implemented: CRL fetching, Certificate Transparency, session resumption,
 0-RTT, client certificates, HelloRetryRequest, P-384/DSA keys and ECDSA chains
-rooted outside the 9 anchors. Several public ECDSA sites whose chains use
-P-384 intermediates or ECDSA-only roots (for example GTS Root R4, USERTrust
-ECC, ISRG Root X2 and SSL.com ECC) are refused with `UnsupportedAlgorithm`;
-chains rooted in the compiled anchors work. TLS is a single-connection client;
-it is not a general-purpose TLS library.
+rooted outside the 9 anchors. B3 part 1 did not add P-384 verification or the
+common ECDSA roots; that remains open. Several public ECDSA sites whose chains
+use P-384 intermediates or ECDSA-only roots (for example GTS Root R4,
+USERTrust ECC, ISRG Root X2 and SSL.com ECC) are refused with
+`UnsupportedAlgorithm`; chains rooted in the compiled anchors work. TLS is a
+single-connection client; it is not a general-purpose TLS library.
+
+## CSS, layout and images (B3 part 1)
+
+HTML pages are parsed into a small DOM arena (`html.rs`). `<style>` blocks and
+inline `style="..."` attributes feed the CSS parser (`css.rs`). The supported
+selectors are tag, `.class`, `#id` and descendant chains (including compound
+selectors such as `p.note`); specificity, source order and inline styles are
+applied in that order. Inherited properties pass from parent to child; unknown
+properties and malformed rules are ignored. Supported properties include
+`color`, `background-color`/`background`, `font-size`, `font-weight`,
+`font-style`, `text-align`, `margin*`, `padding*`, `border*`, `list-style*`,
+`line-height`, `width`, `height`, `max-width`, `display` (`block`, `inline`,
+`none`, `inline-block`), `white-space` and `text-decoration`.
+
+The layout engine (`layout.rs`) produces positioned boxes for block flow with
+margins, padding and borders; inline word wrapping; headings, paragraphs,
+`<ul>`/`<ol>` markers, `<pre>`, `<a>` link markers (`[link]` plus underline),
+simple tables as rows of cells, `<hr>` and `<img>` boxes. The existing 8x16
+bitmap font is used with integer scaling for larger font sizes; bold and
+italic are drawn by a one-pixel double strike and a small skew. Pages paint
+into the existing framebuffer surface; `j`/`k` scroll by 24 pixels per step.
+Text-only results still use the old text renderer.
+
+Images are fetched over HTTPS with the same DNS, TCP, TLS, certificate and OCSP
+checks as the page, up to four images per page and 5 s per image. BMP decoding
+covers 1/4/8-bit palettes, 16-bit 5-5-5, 24-bit BGR and 32-bit BGRA, bottom-up
+and top-down. PNG decoding covers non-interlaced 1/2/4/8/16-bit grayscale,
+8/16-bit RGB and RGBA, 8-bit palette with `tRNS`, all five PNG filters, CRC and
+Adler-32 checks, and a zlib inflater for stored, fixed and dynamic DEFLATE
+blocks. Decoded images are scaled and centre-cropped into their `<img>` box; a
+missing or undecodable image is shown as its `alt` text.
+
+The QEMU proof uses a local HTTPS fixture served by `openssl s_server` on
+`10.0.2.2:8443`. To trust that local certificate without weakening the shipped
+trust store, the kernel has a `local-fixture-root` Cargo feature that includes
+`build/local_fixture_root.der` only when `ANGEL_LOCAL_FIXTURE=1` is set for the
+proof build. The default build and every CI gate keep the 9 public anchors and
+never enable the feature.
 
 ## Fetch path
 
@@ -129,14 +173,17 @@ it is not a general-purpose TLS library.
    whether to continue.
 6. Sends `GET <path> HTTP/1.0` with `Host`, `Connection: close`, reads the
    response up to 576 KiB, and accepts only a 2xx textual response.
-7. Extracts the HTML title and converts HTML to plain text, bounded to 16 KiB
-   and wrapped at 72 characters.
+7. For HTML, parses the DOM and CSS, fetches up to four HTTPS images (each with
+   the same verification path and a 5 s budget), decodes BMP/PNG and lays the
+   page out. The HTML-to-text conversion is still kept as a bounded 16 KiB
+   fallback for non-HTML responses and old text-only callers.
 
 Budgets are 1500 ms for ARP, 750 ms for OCSP next-hop ARP, 2500 ms for an OCSP
-fetch and 10 s for the whole TCP + TLS + HTTP transfer; SYN is retried every
-500 ms. A failure returns a sentence shown on the error page and logged on
-serial as `[web ] HTTPS REFUSED <url> | <detail>`. A success logs
-`[web ] HTTPS OK <url> | <status> | <content-type> | <bytes>`.
+fetch, 10 s for the page TCP + TLS + HTTP transfer and 5 s per image; SYN is
+retried every 500 ms. A failure returns a sentence shown on the error page and
+logged on serial as `[web ] HTTPS REFUSED <url> | <detail>`. A success logs
+`[web ] HTTPS OK <url> | <status> | <content-type> | <bytes>`; decoded images
+log `[web ] image <src> <width>x<height>`.
 
 The fetch still runs synchronously in the browser session on the kernel side.
 Moving untrusted network and rendering into ring-3 processes is B3.
@@ -182,7 +229,12 @@ generation cannot overwrite a newer navigation.
 
 - `tests/browser.rs` — address, session, render, HTTP, TCP and checksum tests.
 - `tests/browser_local.rs` — local pages, chrome, remote pending/ready/failed
-  flows, blocked schemes, certificate refusal display and stale replies.
+  flows, blocked schemes, certificate refusal display, stale replies and an
+  HTML/CSS/image layout paint and scroll case.
+- `tests/browser_b3.rs` — CSS selectors/specificity/cascade/inheritance,
+  layout box positions and word wrapping, lists/tables/pre/links/images, PNG
+  inflate and decoders (RGBA, RGB, grayscale, palette, filters, CRC errors),
+  BMP decoders (24-bit, 8-bit palette, top-down, truncation) and painting.
 - `tests/tls13.rs` — recorded TLS 1.3 session, key schedule, CertificateVerify,
   clock refusal, trust-store parsing, certificate rejection cases, SHA-1 and
   ChaCha20-Poly1305 published vectors, and an OpenSSL P-256 ECDH vector.
@@ -209,6 +261,18 @@ trusted`. Real framebuffer frames from that run:
 
 ![Self-signed certificate refused](../images/browser-b2-refused.png)
 
+The B3 part 1 QEMU proof booted the release image with `ANGEL_LOCAL_FIXTURE=1`
+and loaded `https://10.0.2.2:8443/index.html` from a local `openssl s_server`
+fixture with CSS and `/pixel.png`. The serial log showed
+`[web ] image /pixel.png 64x64` and
+`[web ] HTTPS OK https://10.0.2.2:8443/index.html | 200 ok | text/html | 2161 B`.
+Real framebuffer frames from that run:
+
+![Local CSS and PNG fixture rendered](../images/browser-b3-page.png)
+
+![Scrolled local fixture with lists, table and pre](../images/browser-b3-scrolled.png)
+
+B2 frames are kept as `browser-b2-https-ok.png` and `browser-b2-refused.png`;
 B1 frames are kept as `browser-https-ok.png` and `browser-https-refused.png`.
 
 ## See also
