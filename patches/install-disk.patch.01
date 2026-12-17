@@ -1,0 +1,40 @@
+zG_>d|n^3YWr|99L5DZ*$SC*m9E2k&1%skSWr3g7yu#w~1W(Q!KSzK^x&}8%|&_>&v
+z5qTXskhcsJ;B`o}8Jui-g~>421+{pukWEYQAM1L{b9=*eL|u>+us|UYR4tRiao74)
+zB+PUnm*AJEH|dfR%aj?s3kj8e+?$xyFsb(D4=Y&rh!RLZbd>?4k$8mK?EVs;rC*aH
+z^k;IM{*F)i1PhL`L9f-v=}cmh{&;$oey;iGx5O|#N<b%W8j7P<AmG$wAZ|(O`V4%2
+zAaoR3k%2uU61?gPwcZd(kh~3EO^)p%udBHOzqre)a0v@tyEraP{7bnkl&Z!c^cxoW
+zYV`(Pe>O(VJ5rPP8G-pEgxhT*0N}FNQT?1or*HBb;#I?I048J0^r=$m3nH=WJ{dpX
+z^!v2`O2^zg;;rX%f1b>E9nVVW>i+;A%ieL6;y(J|jlZMgtm=(vx%<Zw@I0i}*6Yoo
+Pu`ZumZB^^t+Ydu$Fo9QJ
+
+delta 67
+zcmV-J0KEU+rvjsx0<e$+AVP0%bV+VzZ!92FV{&C>ZY&^8K}ShLEFe}zQd3D!PP6<2
+ZW(>1h5mFYjpDpfMv-F5P1+z|$kOe>385sZo
+
+diff --git a/docs/INSTALL.md b/docs/INSTALL.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..08504a133eeb2606b1cbbf217f504157019ed8e8
+GIT binary patch
+literal 1550
+zcmZ8hVQ(5a5dFTtVkEw_5-e%2iYj_KiKK9cE;(|6_WG@Bc4xtg*G9G%%D=xiHc3$U
+zfVB2_=FNL=W<U!YqB4f2cFShDqUcCbqr+2C+&C90?wA&<CB3U~7{}+Z(eDTLK|A}$
+z=-21#pVyyC9bEOEw54ye`GPvvFdcQ=(TeNdGo@UvZA-dyTM1KvJn|2v0KRgeuw!E;
+zMNw5%q0hh!%2N6bDD2#krhnZoXu6&zlwp!;nIYZln;`|Rqw`@%8^NC1c+Qh^$o~NK
+zBYRaxePG&q*X`p=xvQ7B0WdyM>wMxMp7z|((fNjEkJHuc;z9aOd3&p3WZNLpSsoc}
+z*-vsj>2Q&!cDB{NQxO!VZi_W|K0{?sp4&cffD}>rEekuKs8-%<oQfvCw^rNji*Bjm
+zptnE(zK59{3LUgXK0LSd;p6AblCljcd!nP)G0WuoECBxkE4j-mwN;h0h(ZFe=EBFF
+zGfef)1?VOWi<Eypth3yTu0Kf;norlieI)V1>J%b(^q_py(l4wu#`*YWxm>5eAFvM&
+zsv%um{5^a8XLeW4?&h#n2253Q-&Yk?Mf;a@z|#m5idxTMml>I_=-^D>amH_YSPQoB
+zteV_Ls|}dksQQUEC%S#S9RaS?>0EEmt>z3e5^%e2Po$sy8sXDGC)dlR=gz@M&yyla
+zk{WVwmQQ#pi(=Zscj;09zqu!6U>fmo)<VVuZHACc2i_zeuE97+dNk8ps+7!a8!~Jf
+zcQ%4Yfsn<`ZT7IF2fK3nMe>{|^!_0BSAZ|+fNn6LJKgCRieg0nC7F}H&YIH%=*%nW
+zaOT-V4%s}pJ?1G&Qz5H;hI?*bVFMr_a8uG6@vwRz>!|6K86~bTWes%2G;&~nNP|%V
+z#^w4*Zz7QI_s&OdCW#T_lr$%Jp4eM9B-JdqlWD*tLf*8KqH`ul&L#SJvqjPy*))iM
+zCQoe)e|eoi*=8~(7^Jj;1Ve5Em9Uqrq<(;Ct*p0yXZPR6%kTH|2~`^fSBBc_eGKFC
+zjE{ub5q6JjOWfk?b+=xXAIhuCy$Vm%p4p;Iq^fZ>(sXLeZ?a{w%e~!VY9Cn{TFIK+
+dDc>B0lMppDw9GOBjy7;7)=44=>!B%&{{g$(459!4
+
+literal 0
+HcmV?d00001
+
+diff --git a/docs/UEFI_BOOT.md b/docs/UEFI_BOOT.md

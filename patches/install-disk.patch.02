@@ -1,0 +1,42 @@
+index 0e0394c228362c05bbcd269b0d75ecc9821008fe..ee55b7330999fa10ba3b62dac1f8ee246c962de1 100644
+GIT binary patch
+delta 116
+zcmbOfb2(;110S2Qj)I|?#pE`=ON_>oBl(ROEjIV?`!L&?DAXt<B<1Iq#OJ1_WR~V8
+z0Qm+ArFq$T`Q>>)JqjtA#o0OvMhea@x<UTFIts=Lp}|fHHC#17^9(j$6_OBOH3l2~
+NNvR%aXp!;)E&xtbBSHWG
+
+delta 53
+zcmcZ{Gbv_610S1_j)I|?!Q?i+ON>U7Bl(RO4L0}i`!H{o6c!a=H3G{SE7t=>H!CmT
+F0syz;4_p8M
+
+diff --git a/docs/architecture/boot.md b/docs/architecture/boot.md
+index 7c1e86af31dbf2b3e887b923a376502d5832e781..dab2fce12dba2d76665278174fe119d1368c14a8 100644
+GIT binary patch
+delta 111
+zcmX?G-dC|9ijmP`b2MW(Kbx_Rf}xqk<{bk3jEu&U&x<KdekEuIlvETFV74<+s8L8r
+z%Fi!}&rMCqEX_>-@(mP9^Rn~u%kzL56;d*bvvm}V6r5djgZzDU6pR%@gPjy=xN3lg
+L8f?}Rov#J}Wc47r
+
+delta 48
+zcmeCHI9t9UijmP^b2MW(Kbw(`f}xqg<{bk3jEqK;1;mvmzY;V9N-7EoFmEmroudW-
+DV($%`
+
+diff --git a/docs/images/install-disk-target.png b/docs/images/install-disk-target.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..fee57a4230f8eb4dd61797f34e736578ca7b1cd3
+GIT binary patch
+literal 4571
+zcmV<15hU)3P)<h;3K|Lk000e1NJLTq00Mvj009^R0{{R3v3{=u0000CP)t-sPft%5
+z7Z(&16c7*)*tQFs000q+Nkl<Zc-rlqy^G^ap2xqIJs=u`Dww@cBNh%!a|Q*MJq<0`
+zC)<X{*-cpS6J2yXTyn*+fq9~f9xgf*TySs`Xkq^V88q1p2z=-Y_897Mw9sBw0;4f)
+zOTM7=Qfk}NFK)Mco>jrva+U1)wn|cc^!?RK=h9D%;OY-ozyB^qaP|A|{`{NYUByU@
+z;Ob`s2rh!({<D^AfAjqh;~&O9eeZ&ge>wyB_^0oG82>Q-ryq+?XXzP`p7F5@KK_q?
+z{fFOu^L~WYt9kIv`w_0+fAjvk$=|)62bZ1I`w{M+{u>$q*f!9Of$~*JM83@c0B6g(
+zK;~#}V{cw>c18f^@}0;}UX}lVqyeFmA+v`B0EQ$8G8+iV&<-77Xb)`w$d`b*jC8=X
+z1Osv_Ujl$h1p`b=P(cBGY+3-o`J1)j0lfe)JfK4iZ$3AOK>)*BJxE~Z(gzYFxTv$#
+zZ2+5hcz9ZQc#>39@f4Yonc*cR4FE21sbpQgJb^DcwE|m#t-$*UoH%7h(kyp?6hOoP
+zAY!Rfl(V$ay2*V2`Hhud+~+-D<*yGFc(GLw^b!JOenJ3XfE*DU0LT%QUuDg247UC>
+zV1o{T9=eBDapDBM#0f}P-~swmA6Q@tLHSz%umA`uzmn2VJYs^TEN3Z8X>sHjf15H+
+z1qFb)xAK6MJeK~!0;eJR(-5#Lp2_|Z01#WQX#t#S04$eN01z(p0W5bWG%*vxl~q3z
+z&}Ra$3dV^?K!PNGl8a=xRdf+nn`2<$ei8sMZ~?%gOIg7#ki(*9008qgt9i1TpG4pk
+zwk=P-I;S8)uI$PIP~dDSxe64}+>#S#uq>4eU#%ZQfI9^SLAJ;+w1<oSRdGb^#0L5p

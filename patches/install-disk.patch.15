@@ -1,0 +1,49 @@
+index 89de90940bfb7b2325a81b028e6ede88866659a2..48db306a3e6fcefc7e5e2b094910ebadfff7c759 100644
+GIT binary patch
+delta 120
+zcmdno$27U0X@jjgXKrdrW@)ZMb?sy;bq|B2{QQ#4ytI5PD~Nb}USe*lMn+;@N`6|J
+s9!NGGBB80nr2qtz9n};!&sP@}R*X-}FVaA02N|NFiL7JuR;xN60504sC;$Ke
+
+delta 29
+lcmbQ-&$PLZX@jl$WKVV1$*yX$oA0ZO3NvbK7PYSP0RWw}3AO+L
+
+diff --git a/kernel/src/shell/part01.rs b/kernel/src/shell/part01.rs
+index 5df9065e176333e88fd1cafe3ea283885ff41605..c83629f0b53ffd9e5c333ccd4a1f82b8d746447b 100644
+GIT binary patch
+delta 10
+RcmX?{w<B-DmW}&c%m5*41;zjX
+
+delta 18
+ZcmdmycQ|jt7WU$j#GIVeqKz9m%m7w02)O_N
+
+diff --git a/kernel/src/shell/part02.rs b/kernel/src/shell/part02.rs
+index 540af992b15437d77e52d6559839ff4df10e6d8f..6606bd159dedbdc268871cacebdfeb7c7df94251 100644
+GIT binary patch
+delta 109
+zcmZokUz)zbM`>~%E4x5WW^qZ4O`e@Xv}=%Kuxsq(gS^7dnR&$}i8(n6j(O>+IsU;4
+zCHV@8dHE$7sYMEo9?qT$DVfFDRtoL`Avy|fjv>ZI3a-HcIuO-v!3r8h`S~T24@fI)
+J-l23x008(*B(4Ae
+
+delta 77
+zcmZ3Q-jcq-M`^O3jEF^YenF)|Nk*zdQE6UYW?s5NQht7kLP26>PJUvFLP@?tVqQK_
+ex=6v%!`V|IC9^nNL8Az$WU`>D!seSwX9NILDjW>}
+
+diff --git a/kernel/src/shell/part12.rs b/kernel/src/shell/part12.rs
+index 5dc5094107d5e4e98654ba581390f6e07e71b5aa..842b2c4fafa80e168ed27db9e6c5ce47fe3cce00 100644
+GIT binary patch
+delta 34
+qcmbR9k8$-s#s$R!$wi4Jsa95*dBr7(IXS6ClM^x}H%k>W@c;k@2n~Gz
+
+delta 29
+kcmZ4ek8#dF#s$UvnR&$}i8(o`MOIctrFj~g<%)TE0K{7hga7~l
+
+diff --git a/libs/angel-bootinfo/src/lib.rs b/libs/angel-bootinfo/src/lib.rs
+index 15aa7ce248b66349294481548021ce91f699cd23..7a2cb96888c916ce0081d27328ba94224929540b 100644
+GIT binary patch
+delta 639
+zcmZva(MkeA6oyfWXbI{*h#!MeNG**n(t>geL{!M6yJU3F>f-K>%+6*J;%(QxM-cfG
+zUG)sUNwce#VtX+={NFh<|2bzSyYG7+lgKES*R)I~g9;fIgX|J)&I}S5Fb|$&LXrVf
+za3_sB1$!i1vf+E=sbEVjTxryYAZA!@CpaNIuf@5<Be#8rkTAIbJu#<mQ+P$GUQ5Dq
+zJxL>GfSaLcTEdgKyt{;9dA+pO_giRl6@<#QUTRdDjcU1CyRV+X&t-9rqx@=!UaFVp
+z{P-VU)aNuirK9B=>Q{3f^ySZi>B3PB@|~v397;_0VQ3Pm3+x}LPD!h+8Yb|fL46LB
+z?d~jTCI#}Wl)xv>FAyIEwZ;#_lm%YYLt4~Rx3$VDZq%<ruKo+K8EU@UbNRrX=|gQe

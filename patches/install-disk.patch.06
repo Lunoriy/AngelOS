@@ -1,0 +1,44 @@
+z6%b8gR%gmpg43$~%{AzBo}C;OCM(d;^w>G(uI47?Svl=zhv|KGwYNG;KVF&#yA0ds
+H?6dp@HXVs&
+
+delta 56
+zcmZ2Kjk#+w^9HrKlfUf|+H5>;C+p-1QLK|)7K=^RT*}XrSdz%400omfmY7aHxWs9*
+I^U^n}0ElcB9RL6T
+
+diff --git a/kernel/src/block.rs b/kernel/src/block.rs
+index 9a5fdfe9615f3b8c6953ec9355ddcba0d50d64a5..c9a79a029a417df9c41ab7442c1825e7902fb67d 100644
+GIT binary patch
+delta 302
+zcmaFb%Xn!5<Ax>d^|^^9$r%dCMTsS;R#r**`6ZcoY57)GAW}n94<rzuo0^hYnyXOF
+zr2qvOs(oEuJVSlsom~_%(-aajk~6KW5=#;bGUF4=5;JoWlX6luG!<;^6pB(yN{jLo
+zTvE$2lY!Pbr|75<G&D5WX|e)`m~~B!LTPbQd{Js*N+nj)LW`4h;HJfctgEgC^J^#1
+uXP?f4tbcMohv;Mvjx5QvJQPE9?G%7M&H;LL@-Zo`$-kxKHm~C_w*vrZp<)sM
+
+delta 26
+icmcaKf$?cC<Ax>dljm|wnq0*xG&z7XYqLC;u^j-IHVMZ7
+
+diff --git a/kernel/src/bootinfo.rs b/kernel/src/bootinfo.rs
+index 72f74909fcbe167836f135d15c6c081126886edc..facf3303827de192f307e372f675f3fed8ab0d35 100644
+GIT binary patch
+delta 129
+zcmbQE`$u<!CQ~q%0ubb;rev1p#^)vGrs^m-<>!}p=B4H9DEK<MdpZLtR~OGv-*{&i
+yI5X7G+s{AT55W(1(oqO=4GQ-3_tW9p?8qd=C7lE`CLUt270d{zzRiI=-dq6oz$U5y
+
+delta 42
+xcmeyPJ4bheCX<9yetwB(URu76g0G{yr?ZYim}^k5r@!Ck8YU^O&AWLVxd1Pe4L<+?
+
+diff --git a/kernel/src/installer.rs b/kernel/src/installer.rs
+index 5912af14b7852d0f83c47640bbbeb94a2716c541..2e7552a26a66a6f0bdadc2b015c82d7997c525ff 100644
+GIT binary patch
+literal 24263
+zcmd5^|56)ClK!8kD06YR*^y;z&&~Q|n+-5{ml$ja#LVpm%Zf%c(1B2E)h*kcO~gIK
+zJ>fmceP3q%>TU_}%<RT0X0TLUot2fpGb_8FK7C|1KKyZe*X(@gA8zdKZXcNc`=9?c
+z`M9jo(a2PnnVHVU<9vK!HpUm(Xs>T3>CLD}&rC6{3X_ft%$b_Ayu9izJ$?F!|C>YH
+zW<lUuUYco^4llDab3QGu1?W{a9cLp`US?P&IkA&ZR=Z}W>UlWEJnNdYyej3MjX%BJ
+zF=x~KBVe8vQ<LG#jmfVkqwG2xR{%dLrj_}WSC_!cY#eTwv+QF&%<$_>@G|`HR_^P%
+zI0FW_WQOS^9p=>yhSSRIY;Auy+<EsGv$g&6&f9I^PO#b8D+}Uz*IcJl;H2v-R@lDz
+zbXk;{+3xQH;B=a27Hdnk)1s(MnO}_4YBp`4M05m>Y(S6$z4CEpc$cMH$K>aVAqeXB
+zN3w(5SU7Buyub`BGR@9sC2miFN;<vBs?u%ZMVCA|E6vIFyPc<-dwYlS=g&WU-^IX*
+zkR@FDar@xI_HK83_uWZg;dOSFr(soMO}PMb0C_aJakwXMx1JpAz3-Tx`kSV#^5K;M
+z2Z-cq$CQQeVpvST$+8a337!==hx+#riSr7}q^7!=V0S0m2OItElaBc`%_~s70Nwt$
+zf7p>PKYVZA=bPr;#^H<S<c*AmbwsGQ(kg{mPpiDji?Qq-LUNr}N@p_gUEh2xMzd>?
