@@ -10,6 +10,7 @@ a new `## [<version>] - <date>` section.
 
 ## [Unreleased]
 
+- Browser B2: add OCSP certificate revocation (DER request/response, direct-issuer and delegated-responder signature checks, SHA-1/SHA-256 CertID match, trusted-time checks, enforced TLS `status_request` stapling and best-effort soft-fail OCSP fetch with authentic revoked hard-fail and no CRL fetch), add ChaCha20-Poly1305, P-256 ECDHE and RSA-PSS SHA-384/512 `CertificateVerify` while keeping the 9 root trust anchors and no accept-all path, host tests in `tests/revocation.rs` and `tests/tls13.rs` with local OpenSSL revoked/expired/good-staple servers, and a QEMU proof loading real DuckDuckGo with `OCSP stapled good` plus a refused local HTTPS case (`docs/images/browser-b2-*.png`).
 - Native ORBITAL boot: render the approved monochrome AngelOS! artwork in the kernel after GOP handoff, preserve a live left-side log, use elapsed-time motion, and release scanout immediately for login or panic.
 
 - DHCP client: boot starts DISCOVER/OFFER/REQUEST/ACK in the background with 1/2/4 s backoff and a 7 s timeout, applies address, netmask, gateway and option 6 DNS servers, renews unicast at half the lease time, falls back to a 169.254 link-local address with a log line; `ip`, `ip renew`, `dns` server list and `dns set`, expanded host tests in `libs/angeldhcp`, and a 30 s QEMU proof in `scripts/test-dhcp.sh`.

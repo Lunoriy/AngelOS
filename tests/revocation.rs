@@ -1,0 +1,421 @@
+//! Host tests for browser B2: OCSP requests/responses, stapling and TLS
+//! cipher/curve coverage. Local server cases use the system `openssl s_server`
+//! to exercise a revoked, expired, stale, unknown and good stapled certificate.
+
+extern crate alloc;
+#[path = "../kernel/src/pkg_sig.rs"]
+mod pkg_sig;
+#[path = "../kernel/src/browser/crypto.rs"]
+mod crypto;
+#[path = "../kernel/src/browser/pk.rs"]
+mod pk;
+#[path = "../kernel/src/browser/x509.rs"]
+mod x509;
+#[path = "../kernel/src/browser/revocation.rs"]
+mod revocation;
+#[path = "../kernel/src/browser/tls.rs"]
+mod tls;
+
+use revocation::{CertIdHash, RevocationError, RevocationStatus};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+const ROOT: &[u8] = include_bytes!("certs/root_ocsp.der");
+const INT: &[u8] = include_bytes!("certs/intermediate_ocsp.der");
+const LEAF_GOOD: &[u8] = include_bytes!("certs/leaf_valid_ocsp.der");
+const LEAF_REVOKED: &[u8] = include_bytes!("certs/leaf_revoked_ocsp.der");
+const LEAF_EXPIRED: &[u8] = include_bytes!("certs/leaf_expired_ocsp.der");
+const LEAF_UNKNOWN: &[u8] = include_bytes!("certs/leaf_unknown_ocsp.der");
+
+// 2027-01-15 08:00:00 UTC, inside the generated fixture validity window.
+const NOW: i64 = 1_800_000_000;
+
+fn verified(leaf: &[u8]) -> x509::VerifiedServer {
+    x509::verify_server_chain(&[leaf, INT], &[ROOT], "localhost", NOW).expect("fixture chain verifies")
+}
+
+#[test]
+fn ocsp_request_matches_openssl_for_sha1_and_sha256() {
+    let server = verified(LEAF_GOOD);
+    assert_eq!(server.ocsp_urls, vec!["http://127.0.0.1:8888/ocsp".to_string()]);
+    let sha1 = revocation::build_ocsp_request(&server, CertIdHash::Sha1);
+    assert_eq!(&sha1[..], &include_bytes!("certs/ocsp_req_sha1_plain.der")[..]);
+    let sha256 = revocation::build_ocsp_request(&server, CertIdHash::Sha256);
+    assert_eq!(&sha256[..], &include_bytes!("certs/ocsp_req_sha256_plain.der")[..]);
+}
+
+#[test]
+fn ocsp_good_responses_verify_direct_delegated_sha256_and_bykey() {
+    let server = verified(LEAF_GOOD);
+    for file in [
+        &include_bytes!("certs/ocsp_good.der")[..],
+        &include_bytes!("certs/ocsp_good_delegated.der")[..],
+        &include_bytes!("certs/ocsp_good_sha256.der")[..],
+        &include_bytes!("certs/ocsp_good_bykey.der")[..],
+    ] {
+        assert_eq!(
+            revocation::verify_ocsp_response(file, &server, NOW),
+            Ok(RevocationStatus::Good)
+        );
+    }
+    // A valid response for leaf_valid must not satisfy leaf_revoked's CertID.
+    let revoked_server = verified(LEAF_REVOKED);
+    assert_eq!(
+        revocation::verify_ocsp_response(
+            include_bytes!("certs/ocsp_good.der"),
+            &revoked_server,
+            NOW
+        ),
+        Err(RevocationError::CertIdMismatch)
+    );
+    // The delegated responder certificate is authorized only by its issuer.
+    let responder = include_bytes!("certs/ocsp_responder.der");
+    assert!(x509::verify_ocsp_responder(responder, INT, NOW).is_ok());
+    assert_eq!(
+        x509::verify_ocsp_responder(responder, ROOT, NOW).err(),
+        Some(x509::VerifyError::OcspResponderUnauthorized)
+    );
+}
+
+#[test]
+fn ocsp_revoked_unknown_and_stale_responses_are_classified() {
+    let revoked_server = verified(LEAF_REVOKED);
+    match revocation::verify_ocsp_response(
+        include_bytes!("certs/ocsp_revoked.der"),
+        &revoked_server,
+        NOW,
+    ) {
+        Ok(RevocationStatus::Revoked {
+            revocation_time,
+            reason,
+        }) => {
+            assert!(revocation_time > 1_700_000_000 && revocation_time <= NOW);
+            let _ = reason;
+        }
+        other => panic!("revoked response was {:?}", other),
+    }
+
+    let unknown_server = verified(LEAF_UNKNOWN);
+    assert_eq!(
+        revocation::verify_ocsp_response(
+            include_bytes!("certs/ocsp_unknown.der"),
+            &unknown_server,
+            NOW
+        ),
+        Ok(RevocationStatus::Unknown)
+    );
+
+    let good_server = verified(LEAF_GOOD);
+    assert_eq!(
+        revocation::verify_ocsp_response(
+            include_bytes!("certs/ocsp_stale.der"),
+            &good_server,
+            NOW
+        ),
+        Err(RevocationError::Stale)
+    );
+    // Also stale once the long-lived response's nextUpdate has passed.
+    assert_eq!(
+        revocation::verify_ocsp_response(
+            include_bytes!("certs/ocsp_good.der"),
+            &good_server,
+            2_300_000_000
+        ),
+        Err(RevocationError::Stale)
+    );
+    // No response is trusted without a sane trusted clock.
+    assert_eq!(
+        revocation::verify_ocsp_response(include_bytes!("certs/ocsp_good.der"), &good_server, 0),
+        Err(RevocationError::MalformedResponse)
+    );
+}
+
+#[test]
+fn ocsp_response_refuses_tampering_unauthorized_signers_and_malformed_input() {
+    let server = verified(LEAF_GOOD);
+    let good = include_bytes!("certs/ocsp_good.der");
+    let mut tampered = good.to_vec();
+    // The RSA signature BIT STRING starts at byte 295 in this fixture (the
+    // certificate list follows it, so the last byte is not the signature).
+    tampered[300] ^= 1;
+    assert_eq!(
+        revocation::verify_ocsp_response(&tampered, &server, NOW),
+        Err(RevocationError::BadSignature)
+    );
+
+    assert_eq!(
+        revocation::verify_ocsp_response(
+            include_bytes!("certs/ocsp_unauthorized.der"),
+            &server,
+            NOW
+        ),
+        Err(RevocationError::ResponderUnauthorized)
+    );
+
+    // OCSPResponse with status = internalError (2) / tryLater (3).
+    assert_eq!(
+        revocation::verify_ocsp_response(&[0x30, 0x03, 0x0a, 0x01, 0x03], &server, NOW),
+        Err(RevocationError::NonSuccess(3))
+    );
+    assert_eq!(
+        revocation::verify_ocsp_response(&good[..good.len() / 2], &server, NOW),
+        Err(RevocationError::MalformedResponse)
+    );
+    assert_eq!(
+        revocation::verify_ocsp_response(&[], &server, NOW),
+        Err(RevocationError::MalformedResponse)
+    );
+}
+
+#[test]
+fn ocsp_url_parser_and_http_request_cover_policy_edges() {
+    let target = revocation::parse_ocsp_url("http://127.0.0.1:8888/ocsp").expect("valid URL");
+    assert_eq!(target.host, "127.0.0.1");
+    assert_eq!(target.port, 8888);
+    assert_eq!(target.path, "/ocsp");
+    let default_port = revocation::parse_ocsp_url("http://ocsp.example.test").expect("valid URL");
+    assert_eq!(default_port.port, 80);
+    assert_eq!(default_port.path, "/");
+    let query = revocation::parse_ocsp_url("http://ocsp.example.test/ocsp?x=1").expect("valid URL");
+    assert_eq!(query.path, "/ocsp?x=1");
+
+    for bad in [
+        "",
+        "https://ocsp.example.test/ocsp",
+        "ftp://ocsp.example.test/ocsp",
+        "http://user@ocsp.example.test/ocsp",
+        "http://ocsp.example.test:0/ocsp",
+        "http://ocsp.example.test:70000/ocsp",
+        "http://ocsp.example.test:abc/ocsp",
+        "http:///ocsp",
+        "http://bad host/ocsp",
+        "http://ocsp.example.test/bad path",
+    ] {
+        assert!(revocation::parse_ocsp_url(bad).is_err(), "{} must be refused", bad);
+    }
+
+    let request_der = include_bytes!("certs/ocsp_req_sha1_plain.der");
+    let http = revocation::ocsp_http_request(&target, request_der);
+    let head_end = http
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("header end");
+    let head = String::from_utf8(http[..head_end].to_vec()).expect("ASCII header");
+    assert!(head.starts_with("POST /ocsp HTTP/1.0\r\n"));
+    assert!(head.contains("Host: 127.0.0.1:8888\r\n"));
+    assert!(head.contains("Content-Type: application/ocsp-request\r\n"));
+    assert!(head.contains("Accept: application/ocsp-response\r\n"));
+    assert!(head.contains(&format!("Content-Length: {}\r\n", request_der.len())));
+    assert_eq!(&http[head_end + 4..], request_der);
+}
+
+// ---------------------------------------------------------------------------
+// Local OpenSSL s_server cases.
+// ---------------------------------------------------------------------------
+
+struct TcpTransport {
+    stream: TcpStream,
+}
+
+impl TcpTransport {
+    fn connect(port: u16) -> TcpTransport {
+        let stream = TcpStream::connect(("127.0.0.1", port)).expect("connect to s_server");
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+        TcpTransport { stream }
+    }
+}
+
+impl tls::Transport for TcpTransport {
+    fn send(&mut self, bytes: &[u8]) -> bool {
+        self.stream.write_all(bytes).is_ok()
+    }
+
+    fn receive(&mut self) -> Option<Vec<u8>> {
+        let mut buffer = [0u8; 16384];
+        match self.stream.read(&mut buffer) {
+            Ok(0) | Err(_) => None,
+            Ok(count) => Some(buffer[..count].to_vec()),
+        }
+    }
+}
+
+struct Server {
+    child: Child,
+    port: u16,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn start_server(
+    cert: &str,
+    status_file: Option<&str>,
+    ciphersuite: &str,
+    group: &str,
+) -> Server {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("reserve a port");
+    let port = listener.local_addr().expect("local address").port();
+    drop(listener);
+    let address = format!("127.0.0.1:{}", port);
+    let mut command = Command::new("openssl");
+    command
+        .arg("s_server")
+        .arg("-accept")
+        .arg(&address)
+        .arg("-cert")
+        .arg(cert)
+        .arg("-key")
+        .arg("tests/certs/server_ocsp.key")
+        .arg("-cert_chain")
+        .arg("tests/certs/intermediate_ocsp.pem")
+        .arg("-www")
+        .arg("-tls1_3")
+        .arg("-ciphersuites")
+        .arg(ciphersuite)
+        .arg("-groups")
+        .arg(group)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some(file) = status_file {
+        command.arg("-status_file").arg(file);
+    }
+    let child = command.spawn().expect("start openssl s_server");
+    // Wait until s_server accepts TCP connections. The probe connection is
+    // closed immediately; s_server keeps accepting more connections.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if TcpStream::connect_timeout(
+            &format!("127.0.0.1:{}", port).parse().expect("socket address"),
+            Duration::from_millis(100),
+        )
+        .is_ok()
+        {
+            break;
+        }
+        if Instant::now() >= deadline {
+            let mut server = Server { child, port };
+            let _ = server.child.kill();
+            panic!("openssl s_server did not start on {}", address);
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    Server { child, port }
+}
+
+fn client_connect(port: u16) -> (tls::Client, Result<(), tls::TlsError>) {
+    let mut client = tls::Client::new("localhost", [21u8; 32], [7u8; 32]);
+    let mut transport = TcpTransport::connect(port);
+    let result = client.connect(&mut transport, Some(NOW), &[ROOT]);
+    (client, result)
+}
+
+#[test]
+fn local_tls_cha_cha_p256_with_good_stapled_ocsp_loads_a_page() {
+    let server = start_server(
+        "tests/certs/leaf_valid_ocsp.pem",
+        Some("tests/certs/ocsp_good.der"),
+        "TLS_CHACHA20_POLY1305_SHA256",
+        "P-256",
+    );
+    let mut client = tls::Client::new("localhost", [21u8; 32], [7u8; 32]);
+    let mut transport = TcpTransport::connect(server.port);
+    client
+        .connect(&mut transport, Some(NOW), &[ROOT])
+        .expect("ChaCha20-Poly1305 + P-256 handshake with good staple");
+    assert_eq!(client.revocation_outcome(), tls::RevocationOutcome::StapleGood);
+    let response = client
+        .get(
+            &mut transport,
+            "/",
+            &|bytes| bytes.windows(4).any(|window| window == b"\r\n\r\n"),
+            16384,
+        )
+        .expect("HTTP response over ChaCha20-Poly1305");
+    assert!(response.starts_with(b"HTTP/1.0 200"), "response: {:?}", String::from_utf8_lossy(&response[..response.len().min(80)]));
+}
+
+#[test]
+fn local_tls_aes_gcm_x25519_with_good_stapled_ocsp_loads_a_page() {
+    let server = start_server(
+        "tests/certs/leaf_valid_ocsp.pem",
+        Some("tests/certs/ocsp_good.der"),
+        "TLS_AES_128_GCM_SHA256",
+        "X25519",
+    );
+    let mut client = tls::Client::new("localhost", [21u8; 32], [7u8; 32]);
+    let mut transport = TcpTransport::connect(server.port);
+    client
+        .connect(&mut transport, Some(NOW), &[ROOT])
+        .expect("TLS_AES_128_GCM_SHA256 + X25519 handshake with good staple");
+    assert_eq!(client.revocation_outcome(), tls::RevocationOutcome::StapleGood);
+    let response = client
+        .get(
+            &mut transport,
+            "/",
+            &|bytes| bytes.windows(4).any(|window| window == b"\r\n\r\n"),
+            16384,
+        )
+        .expect("HTTP response over AES-128-GCM");
+    assert!(response.starts_with(b"HTTP/1.0 200"));
+}
+
+#[test]
+fn local_tls_refuses_a_revoked_certificate_staple() {
+    let server = start_server(
+        "tests/certs/leaf_revoked_ocsp.pem",
+        Some("tests/certs/ocsp_revoked.der"),
+        "TLS_AES_128_GCM_SHA256",
+        "X25519",
+    );
+    let (_, result) = client_connect(server.port);
+    assert_eq!(result.err(), Some(tls::TlsError::CertificateRevoked));
+}
+
+#[test]
+fn local_tls_refuses_an_expired_certificate() {
+    let server = start_server(
+        "tests/certs/leaf_expired_ocsp.pem",
+        None,
+        "TLS_AES_128_GCM_SHA256",
+        "X25519",
+    );
+    let (_, result) = client_connect(server.port);
+    assert_eq!(
+        result.err(),
+        Some(tls::TlsError::Certificate(x509::VerifyError::Expired))
+    );
+}
+
+#[test]
+fn local_tls_refuses_a_stale_staple_but_soft_fails_unknown() {
+    let stale = start_server(
+        "tests/certs/leaf_valid_ocsp.pem",
+        Some("tests/certs/ocsp_stale.der"),
+        "TLS_AES_128_GCM_SHA256",
+        "X25519",
+    );
+    let (_, result) = client_connect(stale.port);
+    assert_eq!(
+        result.err(),
+        Some(tls::TlsError::Revocation(RevocationError::Stale))
+    );
+    drop(stale);
+
+    let unknown = start_server(
+        "tests/certs/leaf_unknown_ocsp.pem",
+        Some("tests/certs/ocsp_unknown.der"),
+        "TLS_AES_128_GCM_SHA256",
+        "X25519",
+    );
+    let (client, result) = client_connect(unknown.port);
+    assert_eq!(result, Ok(()));
+    assert_eq!(client.revocation_outcome(), tls::RevocationOutcome::StapleUnknown);
+}

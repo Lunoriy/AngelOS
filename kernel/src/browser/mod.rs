@@ -9,6 +9,7 @@ pub(crate) mod http;
 mod local;
 pub(crate) mod netwire;
 pub(crate) mod pk;
+pub(crate) mod revocation;
 pub(crate) mod tcp;
 mod text;
 pub(crate) mod tls;

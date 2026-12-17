@@ -22,6 +22,7 @@
 
 use super::pk::{self, Hash, PublicKey};
 use super::crypto::sha256;
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -48,6 +49,7 @@ pub enum VerifyError {
     NameMismatch,
     InvalidHost,
     ClockUntrusted,
+    OcspResponderUnauthorized,
 }
 
 impl VerifyError {
@@ -76,6 +78,9 @@ impl VerifyError {
             VerifyError::ClockUntrusted => {
                 "TLS: refusing HTTPS because the system clock is not trusted (RTC unavailable or outside 2020-2100)"
             }
+            VerifyError::OcspResponderUnauthorized => {
+                "TLS: the OCSP responder certificate is not authorized by the issuer"
+            }
         }
     }
 }
@@ -85,13 +90,13 @@ impl VerifyError {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
-struct Tlv<'a> {
-    tag: u8,
-    value: &'a [u8],
-    raw: &'a [u8],
+pub(crate) struct Tlv<'a> {
+    pub(crate) tag: u8,
+    pub(crate) value: &'a [u8],
+    pub(crate) raw: &'a [u8],
 }
 
-fn read_tlv<'a>(input: &mut &'a [u8]) -> Result<Tlv<'a>, VerifyError> {
+pub(crate) fn read_tlv<'a>(input: &mut &'a [u8]) -> Result<Tlv<'a>, VerifyError> {
     let data = *input;
     if data.len() < 2 {
         return Err(VerifyError::MalformedCertificate);
@@ -139,7 +144,7 @@ fn read_tlv<'a>(input: &mut &'a [u8]) -> Result<Tlv<'a>, VerifyError> {
     Ok(tlv)
 }
 
-fn expect_tlv<'a>(input: &mut &'a [u8], tag: u8) -> Result<Tlv<'a>, VerifyError> {
+pub(crate) fn expect_tlv<'a>(input: &mut &'a [u8], tag: u8) -> Result<Tlv<'a>, VerifyError> {
     let tlv = read_tlv(input)?;
     if tlv.tag != tag {
         return Err(VerifyError::MalformedCertificate);
@@ -147,7 +152,7 @@ fn expect_tlv<'a>(input: &mut &'a [u8], tag: u8) -> Result<Tlv<'a>, VerifyError>
     Ok(tlv)
 }
 
-fn expect_empty(input: &[u8]) -> Result<(), VerifyError> {
+pub(crate) fn expect_empty(input: &[u8]) -> Result<(), VerifyError> {
     if input.is_empty() {
         Ok(())
     } else {
@@ -163,7 +168,7 @@ fn expect_boolean(value: &[u8]) -> Result<bool, VerifyError> {
     }
 }
 
-fn nonnegative_integer(value: &[u8]) -> Result<&[u8], VerifyError> {
+pub(crate) fn nonnegative_integer(value: &[u8]) -> Result<&[u8], VerifyError> {
     if value.is_empty() || value[0] & 0x80 != 0 {
         return Err(VerifyError::MalformedCertificate);
     }
@@ -211,7 +216,7 @@ fn validate_oid(content: &[u8]) -> Result<(), VerifyError> {
     Ok(())
 }
 
-fn parse_oid(tlv: Tlv<'_>) -> Result<&[u8], VerifyError> {
+pub(crate) fn parse_oid(tlv: Tlv<'_>) -> Result<&[u8], VerifyError> {
     if tlv.tag != 0x06 {
         return Err(VerifyError::MalformedCertificate);
     }
@@ -219,7 +224,7 @@ fn parse_oid(tlv: Tlv<'_>) -> Result<&[u8], VerifyError> {
     Ok(tlv.value)
 }
 
-fn algorithm_parts<'a>(tlv: Tlv<'a>) -> Result<(&'a [u8], Option<Tlv<'a>>), VerifyError> {
+pub(crate) fn algorithm_parts<'a>(tlv: Tlv<'a>) -> Result<(&'a [u8], Option<Tlv<'a>>), VerifyError> {
     if tlv.tag != 0x30 {
         return Err(VerifyError::MalformedCertificate);
     }
@@ -330,7 +335,7 @@ fn month_days(year: i64, month: i64) -> i64 {
     }
 }
 
-fn parse_utc_time(tlv: Tlv<'_>) -> Result<i64, VerifyError> {
+pub(crate) fn parse_utc_time(tlv: Tlv<'_>) -> Result<i64, VerifyError> {
     let bytes = tlv.value;
     let ascii_digits = |slice: &[u8]| -> Result<i64, VerifyError> {
         if slice.is_empty() || !slice.iter().all(|b| b.is_ascii_digit()) {
@@ -385,7 +390,7 @@ fn parse_utc_time(tlv: Tlv<'_>) -> Result<i64, VerifyError> {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum SigAlg {
+pub(crate) enum SigAlg {
     RsaPkcs1(Hash),
     RsaPss(Hash, usize),
     Ecdsa(Hash),
@@ -405,14 +410,19 @@ struct Certificate {
     sig_alg: SigAlg,
     issuer: Name,
     subject: Name,
+    subject_raw: Vec<u8>,
+    serial: Vec<u8>,
     not_before: i64,
     not_after: i64,
     public_key: PublicKey,
+    spki_bits: Vec<u8>,
     basic_constraints: Option<BasicConstraints>,
     key_usage: Option<Vec<u8>>,
     ext_key_usage: Option<bool>,
+    ext_key_usage_ocsp: bool,
     san_dns: Vec<Vec<u8>>,
     san_ip: Vec<Vec<u8>>,
+    ocsp_urls: Vec<String>,
 }
 
 const OID_SHA256_RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b];
@@ -427,7 +437,7 @@ const OID_ED25519: &[u8] = &[0x2b, 0x65, 0x70];
 const OID_ECDSA_SHA256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
 const OID_ECDSA_SHA384: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03];
 const OID_ECDSA_SHA512: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x04];
-const OID_SHA256: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
+pub(crate) const OID_SHA256: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
 const OID_SHA384: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02];
 const OID_SHA512: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03];
 
@@ -442,6 +452,8 @@ const OID_CRL_DISTRIBUTION: &[u8] = &[0x55, 0x1d, 0x1f];
 const OID_AUTHORITY_INFO_ACCESS: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x01];
 const OID_TLS_FEATURE: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x18];
 const OID_SERVER_AUTH: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
+const OID_OCSP_SIGNING: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x09];
+const OID_OCSP_ACCESS_METHOD: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01];
 
 fn hash_oid(oid: &[u8]) -> Option<Hash> {
     match oid {
@@ -452,7 +464,7 @@ fn hash_oid(oid: &[u8]) -> Option<Hash> {
     }
 }
 
-fn parse_sig_alg(tlv: Tlv<'_>) -> Result<SigAlg, VerifyError> {
+pub(crate) fn parse_sig_alg(tlv: Tlv<'_>) -> Result<SigAlg, VerifyError> {
     let (oid, params) = algorithm_parts(tlv)?;
     let pkcs1_hash = |hash: Hash| SigAlg::RsaPkcs1(hash);
     let ecdsa_hash = |hash: Hash| SigAlg::Ecdsa(hash);
@@ -552,7 +564,7 @@ fn parse_pss_params(params: Tlv<'_>) -> Result<SigAlg, VerifyError> {
     Ok(SigAlg::RsaPss(hash, salt_len))
 }
 
-fn parse_spki(tlv: Tlv<'_>) -> Result<PublicKey, VerifyError> {
+fn parse_spki(tlv: Tlv<'_>) -> Result<(PublicKey, Vec<u8>), VerifyError> {
     if tlv.tag != 0x30 {
         return Err(VerifyError::MalformedCertificate);
     }
@@ -565,7 +577,7 @@ fn parse_spki(tlv: Tlv<'_>) -> Result<PublicKey, VerifyError> {
         return Err(VerifyError::BadKey);
     }
     let key_bytes = &bits.value[1..];
-    match oid {
+    let key = match oid {
         OID_RSA_ENCRYPTION => {
             if let Some(params) = params {
                 if params.tag != 0x05 || !params.value.is_empty() {
@@ -583,23 +595,24 @@ fn parse_spki(tlv: Tlv<'_>) -> Result<PublicKey, VerifyError> {
                 positive_integer_bytes(modulus.value)?,
                 positive_integer_bytes(exponent.value)?,
             )
-            .map_err(|_| VerifyError::BadKey)
+            .map_err(|_| VerifyError::BadKey)?
         }
         OID_EC_PUBLIC_KEY => {
             let params = params.ok_or(VerifyError::MalformedCertificate)?;
             if params.tag != 0x06 || params.value != OID_P256 {
                 return Err(VerifyError::UnsupportedAlgorithm);
             }
-            pk::p256_from_point(key_bytes).map_err(|_| VerifyError::BadKey)
+            pk::p256_from_point(key_bytes).map_err(|_| VerifyError::BadKey)?
         }
         OID_ED25519 => {
             if params.is_some() {
                 return Err(VerifyError::MalformedCertificate);
             }
-            pk::ed25519_from_bytes(key_bytes).map_err(|_| VerifyError::BadKey)
+            pk::ed25519_from_bytes(key_bytes).map_err(|_| VerifyError::BadKey)?
         }
-        _ => Err(VerifyError::UnsupportedAlgorithm),
-    }
+        _ => return Err(VerifyError::UnsupportedAlgorithm),
+    };
+    Ok((key, key_bytes.to_vec()))
 }
 
 fn key_usage_has(bits: &[u8], index: usize) -> bool {
@@ -699,17 +712,22 @@ fn parse_extensions(cert: &mut Certificate, tlv: Tlv<'_>) -> Result<(), VerifyEr
                     return Err(VerifyError::MalformedCertificate);
                 }
                 let mut server_auth = false;
+                let mut ocsp_signing = false;
                 let mut list = sequence.value;
                 while !list.is_empty() {
                     let oid = parse_oid(read_tlv(&mut list)?)?;
                     if oid == OID_SERVER_AUTH {
                         server_auth = true;
                     }
+                    if oid == OID_OCSP_SIGNING {
+                        ocsp_signing = true;
+                    }
                 }
                 if cert.ext_key_usage.is_some() {
                     return Err(VerifyError::MalformedCertificate);
                 }
                 cert.ext_key_usage = Some(server_auth);
+                cert.ext_key_usage_ocsp = ocsp_signing;
             }
             OID_SUBJECT_ALT_NAME => {
                 let mut input = value.value;
@@ -738,11 +756,13 @@ fn parse_extensions(cert: &mut Certificate, tlv: Tlv<'_>) -> Result<(), VerifyEr
                     }
                 }
             }
+            OID_AUTHORITY_INFO_ACCESS => {
+                cert.ocsp_urls = parse_aia_ocsp_urls(value.value);
+            }
             OID_SUBJECT_KEY_ID
             | OID_AUTHORITY_KEY_ID
             | OID_CERT_POLICIES
             | OID_CRL_DISTRIBUTION
-            | OID_AUTHORITY_INFO_ACCESS
             | OID_TLS_FEATURE => {
                 // Known extension. Its content is not used by this validator;
                 // criticality is still allowed because its meaning is known
@@ -756,6 +776,51 @@ fn parse_extensions(cert: &mut Certificate, tlv: Tlv<'_>) -> Result<(), VerifyEr
         }
     }
     Ok(())
+}
+
+fn parse_aia_ocsp_urls(value: &[u8]) -> Vec<String> {
+    let mut urls = Vec::new();
+    let mut input = value;
+    let Ok(sequence) = expect_tlv(&mut input, 0x30) else {
+        return urls;
+    };
+    if !input.is_empty() {
+        return urls;
+    }
+    let mut list = sequence.value;
+    while !list.is_empty() {
+        let Ok(entry) = expect_tlv(&mut list, 0x30) else {
+            return Vec::new();
+        };
+        let mut fields = entry.value;
+        let Ok(method_tlv) = read_tlv(&mut fields) else {
+            return Vec::new();
+        };
+        let Ok(method) = parse_oid(method_tlv) else {
+            return Vec::new();
+        };
+        let Ok(location) = read_tlv(&mut fields) else {
+            return Vec::new();
+        };
+        if !fields.is_empty() {
+            return Vec::new();
+        }
+        if method == OID_OCSP_ACCESS_METHOD && location.tag == 0x86 {
+            if location.value.is_empty()
+                || location.value.len() > 512
+                || !location.value.is_ascii()
+            {
+                continue;
+            }
+            if let Ok(text) = core::str::from_utf8(location.value) {
+                urls.push(String::from(text));
+                if urls.len() >= 4 {
+                    break;
+                }
+            }
+        }
+    }
+    urls
 }
 
 fn parse_certificate(der: &[u8]) -> Result<Certificate, VerifyError> {
@@ -796,16 +861,18 @@ fn parse_certificate(der: &[u8]) -> Result<Certificate, VerifyError> {
     if version > 2 {
         return Err(VerifyError::MalformedCertificate);
     }
-    let serial = expect_tlv(&mut tbs, 0x02)?;
-    if serial.value.is_empty() {
+    let serial_tlv = expect_tlv(&mut tbs, 0x02)?;
+    if serial_tlv.value.is_empty() {
         return Err(VerifyError::MalformedCertificate);
     }
+    let serial_bytes = nonnegative_integer(serial_tlv.value)?.to_vec();
     let tbs_alg_tlv = expect_tlv(&mut tbs, 0x30)?;
     let tbs_alg = parse_sig_alg(tbs_alg_tlv)?;
     if tbs_alg != outer_alg {
         return Err(VerifyError::MalformedCertificate);
     }
-    let issuer = parse_name(expect_tlv(&mut tbs, 0x30)?)?;
+    let issuer_tlv = expect_tlv(&mut tbs, 0x30)?;
+    let issuer = parse_name(issuer_tlv)?;
     let validity = expect_tlv(&mut tbs, 0x30)?;
     let mut validity_inner = validity.value;
     let not_before_tlv = read_tlv(&mut validity_inner)?;
@@ -816,8 +883,11 @@ fn parse_certificate(der: &[u8]) -> Result<Certificate, VerifyError> {
     if not_before > not_after {
         return Err(VerifyError::InvalidTime);
     }
-    let subject = parse_name(expect_tlv(&mut tbs, 0x30)?)?;
-    let spki = parse_spki(expect_tlv(&mut tbs, 0x30)?)?;
+    let subject_tlv = expect_tlv(&mut tbs, 0x30)?;
+    let subject_raw = subject_tlv.raw.to_vec();
+    let subject = parse_name(subject_tlv)?;
+    let spki_tlv = expect_tlv(&mut tbs, 0x30)?;
+    let (spki, spki_bits) = parse_spki(spki_tlv)?;
     // Optional issuerUniqueID [1], subjectUniqueID [2], extensions [3].
     let mut extensions_tlv = None;
     while !tbs.is_empty() {
@@ -842,14 +912,19 @@ fn parse_certificate(der: &[u8]) -> Result<Certificate, VerifyError> {
         sig_alg: outer_alg,
         issuer,
         subject,
+        subject_raw,
+        serial: serial_bytes,
         not_before,
         not_after,
         public_key: spki,
+        spki_bits,
         basic_constraints: None,
         key_usage: None,
         ext_key_usage: None,
+        ext_key_usage_ocsp: false,
         san_dns: Vec::new(),
         san_ip: Vec::new(),
+        ocsp_urls: Vec::new(),
     };
     if let Some(extensions) = extensions_tlv {
         parse_extensions(&mut certificate, extensions)?;
@@ -934,7 +1009,7 @@ fn check_anchor_constraints(cert: &Certificate, chain_index: usize) -> Result<()
     Ok(())
 }
 
-fn verify_signature(
+pub(crate) fn verify_signature(
     alg: SigAlg,
     key: &PublicKey,
     message: &[u8],
@@ -1072,6 +1147,19 @@ fn check_hostname(cert: &Certificate, host: &str) -> Result<(), VerifyError> {
 pub struct VerifiedServer {
     pub public_key: PublicKey,
     pub leaf_sha256: [u8; 32],
+    /// Public key of the certificate that signed the leaf (the issuer).
+    pub issuer_public_key: PublicKey,
+    /// DER of the issuer certificate, used to validate delegated OCSP signers.
+    pub issuer_der: Vec<u8>,
+    /// DER Name of the issuer's subject, the RFC 6960 issuerNameHash input.
+    pub issuer_name_der: Vec<u8>,
+    /// SubjectPublicKey BIT STRING contents (no unused-bits byte), the RFC 6960
+    /// issuerKeyHash input.
+    pub issuer_key_bits: Vec<u8>,
+    /// Leaf serial magnitude, without the DER sign padding byte.
+    pub serial: Vec<u8>,
+    /// OCSP responder URIs from the leaf AuthorityInfoAccess extension.
+    pub ocsp_urls: Vec<String>,
 }
 
 /// Earliest UTC time accepted for certificate validation (2020-01-01).
@@ -1203,10 +1291,60 @@ pub fn verify_server_chain(
     check_hostname(leaf, host)?;
     let mut path = vec![leaf];
     build_path(&mut path, &chain, &roots, now_unix)?;
+    let issuer = *path.get(1).ok_or(VerifyError::UntrustedRoot)?;
     Ok(VerifiedServer {
         public_key: leaf.public_key.clone(),
         leaf_sha256: sha256(&leaf.raw),
+        issuer_public_key: issuer.public_key.clone(),
+        issuer_der: issuer.raw.clone(),
+        issuer_name_der: issuer.subject_raw.clone(),
+        issuer_key_bits: issuer.spki_bits.clone(),
+        serial: leaf.serial.clone(),
+        ocsp_urls: leaf.ocsp_urls.clone(),
     })
+}
+
+/// Validate a delegated OCSP responder certificate against the issuer.
+///
+/// RFC 6960 section 4.2.2.2: the responder certificate must be issued directly
+/// by the CA whose certificate is being checked, be currently valid, carry
+/// ExtendedKeyUsage id-kp-OCSPSigning, and allow digitalSignature in KeyUsage
+/// when that extension is present. An issuer certificate itself is not a
+/// delegated responder and is handled by the caller's direct-key path.
+pub fn verify_ocsp_responder(
+    responder_der: &[u8],
+    issuer_der: &[u8],
+    now_unix: i64,
+) -> Result<PublicKey, VerifyError> {
+    if !clock_sane(now_unix) {
+        return Err(VerifyError::ClockUntrusted);
+    }
+    let responder = parse_certificate(responder_der)?;
+    let issuer = parse_certificate(issuer_der)?;
+    if responder.issuer != issuer.subject {
+        return Err(VerifyError::OcspResponderUnauthorized);
+    }
+    if let Some(basic) = responder.basic_constraints {
+        if basic.ca {
+            return Err(VerifyError::OcspResponderUnauthorized);
+        }
+    }
+    if let Some(usage) = &responder.key_usage {
+        if !key_usage_has(usage, 0) {
+            return Err(VerifyError::BadKeyUsage);
+        }
+    }
+    if !responder.ext_key_usage_ocsp {
+        return Err(VerifyError::OcspResponderUnauthorized);
+    }
+    check_validity(&responder, now_unix)?;
+    verify_signature(
+        responder.sig_alg,
+        &issuer.public_key,
+        &responder.tbs,
+        &responder.signature,
+    )?;
+    Ok(responder.public_key)
 }
 
 /// Parse the leaf only, for callers that already validated a chain and need the

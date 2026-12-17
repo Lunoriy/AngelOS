@@ -5,15 +5,25 @@
 //! HTTP/1.0 GET and HTML-to-text. Every failure returns a sentence the browser
 //! puts on its error page; no failure falls back to plain HTTP and no invalid
 //! certificate is shown as a page.
+//!
+//! Revocation policy (see `revocation.rs`): a stapled OCSP response is
+//! enforced during the handshake; revoked or invalid staples refuse the page.
+//! Without a staple, this module makes one bounded best-effort OCSP fetch over
+//! plain HTTP. An authentic revoked answer refuses the page; no URL, an https
+//! URL, a timeout and any unverifiable response are logged as `OCSP SOFT-FAIL`
+//! and the page proceeds, so public HTTPS stays usable when revocation data is
+//! unavailable.
 
 use super::local::HttpRequest;
 use super::trust_store;
-use super::{http, netwire, tcp, text, tls};
+use super::{http, netwire, revocation, tcp, text, tls};
 use alloc::string::String;
 use alloc::vec::Vec;
 
 pub const ARP_BUDGET_MS: u64 = 1_500;
 pub const FETCH_BUDGET_MS: u64 = 10_000;
+pub const OCSP_BUDGET_MS: u64 = 2_500;
+pub const OCSP_ARP_BUDGET_MS: u64 = 750;
 pub const MAX_TEXT: usize = 16 * 1024;
 
 pub struct FetchedPage {
@@ -74,12 +84,53 @@ fn clean_text(raw: &str) -> Vec<u8> {
     out
 }
 
+/// Fetch and classify one OCSP response over plain HTTP. Only a 200 response
+/// with `application/ocsp-response` and a bounded body is returned; every
+/// other condition is an error the caller treats as soft-fail.
+fn fetch_ocsp_body(
+    url: &str,
+    request_der: &[u8],
+    local_port: u16,
+) -> Result<Vec<u8>, &'static str> {
+    let target = revocation::parse_ocsp_url(url)?;
+    let peer = netwire::resolve(&target.host).map_err(|_| "OCSP responder host did not resolve")?;
+    let next_hop = crate::net::route(peer);
+    let Some(mac) = crate::net::resolve(next_hop, OCSP_ARP_BUDGET_MS) else {
+        return Err("OCSP responder next hop did not answer ARP");
+    };
+    let mut wire = netwire::KernelWire::new(peer, mac);
+    let request_bytes = revocation::ocsp_http_request(&target, request_der);
+    let max = http::MAX_HEAD + revocation::MAX_RESPONSE_BYTES + 4096;
+    let stop = |bytes: &[u8]| http::is_complete(bytes) || bytes.len() >= max;
+    let response = tcp::get(
+        &mut wire,
+        peer,
+        target.port,
+        local_port.wrapping_add(1),
+        &request_bytes,
+        OCSP_BUDGET_MS,
+        &stop,
+    )
+    .map_err(|_| "OCSP responder TCP request failed")?;
+    let parsed = http::parse(&response).map_err(|_| "OCSP responder returned a malformed HTTP answer")?;
+    if parsed.status != 200 {
+        return Err("OCSP responder returned a non-200 HTTP status");
+    }
+    if parsed.media_type() != "application/ocsp-response" {
+        return Err("OCSP responder did not return application/ocsp-response");
+    }
+    if parsed.body.is_empty() || parsed.body.len() > revocation::MAX_RESPONSE_BYTES {
+        return Err("OCSP response body has an invalid size");
+    }
+    Ok(parsed.body)
+}
+
 /// Fetch one HTTPS URL and return its visible text.
 ///
 /// The trusted clock is read from the kernel RTC layer; without it this returns
 /// an error before any packet is sent. Certificate and host name failures come
 /// from `tls::Client::connect` and are returned verbatim so the error page can
-/// name the reason.
+/// name the reason. Revocation follows the policy at the top of this file.
 pub fn fetch(request: &HttpRequest) -> Result<FetchedPage, String> {
     if !request.url.starts_with("https://") {
         return Err(String::from("Only HTTPS is allowed; plain HTTP is blocked"));
@@ -119,6 +170,55 @@ pub fn fetch(request: &HttpRequest) -> Result<FetchedPage, String> {
     client
         .connect(&mut connection, Some(now.unix()), trust_store::ROOTS)
         .map_err(|error| String::from(error.text()))?;
+
+    match client.revocation_outcome() {
+        tls::RevocationOutcome::StapleGood => {
+            crate::kprintln!("[web ] OCSP stapled good");
+        }
+        tls::RevocationOutcome::StapleUnknown => {
+            crate::kprintln!("[web ] OCSP SOFT-FAIL: stapled response says unknown");
+        }
+        tls::RevocationOutcome::NoStaple => {
+            let probe = client.verified_server().and_then(|server| {
+                server.ocsp_urls.first().map(|url| {
+                    (
+                        url.clone(),
+                        revocation::build_ocsp_request(server, revocation::CertIdHash::Sha1),
+                    )
+                })
+            });
+            match probe {
+                None => crate::kprintln!("[web ] OCSP SOFT-FAIL: no stapled response and no OCSP URL"),
+                Some((url, ocsp_request)) => match fetch_ocsp_body(&url, &ocsp_request, local_port) {
+                    Err(reason) => crate::kprintln!("[web ] OCSP SOFT-FAIL: {}", reason),
+                    Ok(body) => {
+                        let verification = match client.verified_server() {
+                            Some(server) => revocation::verify_ocsp_response(&body, server, now.unix()),
+                            None => Err(revocation::RevocationError::MalformedResponse),
+                        };
+                        match verification {
+                            Ok(revocation::RevocationStatus::Good) => {
+                                crate::kprintln!("[web ] OCSP fetched good");
+                            }
+                            Ok(revocation::RevocationStatus::Unknown) => {
+                                crate::kprintln!("[web ] OCSP SOFT-FAIL: fetched responder says unknown");
+                            }
+                            Ok(revocation::RevocationStatus::Revoked { .. }) => {
+                                connection.close();
+                                return Err(String::from(
+                                    "TLS: the server certificate has been revoked (OCSP)",
+                                ));
+                            }
+                            Err(error) => crate::kprintln!(
+                                "[web ] OCSP SOFT-FAIL: fetched response rejected: {}",
+                                error.text()
+                            ),
+                        }
+                    }
+                },
+            }
+        }
+    }
     let max = http::MAX_HEAD + http::MAX_BODY + 1024;
     let stop = |bytes: &[u8]| http::is_complete(bytes) || bytes.len() >= max;
     let response = client

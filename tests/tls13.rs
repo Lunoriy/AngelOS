@@ -27,6 +27,8 @@ mod pk;
 mod x509;
 #[path = "../kernel/src/browser/trust_store.rs"]
 mod trust_store;
+#[path = "../kernel/src/browser/revocation.rs"]
+mod revocation;
 #[path = "../kernel/src/browser/tls.rs"]
 mod tls;
 #[path = "tls13_vectors.rs"]
@@ -332,18 +334,75 @@ fn the_compiled_trust_store_is_not_empty_and_parses() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn the_client_hello_offers_one_suite_and_one_group() {
+fn client_hello_offers_both_suites_groups_stapling_and_shares() {
     let private = [7u8; 32];
     let public = crypto::x25519(&private, &crypto::X25519_BASE);
-    let hello = tls::client_hello("example.com", &[3u8; 32], &public);
+    let (_, p256_public) = pk::p256_keypair_from_seed(&private).expect("P-256 key pair");
+    let hello = tls::client_hello("example.com", &[3u8; 32], &public, &p256_public);
     assert_eq!(hello[0], tls::HANDSHAKE_CLIENT_HELLO);
     let length = ((hello[1] as usize) << 16) | ((hello[2] as usize) << 8) | hello[3] as usize;
     assert_eq!(length + 4, hello.len());
     let text = String::from_utf8_lossy(&hello);
     assert!(text.contains("example.com"));
     assert_eq!(&hello[hello.len() - 32..], &public[..]);
+    assert!(hello.windows(65).any(|window| window == &p256_public[..]));
     assert!(hello.windows(2).any(|window| window == [0x13, 0x01]));
+    assert!(hello.windows(2).any(|window| window == [0x13, 0x03]));
+    assert!(hello.windows(2).any(|window| window == [0x00, 0x1d]));
+    assert!(hello.windows(2).any(|window| window == [0x00, 0x17]));
     assert!(hello.windows(2).any(|window| window == [0x03, 0x04]));
+    // status_request(5), length 5, status_type ocsp(1), empty responder list
+    // and empty request extensions.
+    assert!(hello
+        .windows(9)
+        .any(|window| window == [0x00, 0x05, 0x00, 0x05, 0x01, 0x00, 0x00, 0x00, 0x00]));
+}
+
+#[test]
+fn server_hello_accepts_chacha_and_p256_or_refuses_bad_points() {
+    let private = [7u8; 32];
+    let public = crypto::x25519(&private, &crypto::X25519_BASE);
+    let (_, p256_public) = pk::p256_keypair_from_seed(&private).expect("P-256 key pair");
+    // The helper builds an X25519 key share; also test a valid P-256 one and
+    // the ChaCha suite by constructing the body directly.
+    assert_eq!(
+        tls::parse_server_hello(&sh_body(&public, [1u8; 32], 0x1303, true, &[]))
+            .expect("ChaCha suite is accepted")
+            .cipher,
+        tls::CipherSuite::ChaCha20Poly1305Sha256
+    );
+    let mut share = Vec::new();
+    share.extend_from_slice(&u16_bytes(tls::GROUP_SECP256R1 as usize));
+    share.extend_from_slice(&u16_bytes(65));
+    share.extend_from_slice(&p256_public);
+    let parsed = tls::parse_server_hello(&sh_body(
+        &public,
+        [1u8; 32],
+        0x1301,
+        false,
+        &extension(51, &share),
+    ))
+    .expect("P-256 key share is accepted");
+    assert_eq!(parsed.group, tls::GROUP_SECP256R1);
+    assert_eq!(parsed.p256_public, Some(p256_public));
+
+    let mut bad = p256_public;
+    bad[64] ^= 1;
+    let mut bad_share = Vec::new();
+    bad_share.extend_from_slice(&u16_bytes(tls::GROUP_SECP256R1 as usize));
+    bad_share.extend_from_slice(&u16_bytes(65));
+    bad_share.extend_from_slice(&bad);
+    assert_eq!(
+        tls::parse_server_hello(&sh_body(
+            &public,
+            [1u8; 32],
+            0x1301,
+            false,
+            &extension(51, &bad_share)
+        ))
+        .err(),
+        Some(tls::TlsError::BadKeyShare)
+    );
 }
 
 #[test]
@@ -501,10 +560,10 @@ fn certificate_message(der: &[u8]) -> Vec<u8> {
 fn certificate_verify_message() -> Vec<u8> {
     let mut body = vec![0x08, 0x07, 0x00, 0x40];
     body.extend_from_slice(&[
-        0x69, 0xa1, 0x8c, 0xad, 0xf4, 0x4b, 0x16, 0xdf, 0xbc, 0x56, 0x1a, 0x3d, 0x28, 0xe2, 0x8b, 0xa8,
-        0x3a, 0x66, 0x73, 0xb0, 0xf1, 0x92, 0x9d, 0x8c, 0xf5, 0x37, 0xc0, 0xdb, 0x3b, 0x91, 0xea, 0xcc,
-        0x0a, 0x7a, 0xe1, 0xa8, 0xa2, 0xf9, 0x61, 0xd3, 0x2d, 0xfc, 0xd0, 0xce, 0x75, 0x65, 0xc2, 0x81,
-        0x5d, 0x3c, 0x0c, 0x90, 0xb9, 0xff, 0x1f, 0xab, 0x53, 0x11, 0xb3, 0xe4, 0x92, 0xce, 0xf9, 0x02,
+        0x2c, 0x9d, 0x05, 0x52, 0x6e, 0xd6, 0xc9, 0x44, 0x8d, 0x7b, 0x05, 0x65, 0x07, 0x81, 0x39, 0x44,
+        0xe4, 0x86, 0x3c, 0x27, 0xba, 0x1b, 0x59, 0x67, 0x1c, 0x7b, 0x5e, 0x92, 0x15, 0xcd, 0x24, 0x09,
+        0x0a, 0x48, 0x20, 0xed, 0xa6, 0xb7, 0x0d, 0x4b, 0xd3, 0x2d, 0x20, 0xbd, 0x0f, 0xe9, 0x6d, 0xa2,
+        0x48, 0x65, 0x71, 0xe7, 0xd3, 0x83, 0x15, 0x03, 0x87, 0x17, 0xf9, 0x14, 0xd2, 0x97, 0xa6, 0x07,
     ]);
     handshake(tls::HANDSHAKE_CERTIFICATE_VERIFY, &body)
 }
@@ -545,7 +604,8 @@ fn script(fault: Fault) -> Script {
     let client_public = crypto::x25519(&client_private, &crypto::X25519_BASE);
     let server_public = crypto::x25519(&server_private, &crypto::X25519_BASE);
     let random = [3u8; 32];
-    let hello = tls::client_hello(host, &random, &client_public);
+    let (_, client_p256_public) = pk::p256_keypair_from_seed(&client_private).expect("P-256 key pair");
+    let hello = tls::client_hello(host, &random, &client_public, &client_p256_public);
 
     let der = if fault == Fault::WrongCertificate {
         let mut changed = LEAF.to_vec();
@@ -689,7 +749,8 @@ fn a_scripted_handshake_completes_and_loads_a_page() {
     let client_public = crypto::x25519(&client_private, &crypto::X25519_BASE);
     let server_public = crypto::x25519(&server_private, &crypto::X25519_BASE);
     let _ = server_public;
-    let hello = tls::client_hello("localhost", &[3u8; 32], &client_public);
+    let (_, client_p256_public) = pk::p256_keypair_from_seed(&client_private).expect("P-256 key pair");
+    let hello = tls::client_hello("localhost", &[3u8; 32], &client_public, &client_p256_public);
     let sh = handshake(
         tls::HANDSHAKE_SERVER_HELLO,
         &sh_body(&crypto::x25519(&server_private, &crypto::X25519_BASE), [1u8; 32], 0x1301, true, &[]),
@@ -791,4 +852,103 @@ fn valid_chain_cannot_mask_an_invalid_certificate_verify_signature() {
     assert_eq!(peer.client.get(&mut peer.transport, "/", &|_| true, 1024),
                Err(tls::TlsError::BadHandshake));
     assert_eq!(split_records(&peer.transport.sent).len(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// B2: SHA-1, ChaCha20-Poly1305 and P-256 ECDH.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sha1_and_chacha20_poly1305_match_published_vectors() {
+    // FIPS 180-4 / SHA-1 published vectors.
+    assert_eq!(
+        crypto::sha1(b"abc").to_vec(),
+        hex("a9993e364706816aba3e25717850c26c9cd0d89d")
+    );
+    assert_eq!(
+        crypto::sha1(b"").to_vec(),
+        hex("da39a3ee5e6b4b0d3255bfef95601890afd80709")
+    );
+
+    // RFC 8439 section 2.8.2 AEAD_CHACHA20_POLY1305 test vector.
+    let key: [u8; 32] = {
+        let mut key = [0u8; 32];
+        for (index, slot) in key.iter_mut().enumerate() {
+            *slot = 0x80 + index as u8;
+        }
+        key
+    };
+    let mut nonce = [0u8; 12];
+    nonce.copy_from_slice(&hex("070000004041424344454647"));
+    let aad = hex("50515253c0c1c2c3c4c5c6c7");
+    let plaintext = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+    let mut expected = hex(
+        "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d6\
+         3dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b36\
+         92ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc\
+         3ff4def08e4b7a9de576d26586cec64b6116",
+    );
+    expected.extend_from_slice(&hex("1ae10b594f09e26a7e902ecbd0600691"));
+    let aead = crypto::ChaCha20Poly1305::new(&key);
+    let sealed = aead.seal(&nonce, &aad, plaintext);
+    assert_eq!(sealed, expected);
+    assert_eq!(aead.open(&nonce, &aad, &sealed).as_deref(), Some(&plaintext[..]));
+    let mut broken = sealed.clone();
+    broken[0] ^= 1;
+    assert!(aead.open(&nonce, &aad, &broken).is_none());
+    let mut bad_tag = sealed.clone();
+    let last = bad_tag.len() - 1;
+    bad_tag[last] ^= 1;
+    assert!(aead.open(&nonce, &aad, &bad_tag).is_none());
+
+    // The TLS record layer must use the selected AEAD for both directions.
+    let keys = tls::CipherKeys::new(tls::CipherSuite::ChaCha20Poly1305Sha256, &[7u8; 32]);
+    let record = tls::seal_record_for(&keys, 3, tls::CONTENT_APPLICATION_DATA, b"hello");
+    let (kind, body) = tls::open_record_for(&keys, 3, &record).expect("ChaCha record opens");
+    assert_eq!(kind, tls::CONTENT_APPLICATION_DATA);
+    assert_eq!(body, b"hello");
+    assert!(tls::open_record_for(&keys, 4, &record).is_err());
+    let mut tampered = record.clone();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 1;
+    assert!(tls::open_record_for(&keys, 3, &tampered).is_err());
+}
+
+#[test]
+fn p256_ecdh_matches_openssl_vector_and_rejects_bad_points() {
+    // Vector generated with OpenSSL 3.0.13: P-256 key A multiplied by B's
+    // public point gives this x coordinate (same as `openssl pkeyutl -derive`).
+    let scalar_a: [u8; 32] = array32("92ded5f90d52735ce8ae93f9e4965cb640faf9e148fb4daeaf8eca1ddb06e3ef");
+    let public_b = hex(
+        "04ef45b7910032b4c824d1a7a3dfd0c8d14bfef19d1a9cfd9a78eb2e12aedceefa\
+         b390584bc7089c6a2bbe6860e353659aec39872134e9f400e0ede2a7fc69b0d8",
+    );
+    let shared = pk::p256_ecdh(&scalar_a, &public_b).expect("valid P-256 ECDH");
+    assert_eq!(
+        shared.to_vec(),
+        hex("ae91e62b4386edf694a692c5e4f772bd1c14236f10e76834f43d1858eccce284")
+    );
+    // A point not on the curve must be rejected.
+    let mut bad = public_b.clone();
+    bad[64] ^= 1;
+    assert!(pk::p256_ecdh(&scalar_a, &bad).is_err());
+    // A zero scalar must be rejected.
+    assert!(pk::p256_ecdh(&[0u8; 32], &public_b).is_err());
+
+    // Seed-derived key pairs are deterministic, on-curve, and agree on ECDH.
+    let seed_a = [11u8; 32];
+    let seed_b = [22u8; 32];
+    let (scalar_a, public_a) = pk::p256_keypair_from_seed(&seed_a).expect("key A");
+    let (scalar_b, public_b) = pk::p256_keypair_from_seed(&seed_b).expect("key B");
+    assert_eq!(
+        pk::p256_keypair_from_seed(&seed_a).expect("deterministic"),
+        (scalar_a, public_a)
+    );
+    assert!(pk::p256_from_point(&public_a).is_ok());
+    assert!(pk::p256_from_point(&public_b).is_ok());
+    assert_eq!(public_a[0], 0x04);
+    let ab = pk::p256_ecdh(&scalar_a, &public_b).expect("ECDH A*B");
+    let ba = pk::p256_ecdh(&scalar_b, &public_a).expect("ECDH B*A");
+    assert_eq!(ab, ba);
+    assert_ne!(ab, [0u8; 32]);
 }

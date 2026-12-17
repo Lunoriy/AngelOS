@@ -4,7 +4,8 @@
 //! (as shipped by Debian's `ca-certificates`). A certificate chain is trusted
 //! only when it reaches one of these exact names and public keys. This is a
 //! curated list, not the complete Mozilla set; a host whose chain ends in a root
-//! outside this list is refused with a clear error. Revocation is not checked.
+//! outside this list is refused with a clear error. Revocation policy (OCSP
+//! stapling enforced, OCSP fetch soft-fail) lives in `revocation.rs`.
 
 pub const ROOTS: &[&[u8]] = &[
     include_bytes!("../../../assets/certs/amazon_root_ca_1.der"),
