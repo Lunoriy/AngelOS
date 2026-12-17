@@ -12,3 +12,6 @@ main.rs: no conflict
 commit code=0
 head is now b3cc35d
 b3cc35d fix: mask password prompts and apply Europe/Berlin DST
+stage gates
+gate check=0 build=0 docs=0 smoke=0
+stage record
