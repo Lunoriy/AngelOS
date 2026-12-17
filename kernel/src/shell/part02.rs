@@ -27,6 +27,7 @@ const COMMANDS: &[CommandHelp] = &[
     CommandHelp { name: "irq", argument: Some("[info|test [cpu]|alloc]"), description: "device IRQ routing, PCI INTx/PIRQ, vector allocation, IRQ affinity" },
     CommandHelp { name: "smp", argument: Some("[test]"), description: "MADT CPUs, AP states, parallel execution" },
     CommandHelp { name: "user", argument: Some("[run <name>|test|badelf]"), description: "Ring-3 ELF processes and syscalls" },
+    CommandHelp { name: "run", argument: Some("<name>"), description: "run a Ring-3 ELF from the boot volume, built-in set or VFS and print its exit status" },
     CommandHelp { name: "video", argument: Some("[demo|bad|malformed|drop|lowmem|crash|attack|pause|resume|stat|mp4 <path|boot>|stop]"), description: "ring-3 wallpaper transport fixture, counters, and MP4/H.264 wallpaper playback" },
     CommandHelp { name: "linux-run", argument: Some("<path> [--osabi-none-linux] [args...]"), description: "run a static Linux x86-64 ELF in Linux ABI mode" },
     CommandHelp { name: "users", argument: Some("[list|test]"), description: "accounts: name, uid, home, password set" },
