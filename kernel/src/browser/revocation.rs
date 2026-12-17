@@ -18,7 +18,12 @@
 //!   timeout, a connection/HTTP error and a response that does not verify are
 //!   soft-fail: the page is allowed and a `[web ] OCSP SOFT-FAIL` line says why.
 //!   This keeps normal public HTTPS usable when revocation data is unavailable.
-//! - There is no CRL fetch in B2.
+//! - **CRL fetching is best-effort soft-fail.** When OCSP gives no good answer,
+//!   `web.rs` tries the leaf's first `http://` CRL Distribution Point once
+//!   within a short budget. An authentic CRL that lists the leaf serial
+//!   refuses the page; a valid CRL that does not list it logs `CRL fetched
+//!   good`; a missing URL, an `https://` URL, a timeout, an HTTP error and a
+//!   response that does not verify are soft-fail and logged as `CRL SOFT-FAIL`.
 //!
 //! Response verification always checks the BasicOCSPResponse signature over the
 //! DER `tbsResponseData`: first directly against the validated issuer public
@@ -39,6 +44,14 @@ pub const CLOCK_SKEW_SECONDS: i64 = 300;
 pub const MAX_AGE_WITHOUT_NEXT_UPDATE: i64 = 24 * 60 * 60;
 /// Largest OCSP response accepted in one status_request extension or HTTP body.
 pub const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+/// Largest CRL accepted from one HTTP distribution point fetch.
+pub const MAX_CRL_BYTES: usize = 512 * 1024;
+const OID_CRL_NUMBER: &[u8] = &[0x55, 0x1d, 0x14];
+const OID_CRL_REASON: &[u8] = &[0x55, 0x1d, 0x15];
+const OID_DELTA_CRL_INDICATOR: &[u8] = &[0x55, 0x1d, 0x1b];
+const OID_CRL_DISTRIBUTION: &[u8] = &[0x55, 0x1d, 0x1f];
+const OID_AUTHORITY_KEY_ID: &[u8] = &[0x55, 0x1d, 0x23];
+const OID_ISSUING_DISTRIBUTION_POINT: &[u8] = &[0x55, 0x1d, 0x28];
 
 const OID_SHA1: &[u8] = &[0x2b, 0x0e, 0x03, 0x02, 0x1a];
 const OID_BASIC_OCSP_RESPONSE: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01, 0x01];
@@ -84,6 +97,33 @@ pub enum RevocationStatus {
         reason: Option<u8>,
     },
     Unknown,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CrlError {
+    MalformedCrl,
+    UnsupportedCrl,
+    IssuerMismatch,
+    BadSignature,
+    Stale,
+}
+
+impl From<RevocationError> for CrlError {
+    fn from(_: RevocationError) -> Self {
+        CrlError::MalformedCrl
+    }
+}
+
+impl CrlError {
+    pub fn text(&self) -> &'static str {
+        match self {
+            CrlError::MalformedCrl => "CRL: the distribution point response is malformed",
+            CrlError::UnsupportedCrl => "CRL: the CRL uses an unsupported or delta extension",
+            CrlError::IssuerMismatch => "CRL: the CRL issuer does not match the certificate issuer",
+            CrlError::BadSignature => "CRL: the CRL signature does not verify against the issuer",
+            CrlError::Stale => "CRL: the CRL is stale or not yet valid",
+        }
+    }
 }
 
 fn issuer_hashes(server: &VerifiedServer, hash: CertIdHash) -> (Vec<u8>, Vec<u8>) {
@@ -611,4 +651,294 @@ pub fn ocsp_http_request(target: &OcspHttpTarget, request_der: &[u8]) -> Vec<u8>
     out.extend_from_slice(head.as_bytes());
     out.extend_from_slice(request_der);
     out
+}
+
+// ---------------------------------------------------------------------------
+// CRL (RFC 5280) verification and HTTP fetch helpers.
+// ---------------------------------------------------------------------------
+
+fn crl_time(tlv: Tlv<'_>) -> Result<i64, CrlError> {
+    if tlv.tag != 0x17 && tlv.tag != 0x18 {
+        return Err(CrlError::MalformedCrl);
+    }
+    x509::parse_utc_time(tlv).map_err(|_| CrlError::MalformedCrl)
+}
+
+fn crl_entry_reason(extensions: Tlv<'_>) -> Result<Option<u8>, CrlError> {
+    if extensions.tag != 0x30 {
+        return Err(CrlError::MalformedCrl);
+    }
+    let mut list = extensions.value;
+    let mut seen: Vec<Vec<u8>> = Vec::new();
+    let mut reason = None;
+    while !list.is_empty() {
+        let extension = dr_expect(&mut list, 0x30)?;
+        let mut fields = extension.value;
+        let oid = x509::parse_oid(dr_tlv(&mut fields)?).map_err(|_| CrlError::MalformedCrl)?;
+        if seen.iter().any(|existing| existing.as_slice() == oid) {
+            return Err(CrlError::MalformedCrl);
+        }
+        seen.push(oid.to_vec());
+        if fields.first() == Some(&0x01) {
+            let critical = dr_expect(&mut fields, 0x01)?;
+            if critical.value.len() != 1 || (critical.value[0] != 0 && critical.value[0] != 0xff) {
+                return Err(CrlError::MalformedCrl);
+            }
+        }
+        let value = dr_expect(&mut fields, 0x04)?;
+        if !fields.is_empty() {
+            return Err(CrlError::MalformedCrl);
+        }
+        if oid == OID_CRL_REASON {
+            let mut inner = value.value;
+            let enumerated = dr_expect(&mut inner, 0x0a)?;
+            if !inner.is_empty() || enumerated.value.len() != 1 || enumerated.value[0] > 10 {
+                return Err(CrlError::MalformedCrl);
+            }
+            reason = Some(enumerated.value[0]);
+        }
+    }
+    Ok(reason)
+}
+
+fn crl_extensions(value: Tlv<'_>) -> Result<(), CrlError> {
+    if value.tag != 0xa0 {
+        return Err(CrlError::MalformedCrl);
+    }
+    let mut inner = value.value;
+    let sequence = dr_expect(&mut inner, 0x30)?;
+    if !inner.is_empty() {
+        return Err(CrlError::MalformedCrl);
+    }
+    let mut list = sequence.value;
+    let mut seen: Vec<Vec<u8>> = Vec::new();
+    while !list.is_empty() {
+        let extension = dr_expect(&mut list, 0x30)?;
+        let mut fields = extension.value;
+        let oid = x509::parse_oid(dr_tlv(&mut fields)?).map_err(|_| CrlError::MalformedCrl)?;
+        if seen.iter().any(|existing| existing.as_slice() == oid) {
+            return Err(CrlError::MalformedCrl);
+        }
+        seen.push(oid.to_vec());
+        let critical = if fields.first() == Some(&0x01) {
+            let flag = dr_expect(&mut fields, 0x01)?;
+            if flag.value.len() != 1 || (flag.value[0] != 0 && flag.value[0] != 0xff) {
+                return Err(CrlError::MalformedCrl);
+            }
+            flag.value[0] == 0xff
+        } else {
+            false
+        };
+        let _content = dr_expect(&mut fields, 0x04)?;
+        if !fields.is_empty() {
+            return Err(CrlError::MalformedCrl);
+        }
+        if oid == OID_DELTA_CRL_INDICATOR {
+            return Err(CrlError::UnsupportedCrl);
+        }
+        let known = oid == OID_CRL_NUMBER
+            || oid == OID_AUTHORITY_KEY_ID
+            || oid == OID_CRL_DISTRIBUTION
+            || oid == OID_ISSUING_DISTRIBUTION_POINT;
+        if !known && critical {
+            return Err(CrlError::UnsupportedCrl);
+        }
+        if oid == OID_ISSUING_DISTRIBUTION_POINT && critical {
+            return Err(CrlError::UnsupportedCrl);
+        }
+    }
+    Ok(())
+}
+
+/// Parse and verify one DER CertificateList against a validated chain. Only a
+/// signature by the validated issuer over the DER tbsCertList, a matching
+/// issuer name, and fresh thisUpdate/nextUpdate timestamps yield `Good` or
+/// `Revoked`. Any error means the CRL must not be trusted (soft-fail).
+pub fn verify_crl_response(
+    crl_der: &[u8],
+    server: &VerifiedServer,
+    now_unix: i64,
+) -> Result<RevocationStatus, CrlError> {
+    if !x509::clock_sane(now_unix) || crl_der.is_empty() || crl_der.len() > MAX_CRL_BYTES {
+        return Err(CrlError::MalformedCrl);
+    }
+    let mut outer = crl_der;
+    let outer_seq = dr_expect(&mut outer, 0x30)?;
+    if !outer.is_empty() {
+        return Err(CrlError::MalformedCrl);
+    }
+    let mut fields = outer_seq.value;
+    let tbs = dr_expect(&mut fields, 0x30)?;
+    let signature_algorithm_tlv = dr_expect(&mut fields, 0x30)?;
+    let signature_bits = dr_expect(&mut fields, 0x03)?;
+    if !fields.is_empty() || signature_bits.value.len() < 2 || signature_bits.value[0] != 0 {
+        return Err(CrlError::MalformedCrl);
+    }
+    let signature = &signature_bits.value[1..];
+    let outer_alg = match x509::parse_sig_alg(signature_algorithm_tlv) {
+        Ok(alg) => alg,
+        Err(VerifyError::UnsupportedAlgorithm) => return Err(CrlError::UnsupportedCrl),
+        Err(_) => return Err(CrlError::MalformedCrl),
+    };
+
+    let mut tbs_fields = tbs.value;
+    if tbs_fields.first() == Some(&0x02) {
+        let version = dr_expect(&mut tbs_fields, 0x02)?;
+        let bytes = x509::nonnegative_integer(version.value).map_err(|_| CrlError::MalformedCrl)?;
+        if bytes != [1u8].as_slice() {
+            return Err(CrlError::UnsupportedCrl);
+        }
+    }
+    let tbs_alg_tlv = dr_expect(&mut tbs_fields, 0x30)?;
+    let tbs_alg = match x509::parse_sig_alg(tbs_alg_tlv) {
+        Ok(alg) => alg,
+        Err(VerifyError::UnsupportedAlgorithm) => return Err(CrlError::UnsupportedCrl),
+        Err(_) => return Err(CrlError::MalformedCrl),
+    };
+    if tbs_alg != outer_alg {
+        return Err(CrlError::MalformedCrl);
+    }
+    let issuer_tlv = dr_expect(&mut tbs_fields, 0x30)?;
+    match x509::crl_issuer_matches(&server.issuer_name_der, issuer_tlv) {
+        Ok(true) => {}
+        Ok(false) => return Err(CrlError::IssuerMismatch),
+        Err(_) => return Err(CrlError::MalformedCrl),
+    }
+    let this_update = crl_time(dr_tlv(&mut tbs_fields)?)?;
+    let next_update = if matches!(tbs_fields.first(), Some(0x17 | 0x18)) {
+        Some(crl_time(dr_tlv(&mut tbs_fields)?)?)
+    } else {
+        None
+    };
+    let Some(next_update) = next_update else {
+        return Err(CrlError::MalformedCrl);
+    };
+    if next_update < this_update {
+        return Err(CrlError::MalformedCrl);
+    }
+
+    let mut revoked: Option<(i64, Option<u8>)> = None;
+    if tbs_fields.first() == Some(&0x30) {
+        let list = dr_expect(&mut tbs_fields, 0x30)?;
+        let mut entries = list.value;
+        while !entries.is_empty() {
+            let entry = dr_expect(&mut entries, 0x30)?;
+            let mut entry_fields = entry.value;
+            let serial_tlv = dr_expect(&mut entry_fields, 0x02)?;
+            let serial = x509::nonnegative_integer(serial_tlv.value)
+                .map_err(|_| CrlError::MalformedCrl)?;
+            let revoked_at = crl_time(dr_tlv(&mut entry_fields)?)?;
+            let mut reason = None;
+            if entry_fields.first() == Some(&0x30) {
+                let extensions = dr_expect(&mut entry_fields, 0x30)?;
+                reason = crl_entry_reason(extensions)?;
+            }
+            if !entry_fields.is_empty() {
+                return Err(CrlError::MalformedCrl);
+            }
+            if serial == server.serial.as_slice() {
+                if revoked.is_some() {
+                    return Err(CrlError::MalformedCrl);
+                }
+                revoked = Some((revoked_at, reason));
+            }
+        }
+    }
+    if tbs_fields.first() == Some(&0xa0) {
+        let extensions = dr_expect(&mut tbs_fields, 0xa0)?;
+        crl_extensions(extensions)?;
+    }
+    if !tbs_fields.is_empty() {
+        return Err(CrlError::MalformedCrl);
+    }
+
+    // Verify the signature before trusting the status or times.
+    x509::verify_signature(outer_alg, &server.issuer_public_key, tbs.raw, signature)
+        .map_err(|_| CrlError::BadSignature)?;
+
+    if this_update > now_unix.saturating_add(CLOCK_SKEW_SECONDS)
+        || now_unix > next_update.saturating_add(CLOCK_SKEW_SECONDS)
+    {
+        return Err(CrlError::Stale);
+    }
+    match revoked {
+        Some((revocation_time, reason)) => {
+            if revocation_time > now_unix.saturating_add(CLOCK_SKEW_SECONDS) {
+                return Err(CrlError::Stale);
+            }
+            Ok(RevocationStatus::Revoked {
+                revocation_time,
+                reason,
+            })
+        }
+        None => Ok(RevocationStatus::Good),
+    }
+}
+
+/// Parse a CRL distribution point URL. Only plain `http://` is fetched; other
+/// schemes return an error so the caller can log a soft-fail.
+pub fn parse_crl_url(url: &str) -> Result<OcspHttpTarget, &'static str> {
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or("CRL distribution point is not an http:// URL")?;
+    let (authority, raw_path) = match rest.find('/') {
+        Some(index) => (&rest[..index], &rest[index..]),
+        None => (rest, "/"),
+    };
+    if authority.is_empty() || authority.contains('@') {
+        return Err("CRL distribution point URL has no usable host");
+    }
+    if authority.contains('?') || authority.contains('#') {
+        return Err("CRL distribution point URL has an invalid authority");
+    }
+    let (host, port) = if let Some((host, port_text)) = authority.rsplit_once(':') {
+        if host.is_empty() || port_text.is_empty() || !port_text.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("CRL distribution point URL has an invalid port");
+        }
+        let port: u16 = port_text
+            .parse()
+            .map_err(|_| "CRL distribution point URL has an invalid port")?;
+        if port == 0 {
+            return Err("CRL distribution point URL has an invalid port");
+        }
+        (host, port)
+    } else {
+        (authority, 80)
+    };
+    if host.is_empty() || host.len() > 253 || !host.is_ascii() {
+        return Err("CRL distribution point URL has an invalid host");
+    }
+    if !host
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    {
+        return Err("CRL distribution point URL has an invalid host");
+    }
+    let raw_path = match raw_path.find('#') {
+        Some(index) => &raw_path[..index],
+        None => raw_path,
+    };
+    let path = if raw_path.is_empty() { "/" } else { raw_path };
+    if path.len() > 1024 || path.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
+        return Err("CRL distribution point URL has an invalid path");
+    }
+    Ok(OcspHttpTarget {
+        host: String::from(host),
+        port,
+        path: String::from(path),
+    })
+}
+
+/// Build the HTTP/1.0 GET request for one DER CRL distribution point.
+pub fn crl_http_request(target: &OcspHttpTarget) -> Vec<u8> {
+    let host_header = if target.port == 80 {
+        target.host.clone()
+    } else {
+        alloc::format!("{}:{}", target.host, target.port)
+    };
+    alloc::format!(
+        "GET {} HTTP/1.0\r\nHost: {}\r\nAccept: application/pkix-crl,application/x-pkcs7-crl,*/*\r\nUser-Agent: AngelOS-Browser/0.1\r\nConnection: close\r\n\r\n",
+        target.path, host_header
+    )
+    .into_bytes()
 }

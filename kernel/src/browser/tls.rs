@@ -72,8 +72,9 @@ pub const CIPHER_SUITES: [u16; 2] = [TLS_AES_128_GCM_SHA256, TLS_CHACHA20_POLY13
 pub const GROUP_X25519: u16 = 0x001d;
 pub const GROUP_SECP256R1: u16 = 0x0017;
 /// Signature schemes offered for CertificateVerify: ECDSA P-256/SHA-256,
-/// RSA-PSS/SHA-256, RSA-PSS/SHA-384, RSA-PSS/SHA-512, Ed25519.
-pub const OFFERED_SIGNATURE_SCHEMES: [u16; 5] = [0x0403, 0x0804, 0x0805, 0x0806, 0x0807];
+/// ECDSA P-384/SHA-384, RSA-PSS/SHA-256, RSA-PSS/SHA-384, RSA-PSS/SHA-512,
+/// Ed25519.
+pub const OFFERED_SIGNATURE_SCHEMES: [u16; 6] = [0x0403, 0x0503, 0x0804, 0x0805, 0x0806, 0x0807];
 /// Largest stapled OCSP response accepted in a CertificateEntry extension.
 pub const MAX_OCSP_RESPONSE: usize = revocation::MAX_RESPONSE_BYTES;
 
@@ -578,8 +579,8 @@ pub fn client_hello(
     push_u16(&mut extensions, GROUP_X25519 as usize);
     push_u16(&mut extensions, GROUP_SECP256R1 as usize);
 
-    // signature_algorithms (13): ECDSA P-256/SHA-256, RSA-PSS/SHA-256/384/512,
-    // Ed25519.
+    // signature_algorithms (13): ECDSA P-256/SHA-256, ECDSA P-384/SHA-384,
+    // RSA-PSS/SHA-256/384/512, Ed25519.
     push_u16(&mut extensions, 13);
     push_u16(&mut extensions, 2 + OFFERED_SIGNATURE_SCHEMES.len() * 2);
     push_u16(&mut extensions, OFFERED_SIGNATURE_SCHEMES.len() * 2);

@@ -150,6 +150,38 @@ impl Parser {
         if self.eat_ident("function") {
             return self.parse_function_decl();
         }
+        if self.eat_ident("class") {
+            let name = self.parse_ident()?;
+            let methods = self.parse_class_methods()?;
+            return Ok(Stmt::ClassDecl { name, methods });
+        }
+        if self.eat_ident("switch") {
+            return self.parse_switch();
+        }
+        if self.eat_ident("try") {
+            let try_block = self.parse_block_statements()?;
+            if !self.eat_ident("catch") {
+                return self.error("expected catch after try block");
+            }
+            let catch_name = if self.eat_punct('(') {
+                let name = self.parse_ident()?;
+                self.expect_punct(')')?;
+                Some(name)
+            } else {
+                None
+            };
+            let catch_block = self.parse_block_statements()?;
+            return Ok(Stmt::TryCatch {
+                try_block,
+                catch_name,
+                catch_block,
+            });
+        }
+        if self.eat_ident("throw") {
+            let expr = self.parse_expression()?;
+            self.eat_punct(';');
+            return Ok(Stmt::Throw(expr));
+        }
         if self.eat_ident("if") {
             self.expect_punct('(')?;
             let cond = self.parse_expression()?;
@@ -257,6 +289,75 @@ impl Parser {
         let params = self.parse_function_params()?;
         let body = self.parse_function_body()?;
         Ok(Stmt::FunctionDecl { name, params, body })
+    }
+
+    fn parse_block_statements(&mut self) -> Result<Vec<Stmt>, JsError> {
+        self.expect_punct('{')?;
+        let mut body = Vec::new();
+        while !self.eat_punct('}') {
+            if self.at_eof() {
+                return self.error("unterminated block");
+            }
+            body.push(self.parse_statement()?);
+        }
+        Ok(body)
+    }
+
+    fn parse_class_methods(&mut self) -> Result<Vec<ClassMethod>, JsError> {
+        self.expect_punct('{')?;
+        let mut methods = Vec::new();
+        while !self.eat_punct('}') {
+            if self.at_eof() {
+                return self.error("unterminated class body");
+            }
+            if self.eat_punct(';') {
+                continue;
+            }
+            let name = self.parse_ident()?;
+            let params = self.parse_function_params()?;
+            let body = self.parse_function_body()?;
+            methods.push(ClassMethod { name, params, body });
+        }
+        Ok(methods)
+    }
+
+    fn parse_switch(&mut self) -> Result<Stmt, JsError> {
+        self.expect_punct('(')?;
+        let discriminant = self.parse_expression()?;
+        self.expect_punct(')')?;
+        self.expect_punct('{')?;
+        let mut cases = Vec::new();
+        while !self.eat_punct('}') {
+            if self.at_eof() {
+                return self.error("unterminated switch");
+            }
+            let test = if self.eat_ident("case") {
+                let expr = self.parse_expression()?;
+                self.expect_punct(':')?;
+                Some(expr)
+            } else if self.eat_ident("default") {
+                self.expect_punct(':')?;
+                None
+            } else {
+                return self.error("expected case or default");
+            };
+            let mut body = Vec::new();
+            loop {
+                if self.at_eof()
+                    || matches!(self.peek_kind(), Tok::Punct('}'))
+                    || self.peek_ident() == Some("case")
+                    || self.peek_ident() == Some("default")
+                {
+                    break;
+                }
+                body.push(self.parse_statement()?);
+            }
+            cases.push(SwitchCase { test, body });
+        }
+        Ok(Stmt::Switch {
+            discriminant,
+            cases,
+        })
     }
 
     fn parse_for(&mut self) -> Result<Stmt, JsError> {
@@ -556,8 +657,56 @@ impl Parser {
         self.parse_postfix()
     }
 
+    fn parse_arguments(&mut self) -> Result<Vec<Expr>, JsError> {
+        let mut args = Vec::new();
+        if !self.eat_punct(')') {
+            loop {
+                args.push(self.parse_assignment()?);
+                if self.eat_punct(')') {
+                    break;
+                }
+                self.expect_punct(',')?;
+                if self.eat_punct(')') {
+                    break;
+                }
+            }
+        }
+        Ok(args)
+    }
+
     fn parse_postfix(&mut self) -> Result<Expr, JsError> {
-        let mut expr = self.parse_primary()?;
+        let mut expr = if self.eat_ident("new") {
+            let mut callee = self.parse_primary()?;
+            loop {
+                if self.eat_punct('.') {
+                    let name = self.parse_ident()?;
+                    callee = Expr::Member {
+                        object: Box::new(callee),
+                        property: Box::new(Expr::String(name)),
+                    };
+                } else if self.eat_punct('[') {
+                    let property = self.parse_expression()?;
+                    self.expect_punct(']')?;
+                    callee = Expr::Member {
+                        object: Box::new(callee),
+                        property: Box::new(property),
+                    };
+                } else {
+                    break;
+                }
+            }
+            let args = if self.eat_punct('(') {
+                self.parse_arguments()?
+            } else {
+                Vec::new()
+            };
+            Expr::New {
+                callee: Box::new(callee),
+                args,
+            }
+        } else {
+            self.parse_primary()?
+        };
         loop {
             if self.eat_punct('.') {
                 let name = self.parse_ident()?;
@@ -573,19 +722,7 @@ impl Parser {
                     property: Box::new(property),
                 };
             } else if self.eat_punct('(') {
-                let mut args = Vec::new();
-                if !self.eat_punct(')') {
-                    loop {
-                        args.push(self.parse_assignment()?);
-                        if self.eat_punct(')') {
-                            break;
-                        }
-                        self.expect_punct(',')?;
-                        if self.eat_punct(')') {
-                            break;
-                        }
-                    }
-                }
+                let args = self.parse_arguments()?;
                 expr = Expr::Call {
                     callee: Box::new(expr),
                     args,
@@ -667,8 +804,18 @@ impl Parser {
                         }
                         _ => return self.error("expected an object key"),
                     };
-                    self.expect_punct(':')?;
-                    let value = self.parse_assignment()?;
+                    let value = if matches!(self.peek_kind(), Tok::Punct('(')) {
+                        let params = self.parse_function_params()?;
+                        let body = self.parse_function_body()?;
+                        Expr::Function {
+                            name: Some(key.clone()),
+                            params,
+                            body,
+                        }
+                    } else {
+                        self.expect_punct(':')?;
+                        self.parse_assignment()?
+                    };
                     entries.push((key, value));
                     if self.eat_punct('}') {
                         break;
@@ -699,6 +846,15 @@ impl Parser {
             let params = self.parse_function_params()?;
             let body = self.parse_function_body()?;
             return Ok(Expr::Function { name, params, body });
+        }
+        if self.eat_ident("class") {
+            let name = if matches!(self.peek_kind(), Tok::Ident(_)) {
+                Some(self.parse_ident()?)
+            } else {
+                None
+            };
+            let methods = self.parse_class_methods()?;
+            return Ok(Expr::Class { name, methods });
         }
         if let Tok::Ident(name) = self.peek_kind().clone() {
             self.advance();

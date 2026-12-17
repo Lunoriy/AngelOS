@@ -7,7 +7,7 @@
 //! - DER framing is strict and unknown critical extensions are refused.
 //! - Names are matched between issuer and subject RDNs.
 //! - Signatures use SHA-256/384/512 RSA PKCS#1 v1.5, RSA-PSS, ECDSA P-256 or
-//!   Ed25519. SHA-1 and other algorithms are refused as unsupported.
+//!   P-384, or Ed25519. SHA-1 and other algorithms are refused as unsupported.
 //! - Basic constraints and key usage are enforced for the leaf and every
 //!   intermediate CA; extended key usage must allow serverAuth on the leaf and
 //!   on any CA that carries the extension.
@@ -423,6 +423,7 @@ struct Certificate {
     san_dns: Vec<Vec<u8>>,
     san_ip: Vec<Vec<u8>>,
     ocsp_urls: Vec<String>,
+    crl_urls: Vec<String>,
 }
 
 const OID_SHA256_RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b];
@@ -433,6 +434,7 @@ const OID_MGF1: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x08];
 const OID_RSA_ENCRYPTION: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
 const OID_EC_PUBLIC_KEY: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
 const OID_P256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+const OID_P384: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x22];
 const OID_ED25519: &[u8] = &[0x2b, 0x65, 0x70];
 const OID_ECDSA_SHA256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
 const OID_ECDSA_SHA384: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03];
@@ -599,10 +601,16 @@ fn parse_spki(tlv: Tlv<'_>) -> Result<(PublicKey, Vec<u8>), VerifyError> {
         }
         OID_EC_PUBLIC_KEY => {
             let params = params.ok_or(VerifyError::MalformedCertificate)?;
-            if params.tag != 0x06 || params.value != OID_P256 {
+            if params.tag != 0x06 {
+                return Err(VerifyError::MalformedCertificate);
+            }
+            if params.value == OID_P256 {
+                pk::p256_from_point(key_bytes).map_err(|_| VerifyError::BadKey)?
+            } else if params.value == OID_P384 {
+                pk::p384_from_point(key_bytes).map_err(|_| VerifyError::BadKey)?
+            } else {
                 return Err(VerifyError::UnsupportedAlgorithm);
             }
-            pk::p256_from_point(key_bytes).map_err(|_| VerifyError::BadKey)?
         }
         OID_ED25519 => {
             if params.is_some() {
@@ -759,10 +767,12 @@ fn parse_extensions(cert: &mut Certificate, tlv: Tlv<'_>) -> Result<(), VerifyEr
             OID_AUTHORITY_INFO_ACCESS => {
                 cert.ocsp_urls = parse_aia_ocsp_urls(value.value);
             }
+            OID_CRL_DISTRIBUTION => {
+                cert.crl_urls = parse_crl_urls(value.value);
+            }
             OID_SUBJECT_KEY_ID
             | OID_AUTHORITY_KEY_ID
             | OID_CERT_POLICIES
-            | OID_CRL_DISTRIBUTION
             | OID_TLS_FEATURE => {
                 // Known extension. Its content is not used by this validator;
                 // criticality is still allowed because its meaning is known
@@ -818,6 +828,70 @@ fn parse_aia_ocsp_urls(value: &[u8]) -> Vec<String> {
                     break;
                 }
             }
+        }
+    }
+    urls
+}
+
+fn parse_crl_urls(value: &[u8]) -> Vec<String> {
+    fn collect_names(mut input: &[u8], urls: &mut Vec<String>) -> bool {
+        while !input.is_empty() {
+            let Ok(name) = read_tlv(&mut input) else {
+                return false;
+            };
+            if name.tag == 0x86 {
+                if name.value.is_empty() || name.value.len() > 512 || !name.value.is_ascii() {
+                    continue;
+                }
+                if let Ok(text) = core::str::from_utf8(name.value) {
+                    if !urls.iter().any(|existing| existing == text) {
+                        urls.push(String::from(text));
+                        if urls.len() >= 4 {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+    let mut urls = Vec::new();
+    let mut input = value;
+    let Ok(sequence) = expect_tlv(&mut input, 0x30) else {
+        return urls;
+    };
+    if !input.is_empty() {
+        return urls;
+    }
+    let mut points = sequence.value;
+    while !points.is_empty() {
+        let Ok(point) = expect_tlv(&mut points, 0x30) else {
+            return Vec::new();
+        };
+        let mut fields = point.value;
+        if fields.first() != Some(&0xa0) {
+            continue;
+        }
+        let Ok(wrap) = read_tlv(&mut fields) else {
+            return Vec::new();
+        };
+        let mut inner = wrap.value;
+        let Ok(choice) = read_tlv(&mut inner) else {
+            return Vec::new();
+        };
+        match choice.tag {
+            0xa0 => {
+                if !collect_names(choice.value, &mut urls) || urls.len() >= 4 {
+                    return urls;
+                }
+            }
+            // Some encoders wrap fullName in a SEQUENCE explicitly.
+            0x30 => {
+                if !collect_names(choice.value, &mut urls) || urls.len() >= 4 {
+                    return urls;
+                }
+            }
+            _ => {}
         }
     }
     urls
@@ -925,6 +999,7 @@ fn parse_certificate(der: &[u8]) -> Result<Certificate, VerifyError> {
         san_dns: Vec::new(),
         san_ip: Vec::new(),
         ocsp_urls: Vec::new(),
+        crl_urls: Vec::new(),
     };
     if let Some(extensions) = extensions_tlv {
         parse_extensions(&mut certificate, extensions)?;
@@ -1160,6 +1235,8 @@ pub struct VerifiedServer {
     pub serial: Vec<u8>,
     /// OCSP responder URIs from the leaf AuthorityInfoAccess extension.
     pub ocsp_urls: Vec<String>,
+    /// CRL distribution point URIs from the leaf cRLDistributionPoints extension.
+    pub crl_urls: Vec<String>,
 }
 
 /// Earliest UTC time accepted for certificate validation (2020-01-01).
@@ -1301,6 +1378,7 @@ pub fn verify_server_chain(
         issuer_key_bits: issuer.spki_bits.clone(),
         serial: leaf.serial.clone(),
         ocsp_urls: leaf.ocsp_urls.clone(),
+        crl_urls: leaf.crl_urls.clone(),
     })
 }
 
@@ -1345,6 +1423,15 @@ pub fn verify_ocsp_responder(
         &responder.signature,
     )?;
     Ok(responder.public_key)
+}
+
+/// Compare a CRL issuer Name TLV with the issuer certificate subject DER.
+pub(crate) fn crl_issuer_matches(issuer_name_der: &[u8], crl_issuer_tlv: Tlv<'_>) -> Result<bool, VerifyError> {
+    let mut expected_input = issuer_name_der;
+    let expected = parse_name(read_tlv(&mut expected_input)?)?;
+    expect_empty(expected_input)?;
+    let actual = parse_name(crl_issuer_tlv)?;
+    Ok(expected == actual)
 }
 
 /// Parse the leaf only, for callers that already validated a chain and need the

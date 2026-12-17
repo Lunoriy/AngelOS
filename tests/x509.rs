@@ -24,6 +24,9 @@ const LEAF_EXPIRED: &[u8] = include_bytes!("certs/leaf_expired.der");
 const LEAF_FUTURE: &[u8] = include_bytes!("certs/leaf_future.der");
 const SELF_SIGNED: &[u8] = include_bytes!("certs/self_signed.der");
 const INT_NOT_CA: &[u8] = include_bytes!("certs/intermediate_not_ca.der");
+const ROOT_P384: &[u8] = include_bytes!("certs/root_p384.der");
+const INT_P384: &[u8] = include_bytes!("certs/int_p384.der");
+const LEAF_P384: &[u8] = include_bytes!("certs/leaf_p384.der");
 
 // 2027-01-15 08:00:00 UTC, inside all valid test fixtures.
 const NOW: i64 = 1_800_000_000;
@@ -135,6 +138,25 @@ fn valid_rsa_ecdsa_and_ed25519_chains_verify() {
         .expect("ECDSA P-256 chain is valid");
     x509::verify_server_chain(&[LEAF_ED], &[ROOT_ED], "localhost", NOW)
         .expect("Ed25519 chain is valid");
+    let p384 = x509::verify_server_chain(&[LEAF_P384, INT_P384], &[ROOT_P384], "localhost", NOW)
+        .expect("ECDSA P-384 chain is valid");
+    assert!(matches!(p384.public_key, pk::PublicKey::EcP384 { .. }));
+    assert!(matches!(p384.issuer_public_key, pk::PublicKey::EcP384 { .. }));
+    assert_eq!(
+        x509::verify_server_chain(&[LEAF_P384, INT_P384], &[ROOT_P384], "other.example", NOW).err(),
+        Some(x509::VerifyError::NameMismatch)
+    );
+    assert_eq!(
+        x509::verify_server_chain(&[LEAF_P384, INT_P384], &[ROOT_EC], "localhost", NOW).err(),
+        Some(x509::VerifyError::UntrustedRoot)
+    );
+    let mut broken_p384 = LEAF_P384.to_vec();
+    let last = broken_p384.len() - 1;
+    broken_p384[last] ^= 0x01;
+    assert_eq!(
+        x509::verify_server_chain(&[&broken_p384, INT_P384], &[ROOT_P384], "localhost", NOW).err(),
+        Some(x509::VerifyError::BadSignature)
+    );
     x509::verify_server_chain(&[LEAF_RSA, INT_RSA, ROOT_RSA], &[ROOT_RSA], "www.test.example", NOW)
         .expect("a server-sent root is accepted when it matches the store");
     x509::verify_server_chain(&[LEAF_DIRECT], &[ROOT_RSA], "www.test.example", NOW)
@@ -293,11 +315,20 @@ fn real_trust_anchors_parse_and_live_style_chain_verifies() {
     // Every compiled root must parse cleanly; the root list itself is covered
     // by the TLS/browser tests, but a malformed root would break all HTTPS.
     let roots = browser_roots();
-    assert!(roots.len() >= 9);
+    assert!(roots.len() >= 19);
+    let mut ecdsa_roots = 0usize;
     for root in &roots {
         let parsed = x509::leaf_public_key(root);
         assert!(parsed.is_ok(), "compiled root must parse");
+        if matches!(parsed, Ok(pk::PublicKey::EcP256 { .. }) | Ok(pk::PublicKey::EcP384 { .. })) {
+            ecdsa_roots += 1;
+        }
     }
+    assert!(ecdsa_roots >= 10, "expected public ECDSA anchors, got {}", ecdsa_roots);
+    assert!(matches!(
+        x509::leaf_public_key(ROOT_P384),
+        Ok(pk::PublicKey::EcP384 { .. })
+    ));
 }
 
 #[path = "../kernel/src/browser/trust_store.rs"]

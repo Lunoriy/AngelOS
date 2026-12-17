@@ -28,12 +28,25 @@ const LEAF_GOOD: &[u8] = include_bytes!("certs/leaf_valid_ocsp.der");
 const LEAF_REVOKED: &[u8] = include_bytes!("certs/leaf_revoked_ocsp.der");
 const LEAF_EXPIRED: &[u8] = include_bytes!("certs/leaf_expired_ocsp.der");
 const LEAF_UNKNOWN: &[u8] = include_bytes!("certs/leaf_unknown_ocsp.der");
+const ROOT_CRL: &[u8] = include_bytes!("certs/root_crl.der");
+const LEAF_CRL_GOOD: &[u8] = include_bytes!("certs/leaf_crl_good.der");
+const LEAF_CRL_REVOKED: &[u8] = include_bytes!("certs/leaf_crl_revoked.der");
+const CRL_GOOD: &[u8] = include_bytes!("certs/crl_good.der");
+const CRL_STALE: &[u8] = include_bytes!("certs/crl_stale.der");
+const ROOT_P384: &[u8] = include_bytes!("certs/root_p384.der");
+const INT_P384: &[u8] = include_bytes!("certs/int_p384.der");
+const LEAF_P384: &[u8] = include_bytes!("certs/leaf_p384.der");
 
 // 2027-01-15 08:00:00 UTC, inside the generated fixture validity window.
 const NOW: i64 = 1_800_000_000;
 
 fn verified(leaf: &[u8]) -> x509::VerifiedServer {
     x509::verify_server_chain(&[leaf, INT], &[ROOT], "localhost", NOW).expect("fixture chain verifies")
+}
+
+fn verified_crl(leaf: &[u8]) -> x509::VerifiedServer {
+    x509::verify_server_chain(&[leaf], &[ROOT_CRL], "localhost", NOW)
+        .expect("CRL fixture chain verifies")
 }
 
 #[test]
@@ -211,6 +224,87 @@ fn ocsp_url_parser_and_http_request_cover_policy_edges() {
     assert_eq!(&http[head_end + 4..], request_der);
 }
 
+#[test]
+fn crl_distribution_point_is_parsed_and_revocation_is_verified() {
+    let good = verified_crl(LEAF_CRL_GOOD);
+    assert!(good.ocsp_urls.is_empty());
+    assert_eq!(good.crl_urls, vec!["http://127.0.0.1:8889/test.crl".to_string()]);
+    assert_eq!(
+        revocation::verify_crl_response(CRL_GOOD, &good, NOW),
+        Ok(RevocationStatus::Good)
+    );
+
+    let revoked = verified_crl(LEAF_CRL_REVOKED);
+    match revocation::verify_crl_response(CRL_GOOD, &revoked, NOW) {
+        Ok(RevocationStatus::Revoked {
+            revocation_time,
+            reason,
+        }) => {
+            assert!(revocation_time > 1_700_000_000 && revocation_time <= NOW);
+            assert_eq!(reason, Some(1));
+        }
+        other => panic!("CRL revoked response was {:?}", other),
+    }
+    assert_eq!(
+        revocation::verify_crl_response(CRL_STALE, &good, NOW),
+        Err(revocation::CrlError::Stale)
+    );
+    assert_eq!(
+        revocation::verify_crl_response(CRL_GOOD, &good, 0),
+        Err(revocation::CrlError::MalformedCrl)
+    );
+
+    // The CRL is issued by the CRL root, not by the P-384 chain issuer.
+    let p384 = x509::verify_server_chain(&[LEAF_P384, INT_P384], &[ROOT_P384], "localhost", NOW)
+        .expect("P-384 chain verifies");
+    assert!(p384.crl_urls.is_empty());
+    assert_eq!(
+        revocation::verify_crl_response(CRL_GOOD, &p384, NOW),
+        Err(revocation::CrlError::IssuerMismatch)
+    );
+
+    // Tampering with the signature byte must be BadSignature, never Good.
+    let mut tampered = CRL_GOOD.to_vec();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0x01;
+    assert_eq!(
+        revocation::verify_crl_response(&tampered, &good, NOW),
+        Err(revocation::CrlError::BadSignature)
+    );
+    assert_eq!(
+        revocation::verify_crl_response(&CRL_GOOD[..CRL_GOOD.len() / 2], &good, NOW),
+        Err(revocation::CrlError::MalformedCrl)
+    );
+    assert_eq!(
+        revocation::verify_crl_response(&[], &good, NOW),
+        Err(revocation::CrlError::MalformedCrl)
+    );
+}
+
+#[test]
+fn crl_url_parser_and_http_request_cover_policy_edges() {
+    let target = revocation::parse_crl_url("http://127.0.0.1:8889/test.crl").expect("valid CRL URL");
+    assert_eq!(target.host, "127.0.0.1");
+    assert_eq!(target.port, 8889);
+    assert_eq!(target.path, "/test.crl");
+    let request = revocation::crl_http_request(&target);
+    let text = String::from_utf8(request).expect("ASCII CRL request");
+    assert!(text.starts_with("GET /test.crl HTTP/1.0\r\n"));
+    assert!(text.contains("Host: 127.0.0.1:8889\r\n"));
+    assert!(text.contains("Connection: close\r\n"));
+    for bad in [
+        "",
+        "https://crl.example.test/test.crl",
+        "ldap://crl.example.test/test.crl",
+        "http://user@crl.example.test/test.crl",
+        "http://crl.example.test:0/test.crl",
+        "http://crl.example.test:70000/test.crl",
+        "http://bad host/test.crl",
+    ] {
+        assert!(revocation::parse_crl_url(bad).is_err(), "{} must be refused", bad);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Local OpenSSL s_server cases.
 // ---------------------------------------------------------------------------
@@ -260,6 +354,24 @@ fn start_server(
     ciphersuite: &str,
     group: &str,
 ) -> Server {
+    start_server_with(
+        cert,
+        "tests/certs/server_ocsp.key",
+        "tests/certs/intermediate_ocsp.pem",
+        status_file,
+        ciphersuite,
+        group,
+    )
+}
+
+fn start_server_with(
+    cert: &str,
+    key: &str,
+    chain: &str,
+    status_file: Option<&str>,
+    ciphersuite: &str,
+    group: &str,
+) -> Server {
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("reserve a port");
     let port = listener.local_addr().expect("local address").port();
     drop(listener);
@@ -272,9 +384,9 @@ fn start_server(
         .arg("-cert")
         .arg(cert)
         .arg("-key")
-        .arg("tests/certs/server_ocsp.key")
+        .arg(key)
         .arg("-cert_chain")
-        .arg("tests/certs/intermediate_ocsp.pem")
+        .arg(chain)
         .arg("-www")
         .arg("-tls1_3")
         .arg("-ciphersuites")
@@ -315,6 +427,32 @@ fn client_connect(port: u16) -> (tls::Client, Result<(), tls::TlsError>) {
     let mut transport = TcpTransport::connect(port);
     let result = client.connect(&mut transport, Some(NOW), &[ROOT]);
     (client, result)
+}
+
+#[test]
+fn local_tls_p384_server_chain_loads_a_page() {
+    let server = start_server_with(
+        "tests/certs/leaf_p384.pem",
+        "tests/certs/server_p384.key",
+        "tests/certs/intermediate_p384.pem",
+        None,
+        "TLS_CHACHA20_POLY1305_SHA256",
+        "X25519",
+    );
+    let mut client = tls::Client::new("localhost", [21u8; 32], [7u8; 32]);
+    let mut transport = TcpTransport::connect(server.port);
+    client
+        .connect(&mut transport, Some(NOW), &[ROOT_P384])
+        .expect("P-384 chain and CertificateVerify handshake");
+    let response = client
+        .get(
+            &mut transport,
+            "/",
+            &|bytes| bytes.windows(4).any(|window| window == b"\r\n\r\n"),
+            16384,
+        )
+        .expect("HTTP response over P-384 server connection");
+    assert!(response.starts_with(b"HTTP/1.0 200"));
 }
 
 #[test]

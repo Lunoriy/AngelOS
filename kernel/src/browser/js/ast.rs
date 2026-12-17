@@ -92,11 +92,26 @@ pub enum Expr {
         callee: Box<Expr>,
         args: Vec<Expr>,
     },
+    New {
+        callee: Box<Expr>,
+        args: Vec<Expr>,
+    },
     Function {
         name: Option<String>,
         params: Vec<String>,
         body: Vec<Stmt>,
     },
+    Class {
+        name: Option<String>,
+        methods: Vec<ClassMethod>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClassMethod {
+    pub name: String,
+    pub params: Vec<String>,
+    pub body: Vec<Stmt>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,7 +150,27 @@ pub enum Stmt {
         params: Vec<String>,
         body: Vec<Stmt>,
     },
+    ClassDecl {
+        name: String,
+        methods: Vec<ClassMethod>,
+    },
+    Switch {
+        discriminant: Expr,
+        cases: Vec<SwitchCase>,
+    },
+    TryCatch {
+        try_block: Vec<Stmt>,
+        catch_name: Option<String>,
+        catch_block: Vec<Stmt>,
+    },
+    Throw(Expr),
     Return(Option<Expr>),
     Break,
     Continue,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SwitchCase {
+    pub test: Option<Expr>,
+    pub body: Vec<Stmt>,
 }

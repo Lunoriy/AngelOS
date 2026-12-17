@@ -2,7 +2,7 @@
 //!
 //! Supported keys:
 //! - RSA (PKCS#1 v1.5 with SHA-256/384/512, RSA-PSS with SHA-256 and MGF1)
-//! - ECDSA P-256 (SHA-256/384/512, DER signatures)
+//! - ECDSA P-256 and P-384 (SHA-256/384/512, DER signatures)
 //! - Ed25519
 //!
 //! Every parser is strict: trailing bytes, negative integers, out-of-range
@@ -24,6 +24,7 @@ pub enum Hash {
 pub enum PublicKey {
     Rsa { modulus: Vec<u8>, exponent: u32 },
     EcP256 { x: [u8; 32], y: [u8; 32] },
+    EcP384 { x: [u8; 48], y: [u8; 48] },
     Ed25519([u8; 32]),
 }
 
@@ -976,6 +977,446 @@ fn verify_ecdsa_p256(
 }
 
 // ---------------------------------------------------------------------------
+// ECDSA P-384 (FIPS 186-4, Jacobian coordinates).
+// ---------------------------------------------------------------------------
+
+type U384 = [u64; 6];
+const ZERO384: U384 = [0, 0, 0, 0, 0, 0];
+const ONE384: U384 = [1, 0, 0, 0, 0, 0];
+
+// p = 2^384 - 2^128 - 2^96 + 2^32 - 1
+const P384: U384 = [
+    0x0000_0000_ffff_ffff,
+    0xffff_ffff_0000_0000,
+    0xffff_ffff_ffff_fffe,
+    0xffff_ffff_ffff_ffff,
+    0xffff_ffff_ffff_ffff,
+    0xffff_ffff_ffff_ffff,
+];
+const P384_MINUS_2: U384 = [
+    0x0000_0000_ffff_fffd,
+    0xffff_ffff_0000_0000,
+    0xffff_ffff_ffff_fffe,
+    0xffff_ffff_ffff_ffff,
+    0xffff_ffff_ffff_ffff,
+    0xffff_ffff_ffff_ffff,
+];
+// n = FFFFFFFF...C7634D81F4372DDF581A0DB248B0A77AECEC196ACCC52973
+const N384: U384 = [
+    0xecec_196a_ccc5_2973,
+    0x581a_0db2_48b0_a77a,
+    0xc763_4d81_f437_2ddf,
+    0xffff_ffff_ffff_ffff,
+    0xffff_ffff_ffff_ffff,
+    0xffff_ffff_ffff_ffff,
+];
+const N384_MINUS_2: U384 = [
+    0xecec_196a_ccc5_2971,
+    0x581a_0db2_48b0_a77a,
+    0xc763_4d81_f437_2ddf,
+    0xffff_ffff_ffff_ffff,
+    0xffff_ffff_ffff_ffff,
+    0xffff_ffff_ffff_ffff,
+];
+const B384: U384 = [
+    0x2a85_c8ed_d3ec_2aef,
+    0xc656_398d_8a2e_d19d,
+    0x0314_088f_5013_875a,
+    0x181d_9c6e_fe81_4112,
+    0x988e_056b_e3f8_2d19,
+    0xb331_2fa7_e23e_e7e4,
+];
+const GX384: U384 = [
+    0x3a54_5e38_7276_0ab7,
+    0x5502_f25d_bf55_296c,
+    0x59f7_41e0_8254_2a38,
+    0x6e1d_3b62_8ba7_9b98,
+    0x8eb1_c71e_f320_ad74,
+    0xaa87_ca22_be8b_0537,
+];
+const GY384: U384 = [
+    0x7a43_1d7c_90ea_0e5f,
+    0x0a60_b1ce_1d7e_819d,
+    0xe9da_3113_b5f0_b8c0,
+    0xf8f4_1dbd_289a_147c,
+    0x5d9e_98bf_9292_dc29,
+    0x3617_de4a_9626_2c6f,
+];
+
+fn u384_from_be(bytes: &[u8; 48]) -> U384 {
+    let mut limbs = [0u64; 6];
+    for index in 0..6 {
+        let offset = 48 - (index + 1) * 8;
+        limbs[index] = u64::from_be_bytes(bytes[offset..offset + 8].try_into().unwrap());
+    }
+    limbs
+}
+
+fn u384_to_be(value: U384) -> [u8; 48] {
+    let mut out = [0u8; 48];
+    for index in 0..6 {
+        let offset = 48 - (index + 1) * 8;
+        out[offset..offset + 8].copy_from_slice(&value[index].to_be_bytes());
+    }
+    out
+}
+
+fn cmp384(a: U384, b: U384) -> i8 {
+    for index in (0..6).rev() {
+        if a[index] > b[index] {
+            return 1;
+        }
+        if a[index] < b[index] {
+            return -1;
+        }
+    }
+    0
+}
+
+fn add384(a: U384, b: U384) -> (U384, bool) {
+    let mut out = [0u64; 6];
+    let mut carry = 0u128;
+    for index in 0..6 {
+        let sum = a[index] as u128 + b[index] as u128 + carry;
+        out[index] = sum as u64;
+        carry = sum >> 64;
+    }
+    (out, carry != 0)
+}
+
+fn sub384(a: U384, b: U384) -> (U384, bool) {
+    let mut out = [0u64; 6];
+    let mut borrow = 0u64;
+    for index in 0..6 {
+        let (value, b1) = a[index].overflowing_sub(b[index]);
+        let (value, b2) = value.overflowing_sub(borrow);
+        out[index] = value;
+        borrow = b1 as u64 + b2 as u64;
+    }
+    (out, borrow != 0)
+}
+
+fn add_mod384(a: U384, b: U384, modulus: U384) -> U384 {
+    let (sum, carry) = add384(a, b);
+    if carry || cmp384(sum, modulus) >= 0 {
+        sub384(sum, modulus).0
+    } else {
+        sum
+    }
+}
+
+fn sub_mod384(a: U384, b: U384, modulus: U384) -> U384 {
+    let (difference, borrow) = sub384(a, b);
+    if borrow {
+        add384(difference, modulus).0
+    } else {
+        difference
+    }
+}
+
+fn mul_wide384(a: U384, b: U384) -> [u64; 12] {
+    let mut out = [0u64; 12];
+    for i in 0..6 {
+        let mut carry = 0u128;
+        for j in 0..6 {
+            let sum = out[i + j] as u128 + a[i] as u128 * b[j] as u128 + carry;
+            out[i + j] = sum as u64;
+            carry = sum >> 64;
+        }
+        let mut k = i + 6;
+        while carry != 0 && k < 12 {
+            let sum = out[k] as u128 + carry;
+            out[k] = sum as u64;
+            carry = sum >> 64;
+            k += 1;
+        }
+    }
+    out
+}
+
+fn rem_wide384(wide: &[u64; 12], modulus: U384) -> U384 {
+    let mut rem = ZERO384;
+    for bit in (0..768).rev() {
+        let carry = rem[5] >> 63;
+        rem[5] = (rem[5] << 1) | (rem[4] >> 63);
+        rem[4] = (rem[4] << 1) | (rem[3] >> 63);
+        rem[3] = (rem[3] << 1) | (rem[2] >> 63);
+        rem[2] = (rem[2] << 1) | (rem[1] >> 63);
+        rem[1] = (rem[1] << 1) | (rem[0] >> 63);
+        rem[0] <<= 1;
+        rem[0] |= (wide[bit / 64] >> (bit % 64)) & 1;
+        if carry != 0 || cmp384(rem, modulus) >= 0 {
+            rem = sub384(rem, modulus).0;
+        }
+    }
+    rem
+}
+
+fn mul_mod384(a: U384, b: U384, modulus: U384) -> U384 {
+    rem_wide384(&mul_wide384(a, b), modulus)
+}
+
+fn pow_mod384(base: U384, exponent: U384, modulus: U384) -> U384 {
+    let mut result = ONE384;
+    for bit in (0..384).rev() {
+        result = mul_mod384(result, result, modulus);
+        if (exponent[bit / 64] >> (bit % 64)) & 1 != 0 {
+            result = mul_mod384(result, base, modulus);
+        }
+    }
+    result
+}
+
+fn fe384_add(a: U384, b: U384) -> U384 {
+    add_mod384(a, b, P384)
+}
+fn fe384_sub(a: U384, b: U384) -> U384 {
+    sub_mod384(a, b, P384)
+}
+fn fe384_mul(a: U384, b: U384) -> U384 {
+    mul_mod384(a, b, P384)
+}
+fn fe384_sq(a: U384) -> U384 {
+    fe384_mul(a, a)
+}
+fn fe384_inv(a: U384) -> U384 {
+    pow_mod384(a, P384_MINUS_2, P384)
+}
+
+fn double384(value: U384) -> U384 {
+    fe384_add(value, value)
+}
+
+fn p384_on_curve(x: U384, y: U384) -> bool {
+    if cmp384(x, P384) >= 0 || cmp384(y, P384) >= 0 {
+        return false;
+    }
+    let left = fe384_sq(y);
+    let x2 = fe384_sq(x);
+    let x3 = fe384_mul(x2, x);
+    let three_x = fe384_add(double384(x), x);
+    let rhs = fe384_add(fe384_sub(x3, three_x), B384);
+    left == rhs
+}
+
+#[derive(Clone, Copy)]
+struct Jacobian384 {
+    x: U384,
+    y: U384,
+    z: U384,
+}
+
+impl Jacobian384 {
+    const INFINITY: Jacobian384 = Jacobian384 {
+        x: ZERO384,
+        y: ZERO384,
+        z: ZERO384,
+    };
+
+    fn point(x: U384, y: U384) -> Self {
+        Jacobian384 { x, y, z: ONE384 }
+    }
+
+    fn is_infinity(&self) -> bool {
+        self.z == ZERO384
+    }
+
+    fn double(self) -> Self {
+        if self.is_infinity() || self.y == ZERO384 {
+            return Jacobian384::INFINITY;
+        }
+        let z2 = fe384_sq(self.z);
+        let y2 = fe384_sq(self.y);
+        let y4 = fe384_sq(y2);
+        let xy2 = fe384_mul(self.x, y2);
+        let s = double384(double384(xy2));
+        let m = fe384_mul(fe384_sub(self.x, z2), fe384_add(self.x, z2));
+        let m = fe384_add(double384(m), m);
+        let x3 = fe384_sub(fe384_sq(m), double384(s));
+        let eight_y4 = double384(double384(double384(y4)));
+        let y3 = fe384_sub(fe384_mul(m, fe384_sub(s, x3)), eight_y4);
+        let z3 = double384(fe384_mul(self.y, self.z));
+        Jacobian384 {
+            x: x3,
+            y: y3,
+            z: z3,
+        }
+    }
+
+    fn add(self, other: Self) -> Self {
+        if self.is_infinity() {
+            return other;
+        }
+        if other.is_infinity() {
+            return self;
+        }
+        let z1z1 = fe384_sq(self.z);
+        let z2z2 = fe384_sq(other.z);
+        let u1 = fe384_mul(self.x, z2z2);
+        let u2 = fe384_mul(other.x, z1z1);
+        let s1 = fe384_mul(self.y, fe384_mul(other.z, z2z2));
+        let s2 = fe384_mul(other.y, fe384_mul(self.z, z1z1));
+        if u1 == u2 {
+            if s1 == s2 {
+                return self.double();
+            }
+            return Jacobian384::INFINITY;
+        }
+        let h = fe384_sub(u2, u1);
+        let i = fe384_sq(double384(h));
+        let j = fe384_mul(h, i);
+        let r = double384(fe384_sub(s2, s1));
+        let v = fe384_mul(u1, i);
+        let x3 = fe384_sub(fe384_sub(fe384_sq(r), j), double384(v));
+        let y3 = fe384_sub(
+            fe384_mul(r, fe384_sub(v, x3)),
+            double384(fe384_mul(s1, j)),
+        );
+        let z3 = fe384_mul(
+            fe384_sub(fe384_sub(fe384_sq(fe384_add(self.z, other.z)), z1z1), z2z2),
+            h,
+        );
+        Jacobian384 {
+            x: x3,
+            y: y3,
+            z: z3,
+        }
+    }
+
+    fn scalar_mul(self, scalar: U384) -> Self {
+        let mut result = Jacobian384::INFINITY;
+        let mut addend = self;
+        for bit in 0..384 {
+            if (scalar[bit / 64] >> (bit % 64)) & 1 != 0 {
+                result = result.add(addend);
+            }
+            addend = addend.double();
+        }
+        result
+    }
+}
+
+fn parse_ecdsa_der_p384(signature: &[u8]) -> Option<(U384, U384)> {
+    fn length(input: &[u8]) -> Option<(usize, &[u8])> {
+        let &first = input.first()?;
+        if first < 0x80 {
+            return Some((first as usize, &input[1..]));
+        }
+        let count = (first & 0x7f) as usize;
+        if count == 0 || count > 2 || input.len() < 1 + count {
+            return None;
+        }
+        if input[1] == 0 {
+            return None;
+        }
+        let mut value = 0usize;
+        for &byte in &input[1..1 + count] {
+            value = (value << 8) | byte as usize;
+        }
+        if value < 0x80 {
+            return None;
+        }
+        Some((value, &input[1 + count..]))
+    }
+    fn integer(input: &[u8]) -> Option<(U384, &[u8])> {
+        if input.first() != Some(&0x02) {
+            return None;
+        }
+        let (len, rest) = length(&input[1..])?;
+        if len == 0 || rest.len() < len {
+            return None;
+        }
+        let raw = &rest[..len];
+        if raw[0] & 0x80 != 0 {
+            return None;
+        }
+        let mut value = raw;
+        while value.len() > 1 && value[0] == 0 {
+            value = &value[1..];
+        }
+        if value.len() > 48 {
+            return None;
+        }
+        let mut padded = [0u8; 48];
+        padded[48 - value.len()..].copy_from_slice(value);
+        Some((u384_from_be(&padded), &rest[len..]))
+    }
+    if signature.first() != Some(&0x30) {
+        return None;
+    }
+    let (len, rest) = length(&signature[1..])?;
+    if rest.len() != len {
+        return None;
+    }
+    let (r, rest) = integer(rest)?;
+    let (s, rest) = integer(rest)?;
+    if !rest.is_empty() {
+        return None;
+    }
+    Some((r, s))
+}
+
+fn verify_ecdsa_p384_digest(
+    x: &[u8; 48],
+    y: &[u8; 48],
+    hash: Hash,
+    message: &[u8],
+    signature: &[u8],
+) -> bool {
+    let public = u384_from_be(x);
+    let public_y = u384_from_be(y);
+    if !p384_on_curve(public, public_y) {
+        return false;
+    }
+    let Some((r, s)) = parse_ecdsa_der_p384(signature) else {
+        return false;
+    };
+    if r == ZERO384 || s == ZERO384 || cmp384(r, N384) >= 0 || cmp384(s, N384) >= 0 {
+        return false;
+    }
+    let digest_bytes = digest(hash, message);
+    let mut z_bytes = [0u8; 48];
+    let take = digest_bytes.len().min(48);
+    z_bytes[..take].copy_from_slice(&digest_bytes[..take]);
+    let z = u384_from_be(&z_bytes);
+    let z = if cmp384(z, N384) >= 0 {
+        sub384(z, N384).0
+    } else {
+        z
+    };
+    let w = pow_mod384(s, N384_MINUS_2, N384);
+    let u1 = mul_mod384(z, w, N384);
+    let u2 = mul_mod384(r, w, N384);
+    let g = Jacobian384::point(GX384, GY384);
+    let q = Jacobian384::point(public, public_y);
+    let sum = g.scalar_mul(u1).add(q.scalar_mul(u2));
+    if sum.is_infinity() {
+        return false;
+    }
+    let z_inv = fe384_inv(sum.z);
+    let z_inv2 = fe384_sq(z_inv);
+    let affine_x = fe384_mul(sum.x, z_inv2);
+    let x_mod_n = if cmp384(affine_x, N384) >= 0 {
+        sub384(affine_x, N384).0
+    } else {
+        affine_x
+    };
+    x_mod_n == r
+}
+
+fn verify_ecdsa_p384(
+    key: &PublicKey,
+    hash: Hash,
+    message: &[u8],
+    signature: &[u8],
+) -> bool {
+    let PublicKey::EcP384 { x, y } = key else {
+        return false;
+    };
+    verify_ecdsa_p384_digest(x, y, hash, message, signature)
+}
+
+// ---------------------------------------------------------------------------
 // SPKI helpers and TLS signature schemes.
 // ---------------------------------------------------------------------------
 
@@ -997,6 +1438,22 @@ pub fn p256_from_point(point: &[u8]) -> Result<PublicKey, Error> {
         return Err(Error::BadKey);
     }
     Ok(PublicKey::EcP256 { x, y })
+}
+
+pub fn p384_from_point(point: &[u8]) -> Result<PublicKey, Error> {
+    if point.len() != 97 || point[0] != 0x04 {
+        return Err(Error::BadKey);
+    }
+    let mut x = [0u8; 48];
+    let mut y = [0u8; 48];
+    x.copy_from_slice(&point[1..49]);
+    y.copy_from_slice(&point[49..97]);
+    let xi = u384_from_be(&x);
+    let yi = u384_from_be(&y);
+    if !p384_on_curve(xi, yi) {
+        return Err(Error::BadKey);
+    }
+    Ok(PublicKey::EcP384 { x, y })
 }
 
 fn p256_scalar(bytes: &[u8; 32]) -> Result<U256, Error> {
@@ -1087,6 +1544,9 @@ pub fn verify_tls(key: &PublicKey, scheme: u16, message: &[u8], signature: &[u8]
         (0x0403, PublicKey::EcP256 { .. }) => {
             verify_ecdsa_p256(key, Hash::Sha256, message, signature)
         }
+        (0x0503, PublicKey::EcP384 { .. }) => {
+            verify_ecdsa_p384(key, Hash::Sha384, message, signature)
+        }
         (0x0804, PublicKey::Rsa { .. }) => verify_pss(key, Hash::Sha256, message, signature, Some(32)),
         (0x0805, PublicKey::Rsa { .. }) => verify_pss(key, Hash::Sha384, message, signature, Some(48)),
         (0x0806, PublicKey::Rsa { .. }) => verify_pss(key, Hash::Sha512, message, signature, Some(64)),
@@ -1110,6 +1570,7 @@ pub fn verify_x509_rsa_pkcs1(
 pub fn verify_x509_ecdsa(key: &PublicKey, hash: Hash, message: &[u8], signature: &[u8]) -> bool {
     match key {
         PublicKey::EcP256 { .. } => verify_ecdsa_p256(key, hash, message, signature),
+        PublicKey::EcP384 { .. } => verify_ecdsa_p384(key, hash, message, signature),
         _ => false,
     }
 }

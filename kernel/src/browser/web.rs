@@ -12,12 +12,14 @@
 //! plain HTTP. An authentic revoked answer refuses the page; no URL, an https
 //! URL, a timeout and any unverifiable response are logged as `OCSP SOFT-FAIL`
 //! and the page proceeds, so public HTTPS stays usable when revocation data is
-//! unavailable.
+//! unavailable. When OCSP gives no good answer, it then tries the leaf's first
+//! `http://` CRL Distribution Point with the same bounded soft-fail policy; a
+//! valid CRL that lists the leaf refuses the page.
 
 use super::address::{self, Target};
 use super::local::HttpRequest;
 use super::trust_store;
-use super::{html, http, image, js, netwire, revocation, tcp, text, tls};
+use super::{html, http, image, js, netwire, pk, revocation, tcp, text, tls};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
@@ -25,6 +27,8 @@ pub const ARP_BUDGET_MS: u64 = 1_500;
 pub const FETCH_BUDGET_MS: u64 = 10_000;
 pub const OCSP_BUDGET_MS: u64 = 2_500;
 pub const OCSP_ARP_BUDGET_MS: u64 = 750;
+pub const CRL_BUDGET_MS: u64 = 2_500;
+pub const CRL_ARP_BUDGET_MS: u64 = 750;
 pub const MAX_TEXT: usize = 16 * 1024;
 pub const MAX_IMAGES: usize = 4;
 pub const IMAGE_BUDGET_MS: u64 = 5_000;
@@ -136,6 +140,43 @@ fn fetch_ocsp_body(
     Ok(parsed.body)
 }
 
+/// Fetch one CRL over plain HTTP. Only a 200 response with a bounded non-empty
+/// body is returned; every other condition is an error the caller soft-fails.
+fn fetch_crl_body(url: &str, local_port: u16) -> Result<Vec<u8>, &'static str> {
+    let target = revocation::parse_crl_url(url)?;
+    let peer = netwire::resolve(&target.host).map_err(|_| "CRL distribution point host did not resolve")?;
+    let next_hop = crate::net::route(peer);
+    let Some(mac) = crate::net::resolve(next_hop, CRL_ARP_BUDGET_MS) else {
+        return Err("CRL distribution point next hop did not answer ARP");
+    };
+    let mut wire = netwire::KernelWire::new(peer, mac);
+    let request_bytes = revocation::crl_http_request(&target);
+    let max = http::MAX_HEAD + revocation::MAX_CRL_BYTES + 4096;
+    let stop = |bytes: &[u8]| http::is_complete(bytes) || bytes.len() >= max;
+    let response = tcp::get(
+        &mut wire,
+        peer,
+        target.port,
+        local_port.wrapping_add(2),
+        &request_bytes,
+        CRL_BUDGET_MS,
+        &stop,
+    )
+    .map_err(|_| "CRL distribution point TCP request failed")?;
+    let parsed = http::parse(&response)
+        .map_err(|_| "CRL distribution point returned a malformed HTTP answer")?;
+    if parsed.status != 200 {
+        return Err("CRL distribution point returned a non-200 HTTP status");
+    }
+    if parsed.truncated || parsed.body.len() > revocation::MAX_CRL_BYTES {
+        return Err("CRL response is larger than this browser accepts");
+    }
+    if parsed.body.is_empty() {
+        return Err("CRL response body is empty");
+    }
+    Ok(parsed.body)
+}
+
 /// Fetch one HTTPS URL and return its parsed HTTP response. This is the shared
 /// path for the page and for each image resource; every connection runs the
 /// same DNS, ARP, TCP, TLS, certificate and OCSP checks.
@@ -178,10 +219,21 @@ fn fetch_response(request: &HttpRequest, budget_ms: u64) -> Result<http::Respons
     client
         .connect(&mut connection, Some(now.unix()), trust_store::ROOTS)
         .map_err(|error| String::from(error.text()))?;
+    if let Some(server) = client.verified_server() {
+        let key = match &server.public_key {
+            pk::PublicKey::EcP384 { .. } => "ECDSA P-384",
+            pk::PublicKey::EcP256 { .. } => "ECDSA P-256",
+            pk::PublicKey::Rsa { .. } => "RSA",
+            pk::PublicKey::Ed25519(_) => "Ed25519",
+        };
+        crate::kprintln!("[web ] TLS leaf key {}", key);
+    }
 
+    let mut ocsp_good = false;
     match client.revocation_outcome() {
         tls::RevocationOutcome::StapleGood => {
             crate::kprintln!("[web ] OCSP stapled good");
+            ocsp_good = true;
         }
         tls::RevocationOutcome::StapleUnknown => {
             crate::kprintln!("[web ] OCSP SOFT-FAIL: stapled response says unknown");
@@ -207,6 +259,7 @@ fn fetch_response(request: &HttpRequest, budget_ms: u64) -> Result<http::Respons
                         match verification {
                             Ok(revocation::RevocationStatus::Good) => {
                                 crate::kprintln!("[web ] OCSP fetched good");
+                                ocsp_good = true;
                             }
                             Ok(revocation::RevocationStatus::Unknown) => {
                                 crate::kprintln!("[web ] OCSP SOFT-FAIL: fetched responder says unknown");
@@ -225,6 +278,41 @@ fn fetch_response(request: &HttpRequest, budget_ms: u64) -> Result<http::Respons
                     }
                 },
             }
+        }
+    }
+    if !ocsp_good {
+        let crl_url = client
+            .verified_server()
+            .and_then(|server| server.crl_urls.first().cloned());
+        match crl_url {
+            None => crate::kprintln!("[web ] CRL SOFT-FAIL: no CRL distribution point"),
+            Some(url) => match fetch_crl_body(&url, local_port) {
+                Err(reason) => crate::kprintln!("[web ] CRL SOFT-FAIL: {}", reason),
+                Ok(body) => {
+                    let verification = match client.verified_server() {
+                        Some(server) => revocation::verify_crl_response(&body, server, now.unix()),
+                        None => Err(revocation::CrlError::MalformedCrl),
+                    };
+                    match verification {
+                        Ok(revocation::RevocationStatus::Good) => {
+                            crate::kprintln!("[web ] CRL fetched good");
+                        }
+                        Ok(revocation::RevocationStatus::Revoked { .. }) => {
+                            connection.close();
+                            return Err(String::from(
+                                "TLS: the server certificate has been revoked (CRL)",
+                            ));
+                        }
+                        Ok(revocation::RevocationStatus::Unknown) => {
+                            crate::kprintln!("[web ] CRL SOFT-FAIL: CRL status is unknown");
+                        }
+                        Err(error) => crate::kprintln!(
+                            "[web ] CRL SOFT-FAIL: fetched CRL rejected: {}",
+                            error.text()
+                        ),
+                    }
+                }
+            },
         }
     }
     let max = http::MAX_HEAD + http::MAX_BODY + 1024;
