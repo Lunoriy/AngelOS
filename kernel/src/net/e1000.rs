@@ -1,10 +1,17 @@
-//! ANGEL NET E1000 — Intel 82540EM (and QEMU's `e1000`) driver.
+//! ANGEL NET E1000 — Intel 82540EM (QEMU `e1000`) and e1000e driver.
 //!
 //! Polled, interrupt-free and single-owner. `init` maps BAR0 uncached, enables
 //! memory space and bus mastering, resets the controller, programs the receive
 //! and transmit descriptor rings and brings the link up. Every interrupt source
 //! stays masked: the stack drains the receive ring from [`receive`], which the
 //! shell and the boot self-test call. Nothing here runs from an interrupt.
+//!
+//! The register sequence, legacy descriptor layout and MAC resolution live in
+//! [`super::e1000_ring`], shared by the legacy e1000 (82540/82544/82545) and
+//! e1000e (82574L, 82567, 82579, I217/I218/I219) generations. The e1000e
+//! generation requires `RAH.AV` for the RAL/RAH address, falls back to EEPROM
+//! words 0..2, keeps `RCTL.DTYP` at zero for legacy descriptors and waits
+//! longer for PHY auto-negotiation.
 //!
 //! Descriptor storage and packet buffers live in one fixed BSS arena. The kernel
 //! identity-maps its image, so the address handed to the device is also the
@@ -14,86 +21,49 @@
 use core::ptr;
 use core::sync::atomic::{fence, Ordering};
 
+use super::e1000_ring::{self as ring, Generation};
 use super::ethernet::Mac;
+use super::nic;
 use super::packet::{Packet, MAX_FRAME};
+use super::regs::{MmioBus, RegisterBus};
 use crate::paging;
 use crate::pci;
 use crate::sync::SpinLock;
 
-pub const VENDOR_INTEL: u16 = 0x8086;
-/// 82540EM (QEMU `e1000`), 82544, 82545, 82574 and the ICH9 LEM.
+pub const VENDOR_INTEL: u16 = nic::VENDOR_INTEL;
+/// Legacy 82540EM (QEMU `e1000`), 82544, 82545 plus the e1000e IDs the old
+/// driver accepted. `net::nic::NIC_TABLE` is the full selection table now.
 pub const SUPPORTED: [u16; 5] = [0x100E, 0x100F, 0x100C, 0x10D3, 0x153A];
-pub const MMIO_BYTES: usize = 128 * 1024;
-pub const RX_COUNT: usize = 32;
-pub const TX_COUNT: usize = 8;
-pub const BUFFER_BYTES: usize = 2048;
+pub const MMIO_BYTES: usize = ring::MMIO_BYTES;
+pub const RX_COUNT: usize = ring::RX_COUNT;
+pub const TX_COUNT: usize = ring::TX_COUNT;
+pub const BUFFER_BYTES: usize = ring::BUFFER_BYTES;
 /// Hard limit for one frame: 1514 bytes plus the local guard margin.
-pub const FRAME_MAX: usize = 1514;
+pub const FRAME_MAX: usize = ring::FRAME_MAX;
 /// Used only when the controller reports an unusable factory address.
-pub const FALLBACK_MAC: Mac = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
-
-const CTRL: u32 = 0x0000;
-const STATUS: u32 = 0x0008;
-const ICR: u32 = 0x00C0;
-const IMS: u32 = 0x00D0;
-const RCTL: u32 = 0x0100;
-const TCTL: u32 = 0x0400;
-const TIPG: u32 = 0x0410;
-const RDBAL: u32 = 0x2800;
-const RDBAH: u32 = 0x2804;
-const RDLEN: u32 = 0x2808;
-const RDH: u32 = 0x2810;
-const RDT: u32 = 0x2818;
-const TDBAL: u32 = 0x3800;
-const TDBAH: u32 = 0x3804;
-const TDLEN: u32 = 0x3808;
-const TDH: u32 = 0x3810;
-const TDT: u32 = 0x3818;
-const MTA: u32 = 0x5200;
-const RAL0: u32 = 0x5400;
-const RAH0: u32 = 0x5404;
-
-const CTRL_SLU: u32 = 1 << 6;
-const CTRL_RST: u32 = 1 << 26;
-const STATUS_LU: u32 = 1 << 1;
-const RCTL_EN: u32 = 1 << 1;
-const RCTL_BAM: u32 = 1 << 15;
-const RCTL_SECRC: u32 = 1 << 26;
-const TCTL_EN: u32 = 1 << 1;
-const TCTL_PSP: u32 = 1 << 3;
-const TCTL_CT: u32 = 0x10 << 4;
-const TCTL_COLD: u32 = 0x40 << 12;
-const RAH_AV: u32 = 1 << 31;
-
-const DESC_BYTES: usize = 16;
-const RX_STATUS_DD: u8 = 0x01;
-const RX_STATUS_EOP: u8 = 0x02;
-const TX_CMD_EOP: u8 = 0x01;
-const TX_CMD_IFCS: u8 = 0x02;
-const TX_CMD_RS: u8 = 0x08;
-const TX_STATUS_DD: u8 = 0x01;
+pub const FALLBACK_MAC: Mac = nic::FALLBACK_MAC;
 
 #[repr(align(4096))]
-struct RxRing([[u8; DESC_BYTES]; RX_COUNT]);
+struct RxRing([[u8; ring::DESC_BYTES]; RX_COUNT]);
 #[repr(align(4096))]
-struct TxRing([[u8; DESC_BYTES]; TX_COUNT]);
+struct TxRing([[u8; ring::DESC_BYTES]; TX_COUNT]);
 #[repr(align(4096))]
 struct RxPool([[u8; BUFFER_BYTES]; RX_COUNT]);
 #[repr(align(4096))]
 struct TxPool([[u8; BUFFER_BYTES]; TX_COUNT]);
 
-static mut RX_RING: RxRing = RxRing([[0; DESC_BYTES]; RX_COUNT]);
-static mut TX_RING: TxRing = TxRing([[0; DESC_BYTES]; TX_COUNT]);
+static mut RX_RING: RxRing = RxRing([[0; ring::DESC_BYTES]; RX_COUNT]);
+static mut TX_RING: TxRing = TxRing([[0; ring::DESC_BYTES]; TX_COUNT]);
 static mut RX_POOL: RxPool = RxPool([[0; BUFFER_BYTES]; RX_COUNT]);
 static mut TX_POOL: TxPool = TxPool([[0; BUFFER_BYTES]; TX_COUNT]);
 
-fn rx_ring() -> &'static mut [[u8; DESC_BYTES]; RX_COUNT] {
+fn rx_ring() -> &'static mut [[u8; ring::DESC_BYTES]; RX_COUNT] {
     // SAFETY: the ring is a fixed BSS object with a stable address; every access
     // happens while `STATE` is held, so there is exactly one owner.
     unsafe { &mut (*ptr::addr_of_mut!(RX_RING)).0 }
 }
 
-fn tx_ring() -> &'static mut [[u8; DESC_BYTES]; TX_COUNT] {
+fn tx_ring() -> &'static mut [[u8; ring::DESC_BYTES]; TX_COUNT] {
     // SAFETY: as above; the transmit ring has the same single-owner rule.
     unsafe { &mut (*ptr::addr_of_mut!(TX_RING)).0 }
 }
@@ -113,6 +83,7 @@ struct State {
     bar: u64,
     mac: Mac,
     link: bool,
+    generation: Generation,
     rx_next: usize,
     tx_next: usize,
     rx_frames: u64,
@@ -130,6 +101,7 @@ static STATE: SpinLock<State> = SpinLock::new(State {
     bar: 0,
     mac: [0; 6],
     link: false,
+    generation: Generation::E1000,
     rx_next: 0,
     tx_next: 0,
     rx_frames: 0,
@@ -174,51 +146,25 @@ pub struct Stats {
     pub tx_timeouts: u64,
 }
 
-// SAFETY: BAR0 is mapped writable, uncached and identity-mapped by `init`; each
-// offset below is a documented register inside the 128 KiB window. `STATE`
-// serialises access, and volatile keeps the compiler from folding the reads.
-unsafe fn read32(bar: u64, register: u32) -> u32 {
-    unsafe { ptr::read_volatile((bar + register as u64) as *const u32) }
-}
-
-unsafe fn write32(bar: u64, register: u32, value: u32) {
-    // SAFETY: see `read32`; the register window is mapped and owned by this
-    // driver once `init` returns.
-    unsafe { ptr::write_volatile((bar + register as u64) as *mut u32, value) }
-}
-
-fn descriptor_address(bytes: &[u8; DESC_BYTES]) -> u64 {
-    let mut raw = [0u8; 8];
-    raw.copy_from_slice(&bytes[0..8]);
-    u64::from_le_bytes(raw)
-}
-
-fn set_descriptor_address(bytes: &mut [u8; DESC_BYTES], address: u64) {
-    bytes[0..8].copy_from_slice(&address.to_le_bytes());
-}
-
-unsafe fn descriptor_u16(bytes: &[u8; DESC_BYTES], offset: usize) -> u16 {
-    // SAFETY: the device writes these words by DMA; a volatile read observes the
-    // status word the driver just checked instead of a cached copy.
+/// SAFETY: the device writes status and length words by DMA; volatile reads
+/// observe the live values instead of cached copies.
+unsafe fn descriptor_u16(bytes: &[u8; ring::DESC_BYTES], offset: usize) -> u16 {
     unsafe { ptr::read_volatile(ptr::addr_of!(bytes[offset]).cast::<u16>()) }
 }
 
-unsafe fn descriptor_u8(bytes: &[u8; DESC_BYTES], offset: usize) -> u8 {
-    // SAFETY: as above; the offset is inside the 16-byte descriptor.
+unsafe fn descriptor_u8(bytes: &[u8; ring::DESC_BYTES], offset: usize) -> u8 {
+    // SAFETY: offset is inside the 16-byte descriptor and the word is updated
+    // by the device.
     unsafe { ptr::read_volatile(ptr::addr_of!(bytes[offset])) }
 }
 
-unsafe fn set_descriptor_u8(bytes: &mut [u8; DESC_BYTES], offset: usize, value: u8) {
+unsafe fn set_descriptor_u8(bytes: &mut [u8; ring::DESC_BYTES], offset: usize, value: u8) {
     // SAFETY: the CPU owns the descriptor here; the write is a normal store into
     // the 16-byte descriptor, followed by a fence before the doorbell.
     unsafe { ptr::write_volatile(ptr::addr_of_mut!(bytes[offset]), value) };
 }
 
-fn valid_mac(mac: &Mac) -> bool {
-    mac != &[0; 6] && mac != &[0xFF; 6] && mac[0] & 0x01 == 0
-}
-
-/// Find a supported controller in the read-only PCI table.
+/// Find a supported Intel controller in the read-only PCI table (legacy IDs).
 pub fn find() -> Option<pci::Device> {
     for index in 0..pci::MAX_DEVICES {
         let device = pci::device(index)?;
@@ -233,90 +179,40 @@ pub fn find() -> Option<pci::Device> {
     None
 }
 
-fn reset(bar: u64) -> bool {
-    // SAFETY: registers are mapped and owned by this driver.
-    unsafe { write32(bar, CTRL, read32(bar, CTRL) | CTRL_RST) };
-    let deadline = super::now_ms().saturating_add(100);
-    while super::now_ms() < deadline {
-        // SAFETY: as above.
-        if unsafe { read32(bar, CTRL) } & CTRL_RST == 0 {
-            return true;
-        }
-        core::hint::spin_loop();
-    }
-    false
-}
-
-fn program_filter(bar: u64, mac: Mac) {
-    let low = u32::from_le_bytes([mac[0], mac[1], mac[2], mac[3]]);
-    let high = RAH_AV | mac[4] as u32 | ((mac[5] as u32) << 8);
-    // SAFETY: registers inside the mapped window; called once, before RX/TX
-    // enable, with `STATE` held.
-    unsafe {
-        write32(bar, RAL0, low);
-        write32(bar, RAH0, high);
-        let mut index = 0u32;
-        while index < 128 {
-            write32(bar, MTA + index * 4, 0);
-            index += 1;
-        }
-    }
-}
-
-fn program_receive(bar: u64) {
+fn program_receive(bus: &dyn RegisterBus) {
     let ring = rx_ring();
     let pool = rx_pool();
     for (index, descriptor) in ring.iter_mut().enumerate() {
-        let address = pool[index].as_ptr() as u64;
-        set_descriptor_address(descriptor, address);
-        descriptor[8..12].fill(0);
-        descriptor[12] = 0;
-        descriptor[13] = 0;
+        ring::prepare_rx_descriptor(descriptor, pool[index].as_ptr() as u64);
     }
     let base = ring.as_ptr() as u64;
-    let bytes = (RX_COUNT * DESC_BYTES) as u32;
-    // SAFETY: registers inside the mapped window; the ring and buffers are BSS
-    // storage whose physical address is their virtual address.
-    unsafe {
-        write32(bar, RDBAL, base as u32);
-        write32(bar, RDBAH, (base >> 32) as u32);
-        write32(bar, RDLEN, bytes);
-        write32(bar, RDH, 0);
-        write32(bar, RDT, RX_COUNT as u32 - 1);
-        write32(bar, RCTL, RCTL_EN | RCTL_BAM | RCTL_SECRC);
-    }
+    let bytes = (RX_COUNT * ring::DESC_BYTES) as u32;
+    let _ = e1000_ring_program_rx(bus, base, bytes);
     fence(Ordering::SeqCst);
 }
 
-fn program_transmit(bar: u64) {
+fn e1000_ring_program_rx(bus: &dyn RegisterBus, base: u64, bytes: u32) -> bool {
+    ring::program_receive_registers(bus, base, bytes, RX_COUNT)
+}
+
+fn program_transmit(bus: &dyn RegisterBus) {
     let ring = tx_ring();
     let pool = tx_pool();
     for (index, descriptor) in ring.iter_mut().enumerate() {
-        set_descriptor_address(descriptor, pool[index].as_ptr() as u64);
-        descriptor[8..12].fill(0);
-        descriptor[12] = 0;
-        descriptor[13] = 0;
+        let address = pool[index].as_ptr() as u64;
+        descriptor[0..8].copy_from_slice(&address.to_le_bytes());
+        descriptor[8..16].fill(0);
     }
     let base = ring.as_ptr() as u64;
-    let bytes = (TX_COUNT * DESC_BYTES) as u32;
-    // SAFETY: as in `program_receive`.
-    unsafe {
-        write32(bar, TDBAL, base as u32);
-        write32(bar, TDBAH, (base >> 32) as u32);
-        write32(bar, TDLEN, bytes);
-        write32(bar, TDH, 0);
-        write32(bar, TDT, 0);
-        write32(bar, TIPG, 10 | (8 << 10) | (6 << 20));
-        write32(bar, TCTL, TCTL_EN | TCTL_PSP | TCTL_CT | TCTL_COLD);
-    }
+    let bytes = (TX_COUNT * ring::DESC_BYTES) as u32;
+    let _ = ring::program_transmit_registers(bus, base, bytes, TX_COUNT);
     fence(Ordering::SeqCst);
 }
 
-fn link_up(bar: u64, timeout_ms: u64) -> bool {
+fn link_up(bus: &dyn RegisterBus, timeout_ms: u64) -> bool {
     let deadline = super::now_ms().saturating_add(timeout_ms);
     loop {
-        // SAFETY: register inside the mapped window.
-        if unsafe { read32(bar, STATUS) } & STATUS_LU != 0 {
+        if ring::link_up(bus) {
             return true;
         }
         if super::now_ms() >= deadline {
@@ -326,8 +222,17 @@ fn link_up(bar: u64, timeout_ms: u64) -> bool {
     }
 }
 
-/// Bring one controller up. Errors are returned in the report; nothing is fatal.
+/// Bring one legacy e1000 controller up.
 pub fn init(device: &pci::Device) -> Report {
+    init_kind(device, Generation::E1000)
+}
+
+/// Bring one e1000e controller (82574L, ICH/PCH/I217/I218/I219) up.
+pub fn init_e1000e(device: &pci::Device) -> Report {
+    init_kind(device, Generation::E1000E)
+}
+
+fn init_kind(device: &pci::Device, generation: Generation) -> Report {
     let mut report = Report {
         found: true,
         ready: false,
@@ -364,35 +269,39 @@ pub fn init(device: &pci::Device) -> Report {
         report.error = "PCI command register is not writable";
         return report;
     }
-    if !reset(bar) {
+    let bus = MmioBus::new(bar);
+    // Reset with a bounded wait; e1000e controllers take a little longer to
+    // release `CTRL.RST` after firmware hand-off.
+    ring::begin_reset(&bus);
+    let reset_deadline = super::now_ms().saturating_add(200);
+    let mut reset_ok = false;
+    loop {
+        if ring::reset_done(&bus) {
+            reset_ok = true;
+            break;
+        }
+        if super::now_ms() >= reset_deadline {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    if !reset_ok {
         report.error = "controller reset did not complete";
         return report;
     }
-    // A read of ICR acknowledges and clears any pending interrupt cause.
-    // SAFETY: register inside the mapped window.
-    unsafe {
-        let _ = read32(bar, ICR);
-        write32(bar, IMS, 0);
-    }
-    // SAFETY: registers inside the mapped window.
-    let low = unsafe { read32(bar, RAL0) };
-    let high = unsafe { read32(bar, RAH0) };
-    let mut mac = [0u8; 6];
-    mac[0] = low as u8;
-    mac[1] = (low >> 8) as u8;
-    mac[2] = (low >> 16) as u8;
-    mac[3] = (low >> 24) as u8;
-    mac[4] = high as u8;
-    mac[5] = (high >> 8) as u8;
-    if !valid_mac(&mac) {
-        mac = FALLBACK_MAC;
-    }
-    program_filter(bar, mac);
-    program_receive(bar);
-    program_transmit(bar);
-    // SAFETY: register inside the mapped window; SLU asks the PHY for link up.
-    unsafe { write32(bar, CTRL, read32(bar, CTRL) | CTRL_SLU) };
-    let link = link_up(bar, 500);
+    ring::mask_interrupts(&bus);
+    let mac = ring::read_mac(&bus, generation);
+    ring::program_filter(&bus, &mac);
+    program_receive(&bus);
+    program_transmit(&bus);
+    ring::set_link_up(&bus);
+    // e1000e needs more time for PHY auto-negotiation on real copper; QEMU
+    // reports link up at once, so its boot cost is unchanged.
+    let link_budget = match generation {
+        Generation::E1000 => 500,
+        Generation::E1000E => 1500,
+    };
+    let link = link_up(&bus, link_budget);
 
     {
         let mut state = STATE.lock();
@@ -400,8 +309,17 @@ pub fn init(device: &pci::Device) -> Report {
         state.bar = bar;
         state.mac = mac;
         state.link = link;
+        state.generation = generation;
         state.rx_next = 0;
         state.tx_next = 0;
+        state.rx_frames = 0;
+        state.rx_bytes = 0;
+        state.rx_dropped = 0;
+        state.rx_errors = 0;
+        state.tx_frames = 0;
+        state.tx_bytes = 0;
+        state.tx_errors = 0;
+        state.tx_timeouts = 0;
     }
     report.ready = true;
     report.mac = mac;
@@ -434,6 +352,11 @@ pub fn mac() -> Mac {
     STATE.lock().mac
 }
 
+/// Generation of the controller that is currently ready.
+pub fn generation() -> Generation {
+    STATE.lock().generation
+}
+
 /// Send one frame synchronously: the descriptor is reclaimed only after the
 /// device reports completion, or after a bounded wait that is counted.
 pub fn transmit(frame: &[u8]) -> bool {
@@ -452,20 +375,22 @@ pub fn transmit(frame: &[u8]) -> bool {
         buffer[..frame.len()].copy_from_slice(frame);
         let ring = tx_ring();
         let descriptor = &mut ring[index];
-        set_descriptor_address(descriptor, buffer.as_ptr() as u64);
-        descriptor[8..10].copy_from_slice(&(frame.len() as u16).to_le_bytes());
-        descriptor[10] = 0;
-        descriptor[11] = TX_CMD_EOP | TX_CMD_IFCS | TX_CMD_RS;
+        let address = buffer.as_ptr() as u64;
+        // Use the shared descriptor builder for the layout, then publish the
+        // status byte with a volatile clear so the device sees the hand-off.
+        let mut built = [0u8; ring::DESC_BYTES];
+        if !ring::prepare_tx_descriptor(&mut built, address, frame.len() as u16) {
+            return false;
+        }
+        descriptor.copy_from_slice(&built);
         // SAFETY: the descriptor is owned by the CPU until the doorbell below;
         // the volatile clear makes the status transition observable by the device.
         unsafe { set_descriptor_u8(descriptor, 12, 0) };
-        descriptor[13] = 0;
-        descriptor[14..16].copy_from_slice(&0u16.to_le_bytes());
     }
     fence(Ordering::SeqCst);
     // SAFETY: register inside the mapped window; the tail pointer publishes the
     // descriptor that was just filled.
-    unsafe { write32(bar, TDT, next as u32) };
+    MmioBus::new(bar).write32(ring::TDT, next as u32);
     state.tx_next = next;
 
     let deadline = super::now_ms().saturating_add(20);
@@ -477,7 +402,7 @@ pub fn transmit(frame: &[u8]) -> bool {
             // observes the completion instead of a cached value.
             unsafe { descriptor_u8(&ring[index], 12) }
         };
-        if status & TX_STATUS_DD != 0 {
+        if ring::tx_complete(status) {
             state.tx_frames += 1;
             state.tx_bytes += frame.len() as u64;
             return true;
@@ -514,13 +439,13 @@ pub fn receive(out: &mut Packet) -> Option<usize> {
             )
         }
     };
-    if status & RX_STATUS_DD == 0 {
+    if status & ring::RX_STATUS_DD == 0 {
         return None;
     }
-    let usable = status & RX_STATUS_EOP != 0 && errors == 0;
+    let usable = ring::rx_usable(status, errors);
     // The device-supplied length is clamped to the buffer that was posted; it is
     // never trusted to index the arena.
-    let amount = (length as usize).min(BUFFER_BYTES);
+    let amount = ring::rx_clamped_length(length, BUFFER_BYTES);
     let mut copied = false;
     if usable {
         let buffer = &rx_pool()[index];
@@ -541,7 +466,7 @@ pub fn receive(out: &mut Packet) -> Option<usize> {
     fence(Ordering::SeqCst);
     // SAFETY: register inside the mapped window; RDT returns the descriptor to
     // the hardware after the CPU is done with it.
-    unsafe { write32(state.bar, RDT, index as u32) };
+    MmioBus::new(state.bar).write32(ring::RDT, index as u32);
 
     state.rx_frames += 1;
     if !usable {

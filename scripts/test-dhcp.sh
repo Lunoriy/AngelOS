@@ -140,6 +140,10 @@ try:
     wait_for(r"\[dhcp\] lease\s+10\.0\.2\.15/24 gw 10\.0\.2\.2 dns 10\.0\.2\.3", "DHCP lease line")
     ok("boot lease 10.0.2.15/24 gw 10.0.2.2 dns 10.0.2.3")
 
+    # Absorb a character dropped during the window switch with a bare Enter.
+    send("\r")
+    import time as _time
+    _time.sleep(0.5)
     send("ip\r")
     wait_for(r"\[ip\] lease\s+\d+ s .*source dhcp", "ip output")
     text = clean(raw.decode("utf-8", "replace"))
@@ -153,10 +157,13 @@ try:
         fail("ip did not show the DHCP lease time")
     ok("ip shows address 10.0.2.15/24, netmask 255.255.255.0, gateway 10.0.2.2 and lease time")
 
+    import time as _time
+    _time.sleep(0.5)
     send("dns\r")
     wait_for(r"\[dns\] servers\s+10\.0\.2\.3", "dns server list")
     ok("dns shows server 10.0.2.3")
 
+    _time.sleep(0.5)
     send("dns example.com\r")
     wait_for(r"\[dns\] example\.com\s+\d+\.\d+\.\d+\.\d+ \|", "DNS answer")
     match = re.search(r"\[dns\] example\.com\s+(\d+\.\d+\.\d+\.\d+) \|", clean(raw.decode("utf-8", "replace")))

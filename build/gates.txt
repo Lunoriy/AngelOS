@@ -1,20 +1,14 @@
-branch=p7-browser-b3-tls-js2
-base=bf61b772c1ff8317edb4f3c07cc29e523d11a33d
+branch=net-real-drivers
+base=ed2995b23f8146dcb03d8027a55709039d9cb512
 reapply=false
-Switched to a new branch 'integrate/p7-browser-b3-tls-js2'
+Switched to a new branch 'integrate/net-real-drivers'
 M	build/gates.txt
-branch 'integrate/p7-browser-b3-tls-js2' set up to track 'origin/main'.
+branch 'integrate/net-real-drivers' set up to track 'origin/main'.
 checkout code=0
-Auto-merging CHANGELOG.md
-CONFLICT (content): Merge conflict in CHANGELOG.md
-Automatic merge failed; fix conflicts and then commit the result.
-merge code=1
-unmerged: CHANGELOG.md
+Automatic merge went well; stopped before committing as requested
+merge code=0
+unmerged: 
 main.rs: no conflict
-md union CHANGELOG.md code=0
 commit code=0
-head is now 69d9728
-69d9728 Browser B3 part 3: P-384/CRL support and JS/DOM extensions
-stage gates
-gate check=0 build=0 docs=0 smoke=0
-stage record
+head is now 8ac358e
+8ac358e net: add Intel e1000e and Realtek r8169 drivers behind a PCI NIC registry

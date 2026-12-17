@@ -13,7 +13,7 @@
 //! the peer itself on the local subnet, or the gateway for a remote peer.
 
 use super::tcp::Wire;
-use crate::net::{e1000, ethernet, ipv4, packet::Packet};
+use crate::net::{ethernet, ipv4, packet::Packet};
 use alloc::vec::Vec;
 
 const TTL: u8 = 64;
@@ -35,7 +35,7 @@ impl KernelWire {
             peer_ip,
             peer_mac,
             local_ip: local.address,
-            local_mac: e1000::mac(),
+            local_mac: crate::net::mac_address(),
             identification: 1,
         }
     }
@@ -73,7 +73,7 @@ impl Wire for KernelWire {
             payload.len(),
         ) && frame.push(payload)
             && frame.pad_to_min();
-        built && e1000::transmit(frame.as_slice())
+        built && crate::net::transmit_frame(frame.as_slice())
     }
 
     fn receive(&mut self, protocol: u8, out: &mut Vec<u8>) -> bool {
@@ -81,7 +81,7 @@ impl Wire for KernelWire {
         while examined < POLL_BATCH {
             examined += 1;
             let mut frame = Packet::new();
-            match e1000::receive(&mut frame) {
+            match crate::net::receive_frame(&mut frame) {
                 None => return false,
                 Some(0) => continue,
                 Some(_) => {}

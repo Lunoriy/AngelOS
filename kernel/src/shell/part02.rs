@@ -69,6 +69,7 @@ const COMMANDS: &[CommandHelp] = &[
     CommandHelp { name: "date", argument: None, description: "calendar date from the CMOS real-time clock (UTC)" },
     CommandHelp { name: "time", argument: None, description: "clock time from the CMOS real-time clock (UTC)" },
     CommandHelp { name: "ip", argument: Some("[renew]"), description: "address, netmask, gateway, lease time; renew asks again" },
+    CommandHelp { name: "ping", argument: Some("<ipv4>"), description: "send three ICMP echo requests through the active NIC" },
     CommandHelp { name: "dns", argument: Some("<name>|cache|set <ipv4>"), description: "list or set DNS servers, resolve a name, list the cache" },
     CommandHelp { name: "dhcp", argument: None, description: "request an address over DHCP now (alias for ip renew)" },
     #[cfg(feature = "desktop-pet")]

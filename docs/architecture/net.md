@@ -11,9 +11,9 @@ unchanged.
 
 | Layer | State | Evidence |
 | --- | --- | --- |
-| Network device discovery | present | PCI enumeration in `kernel/src/pci.rs`; the e1000 function is bound in `kernel/src/net/e1000.rs` |
-| Device driver | present | Intel e1000 bring-up with 32 receive and 8 transmit descriptors (`docs/NETWORK.md`) |
-| Packet buffer, RX/TX ring | present | fixed buffers in the driver arena, copied into `kernel/src/net/packet.rs` |
+| Network device discovery | present | PCI enumeration in `kernel/src/pci.rs`; `kernel/src/net/nic.rs` maps e1000, e1000e and r8169 IDs to drivers |
+| Device driver | present | polled Intel e1000/e1000e (`e1000.rs`, `e1000_ring.rs`) and Realtek r8169 (`r8169.rs`, `r8169_core.rs`), 32 receive and 8 transmit descriptors each; QEMU e1000/e1000e tested, r8169 fake-bus host tested only (`docs/NETWORK.md`) |
+| Packet buffer, RX/TX ring | present | fixed buffers in each driver arena, copied into `kernel/src/net/packet.rs` |
 | Link layer (Ethernet/ARP) | present | `kernel/src/net/ethernet.rs`, `kernel/src/net/arp.rs` |
 | IP, ICMP, UDP, TCP | partial | IPv4, ICMP echo, UDP and the DNS client in `kernel/src/net/`; TCP is not written |
 | Sockets and syscalls | missing | the syscall table has no socket or send/recv call |

@@ -1,6 +1,6 @@
 # Drivers
 
-Most device drivers are polled, share one kernel address space, and have only ever run under QEMU with OVMF. Storage is AHCI and NVMe behind PCIe ECAM and GPT; networking is Intel e1000 (see [Network](Network.md)); input is PS/2 and xHCI USB. There are no interrupts from PS/2, USB or the e1000 in this tree; the timer and APIC carry the interrupt path.
+Most device drivers are polled, share one kernel address space, and have only ever run under QEMU with OVMF. Storage is AHCI and NVMe behind PCIe ECAM and GPT; networking is Intel e1000/e1000e and Realtek r8169 behind a PCI NIC registry (see [Network](Network.md)); input is PS/2 and xHCI USB. There are no interrupts from PS/2, USB or the NICs in this tree; the timer and APIC carry the interrupt path.
 
 ## PS/2
 
@@ -40,7 +40,9 @@ The branch has host tests `tests/usb_hotplug.rs` (12 cases, including busy refus
 | AHCI (SATA) | `kernel/src/ahci.rs`, `ahci_prdt.rs` | Reset, READ/WRITE DMA EXT, FLUSH CACHE EXT, 1 to 8 sectors per command, PRDT length checked; QEMU only |
 | NVMe | `kernel/src/nvme.rs` | Reset, admin queue, one I/O queue, read/write/flush; refuses LBA sizes other than 512; QEMU only |
 | GPT | `kernel/src/gpt.rs` | Header and entry CRC checked; read-only in the kernel, only the installer writes |
-| Intel e1000 | `kernel/src/net/e1000.rs` | Polled, interrupts masked; QEMU only, see [Network](Network.md) |
+| Intel e1000 | `kernel/src/net/e1000.rs`, `e1000_ring.rs` | Polled, interrupts masked; 82540/82544/82545, QEMU only, see [Network](Network.md) |
+| Intel e1000e | `kernel/src/net/e1000.rs`, `e1000_ring.rs` | Polled; 82574L observed in QEMU (`-device e1000e`), other 8257x/ICH/PCH/I217/I218/I219 IDs untested on hardware |
+| Realtek r8169 | `kernel/src/net/r8169.rs`, `r8169_core.rs` | Polled; RTL8168/8111/810x/8125 IDs, host fake-bus tests only (no QEMU model, untested on hardware) |
 | Bluetooth HCI | `kernel/src/bluetooth.rs` | H4 framing to a test double on COM2; no radio |
 | ACPI | `kernel/src/acpi.rs`, `power.rs` | RSDP/MADT/MCFG/FADT/HPET discovery; S5 power off with a triple-fault fallback; no AML/DSDT parsing |
 

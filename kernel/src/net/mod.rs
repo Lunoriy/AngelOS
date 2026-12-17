@@ -18,10 +18,15 @@ pub mod config;
 pub mod dhcp;
 pub mod dns;
 pub mod e1000;
+pub mod e1000_ring;
 pub mod ethernet;
 pub mod icmp;
 pub mod ipv4;
+pub mod nic;
 pub mod packet;
+pub mod r8169;
+pub mod r8169_core;
+pub mod regs;
 pub mod socket;
 pub mod tcp;
 pub mod tcp_core;
@@ -110,13 +115,23 @@ pub struct Report {
     pub bus: u8,
     pub device: u8,
     pub function: u8,
+    pub vendor: u16,
     pub device_id: u16,
+    pub driver: &'static str,
+    pub model: &'static str,
     pub bar: u64,
     pub mac: Mac,
     pub link: bool,
+    pub rx_count: usize,
+    pub tx_count: usize,
     pub config: Config,
     pub error: &'static str,
 }
+
+/// Active driver family, set once by [`init`]. All send/receive paths go through
+/// this dispatch layer, so ARP, IPv4, ICMP, UDP, DHCP, DNS and TCP do not know
+/// which controller is present.
+static ACTIVE: SpinLock<Option<nic::DriverKind>> = SpinLock::new(None);
 
 #[derive(Clone, Copy)]
 pub struct Counters {
@@ -180,34 +195,85 @@ pub fn counters() -> Counters {
 pub fn init() -> Report {
     let config = config::load();
     *CONFIG.lock() = config;
+    *ACTIVE.lock() = None;
     let mut report = Report {
         found: false,
         ready: false,
         bus: 0,
         device: 0,
         function: 0,
+        vendor: 0,
         device_id: 0,
+        driver: "none",
+        model: "none",
         bar: 0,
         mac: [0; 6],
         link: false,
+        rx_count: 0,
+        tx_count: 0,
         config,
         error: "",
     };
-    let Some(device) = e1000::find() else {
-        report.error = "no supported NIC (Intel e1000) in the PCI table";
+    let mut selected = None;
+    for index in 0..crate::pci::MAX_DEVICES {
+        let Some(device) = crate::pci::device(index) else {
+            break;
+        };
+        if let Some(entry) = nic::select(
+            device.vendor,
+            device.device_id,
+            device.class,
+            device.subclass,
+        ) {
+            selected = Some((device, entry));
+            break;
+        }
+    }
+    let Some((device, entry)) = selected else {
+        report.error = "no supported NIC (Intel e1000/e1000e, Realtek r8169) in the PCI table";
         return report;
     };
     report.found = true;
     report.bus = device.bus;
     report.device = device.device;
     report.function = device.function;
+    report.vendor = device.vendor;
     report.device_id = device.device_id;
+    report.driver = entry.driver.name();
+    report.model = entry.name;
     report.bar = device.bars[0];
-    let nic = e1000::init(&device);
-    report.ready = nic.ready;
-    report.mac = nic.mac;
-    report.link = nic.link;
-    report.error = nic.error;
+    match entry.driver {
+        nic::DriverKind::E1000 => {
+            let found = e1000::init(&device);
+            report.ready = found.ready;
+            report.mac = found.mac;
+            report.link = found.link;
+            report.rx_count = found.rx_ring;
+            report.tx_count = found.tx_ring;
+            report.error = found.error;
+        }
+        nic::DriverKind::E1000E => {
+            let found = e1000::init_e1000e(&device);
+            report.ready = found.ready;
+            report.mac = found.mac;
+            report.link = found.link;
+            report.rx_count = found.rx_ring;
+            report.tx_count = found.tx_ring;
+            report.error = found.error;
+        }
+        nic::DriverKind::R8169 => {
+            let found = r8169::init(&device);
+            report.ready = found.ready;
+            report.mac = found.mac;
+            report.link = found.link;
+            report.rx_count = found.rx_ring;
+            report.tx_count = found.tx_ring;
+            report.error = found.error;
+        }
+    }
+    if report.ready {
+        *ACTIVE.lock() = Some(entry.driver);
+    }
     report
 }
 
@@ -266,18 +332,66 @@ pub fn set_dns_server(server: Ipv4) -> Config {
     config
 }
 
+fn active_driver() -> Option<nic::DriverKind> {
+    *ACTIVE.lock()
+}
+
+/// Active driver family name, or `none` before [`init`].
+pub fn driver_name() -> &'static str {
+    match active_driver() {
+        Some(kind) => kind.name(),
+        None => "none",
+    }
+}
+
 pub fn ready() -> bool {
-    e1000::is_ready()
+    match active_driver() {
+        Some(nic::DriverKind::E1000) | Some(nic::DriverKind::E1000E) => e1000::is_ready(),
+        Some(nic::DriverKind::R8169) => r8169::is_ready(),
+        None => false,
+    }
 }
 
 /// Physical link state from the NIC driver, as the last bring-up found it.
 /// False when no controller is ready.
 pub fn link() -> bool {
-    e1000::stats().link
+    match active_driver() {
+        Some(nic::DriverKind::E1000) | Some(nic::DriverKind::E1000E) => e1000::stats().link,
+        Some(nic::DriverKind::R8169) => r8169::stats().link,
+        None => false,
+    }
 }
 
 fn our_mac() -> Mac {
-    e1000::mac()
+    match active_driver() {
+        Some(nic::DriverKind::E1000) | Some(nic::DriverKind::E1000E) => e1000::mac(),
+        Some(nic::DriverKind::R8169) => r8169::mac(),
+        None => [0; 6],
+    }
+}
+
+/// The active controller MAC address. Public for the browser wire adapter.
+pub fn mac_address() -> Mac {
+    our_mac()
+}
+
+/// Pull one raw frame from the active controller. Public so the browser TCP
+/// client uses the same driver abstraction as the kernel stack.
+pub fn receive_frame(out: &mut Packet) -> Option<usize> {
+    match active_driver() {
+        Some(nic::DriverKind::E1000) | Some(nic::DriverKind::E1000E) => e1000::receive(out),
+        Some(nic::DriverKind::R8169) => r8169::receive(out),
+        None => None,
+    }
+}
+
+/// Send one raw Ethernet frame through the active controller.
+pub fn transmit_frame(frame: &[u8]) -> bool {
+    match active_driver() {
+        Some(nic::DriverKind::E1000) | Some(nic::DriverKind::E1000E) => e1000::transmit(frame),
+        Some(nic::DriverKind::R8169) => r8169::transmit(frame),
+        None => false,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -309,7 +423,7 @@ pub fn poll() -> usize {
     let mut packet = Packet::new();
     let mut handled = 0usize;
     while handled < POLL_BATCH {
-        match e1000::receive(&mut packet) {
+        match receive_frame(&mut packet) {
             None => break,
             Some(0) => {
                 RX_DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -332,7 +446,7 @@ pub fn poll() -> usize {
 /// Calls are throttled to one poll per 10 ms so a tight UI loop does not read
 /// the NIC registers on every spin.
 pub fn background_tick() {
-    if !e1000::is_ready() {
+    if !ready() {
         return;
     }
     let now = now_ms();
@@ -505,7 +619,7 @@ fn handle_udp(source: Ipv4, payload: &[u8]) {
 }
 
 fn send(frame: &[u8]) -> bool {
-    let ok = e1000::transmit(frame);
+    let ok = transmit_frame(frame);
     if !ok {
         TX_FAILED.fetch_add(1, Ordering::Relaxed);
     }
@@ -529,7 +643,7 @@ pub fn resolve(target: Ipv4, timeout_ms: u64) -> Option<Mac> {
     if let Some(mac) = CACHE.lock().lookup(target, now) {
         return Some(mac);
     }
-    if !e1000::is_ready() {
+    if !ready() {
         return None;
     }
     let config = *CONFIG.lock();
@@ -607,7 +721,7 @@ pub fn route(destination: Ipv4) -> Ipv4 {
 /// hop must already be cached; a missing entry sends an ARP request and returns
 /// false so the socket layer can retry without blocking inside `poll`.
 pub(crate) fn tcp_send_frame(local_ip: Ipv4, remote_ip: Ipv4, segment: &[u8]) -> bool {
-    if !e1000::is_ready() {
+    if !ready() {
         return false;
     }
     let config = *CONFIG.lock();
@@ -714,7 +828,7 @@ pub fn udp_try_send(
     source_port: u16,
     payload: &[u8],
 ) -> UdpSend {
-    if !e1000::is_ready() {
+    if !ready() {
         return UdpSend::Failed;
     }
     let config = *CONFIG.lock();
@@ -744,7 +858,7 @@ pub fn udp_send(
     source_port: u16,
     payload: &[u8],
 ) -> bool {
-    if !e1000::is_ready() {
+    if !ready() {
         return false;
     }
     let config = *CONFIG.lock();

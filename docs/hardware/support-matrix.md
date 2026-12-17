@@ -80,10 +80,12 @@ machine (`docs/HARDWARE.md`).
 
 | Item | Status | Evidence |
 | --- | --- | --- |
-| e1000 | `works` | bring-up, rings and MAC in `kernel/src/net/e1000.rs`; three ICMP replies and 17 assertions in `scripts/test-net.sh`, recorded in `docs/NETWORK.md`; QEMU only |
+| e1000 (82540EM/82544GC/82545EM) | `works` | bring-up, rings and MAC in `kernel/src/net/e1000.rs` + `e1000_ring.rs`; DHCP lease and 3/3 ping replies in `scripts/test-net.sh` and `scripts/test-net-drivers.sh`; QEMU only |
+| e1000e (82574L and ICH/PCH/I217/I218/I219 IDs) | `partial` | shared e1000 register path with RAH.AV/EEPROM MAC read, legacy RCTL and 1.5 s link wait (`kernel/src/net/e1000_ring.rs`, `nic.rs`); QEMU 82574L (`8086:10d3`) binds, gets DHCP and 3/3 ping replies; other IDs and real I219 PHY setup untested |
+| r8169 (RTL8168/8111, 810x, 8125) | `untested` | `kernel/src/net/r8169.rs` + `r8169_core.rs` from r8169 register definitions; host fake-register-bus tests in `tests/net_drivers.rs`; no QEMU model and no real card run |
 | virtio-net | `missing` | no driver |
-| Ethernet, ARP, IPv4, ICMP, UDP | `works` | `kernel/src/net/`; 66-check parser suite and echo replies in QEMU (`docs/NETWORK.md`); no hardware run |
-| TCP, sockets, DHCP, IPv6 | `missing` | no TCP, no socket call; the DHCP client is on `feat/dhcp` only |
+| Ethernet, ARP, IPv4, ICMP, UDP, DHCP, DNS | `works` | `kernel/src/net/`; 66-check parser suite, DHCP lease, DNS lookup and ping replies in QEMU (`docs/NETWORK.md`); no hardware run |
+| TCP, sockets, IPv6 | `partial` | kernel `socket.rs` receives TCP segments and the browser has a minimal TCP/TLS client through the same driver layer; no general TCP socket API or IPv6 |
 | Bluetooth HCI (H4 over COM2) | `partial` | real framing to a host test double, no radio (`kernel/src/bluetooth.rs:1`) |
 
 ## How to read this table

@@ -813,14 +813,17 @@ fn kernel_main() -> usize {
     let net = net::init();
     if net.found {
         kprintln!(
-            "[ net ] adapter    Intel 8086:{:04x} at {:02x}:{:02x}.{} | BAR0 {:#x} | rx {} tx {} descriptors",
+            "[ net ] adapter    {} {:04x}:{:04x} ({}) at {:02x}:{:02x}.{} | BAR0 {:#x} | rx {} tx {} descriptors",
+            net::nic::vendor_name(net.vendor),
+            net.vendor,
             net.device_id,
+            net.driver,
             net.bus,
             net.device,
             net.function,
             net.bar,
-            net::e1000::RX_COUNT,
-            net::e1000::TX_COUNT
+            net.rx_count,
+            net.tx_count
         );
     } else {
         kprintln!("[ net ] adapter    none | {}", net.error);
