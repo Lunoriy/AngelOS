@@ -32,12 +32,25 @@ typedef unsigned int u32;
 #define SYS_IPC 28
 #define SYS_VIDEO_FRAME 29
 #define SYS_VIDEO_FAIL 30
+#define SYS_OPEN 31
+#define SYS_BRK 34
+#define SYS_READDIR 35
 #define SYS_CHMOD 90
 #define SYS_CHOWN 92
 #define SYS_UMASK 95
 
 #define ANGEL_S_IFDIR 040000
 #define ANGEL_S_IFREG 0100000
+
+#define ANGEL_O_RDONLY 0
+#define ANGEL_O_WRONLY 1
+#define ANGEL_O_RDWR 2
+#define ANGEL_O_CREAT 0100
+#define ANGEL_O_TRUNC 01000
+#define ANGEL_O_APPEND 02000
+#define ANGEL_O_DIRECTORY 0200000
+#define ANGEL_EFAULT (-14)
+#define ANGEL_EBADF (-9)
 
 struct angel_stat {
     unsigned long st_dev;
@@ -171,6 +184,13 @@ static inline void *user_mmap(u64 length, i64 prot) {
 }
 static inline i64 user_munmap(void *address, u64 length) {
     return syscall2(SYS_MUNMAP, (i64)address, (i64)length);
+}
+static inline i64 user_brk(void *address) { return syscall1(SYS_BRK, (i64)address); }
+static inline i64 user_open(const char *path, i64 flags, i64 mode) {
+    return syscall3(SYS_OPEN, (i64)path, flags, mode);
+}
+static inline i64 user_readdir(int fd, char *name, u64 length) {
+    return syscall3(SYS_READDIR, fd, (i64)name, (i64)length);
 }
 static inline i64 user_spawn(const char *name) { return syscall1(SYS_SPAWN, (i64)name); }
 static inline i64 user_spawn_args(const char *name, char *const argv[], i64 argc,

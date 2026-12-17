@@ -3,20 +3,25 @@
 #
 #   bash scripts/ring3-proof.sh
 #
-# Boots AngelOS!, logs in on the serial console and runs three ring-3 ELFs
-# that live on the boot volume (the ESP), not in the kernel image:
+# Boots AngelOS!, logs in on the serial console and runs the ring-3 ELFs that
+# live on the boot volume (the ESP), not in the kernel image:
 #
-#   run r3hello   prints to serial through the write syscall, exits with 42
-#   run r3fault   writes to an unmapped address, is killed by #PF, shell returns
-#   run r3priv    executes CLI from ring 3, is killed by #GP, shell returns
-#   run r3hello   runs again, proving the kernel is still alive after faults
+#   run r3hello                       write syscall, exits with 42
+#   run r3cat <src> <dst> extra       prints argv, reads and copies a VFS file
+#   run r3cat /tmp                    lists a VFS directory through readdir
+#   run r3cat --badptr                bad syscall pointers return -EFAULT
+#   run r3heap                       lazy brk heap grows and touches 8 pages
+#   run r3fault                       unmapped write killed by #PF, shell returns
+#   run r3priv                        CLI from ring 3 killed by #GP, shell returns
+#   run r3hello                       runs again after faults
 #
 # The proof boots the GPT ESP image from scripts/make-image.sh because the
 # kernel reads boot-volume files through its GPT/FAT32 reader (the QEMU
 # `fat:rw:` drive used by smoke.sh has an MBR, not a GPT). The image carries
-# R3HELLO.ELF, R3FAULT.ELF and R3PRIV.ELF in its ESP root.
+# R3HELLO.ELF, R3FAULT.ELF, R3PRIV.ELF, R3CAT.ELF and R3HEAP.ELF in its root.
 #
 # Output: build/ring3-proof/serial.log (raw), serial-clean.log (ANSI stripped)
+#         docs/images/ring3-proof-serial.log (stripped serial log)
 #         docs/images/ring3-proof.png (framebuffer screenshot of the session)
 #
 # Requires QEMU + OVMF (scripts/emulator-env.sh), parted, dosfstools, mtools
@@ -37,6 +42,7 @@ MON="$OUT/monitor.sock"
 VARS="$OUT/OVMF_VARS.fd"
 SHOT="$OUT/ring3-proof.ppm"
 PNG="$ROOT/docs/images/ring3-proof.png"
+SERIAL_DOC="$ROOT/docs/images/ring3-proof-serial.log"
 mkdir -p "$OUT" "$ROOT/docs/images"
 
 IMAGE="$ROOT/build/AngelOS-baremetal.img"
@@ -93,7 +99,12 @@ ANSI = re.compile(rb"\x1b\[[0-9;]*[A-Za-z]")
 PROMPT = rb"[A-Za-z0-9_.-]+@angelos:[^\s]*[#$] "
 HELLO = rb"Ring3 boot-volume ELF: hello from ring 3"
 BOOT_LOAD = rb"\[run\] boot +r3hello\.ELF \| [0-9]+ bytes from the boot volume"
+BOOT_CAT = rb"\[run\] boot +r3cat\.ELF \| [0-9]+ bytes from the boot volume"
+BOOT_HEAP = rb"\[run\] boot +r3heap\.ELF \| [0-9]+ bytes from the boot volume"
 EXIT42 = rb"\[run\] r3hello pid [0-9]+ exit status 42"
+EXIT_CAT = rb"\[run\] r3cat pid [0-9]+ exit status 0"
+EXIT_HEAP = rb"\[run\] r3heap pid [0-9]+ exit status 0"
+CAT_CONTENT = rb"Hello from the VFS"
 PF_FAULT = (
     rb"\[user\] fault +cpu=[0-9]+ vector 14 error=0x6 rip=0x[0-9a-f]+ "
     rb"cr2=0x7ffffffff000 pid=[0-9]+ reason=page fault: not-present write state=(killed|not responding)"
@@ -172,25 +183,64 @@ try:
     send("angelos")
     wait_for(PROMPT, 90, 1, "shell prompt after login")
 
+    send("write /tmp/r3src Hello from the VFS")
+    wait_for(rb"\[vfs\] write +/tmp/r3src", 30, 1, "shell created the test file")
+    wait_for(PROMPT, 30, 2, "shell prompt after write")
+
     send("run r3hello")
     wait_for(BOOT_LOAD, 30, 1, "boot-volume load line")
     wait_for(HELLO, 30, 1, "ring-3 hello output")
     wait_for(EXIT42, 30, 1, "r3hello exit status 42")
-    wait_for(PROMPT, 30, 2, "shell prompt after r3hello")
+    wait_for(PROMPT, 30, 3, "shell prompt after r3hello")
+
+    send("run r3cat /tmp/r3src /tmp/r3dst extra")
+    wait_for(BOOT_CAT, 30, 1, "r3cat boot-volume load")
+    wait_for(rb"r3cat argc=4", 30, 1, "r3cat argc")
+    wait_for(rb"r3cat argv\[1\]=/tmp/r3src", 30, 1, "r3cat argv[1]")
+    wait_for(rb"r3cat argv\[3\]=extra", 30, 1, "r3cat argv[3]")
+    wait_for(CAT_CONTENT, 30, 1, "r3cat printed file contents")
+    wait_for(rb"r3cat read /tmp/r3src \(18 bytes\)", 30, 1, "r3cat read count")
+    wait_for(rb"r3cat wrote /tmp/r3dst \(18 bytes\)", 30, 1, "r3cat copy count")
+    wait_for(EXIT_CAT, 30, 1, "r3cat copy exit status 0")
+    wait_for(PROMPT, 30, 4, "shell prompt after r3cat copy")
+
+    send("run r3cat /tmp/r3dst")
+    wait_for(rb"r3cat read /tmp/r3dst \(18 bytes\)", 30, 1, "r3cat read copied file")
+    wait_for(EXIT_CAT, 30, 2, "r3cat copied exit status 0")
+    wait_for(PROMPT, 30, 5, "shell prompt after r3cat copied")
+
+    send("run r3cat /tmp")
+    wait_for(rb"r3cat dir /tmp: r3dst", 30, 1, "r3cat readdir first entry")
+    wait_for(rb"r3cat dir /tmp: r3src", 30, 1, "r3cat readdir second entry")
+    wait_for(EXIT_CAT, 30, 3, "r3cat directory exit status 0")
+    wait_for(PROMPT, 30, 6, "shell prompt after r3cat directory")
+
+    send("run r3cat --badptr")
+    wait_for(rb"r3cat bad pointer rejected", 30, 1, "r3cat bad pointer check")
+    wait_for(EXIT_CAT, 30, 4, "r3cat bad pointer exit status 0")
+    wait_for(PROMPT, 30, 7, "shell prompt after r3cat bad pointer")
+
+    send("run r3heap")
+    wait_for(BOOT_HEAP, 30, 1, "r3heap boot-volume load")
+    wait_for(rb"r3heap argc=1", 30, 1, "r3heap argc")
+    wait_for(rb"r3heap touched 8 lazy pages ok", 30, 1, "r3heap lazy pages")
+    wait_for(rb"r3heap limit refused", 30, 1, "r3heap limit")
+    wait_for(EXIT_HEAP, 30, 1, "r3heap exit status 0")
+    wait_for(PROMPT, 30, 8, "shell prompt after r3heap")
 
     send("run r3fault")
     wait_for(PF_FAULT, 30, 1, "ring-3 page fault report")
     wait_for(FAULT_EXIT, 30, 1, "r3fault exit status -1")
-    wait_for(PROMPT, 30, 3, "shell prompt after r3fault")
+    wait_for(PROMPT, 30, 9, "shell prompt after r3fault")
 
     send("run r3priv")
     wait_for(GP_FAULT, 30, 1, "ring-3 general protection report")
     wait_for(PRIV_EXIT, 30, 1, "r3priv exit status -1")
-    wait_for(PROMPT, 30, 4, "shell prompt after r3priv")
+    wait_for(PROMPT, 30, 10, "shell prompt after r3priv")
 
     send("run r3hello")
     wait_for(EXIT42, 30, 2, "second r3hello exit status 42")
-    wait_for(PROMPT, 30, 5, "shell prompt after second r3hello")
+    wait_for(PROMPT, 30, 11, "shell prompt after second r3hello")
     time.sleep(1.0)
     monitor("screendump " + shot_path)
     time.sleep(0.8)
@@ -218,6 +268,7 @@ then
 fi
 
 sed 's/\x1b\[[0-9;]*m//g' "$LOG" >"$CLEAN"
+cp -f "$CLEAN" "$SERIAL_DOC"
 
 python3 - "$SHOT" "$PNG" <<'PY'
 import pathlib, sys
@@ -227,6 +278,7 @@ raw, out = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
 if not raw.is_file() or raw.stat().st_size == 0:
     raise SystemExit("screendump missing: " + str(raw))
 image = Image.open(raw).convert("RGB")
+image = image.quantize(colors=16, method=Image.Quantize.MEDIANCUT)
 image.save(out, optimize=True)
 print("[ring3-proof] screenshot", out, image.size)
 PY
@@ -269,18 +321,38 @@ expect_fixed "Ring3 boot-volume ELF: hello from ring 3"
 expect_fixed "write syscall ok | chosen exit status 42"
 expect_re '\[run\] r3hello pid [0-9]+ exit status 42'
 expect_count '\[run\] r3hello pid [0-9]+ exit status 42' 2
+expect_re '\[run\] boot +r3cat\.ELF \| [0-9]+ bytes from the boot volume'
+expect_re 'r3cat argc=4'
+expect_re 'r3cat argv\[1\]=/tmp/r3src'
+expect_re 'r3cat argv\[2\]=/tmp/r3dst'
+expect_re 'r3cat argv\[3\]=extra'
+expect_re 'r3cat read /tmp/r3src \(18 bytes\)'
+expect_re 'r3cat wrote /tmp/r3dst \(18 bytes\)'
+expect_re 'r3cat dir /tmp: r3dst'
+expect_re 'r3cat dir /tmp: r3src'
+expect_fixed "Hello from the VFS"
+expect_count 'Hello from the VFS' 2
+expect_re 'r3cat bad pointer rejected'
+expect_re '\[run\] r3cat pid [0-9]+ exit status 0'
+expect_count '\[run\] r3cat pid [0-9]+ exit status 0' 4
+expect_re '\[run\] boot +r3heap\.ELF \| [0-9]+ bytes from the boot volume'
+expect_fixed "r3heap argc=1"
+expect_fixed "r3heap touched 8 lazy pages ok"
+expect_fixed "r3heap limit refused"
+expect_re '\[run\] r3heap pid [0-9]+ exit status 0'
 expect_re '\[user\] fault +cpu=[0-9]+ vector 14 error=0x6 rip=0x[0-9a-f]+ cr2=0x7ffffffff000 pid=[0-9]+ reason=page fault: not-present write state=(killed|not responding)'
 expect_re '\[run\] r3fault pid [0-9]+ exit status -1'
 expect_re '\[user\] fault +cpu=[0-9]+ vector 13 .*reason=general protection fault state=(killed|not responding)'
 expect_re '\[run\] r3priv pid [0-9]+ exit status -1'
 expect_fixed "Kernel initialization successful."
-expect_count '[[:alnum:]_.-]+@angelos:[^[:space:]]*[#$] ' 5
+expect_count '[[:alnum:]_.-]+@angelos:[^[:space:]]*[#$] ' 11
 
 if [ "$FAILED" -ne 0 ]; then
     echo "[ring3-proof] $FAILED assertion(s) failed; log: $CLEAN" >&2
     exit 1
 fi
 
-echo "[ring3-proof] PASS - boot-volume ring-3 program ran and exited 42; page fault and #GP terminated only the child; shell stayed alive"
+echo "[ring3-proof] PASS - ring-3 argv, file read/write/readdir, lazy heap pages and bad-pointer checks work; page fault and #GP terminated only the child; shell stayed alive"
 echo "[ring3-proof] serial   $CLEAN"
+echo "[ring3-proof] serial   $SERIAL_DOC"
 echo "[ring3-proof] image    $PNG"

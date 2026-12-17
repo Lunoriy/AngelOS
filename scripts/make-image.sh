@@ -56,6 +56,8 @@ WALLPAPER="$ROOT/build/esp/WALL.BMP"
 R3HELLO="$ROOT/build/esp/R3HELLO.ELF"
 R3FAULT="$ROOT/build/esp/R3FAULT.ELF"
 R3PRIV="$ROOT/build/esp/R3PRIV.ELF"
+R3CAT="$ROOT/build/esp/R3CAT.ELF"
+R3HEAP="$ROOT/build/esp/R3HEAP.ELF"
 if [ ! -f "$EFI" ] || [ ! -f "$KERNEL" ]; then
     echo "[image] missing loader or kernel file in build/esp/EFI/BOOT" >&2
     exit 1
@@ -64,7 +66,7 @@ if [ ! -f "$WALLPAPER" ]; then
     echo "[image] missing desktop image in build/esp/WALL.BMP" >&2
     exit 1
 fi
-for bootuser in "$R3HELLO" "$R3FAULT" "$R3PRIV"; do
+for bootuser in "$R3HELLO" "$R3FAULT" "$R3PRIV" "$R3CAT" "$R3HEAP"; do
     if [ ! -f "$bootuser" ]; then
         echo "[image] missing Ring-3 boot-volume program $bootuser" >&2
         exit 1
@@ -101,6 +103,8 @@ mcopy -i "$IMG@@$OFFSET_BYTES" "$WALLPAPER" ::/WALL.BMP
 mcopy -i "$IMG@@$OFFSET_BYTES" "$R3HELLO" ::/R3HELLO.ELF
 mcopy -i "$IMG@@$OFFSET_BYTES" "$R3FAULT" ::/R3FAULT.ELF
 mcopy -i "$IMG@@$OFFSET_BYTES" "$R3PRIV" ::/R3PRIV.ELF
+mcopy -i "$IMG@@$OFFSET_BYTES" "$R3CAT" ::/R3CAT.ELF
+mcopy -i "$IMG@@$OFFSET_BYTES" "$R3HEAP" ::/R3HEAP.ELF
 mdir -i "$IMG@@$OFFSET_BYTES" ::/EFI/BOOT
 mdir -i "$IMG@@$OFFSET_BYTES" ::/WALL.BMP
 mdir -i "$IMG@@$OFFSET_BYTES" ::/R3HELLO.ELF

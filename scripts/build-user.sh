@@ -59,6 +59,12 @@ printf '\003' | dd of="$OUT/linux-probe-child.elf" bs=1 seek=7 conv=notrunc stat
 gcc "${CFLAGS[@]}" -DANGEL_MAIN_ARGS -c "$ROOT/user/service.c" -o "$OUT/service.o"
 gcc "${LDFLAGS[@]}" "$OUT/runtime.o" "$OUT/service.o" -o "$OUT/service.elf"
 
+# Boot-volume Ring-3 programs: file I/O plus argv, and lazy brk heap growth.
+for app in r3cat r3heap; do
+    gcc "${CFLAGS[@]}" -DANGEL_MAIN_ARGS -c "$ROOT/user/$app.c" -o "$OUT/$app.o"
+    gcc "${LDFLAGS[@]}" "$OUT/runtime.o" "$OUT/$app.o" -o "$OUT/$app.elf"
+done
+
 # C++17 without libstdc++: same ELF64 loader, same C runtime, no exceptions/RTTI.
 g++ "${CXXFLAGS[@]}" -c "$ROOT/user/hello_cpp.cpp" -o "$OUT/hello_cpp.o"
 gcc "${LDFLAGS[@]}" "$OUT/runtime.o" "$OUT/hello_cpp.o" -o "$OUT/hello_cpp.elf"

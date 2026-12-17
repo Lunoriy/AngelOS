@@ -65,6 +65,8 @@ python3 "$ROOT/scripts/gen-wallpaper.py"
 cp "$ROOT/build/user/r3hello.elf" "$ESP/R3HELLO.ELF"
 cp "$ROOT/build/user/r3fault.elf" "$ESP/R3FAULT.ELF"
 cp "$ROOT/build/user/r3priv.elf" "$ESP/R3PRIV.ELF"
+cp "$ROOT/build/user/r3cat.elf" "$ESP/R3CAT.ELF"
+cp "$ROOT/build/user/r3heap.elf" "$ESP/R3HEAP.ELF"
 
 # The installer embeds the real loader and kernel above, so it must be built
 # after both files have been copied into build/esp.
@@ -82,5 +84,5 @@ echo "[build] kernel   $ROOT/build/kernel.elf ($(stat -c%s "$ROOT/build/kernel.e
 echo "[build] loader   $BIN ($(stat -c%s "$BIN") bytes)"
 echo "[build] installer $INSTALLER ($(stat -c%s "$INSTALLER") bytes)"
 echo "[build] wallpaper $ESP/WALL.BMP ($(stat -c%s "$ESP/WALL.BMP") bytes)"
-echo "[build] bootuser  $ESP/R3HELLO.ELF $ESP/R3FAULT.ELF $ESP/R3PRIV.ELF"
+echo "[build] bootuser  $ESP/R3HELLO.ELF $ESP/R3FAULT.ELF $ESP/R3PRIV.ELF $ESP/R3CAT.ELF $ESP/R3HEAP.ELF"
 echo "[build] esp      $ESP"
