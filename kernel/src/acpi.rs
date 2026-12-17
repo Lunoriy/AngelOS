@@ -24,7 +24,7 @@ const SIG_HPET: u32 = u32::from_le_bytes(*b"HPET");
 
 /// Upper bound for the CPU list. Firmware with more enabled CPUs is reported as
 /// overflow instead of silently truncating.
-pub const MAX_CPUS: usize = 64;
+pub const MAX_CPUS: usize = crate::madt::MAX_CPUS;
 const SDT_HEADER_BYTES: usize = 36;
 const MAX_TABLE_BYTES: usize = 1024 * 1024;
 const MAX_TABLES: usize = 8;
@@ -464,7 +464,7 @@ pub fn init() -> bool {
     true
 }
 
-/// MADT: count enabled LAPIC/x2APIC entries and remember the first IOAPIC.
+/// MADT: parse the enabled CPU list, first IOAPIC and ISA overrides.
 unsafe fn parse_madt(addr: u64, length: usize) {
     unsafe { MADT_PARSED += 1 };
     // SDT header (36) + Local APIC address (4) + flags (4); entries start at 44.
@@ -472,17 +472,18 @@ unsafe fn parse_madt(addr: u64, length: usize) {
     if lapic != 0 {
         unsafe { LAPIC_ADDR = lapic };
     }
-    let mut offset = SDT_HEADER_BYTES + 8;
-    if offset + 2 <= length {
-        let kind = unsafe { read_u8(addr + offset as u64) };
-        let entry_len = unsafe { read_u8(addr + offset as u64 + 1) };
-        let flags = if entry_len >= 8 {
-            unsafe { read_u32(addr + offset as u64 + 4) }
-        } else {
-            0
-        };
-        unsafe { MADT_FIRST = (kind, entry_len, flags) };
+    let list = crate::madt::parse_cpu_list(length, |offset| unsafe {
+        read_u8(addr + offset as u64)
+    });
+    unsafe {
+        CPUS = u32::try_from(list.enabled_total).unwrap_or(u32::MAX);
+        CPU_IDS = list.ids;
+        CPU_ID_COUNT = list.len;
+        CPU_ID_OVERFLOW = list.overflow;
+        MADT_FIRST = list.first;
+        MADT_END = list.end_offset;
     }
+    let mut offset = SDT_HEADER_BYTES + 8;
     while offset + 2 <= length {
         let kind = unsafe { read_u8(addr + offset as u64) };
         let entry_len = unsafe { read_u8(addr + offset as u64 + 1) } as usize;
@@ -490,15 +491,6 @@ unsafe fn parse_madt(addr: u64, length: usize) {
             break;
         }
         match kind {
-            // Processor Local APIC: ID at +3, flags bit 0 = enabled.
-            0 if entry_len >= 8 => {
-                if unsafe { read_u32(addr + offset as u64 + 4) } & 1 != 0 {
-                    unsafe {
-                        CPUS += 1;
-                        push_cpu_id(read_u8(addr + offset as u64 + 3) as u32);
-                    }
-                }
-            }
             // Local APIC address override (64-bit) supersedes the 32-bit field.
             5 if entry_len >= 12 => {
                 let address = unsafe { read_u64(addr + offset as u64 + 4) };
@@ -531,31 +523,9 @@ unsafe fn parse_madt(addr: u64, length: usize) {
                     }
                 }
             }
-            // Processor Local x2APIC: 32-bit ID at +4, flags bit 0 = enabled.
-            9 if entry_len >= 16 => {
-                if unsafe { read_u32(addr + offset as u64 + 8) } & 1 != 0 {
-                    unsafe {
-                        CPUS += 1;
-                        push_cpu_id(read_u32(addr + offset as u64 + 4));
-                    }
-                }
-            }
             _ => {}
         }
         offset += entry_len;
-    }
-    unsafe { MADT_END = offset };
-}
-
-/// Append an enabled CPU APIC ID, recording overflow explicitly.
-unsafe fn push_cpu_id(id: u32) {
-    unsafe {
-        if CPU_ID_COUNT < MAX_CPUS {
-            CPU_IDS[CPU_ID_COUNT] = id;
-            CPU_ID_COUNT += 1;
-        } else {
-            CPU_ID_OVERFLOW = true;
-        }
     }
 }
 

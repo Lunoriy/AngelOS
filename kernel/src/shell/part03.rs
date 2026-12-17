@@ -138,14 +138,47 @@ fn print_smp() {
     );
     for row in smp::rows() {
         crate::kprintln!(
-            "[smp] cpu {}      apic {:>3} | {:<10} | work {}",
+            "[smp] cpu {}      apic {:>3} | {:<10} | work {} | processes {}",
             row.index,
             row.apic_id,
             smp::state_name(row.state),
-            row.work
+            row.work,
+            row.proc_runs
         );
     }
     crate::kprintln!("  commands   smp test  (all online APs must advance independently)");
+}
+
+fn print_cpus() {
+    let online = smp::online_cpus();
+    crate::kprintln!(
+        "\x1b[1mANGEL CPUs\x1b[0m  {} online | {} discovered | {} failed",
+        online,
+        acpi::cpu_count(),
+        smp::failed_aps()
+    );
+    for row in smp::rows() {
+        if row.state != smp::STATE_BSP && row.state != smp::STATE_ONLINE {
+            continue;
+        }
+        let role = if row.state == smp::STATE_BSP { "boot" } else { "app" };
+        crate::kprintln!(
+            "[cpus] cpu {}      apic {:>3} | {} | processes {} | switches {}",
+            row.index,
+            row.apic_id,
+            role,
+            row.proc_runs,
+            row.switches
+        );
+    }
+    crate::kprintln!("  note       process counts are ring-3 dispatches made on each CPU");
+}
+
+fn command_cpus(args: &[&str]) {
+    match args.first().copied().unwrap_or("") {
+        "" | "info" => print_cpus(),
+        other => crate::kprintln!("[cpus] usage      cpus  (got '{}')", other),
+    }
 }
 
 fn command_sched(args: &[&str]) {

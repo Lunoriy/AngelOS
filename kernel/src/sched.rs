@@ -28,10 +28,11 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::sync::atomic::{fence, AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
+use crate::runqueue;
 use crate::sync::SpinLock;
 use crate::{apic, arch, cpu, interrupts, paging, smp};
 
-pub const MAX_QUEUE: usize = 32;
+pub const MAX_QUEUE: usize = runqueue::MAX_QUEUE;
 const MAX_ZOMBIES: usize = 32;
 const STACK_BYTES: usize = 64 * 1024;
 const CONTEXT_QWORDS: usize = 20; // 15 GPRs + RIP/CS/RFLAGS + RSP/SS
@@ -326,46 +327,23 @@ impl Thread {
     }
 }
 
-#[derive(Clone, Copy)]
 struct Queue {
-    entries: [u64; MAX_QUEUE],
-    len: usize,
+    inner: runqueue::Queue<u64>,
 }
 
 impl Queue {
     const fn new() -> Self {
         Self {
-            entries: [0; MAX_QUEUE],
-            len: 0,
+            inner: runqueue::Queue::new(),
         }
     }
 
     fn push(&mut self, thread: u64) -> bool {
-        if self.len >= self.entries.len() {
-            return false;
-        }
-        self.entries[self.len] = thread;
-        self.len += 1;
-        true
+        self.inner.push(thread)
     }
 
     fn len(&self) -> usize {
-        self.len
-    }
-
-    fn normalize(&mut self) {
-        if self.len > self.entries.len() {
-            // The run queue must never grow past its fixed storage. Keep the
-            // scheduler alive and make the invariant violation visible rather
-            // than indexing past the array; the root cause is tracked in
-            // BLOCKERS.md.
-            crate::kprintln!(
-                "[sched] queue      invariant len={} > capacity={}",
-                self.len,
-                self.entries.len()
-            );
-            self.len = self.entries.len();
-        }
+        self.inner.len()
     }
 
     fn pop_best(&mut self) -> Option<u64> {
@@ -373,19 +351,7 @@ impl Queue {
     }
 
     fn best_priority(&self, include_pinned: bool) -> Option<u8> {
-        let mut best = None;
-        for index in 0..self.len {
-            let thread = unsafe { &*(self.entries[index] as *const Thread) };
-            if !include_pinned
-                && (thread.pinned || !thread.stealable || thread.on_cpu.load(Ordering::Acquire))
-            {
-                continue;
-            }
-            if best.is_none() || Some(thread.priority) < best {
-                best = Some(thread.priority);
-            }
-        }
-        best
+        runqueue::best_score(&self.inner, |entry| queue_score(*entry, include_pinned))
     }
 
     /// Select the highest-priority thread that may migrate to another CPU.
@@ -394,37 +360,25 @@ impl Queue {
     }
 
     fn pop_matching(&mut self, include_pinned: bool) -> Option<u64> {
-        self.normalize();
-        let mut best = usize::MAX;
-        let mut best_priority = u8::MAX;
-        for index in 0..self.len {
-            let priority = unsafe { (*(self.entries[index] as *const Thread)).priority };
-            if !include_pinned
-                && (unsafe { (*(self.entries[index] as *const Thread)).pinned }
-                    || unsafe { !(*(self.entries[index] as *const Thread)).stealable }
-                    || unsafe {
-                        (*(self.entries[index] as *const Thread))
-                            .on_cpu
-                            .load(Ordering::Acquire)
-                    })
-            {
-                continue;
-            }
-            if best == usize::MAX || priority < best_priority {
-                best = index;
-                best_priority = priority;
-            }
-        }
-        if best == usize::MAX {
-            return None;
-        }
-        let value = self.entries[best];
-        for index in best..self.len - 1 {
-            self.entries[index] = self.entries[index + 1];
-        }
-        self.len -= 1;
-        Some(value)
+        let index = runqueue::select_best(&self.inner, |entry| {
+            queue_score(*entry, include_pinned)
+        })?;
+        self.inner.remove(index)
     }
+}
+
+/// Priority metadata for one queued thread pointer. `None` filters entries
+/// that may not be picked for this selection (pinned, not stealable, or still
+/// marked `on_cpu` when stealing).
+fn queue_score(pointer: u64, include_pinned: bool) -> Option<u8> {
+    // SAFETY: run-queue entries are live Thread allocations until removed.
+    let thread = unsafe { &*(pointer as *const Thread) };
+    if !include_pinned
+        && (thread.pinned || !thread.stealable || thread.on_cpu.load(Ordering::Acquire))
+    {
+        return None;
+    }
+    Some(thread.priority)
 }
 
 #[derive(Clone, Copy)]
@@ -1237,6 +1191,7 @@ fn switch_to(cpu: usize, next: *mut Thread) -> *mut Context {
         (*next).quantum.store(QUANTUM_TICKS, Ordering::Relaxed);
         if (*next).user {
             note_user_active(cpu, true);
+            pcpu.proc_runs.fetch_add(1, Ordering::Relaxed);
             arch::set_rsp0((*next).kernel_stack);
             smp::set_syscall_rsp((*next).kernel_stack);
             if (*next).address_space != 0 {

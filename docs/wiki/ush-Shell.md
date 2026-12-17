@@ -14,7 +14,7 @@ diagnostics and the self-tests. `help` prints the table. Groups of commands:
 
 - system: `sysinfo`, `hw`, `arch`, `bootinfo`, `uptime`, `version`, `bench`,
   `mem`, `heap`, `profile`, `clear`, `reboot`, `shutdown`;
-- devices: `pci`, `acpi`, `apic`, `irq`, `smp`, `ahci`, `nvme`, `block`, `gpt`,
+- devices: `pci`, `acpi`, `apic`, `irq`, `smp`, `cpus`, `ahci`, `nvme`, `block`, `gpt`,
   `bluetooth`, `manager`;
 - processes: `user run <name>`, `user test`, `ps`;
 - files: `ls`, `mkdir`, `rmdir`, `write`, `cat`, `rm`, `cd`, `pwd`, `vfs`;

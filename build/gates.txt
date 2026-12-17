@@ -1,17 +1,14 @@
-branch=net-real-drivers
-base=ed2995b23f8146dcb03d8027a55709039d9cb512
+branch=smp-multicore
+base=3c50100a0dbe1c232d4765248e6fc8c422d10318
 reapply=false
-Switched to a new branch 'integrate/net-real-drivers'
+Switched to a new branch 'integrate/smp-multicore'
 M	build/gates.txt
-branch 'integrate/net-real-drivers' set up to track 'origin/main'.
+branch 'integrate/smp-multicore' set up to track 'origin/main'.
 checkout code=0
 Automatic merge went well; stopped before committing as requested
 merge code=0
 unmerged: 
 main.rs: no conflict
 commit code=0
-head is now 8ac358e
-8ac358e net: add Intel e1000e and Realtek r8169 drivers behind a PCI NIC registry
-stage gates
-gate check=0 build=0 docs=0 smoke=0
-stage record
+head is now 536060b
+536060b smp: multi-core scheduler, per-CPU process accounting and cpus command

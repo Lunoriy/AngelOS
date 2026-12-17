@@ -6,9 +6,10 @@
 //! An AP is reported online only after that Rust entry point has run; firmware
 //! enumeration alone is never treated as a started CPU.
 //!
-//! Current scope: real AP execution and per-CPU state. The APs run a short
-//! parallel worker loop so SMP delivery can be measured; they do not yet run
-//! scheduler threads. That is the next M2 slice and is not claimed here.
+//! Each online AP gets its own per-CPU block (GS base, GDT, TSS, IST stacks),
+//! runs the same per-CPU scheduler and timer preemption path as the BSP, and
+//! can execute ring-3 threads pinned to it. The `cpus` shell command reports
+//! online CPUs, APIC IDs and the number of ring-3 process dispatches per CPU.
 
 use alloc::alloc::{alloc, dealloc};
 use core::alloc::Layout;
@@ -18,8 +19,8 @@ use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicU8, Atom
 use crate::{acpi, apic, arch, cpu, memmap, paging};
 
 pub const MAX_CPUS: usize = acpi::MAX_CPUS;
-pub const TRAMPOLINE: u64 = 0x8000;
-const SIPI_VECTOR: u8 = 0x08;
+pub const TRAMPOLINE: u64 = crate::smp_abi::TRAMPOLINE_PAGE;
+const SIPI_VECTOR: u8 = crate::smp_abi::SIPI_VECTOR;
 const AP_STACK_FRAMES: usize = 4; // 16 KiB per AP
 
 pub const STATE_ABSENT: u8 = 0;
@@ -47,6 +48,10 @@ pub struct PerCpu {
     pub idle: AtomicU64,
     pub sched_ready: AtomicBool,
     pub switches: AtomicU64,
+    /// Number of ring-3 process dispatches this CPU has run.
+    pub proc_runs: AtomicU64,
+    /// User page-table root currently loaded on this CPU; zero before use.
+    pub active_root: AtomicU64,
 }
 
 impl PerCpu {
@@ -62,6 +67,8 @@ impl PerCpu {
             idle: AtomicU64::new(0),
             sched_ready: AtomicBool::new(false),
             switches: AtomicU64::new(0),
+            proc_runs: AtomicU64::new(0),
+            active_root: AtomicU64::new(0),
         }
     }
 }
@@ -217,8 +224,8 @@ fn prepare_trampoline() -> Result<(), &'static str> {
     if TRAMPOLINE_READY.load(Ordering::Acquire) == 1 {
         return Ok(());
     }
-    if BLOB.len() > memmap::PAGE_SIZE as usize {
-        return Err("AP trampoline exceeds one page");
+    if let Err(error) = crate::smp_abi::validate(BLOB) {
+        return Err(error);
     }
     if !memmap::is_frame_used(TRAMPOLINE) {
         return Err("AP trampoline page 0x8000 was not reserved at boot");
@@ -247,11 +254,17 @@ fn program_trampoline(stack_top: u64) -> bool {
     }
     // SAFETY: the page is reserved for the trampoline and mapped writable.
     unsafe {
-        write_field::<u32>(TRAMPOLINE + 0x10, root as u32);
-        write_field::<u64>(TRAMPOLINE + 0x18, angel_ap_entry as *const () as usize as u64);
-        write_field::<u64>(TRAMPOLINE + 0x20, stack_top);
-        write_field::<u16>(TRAMPOLINE + 0x60, gdt.gdt_limit);
-        write_field::<u32>(TRAMPOLINE + 0x62, gdt.gdt_base as u32);
+        write_field::<u32>(TRAMPOLINE + crate::smp_abi::PML4_OFFSET as u64, root as u32);
+        write_field::<u64>(
+            TRAMPOLINE + crate::smp_abi::ENTRY_OFFSET as u64,
+            angel_ap_entry as *const () as usize as u64,
+        );
+        write_field::<u64>(TRAMPOLINE + crate::smp_abi::STACK_OFFSET as u64, stack_top);
+        write_field::<u16>(TRAMPOLINE + crate::smp_abi::BSP_GDT_OFFSET as u64, gdt.gdt_limit);
+        write_field::<u32>(
+            TRAMPOLINE + crate::smp_abi::BSP_GDT_OFFSET as u64 + 2,
+            gdt.gdt_base as u32,
+        );
     }
     fence(Ordering::SeqCst);
     if !paging::set_page_permissions(TRAMPOLINE, false, true) {
@@ -311,15 +324,11 @@ pub fn init() -> Report {
         bsp_apic_id: acpi::info().bsp_apic_id,
     };
     if report.discovered == 0 {
+        // No MADT CPU list: keep slot 0 as the boot CPU and continue single-CPU.
+        PER_CPU[0].apic_id.store(report.bsp_apic_id, Ordering::Relaxed);
+        PER_CPU[0].state.store(STATE_BSP, Ordering::Relaxed);
+        set_gs_base(core::ptr::addr_of!(PER_CPU[0]) as u64);
         report.error = "MADT exposed no enabled CPU IDs";
-        return report;
-    }
-    if acpi::cpu_overflow() {
-        report.error = "MADT CPU list exceeded MAX_CPUS";
-        return report;
-    }
-    if !apic::info().lapic_ok {
-        report.error = "LAPIC is not active; cannot send INIT/SIPI";
         return report;
     }
 
@@ -350,11 +359,34 @@ pub fn init() -> Report {
     }
     set_gs_base(core::ptr::addr_of!(PER_CPU[bsp_index]) as u64);
 
+    if acpi::cpu_overflow() {
+        report.failed = report.aps;
+        FAILED_APS.store(report.failed, Ordering::Relaxed);
+        report.error = "MADT CPU list exceeded MAX_CPUS";
+        return report;
+    }
+    if !apic::info().lapic_ok {
+        for index in 0..report.discovered.min(MAX_CPUS) {
+            if PER_CPU[index].state.load(Ordering::Relaxed) == STATE_DISCOVERED {
+                PER_CPU[index].state.store(STATE_FAILED, Ordering::Relaxed);
+            }
+        }
+        report.failed = report.aps;
+        FAILED_APS.store(report.failed, Ordering::Relaxed);
+        report.error = "LAPIC is not active; cannot send INIT/SIPI";
+        return report;
+    }
+
     if report.aps == 0 {
         report.error = "no APs reported by MADT";
         return report;
     }
     if let Err(error) = prepare_trampoline() {
+        for index in 0..report.discovered.min(MAX_CPUS) {
+            if PER_CPU[index].state.load(Ordering::Relaxed) == STATE_DISCOVERED {
+                PER_CPU[index].state.store(STATE_FAILED, Ordering::Relaxed);
+            }
+        }
         report.error = error;
         report.failed = report.aps;
         FAILED_APS.store(report.failed, Ordering::Relaxed);
@@ -398,6 +430,17 @@ pub fn trampoline_ready() -> bool {
 
 pub fn online_aps() -> usize {
     ONLINE_APS.load(Ordering::Relaxed)
+}
+
+/// BSP plus every AP that reached its Rust entry point.
+pub fn online_cpus() -> usize {
+    PER_CPU
+        .iter()
+        .filter(|entry| {
+            let state = entry.state.load(Ordering::Acquire);
+            state == STATE_BSP || state == STATE_ONLINE
+        })
+        .count()
 }
 
 pub struct StopReport {
@@ -551,6 +594,64 @@ pub fn tlb_shootdown() -> (usize, usize) {
     (sent, acked)
 }
 
+/// Reload CR3 on every online AP that currently has `root` loaded, then wait
+/// for the acknowledgements. Current user threads are CPU-affine, so a page
+/// table change normally finds no remote CPU with the root; the path is here
+/// for shared address spaces and future migration. Only CPUs whose
+/// `active_root` matches are interrupted, and the handler only reloads CR3.
+pub fn tlb_shootdown_root(root: u64) -> (usize, usize) {
+    if root == 0 || ONLINE_APS.load(Ordering::Relaxed) == 0 {
+        return (0, 0);
+    }
+    if TLB_BUSY.swap(true, Ordering::AcqRel) {
+        return (0, 0);
+    }
+    let flags = crate::interrupts::irq_save();
+    let seq = TLB_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+    let mut targets = [0usize; MAX_CPUS];
+    let mut count = 0usize;
+    for index in 0..MAX_CPUS {
+        if PER_CPU[index].state.load(Ordering::Acquire) == STATE_ONLINE
+            && PER_CPU[index].active_root.load(Ordering::Acquire) == root
+        {
+            TLB_ACK[index].store(0, Ordering::Release);
+            targets[count] = index;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        crate::interrupts::irq_restore(flags);
+        TLB_BUSY.store(false, Ordering::Release);
+        return (0, 0);
+    }
+    fence(Ordering::SeqCst);
+    let mut sent = 0usize;
+    for slot in 0..count {
+        if send_ipi(targets[slot], crate::interrupts::TLB_VECTOR) {
+            sent += 1;
+        }
+    }
+    crate::paging::flush_local_tlb();
+    let deadline = unsafe { core::arch::x86_64::_rdtsc() }
+        + cpu::info().tsc_hz.max(1) / 10; // 100 ms
+    let mut acked = 0usize;
+    for slot in 0..count {
+        loop {
+            if TLB_ACK[targets[slot]].load(Ordering::Acquire) == seq {
+                acked += 1;
+                break;
+            }
+            if unsafe { core::arch::x86_64::_rdtsc() } > deadline {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+    }
+    crate::interrupts::irq_restore(flags);
+    TLB_BUSY.store(false, Ordering::Release);
+    (sent, acked)
+}
+
 /// Exercise real fixed-delivery IPIs on every online AP: reschedule, wake and
 /// a TLB shootdown. Counters are advanced by the interrupt handlers, not by the
 /// sender, so a missing vector or IDT gate fails the test.
@@ -637,6 +738,8 @@ pub struct CpuRow {
     pub apic_id: u32,
     pub state: u8,
     pub work: u64,
+    pub proc_runs: u64,
+    pub switches: u64,
 }
 
 pub fn rows() -> impl Iterator<Item = CpuRow> + 'static {
@@ -651,6 +754,8 @@ pub fn rows() -> impl Iterator<Item = CpuRow> + 'static {
             apic_id: entry.apic_id.load(Ordering::Relaxed),
             state,
             work: entry.work.load(Ordering::Relaxed),
+            proc_runs: entry.proc_runs.load(Ordering::Relaxed),
+            switches: entry.switches.load(Ordering::Relaxed),
         })
     })
 }
@@ -759,11 +864,18 @@ pub fn ap_step(index: usize) {
 #[no_mangle]
 pub extern "C" fn angel_ap_entry() -> ! {
     let apic_id = apic::cpuid_apic_id();
-    let index = index_of(apic_id).unwrap_or(0);
+    // An AP whose APIC ID is not a started MADT slot must never fall back to
+    // slot 0 and overwrite the BSP's per-CPU state. Park it instead.
+    let Some(index) = index_of(apic_id) else {
+        crate::interrupts::halt();
+    };
+    if PER_CPU[index].state.load(Ordering::Acquire) != STATE_STARTING {
+        crate::interrupts::halt();
+    }
     // The AP still runs on the BSP's GDT from the trampoline. Install this
     // CPU's own GDT/TSS/IST before enabling interrupts or scheduling.
     arch::install_cpu(index);
-    set_gs_base(core::ptr::addr_of!(PER_CPU[index]) as u64);
+    set_gs_base_for_ap(index);
     crate::paging::enable_smep_smap_this_cpu();
     apic::enable_ap();
     PER_CPU[index].state.store(STATE_ONLINE, Ordering::Release);

@@ -79,10 +79,12 @@ thread that never blocks starves everything below it on that CPU.
 ## Run queues
 
 `QUEUES` is `[SpinLock<Queue>; 64]`, one per CPU slot
-(`kernel/src/sched.rs:333`, `smp::MAX_CPUS` at `kernel/src/acpi.rs:27`). Each
-`Queue` is a fixed `[u64; 32]` of thread pointers plus a length
-(`kernel/src/sched.rs:34`, `kernel/src/sched.rs:201`). There is no allocation in
-the timer path; a push on a full queue fails and the caller decides what to do.
+(`smp::MAX_CPUS` at `kernel/src/acpi.rs:27`). Each `Queue` wraps
+`runqueue::Queue<u64>`: a fixed 32-entry array of thread pointers plus a length
+(`kernel/src/runqueue.rs`). There is no allocation in the timer path; a push on
+a full queue fails and the caller decides what to do. `switch_to` increments
+`PerCpu.proc_runs` for every ring-3 dispatch; the shell `cpus` command prints
+that count per CPU.
 
 Selection is by lowest priority number, not FIFO. `pop_matching` walks the array
 and takes the first entry with the smallest `priority`

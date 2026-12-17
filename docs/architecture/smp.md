@@ -1,12 +1,14 @@
 # SMP
 
-Read from commit `e091c09`. Line numbers refer to that tree.
+Read from commit `3c50100`; the SMP modules were then split into testable
+parts (`madt.rs`, `smp_abi.rs`, `runqueue.rs`).
 
 `kernel/src/smp.rs` owns the CPU table, the AP bring-up sequence and the
-per-CPU block. `kernel/src/apic.rs` sends the IPIs and `kernel/src/ap_tramp.S`
-is the 16-bit entry stub. The module comment at `kernel/src/smp.rs:1` states the
-scope: APs run their own scheduler and worker, not an arbitrary set of threads
-handed to them by the BSP.
+per-CPU block. `kernel/src/madt.rs` parses the MADT enabled-CPU list,
+`kernel/src/smp_abi.rs` validates the committed `ap_tramp.bin` layout before
+bring-up, `kernel/src/apic.rs` sends the IPIs and `kernel/src/ap_tramp.S` is the
+16-bit entry stub. Online APs run the same per-CPU scheduler, LAPIC timer and
+ring-3 dispatch path as the BSP.
 
 ## CPU discovery
 
@@ -88,6 +90,11 @@ scheduler switches CR3 per ring-3 thread; there is no per-CPU kernel page table.
 | `idle` | — | this CPU's idle thread |
 | `sched_ready` | — | false until `start_shell`/`ap_main` finished setup |
 | `switches` | — | context switches on this CPU, read by `sched bench` |
+| `proc_runs` | — | ring-3 process dispatches on this CPU, shown by `cpus` |
+| `active_root` | — | user CR3 currently loaded on this CPU for targeted TLB shootdown |
+
+The IDT gates are shared read-only; each CPU has its own GDT, TSS and IST
+stacks so exceptions and ring-3 entry land on that CPU's stacks.
 
 `current()` (`kernel/src/smp.rs:124`) reads the MSR on every call and falls back
 to slot 0 while the base is zero. `current_index()` (`kernel/src/smp.rs:134`)
@@ -112,10 +119,20 @@ send path (`send_ipi`, `kernel/src/smp.rs:405`) only accepts a slot that is
 idle AP does not wait for its next timer (`kernel/src/sched.rs:579`).
 
 `tlb_shootdown` is single-flight: a second caller while `TLB_BUSY` is set gets
-`(0, 0)` instead of waiting (`kernel/src/smp.rs:468`). It disables interrupts,
-bumps `TLB_SEQ`, clears the ack slot of every online AP, sends the IPI, flushes
-the local TLB, and waits up to 100 ms for each ack. Missing acks are counted,
-not turned into an error.
+`(0, 0)` instead of waiting. It disables interrupts, bumps `TLB_SEQ`, clears the
+ack slot of every online AP, sends the IPI, flushes the local TLB, and waits up
+to 100 ms for each ack. Missing acks are counted, not turned into an error.
+
+`tlb_shootdown_root(root)` is the page-table-change path: `map_user_page` and
+`unmap_user_page` call it after changing a leaf. It targets only online APs
+whose `active_root` equals `root`; `switch_user_root` records the current root
+on every context switch. Current user threads (including `clone` siblings) are
+pinned to one CPU, so a page-table change normally finds no remote CPU with the
+root and returns without an IPI. The broadcast path is exercised by `smp ipi`.
+Coverage limit: if user threads are later allowed to share an address space
+across CPUs, this synchronous single-flight shootdown is not a complete TLB
+protocol; a queued/non-blocking protocol is needed to avoid waiting under
+locks.
 
 `smp ipi` and `smp test` measure the three paths (`ipi_test`,
 `kernel/src/smp.rs:517`). The counters are advanced by the handlers, so a
@@ -157,6 +174,22 @@ An AP reaches its own scheduler entry inside `smp::init`, before the BSP has one
 That is why `parallel_test` (`kernel/src/smp.rs:620`) waits for each AP's
 `sched_ready` before it samples `work`.
 
+## `cpus` command and proof
+
+The shell `cpus` command prints every BSP/online AP with its APIC ID, role
+(`boot` or `app`), ring-3 process dispatch count from `PerCpu.proc_runs` and
+context switches. `kernel/src/sched.rs` increments `proc_runs` whenever
+`switch_to` dispatches a user thread on that CPU.
+
+`scripts/test-smp.sh` boots QEMU with `-smp 4` (4 CPUs online, `smp test`,
+`user parallel` on all 4 CPUs, `cpus` counts nonzero on CPUs 0..3, `sched test`,
+`sched steal`, screendump, ACPI S5 poweroff) and with `-smp 1` (single-CPU
+fallback, `cpus`, `sched test`, reboot). Saved evidence:
+
+- [smp-4cpu-serial.log](../images/smp-4cpu-serial.log)
+- [smp-1cpu-serial.log](../images/smp-1cpu-serial.log)
+- [smp-4cpu.png](../images/smp-4cpu.png)
+
 ## With one CPU
 
 `-smp 1` is a valid configuration and is tested:
@@ -179,22 +212,23 @@ These failures are the assertion working, not a broken boot.
   to anything else.
 - IPIs go only to `STATE_ONLINE` slots.
 - No lock is held across an IPI wait except the caller's interrupt mask.
+- An AP whose CPUID APIC ID is not a started MADT slot parks itself; it never
+  falls back to slot 0.
 
 ## Limits
 
-- 64 CPUs, xAPIC only. APIC IDs above 255 are refused
-  (`kernel/src/smp.rs:266`); x2APIC is not enabled.
-- APs run one fixed worker and the idle loop. There is no per-AP thread pool and
-  no CPU hotplug.
+- 64 CPUs, xAPIC only. APIC IDs above 255 are refused; x2APIC is not enabled.
+- Each AP runs a background kernel worker plus the same scheduler as the BSP;
+  there is no CPU hotplug and no periodic load balancer.
 - A failed AP is never retried. It stays `STATE_FAILED` and the boot continues.
-- APs share the BSP's kernel page tables.
-- `tlb_shootdown` gives up after 100 ms and reports the shortfall; concurrent
-  callers silently get `(0, 0)`.
+- APs share the BSP's kernel page tables; per-process user roots are separate.
+- `tlb_shootdown` / `tlb_shootdown_root` give up after 100 ms and report the
+  shortfall; concurrent callers silently get `(0, 0)`. User address spaces are
+  currently CPU-affine, so the targeted path is a safety net, not a full shared
+  address-space protocol.
 - `current_index()` costs one MSR read and up to 64 comparisons on every tick.
-- `set_gs_base_for_ap` (`kernel/src/smp.rs:169`) is unused; `angel_ap_entry`
-  writes the MSR directly.
-- Every measurement came from QEMU/OVMF with 2 to 4 vCPUs. No physical
-  multi-socket machine was tested and no run exceeded about 25 seconds.
+- The proof ran QEMU/OVMF with 1 and 4 vCPUs for tens of seconds. Physical
+  multi-core machines, x2APIC-only systems and hotplug are untested.
 
 ## See also
 

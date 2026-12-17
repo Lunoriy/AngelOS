@@ -69,6 +69,7 @@ mod installer;
 mod interrupts;
 mod irq;
 mod log;
+mod madt;
 mod mask;
 mod memmap;
 mod multitouch;
@@ -86,6 +87,7 @@ mod pkg_sig;
 mod power;
 mod process;
 mod pty;
+mod runqueue;
 mod profile;
 mod sched;
 mod serial;
@@ -93,6 +95,7 @@ mod settings;
 mod shell;
 mod signals;
 mod smp;
+mod smp_abi;
 mod splash;
 mod store;
 mod sync;
@@ -705,6 +708,20 @@ fn kernel_main() -> usize {
     );
     if smp.failed != 0 {
         kprintln!("[ smp ] error      {} AP(s) failed: {}", smp.failed, smp.error);
+    }
+    if smp.online == 0 {
+        kprintln!(
+            "[ smp ] online     {} CPU online | single-CPU fallback | boot CPU apic {}",
+            smp::online_cpus(),
+            smp.bsp_apic_id
+        );
+    } else {
+        kprintln!(
+            "[ smp ] online     {} CPUs online | boot CPU apic {} | {} AP(s) scheduling",
+            smp::online_cpus(),
+            smp.bsp_apic_id,
+            smp.online
+        );
     }
     if smp.online != 0 {
         let (parallel, count, delta) = smp::parallel_test();

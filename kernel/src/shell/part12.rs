@@ -708,6 +708,7 @@ fn execute(text: &str) {
         "apic" => command_apic(args),
         "irq" => command_irq(args),
         "smp" => command_smp(args),
+        "cpus" => command_cpus(args),
         "sched" => command_sched(args),
         "user" => command_user(args),
         "video" => match args {
