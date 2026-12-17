@@ -133,7 +133,7 @@ The extra time in `jump after menu shown` above 5.000 s is the loader reading
 
 ### Screenshots and logs
 
-- [Run 1 menu](media/boot-menu/run1-menu.png), [run 1 serial log](media/boot-menu/run1.log)
+- [Run 1 menu](images/latest/boot-menu.png), [run 1 serial log](media/boot-menu/run1.log)
 - [Run 2 serial log](media/boot-menu/run2.log) (the menu screen is identical to run 1)
 - [Run 3a serial log](media/boot-menu/run3a.log) (the menu is the same normal screen; Down then Enter selects no splash)
 - [Run 3b menu (remembered no splash)](media/boot-menu/run3b-remembered-menu.png), [run 3b log](media/boot-menu/run3b.log)

@@ -12,13 +12,13 @@
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-stable-orange.svg)](rust-toolchain.toml)
 
-![Ring-3 shell ush running on AngelOS](docs/images/screenshot-ush.png)
+![Ring-3 shell and syscall proof on AngelOS](docs/images/latest/ring3-proof.png)
 
-![AngelFS commands at the AngelOS shell](docs/images/screenshot-angelfs.png)
+![AngelOS Files app showing the root directory](docs/images/latest/files-open.png)
 
-![AngelOS kernel self-tests passing at the shell](docs/images/screenshot-tests.png)
+![AngelOS four-CPU SMP checks passing at the shell](docs/images/latest/smp-4cpu.png)
 
-![AngelOS boot splash and the login screen after it](docs/media/splash/splash.png) ![Login screen after the AngelOS splash](docs/media/splash/login-after-splash.png)
+![AngelOS boot splash and the login screen after it](docs/images/latest/boot-splash.png) ![Login screen after the AngelOS splash](docs/images/latest/login.png)
 
 ## What AngelOS is
 
@@ -89,22 +89,22 @@ that screen. `scripts/check-screen.py` reads the glyphs back from the bitmap
 fonts to find those words, so a black or half-drawn frame fails the job instead
 of landing here.
 
-![The glass login card on the AngelOS desktop](docs/media/screens/login.png)
+![The glass login card on the AngelOS desktop](docs/images/latest/login.png)
 
 The glass login card over the darkened wallpaper: the AngelOS! title, the
 Username and Password fields, and the Unlock block in the centre of the frame.
 
-![The glass desktop and shell prompt after login](docs/media/screens/desktop.png)
+![The glass desktop and shell prompt after login](docs/images/latest/desktop-wallpaper.png)
 
 After login the card fades into the glass desktop: the topbar with the workspace
 numbers and the glass terminal window with the shell prompt.
 
-![The glass terminal window with the sysinfo output](docs/media/screens/terminal.png)
+![The glass terminal window with the sysinfo output](docs/images/latest/terminal-sysinfo.png)
 
 `sysinfo` in the glass terminal window prints the profile and tick rate, the
 boot time, the uptime, the CPU and the memory of this boot.
 
-![The terminal and Files windows tiled side by side](docs/media/screens/tiling.png)
+![The terminal and Files windows tiled side by side](docs/images/latest/tiling-gap.png)
 
 On login the tiling window manager opens the terminal and the Files window side
 by side. This boot has no AngelFS volume, so the Files window says that no

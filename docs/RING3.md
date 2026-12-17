@@ -66,7 +66,7 @@ zero.
 file contents, a copied file, `readdir` output, lazy heap pages, rejected bad
 syscall pointers, fault isolation and shell recovery. The stripped serial log
 is saved at `docs/images/ring3-proof-serial.log` and the screenshot at
-`docs/images/ring3-proof.png`.
+`docs/images/latest/ring3-proof.png`.
 
 Limits: no spawn/exec/fork from native Ring 3, no `dup` of native file
 descriptors, and no working-directory change. Files are capped by the VFS at
