@@ -3,7 +3,7 @@ base=dd8b58c4c1d70c9dc862e47ce37d68eb5264490a
 reapply=false
 Switched to a new branch 'integrate/k-p2-tiling-r23'
 M	build/gates.txt
-branch 'integrate/k-p2-tiling-r23' set up to track 'origin/main..
+branch 'integrate/k-p2-tiling-r23' set up to track 'origin/main'.
 checkout code=0
 Automatic merge went well; stopped before committing as requested
 merge code=0
