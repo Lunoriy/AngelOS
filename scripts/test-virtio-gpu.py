@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 import time
 
-from PIL import Image
+from PIL import Image, ImageGrab
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -30,17 +30,14 @@ def wait_for(probe, description, seconds=60):
     raise RuntimeError(f"timed out waiting for {description}")
 
 
-def screenshot(socket_path, ppm):
+def qmp(socket_path, name, args):
     with socket.socket(socket.AF_UNIX) as connection:
         connection.settimeout(5)
         connection.connect(str(socket_path))
         with connection.makefile("rwb") as stream:
             json.loads(stream.readline())
-            for name, args in (
-                ("qmp_capabilities", {}),
-                ("screendump", {"filename": str(ppm)}),
-            ):
-                stream.write(json.dumps({"execute": name, "arguments": args}).encode() + b"\n")
+            for command, params in (("qmp_capabilities", {}), (name, args)):
+                stream.write(json.dumps({"execute": command, "arguments": params}).encode() + b"\n")
                 stream.flush()
                 while True:
                     reply = json.loads(stream.readline())
@@ -48,10 +45,22 @@ def screenshot(socket_path, ppm):
                         raise RuntimeError(reply["error"])
                     if "return" in reply:
                         break
+            return reply["return"]
+
+
+def capture(monitor, work, virgl):
+    if virgl:
+        # QEMU 7.2 screendump has no surface for an OpenGL scanout. Capture
+        # the fullscreen SDL window from the X11 display instead.
+        return ImageGrab.grab(xdisplay=os.environ["DISPLAY"])
+    ppm = work / "desktop.ppm"
+    qmp(monitor, "screendump", {"filename": str(ppm)})
+    return Image.open(ppm)
 
 
 def run(args):
-    log = BUILD / f"gpu-{args.machine}-{'gop' if args.fallback else 'virtio'}-serial.log"
+    backend = "virgl" if args.virgl else "gop" if args.fallback else "virtio"
+    log = BUILD / f"gpu-{args.machine}-{backend}-serial.log"
     with tempfile.TemporaryDirectory(prefix="gpu-", dir=BUILD) as directory:
         work = Path(directory)
         vars_file = work / "vars.fd"
@@ -65,10 +74,16 @@ def run(args):
             shutil.copytree(BUILD / "esp", esp)
             drive = f"fat:rw:{esp}"
         monitor = work / "qmp"
-        display = ["-vga", "std"] if args.fallback else ["-vga", "none", "-device", "virtio-gpu-pci"]
+        if args.virgl:
+            display = ["-display", "sdl,gl=on", "-full-screen", "-vga", "none",
+                       "-device", "virtio-gpu-gl-pci"]
+        elif args.fallback:
+            display = ["-display", "none", "-vga", "std"]
+        else:
+            display = ["-display", "none", "-vga", "none", "-device", "virtio-gpu-pci"]
         command = [
             os.environ["ANGEL_QEMU"], "-machine", args.machine, "-m", "512M",
-            "-cpu", "max", "-smp", "1", "-display", "none", *display,
+            "-cpu", "max", "-smp", "1", *display,
             "-monitor", "none", "-serial", "stdio", "-no-reboot",
             "-drive", f"if=pflash,format=raw,readonly=on,file={os.environ['OVMF_CODE']}",
             "-drive", f"if=pflash,format=raw,file={vars_file}",
@@ -105,25 +120,55 @@ def run(args):
                 # The supervisor draws terminal output while a user page
                 # table is active. Wait for it before checking scanout.
                 wait_for(lambda: "[init] status" in serial(), "supervisor output")
+                def gpu_info():
+                    start = len(serial())
+                    send("gpu")
+                    marker = (
+                        r"\[ gpu \] scanout: firmware framebuffer" if args.fallback else
+                        r"virtio-gpu modern PCI \| scanout \d+ (\d+)x(\d+) \| active \| [1-9]\d* transfers"
+                    )
+                    match = wait_for(lambda: re.search(marker, serial()[start:]), "GPU command output")
+                    wait_for(lambda: PROMPT in serial()[start + match.end():], "next shell prompt")
+                    mode = None if args.fallback else tuple(int(size) for size in match.groups())
+                    return mode, serial()[start:]
+
+                def hmp(command):
+                    return qmp(monitor, "human-monitor-command", {"command-line": command})
+
                 send("clear")
-                start = len(serial())
-                send("gpu")
-                marker = (
-                    r"\[ gpu \] scanout: firmware framebuffer" if args.fallback else
-                    r"virtio-gpu modern PCI \| scanout \d+ (\d+)x(\d+) \| active \| [1-9]\d* transfers"
-                )
-                match = wait_for(lambda: re.search(marker, serial()[start:]), "GPU command output")
-                mode = None if args.fallback else tuple(int(size) for size in match.groups())
-                wait_for(lambda: PROMPT in serial()[start + match.end():], "next shell prompt")
-                ppm = work / "desktop.ppm"
-                screenshot(monitor, ppm)
-                with Image.open(ppm) as image:
+                mode, report = gpu_info()
+                if args.virgl:
+                    copies = r"VirGL context active \| clear readback OK \| (\d+) host copies"
+                    before = re.search(copies, report)
+                    if not before:
+                        raise RuntimeError("VirGL clear readback did not pass")
+                    hmp("sendkey meta_l-pgdn")
+                    time.sleep(0.6)
+                    hmp("sendkey meta_l-pgup")
+                    time.sleep(0.6)
+                    send("clear")
+                    mode, report = gpu_info()
+                    after = re.search(copies, report)
+                    if not after or int(after[1]) <= int(before[1]):
+                        raise RuntimeError("workspace switching did not blit the exposed wallpaper")
+                if not args.fallback:
+                    cursor = r"cursor plane active \| (\d+) updates"
+                    before = re.search(cursor, report)
+                    if not before:
+                        raise RuntimeError("virtio cursor plane did not start")
+                    hmp("mouse_move 35 22")
+                    time.sleep(0.3)
+                    mode, report = gpu_info()
+                    after = re.search(cursor, report)
+                    if not after or int(after[1]) <= int(before[1]):
+                        raise RuntimeError("pointer movement did not update the cursor plane")
+                with capture(monitor, work, args.virgl) as image:
                     if mode is not None and image.size != mode:
                         raise RuntimeError(f"GPU reported {mode} but QEMU captured {image.size}")
                     if image.getcolors(maxcolors=15) is not None:
                         raise RuntimeError("QEMU returned a blank or incomplete desktop")
                     image.save(args.screenshot, optimize=True)
-                print(f"PASS {args.machine}: {args.screenshot} ({log})")
+                print(f"PASS {args.machine} {backend}: {args.screenshot} ({log})")
             finally:
                 if vm.poll() is None:
                     vm.terminate()
@@ -136,7 +181,9 @@ def run(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--machine", default="q35", choices=["q35", "pc"])
-    parser.add_argument("--fallback", action="store_true", help="boot with standard VGA and no virtio-gpu")
+    backends = parser.add_mutually_exclusive_group()
+    backends.add_argument("--fallback", action="store_true", help="boot with standard VGA and no virtio-gpu")
+    backends.add_argument("--virgl", action="store_true", help="use virtio-gpu-gl-pci on a dedicated X11 display")
     parser.add_argument("--disk", type=Path, help="fresh GPT image from scripts/make-image.sh")
     parser.add_argument("--screenshot", type=Path, default=BUILD / "gpu-desktop.png")
     run(parser.parse_args())

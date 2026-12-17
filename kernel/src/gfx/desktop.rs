@@ -50,6 +50,7 @@ pub fn start() -> bool {
     }
     let mut desktop = Desktop { host, terminal: terminal_id, files,
         files_rect: None, files_dirty: true, power_armed: None };
+    compositor.show_cursor(true);
     desktop.refresh(compositor);
     *state() = Some(desktop);
     true
@@ -224,6 +225,7 @@ pub fn stop() {
     BASE_CORNERS.store(0, Ordering::Release);
     for app in desktop.host.apps() { compositor.remove_surface(app.surface); }
     desktop.host.ui.remove(compositor);
+    compositor.show_cursor(false);
     compositor.invalidate_all();
     compositor.frame();
 }

@@ -88,7 +88,12 @@ pub fn init() -> bool {
     set_tsc_hz(crate::cpu::info().tsc_hz);
     if let Some((target, width, height)) = virtio_gpu::target() {
         if let Some(mut compositor) = init_compositor(target, width, height) {
-            compositor.set_scanout_flush(target, virtio_gpu::flush);
+            compositor.set_scanout_flush(target, virtio_gpu::flush, virtio_gpu::has_virgl());
+            if let Some((pixels, width, height)) = compositor.cursor_image() {
+                if virtio_gpu::prepare_cursor(pixels, width, height) {
+                    compositor.set_cursor_plane(target, virtio_gpu::set_cursor);
+                }
+            }
             *state() = Some(compositor);
             return true;
         }

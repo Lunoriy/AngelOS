@@ -56,3 +56,24 @@ fn builds_scanout_and_damage_requests_for_a_pitched_resource() {
     assert_eq!(mode.transfer(rect), [25, 11, 32, 18, 56_420, 0, 1, 0]);
     assert_eq!(protocol::flush(rect), [25, 11, 32, 18, 1, 0]);
 }
+
+#[test]
+fn cursor_command_uses_scanout_coordinates_and_a_zero_hotspot() {
+    assert_eq!(protocol::cursor(2, 24, 38, 7), [2, 24, 38, 0, 7, 0, 0, 0]);
+    assert_eq!(protocol::cursor(2, 24, 38, 0)[4], 0);
+}
+
+#[test]
+fn virgl_copy_keeps_texture_coordinates_and_bounds() {
+    assert_eq!(
+        protocol::virgl_copy([20, 31, 900, 415]),
+        [0x000d_0011, 1, 0, 20, 31, 0, 3, 0, 20, 31, 0, 900, 415, 1],
+    );
+    let clear = protocol::virgl_clear();
+    assert_eq!(clear[0], 0x0005_0801);
+    assert_eq!(clear[6..10], [0x0003_0005, 1, 0, 1]);
+    assert_eq!(
+        clear[10..16],
+        [0x0008_0007, 4, 0x3f80_0000, 0, 0x3f80_0000, 0x3f80_0000]
+    );
+}

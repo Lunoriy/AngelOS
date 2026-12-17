@@ -136,6 +136,7 @@ fn static_fallback(mut report: Report, compositor: &mut gfx::Compositor) -> Repo
                 return report;
             };
             set_desktop(id);
+            compositor.set_opaque_backdrop(id);
             id
         }
     };
@@ -268,6 +269,7 @@ fn install_bytes(bytes: Vec<u8>, mut report: Report, compositor: &mut gfx::Compo
                 return report;
             };
             set_desktop(id);
+            compositor.set_opaque_backdrop(id);
             id
         }
     };
@@ -338,7 +340,7 @@ fn gradient(start: u8, end: u8, vertical: bool) -> &'static str {
     let (width, height) = (compositor.width(), compositor.height());
     let id = match desktop_id() {
         Some(id) => id,
-        None => { let Some(id) = compositor.add_surface(width, height) else { return "desktop surface refused"; }; set_desktop(id); id }
+        None => { let Some(id) = compositor.add_surface(width, height) else { return "desktop surface refused"; }; set_desktop(id); compositor.set_opaque_backdrop(id); id }
     };
     let Some(surface) = compositor.surface_mut(id) else { return "desktop surface missing"; };
     if surface.pixels.len() != (width as usize).saturating_mul(height as usize) {
@@ -373,6 +375,7 @@ fn solid() -> &'static str {
                 return "desktop surface refused";
             };
             set_desktop(id);
+            compositor.set_opaque_backdrop(id);
             id
         }
     };

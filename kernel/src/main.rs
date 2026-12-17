@@ -665,6 +665,7 @@ fn kernel_main() -> usize {
     let tsc_hz = bench::calibrate_tsc();
     let phase_tsc = unsafe { core::arch::x86_64::_rdtsc() };
     cpu::set_tsc_hz(tsc_hz);
+    gfx::set_tsc_hz(tsc_hz);
     kprintln!("[ bench] tsc          {} MHz | measured against the PIT", tsc_hz / 1_000_000);
 
     // USB HID: one xHCI controller and one boot keyboard. The driver prints its
