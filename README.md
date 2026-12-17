@@ -35,5 +35,6 @@ make run
 | ![Desktop wallpaper with top bar and clock](docs/images/latest/desktop-wallpaper.png)<br>Desktop and clock | ![Quick settings dropdown open](docs/images/latest/quick-settings.png)<br>Quick settings dropdown |
 | ![Terminal running sysinfo](docs/images/latest/terminal-sysinfo.png)<br>Terminal | ![Terminal and Files windows tiled side by side](docs/images/latest/tiling-gap.png)<br>Tiling |
 | ![Browser showing a local HTTPS page](docs/images/latest/browser-https-page.png)<br>HTTPS browser | ![Text editor](docs/images/latest/editor.png)<br>Editor |
+| ![Mai on the desktop](docs/images/latest/mai-desktop.png)<br>Mai on the desktop | ![Mai waving](docs/images/latest/mai-wave.png)<br>Mai waving |
 
 [Wiki](docs/wiki/Home.md)
