@@ -1,12 +1,39 @@
-branch=p6-h264
-base=c65cbf7be84c3ffa6938e45c7d7e7679e0771730
-date=2026-12-17
-build: PASS (bash scripts/build.sh)
-cargo-check-workspace: PASS
-check-docs: PASS (97 files, every relative link resolves)
-smoke: PASS (kernel boot, shell, VFS/heap self-tests, ush, orbital)
-h264-host-test: PASS (18/18 tests: MP4 boxes incl. stco/co64 and malformed,
-  SPS/PPS/Exp-Golomb/RBSP/Annex B/CAVLC units, baseline.mp4 and motion.mp4
-  byte-exact against ffmpeg raw yuv420p)
-qemu-probe: PASS (video mp4 boot plays WALL.MP4; pause/stop accepted;
-  three distinct 1280x800 framebuffer screendumps)
+branch=p8-display-merge
+base=84d2845aab4d62f7fdb9e2fac4ca47d1f7ff10f2
+reapply=false
+Switched to a new branch 'integrate/p8-display-merge'
+M	build/gates.txt
+branch 'integrate/p8-display-merge' set up to track 'origin/main'.
+checkout code=0
+Auto-merging CHANGELOG.md
+CONFLICT (content): Merge conflict in CHANGELOG.md
+Auto-merging kernel/src/gfx/desktop.rs
+CONFLICT (content): Merge conflict in kernel/src/gfx/desktop.rs
+Auto-merging kernel/src/gfx/mod.rs
+Auto-merging kernel/src/gfx/wm/mod.rs
+Auto-merging kernel/src/gfx/wm/ui.rs
+CONFLICT (content): Merge conflict in kernel/src/gfx/wm/ui.rs
+Auto-merging kernel/src/input.rs
+CONFLICT (content): Merge conflict in kernel/src/input.rs
+Auto-merging kernel/src/main.rs
+Auto-merging kernel/src/shell/part12.rs
+Auto-merging kernel/src/xhci/part04.rs
+Auto-merging kernel/src/xhci_core.rs
+Auto-merging scripts/test.sh
+Automatic merge failed; fix conflicts and then commit the result.
+merge code=1
+unmerged: CHANGELOG.md kernel/src/gfx/desktop.rs kernel/src/gfx/wm/ui.rs kernel/src/input.rs
+main.rs: no conflict
+md union CHANGELOG.md code=0
+Updated 1 path from the index
+theirs kernel/src/gfx/desktop.rs code=0
+Updated 1 path from the index
+theirs kernel/src/gfx/wm/ui.rs code=0
+Updated 1 path from the index
+theirs kernel/src/input.rs code=0
+commit code=0
+head is now fe16c38
+fe16c38 feat(desktop): merge p8-display (native independent outputs and multi-touch)
+stage gates
+gate check=0 build=0 docs=0 smoke=0
+stage record
