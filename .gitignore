@@ -12,6 +12,10 @@ dist/
 *.o
 *.elf
 
+# Local rootless tools and private release key material
+/.tools/
+/keys/
+
 # Emulator, firmware and test artefacts
 .angel-tools/
 *.log

@@ -100,6 +100,15 @@ decision, alternatives rejected and consequences.
 | --- | --- |
 | [Baseline](performance/baseline.md) | how a measurement is taken, what numbers exist, a table of recorded values |
 
+## Release signing
+
+Release artifacts use the Ed25519 minisign key `528903C2D3F6CC92`.
+
+| Page | Covers |
+| --- | --- |
+| [SIGNING.md](SIGNING.md) | the project key, how an ISO release is built, signed and verified, and what a signature does not prove |
+| [keys/README.md](keys/README.md) | key policy, private-key rules and key rotation |
+
 ## Design
 
 | Page | Covers |

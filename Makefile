@@ -25,8 +25,8 @@ DIST    := dist
 export PATH := $(HOME)/.cargo/bin:$(PATH)
 
 .PHONY: help all build check run smoke test test-installer test-persistence \
-        test-recovery packages test-packages test-init fmt fmt-check clippy image installer-image release \
-        screenshot print-version clean
+        test-recovery packages test-packages test-release-sign test-init fmt fmt-check clippy image \
+        installer-image release release-iso screenshot print-version clean
 
 help:
 	@echo "AngelOS! $(VERSION) — $(ARCH)"
@@ -41,6 +41,8 @@ help:
 	@echo "  make test-recovery      superblock recovery over 2 boots"
 	@echo "  make packages           example packages and index in build/packages"
 	@echo "  make test-packages      host package manager tests (tests/packages.rs)"
+	@echo "  make test-release-sign  host tests for ISO naming, checksum and signature"
+	@echo "  make release-iso        signed release ISO, checksum and signature in dist/"
 	@echo "  make test-init          host tests for the init parser, order, cycles, backoff"
 	@echo "  make fmt                format the Rust sources"
 	@echo "  make fmt-check          fail if the Rust sources are not formatted"
@@ -48,6 +50,7 @@ help:
 	@echo "  make image              raw GPT/UEFI image (scripts/make-image.sh)"
 	@echo "  make installer-image    bootable installer image (scripts/make-installer.sh)"
 	@echo "  make release            image + SHA-256 in $(DIST)/$(IMAGE)[.sha256]"
+	@echo "  make release-iso        build, sign and verify $(DIST)/AngelOS-$(VERSION)-$(ARCH).iso"
 	@echo "  make screenshot         regenerate docs/images/*.png from a live run"
 	@echo "  make print-version      print $(VERSION)"
 	@echo "  make clean              remove target/, build/ and $(DIST)/"
@@ -88,6 +91,9 @@ packages:
 test-packages:
 	@bash scripts/test-packages.sh
 
+test-release-sign:
+	@bash scripts/test-release-sign.sh
+
 test-init:
 	@mkdir -p build
 	gcc -std=c11 -O2 -Wall -Wextra -Werror tests/init.c user/initlib.c -o build/init-host-test
@@ -123,6 +129,9 @@ installer-image:
 
 release:
 	@VERSION="$(VERSION)" bash scripts/release.sh
+
+release-iso:
+	@bash scripts/release-iso.sh
 
 screenshot:
 	@bash scripts/screenshot.sh
