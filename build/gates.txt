@@ -1,39 +1,16 @@
-branch=p8-display-merge
-base=84d2845aab4d62f7fdb9e2fac4ca47d1f7ff10f2
+branch=p6-h264
+base=8ec1d82ce29aa5c81ad8794881b2363286483d20
 reapply=false
-Switched to a new branch 'integrate/p8-display-merge'
+Switched to a new branch 'integrate/p6-h264'
 M	build/gates.txt
-branch 'integrate/p8-display-merge' set up to track 'origin/main'.
+branch 'integrate/p6-h264' set up to track 'origin/main'.
 checkout code=0
-Auto-merging CHANGELOG.md
-CONFLICT (content): Merge conflict in CHANGELOG.md
-Auto-merging kernel/src/gfx/desktop.rs
-CONFLICT (content): Merge conflict in kernel/src/gfx/desktop.rs
-Auto-merging kernel/src/gfx/mod.rs
-Auto-merging kernel/src/gfx/wm/mod.rs
-Auto-merging kernel/src/gfx/wm/ui.rs
-CONFLICT (content): Merge conflict in kernel/src/gfx/wm/ui.rs
-Auto-merging kernel/src/input.rs
-CONFLICT (content): Merge conflict in kernel/src/input.rs
-Auto-merging kernel/src/main.rs
-Auto-merging kernel/src/shell/part12.rs
-Auto-merging kernel/src/xhci/part04.rs
-Auto-merging kernel/src/xhci_core.rs
-Auto-merging scripts/test.sh
-Automatic merge failed; fix conflicts and then commit the result.
-merge code=1
-unmerged: CHANGELOG.md kernel/src/gfx/desktop.rs kernel/src/gfx/wm/ui.rs kernel/src/input.rs
+merge code=2
+unmerged: 
 main.rs: no conflict
-md union CHANGELOG.md code=0
-Updated 1 path from the index
-theirs kernel/src/gfx/desktop.rs code=0
-Updated 1 path from the index
-theirs kernel/src/gfx/wm/ui.rs code=0
-Updated 1 path from the index
-theirs kernel/src/input.rs code=0
-commit code=0
-head is now fe16c38
-fe16c38 feat(desktop): merge p8-display (native independent outputs and multi-touch)
+commit code=1
+nothing to merge: origin/p6-h264 is already in main
+8ec1d82 ci: record the gate result
 stage gates
 gate check=0 build=0 docs=0 smoke=0
 stage record
