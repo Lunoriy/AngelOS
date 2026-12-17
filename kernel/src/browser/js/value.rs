@@ -36,6 +36,10 @@ pub enum NativeId {
     MathSqrt,
     MathRandom,
     MathTrunc,
+    ObjectKeys,
+    ObjectValues,
+    ObjectEntries,
+    ErrorFn,
 }
 
 #[derive(Clone)]
@@ -44,6 +48,43 @@ pub struct Function {
     pub params: Vec<String>,
     pub body: Rc<Vec<Stmt>>,
     pub closure: EnvRef,
+    pub is_class: bool,
+    pub prototype: RefCell<ObjectRef>,
+}
+
+impl Function {
+    pub fn plain(
+        name: Option<String>,
+        params: Vec<String>,
+        body: Rc<Vec<Stmt>>,
+        closure: EnvRef,
+    ) -> Rc<Function> {
+        Rc::new(Function {
+            name,
+            params,
+            body,
+            closure,
+            is_class: false,
+            prototype: RefCell::new(Rc::new(RefCell::new(Vec::new()))),
+        })
+    }
+
+    pub fn class(
+        name: Option<String>,
+        params: Vec<String>,
+        body: Rc<Vec<Stmt>>,
+        closure: EnvRef,
+        methods: Vec<(String, Value)>,
+    ) -> Rc<Function> {
+        Rc::new(Function {
+            name,
+            params,
+            body,
+            closure,
+            is_class: true,
+            prototype: RefCell::new(Rc::new(RefCell::new(methods))),
+        })
+    }
 }
 
 pub struct Env {
@@ -136,6 +177,9 @@ pub enum Value {
     Object(ObjectRef),
     Function(Rc<Function>),
     Native(NativeId),
+    Instance { props: ObjectRef, prototype: ObjectRef },
+    ClassList(usize),
+    Error(String),
     Element(usize),
     Document,
     Window,
@@ -212,6 +256,9 @@ impl Value {
                 function.name.as_deref().unwrap_or("")
             ),
             Value::Native(_) => "function".to_string(),
+            Value::Instance { .. } => "[object Object]".to_string(),
+            Value::ClassList(_) => "[object DOMTokenList]".to_string(),
+            Value::Error(message) => message.clone(),
             Value::Element(_) => "[object HTMLElement]".to_string(),
             Value::Document => "[object Document]".to_string(),
             Value::Window => "[object Window]".to_string(),
@@ -240,6 +287,11 @@ impl Value {
             (Value::String(a), Value::String(b)) => a == b,
             (Value::Array(a), Value::Array(b)) => Rc::ptr_eq(a, b),
             (Value::Object(a), Value::Object(b)) => Rc::ptr_eq(a, b),
+            (Value::Instance { props: a, .. }, Value::Instance { props: b, .. }) => {
+                Rc::ptr_eq(a, b)
+            }
+            (Value::ClassList(a), Value::ClassList(b)) => a == b,
+            (Value::Error(a), Value::Error(b)) => a == b,
             (Value::Function(a), Value::Function(b)) => Rc::ptr_eq(a, b),
             (Value::Native(a), Value::Native(b)) => a == b,
             (Value::Element(a), Value::Element(b)) => a == b,
@@ -394,7 +446,11 @@ fn write_json(value: &Value, out: &mut String, depth: usize) -> bool {
         return false;
     }
     match value {
-        Value::Undefined | Value::Function(_) | Value::Native(_) => false,
+        Value::Undefined
+        | Value::Function(_)
+        | Value::Native(_)
+        | Value::ClassList(_)
+        | Value::Error(_) => false,
         Value::Null => {
             out.push_str("null");
             true
@@ -431,7 +487,7 @@ fn write_json(value: &Value, out: &mut String, depth: usize) -> bool {
             out.push(']');
             true
         }
-        Value::Object(entries) => {
+        Value::Object(entries) | Value::Instance { props: entries, .. } => {
             out.push('{');
             let borrowed = entries.borrow();
             let mut first = true;

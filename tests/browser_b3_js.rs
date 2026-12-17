@@ -35,6 +35,8 @@ use layout::{BoxKind, Layout, LayoutBox};
 
 const FIXTURE_HTML: &str = include_str!("assets/b3_js_fixture.html");
 const FIXTURE_JS: &str = include_str!("assets/b3_js_app.js");
+const FIXTURE_P3_HTML: &str = include_str!("assets/b3_p3_fixture.html");
+const FIXTURE_P3_JS: &str = include_str!("assets/b3_p3_app.js");
 
 fn runtime(html_text: &str) -> Runtime {
     Runtime::new(html::parse(html_text), "https://example.com/index.html")
@@ -67,6 +69,117 @@ fn enter(b: &mut local::Browser, s: &str) {
         b.key(byte, false);
     }
     b.key(13, false);
+}
+
+#[test]
+fn classes_new_prototype_objects_arrays_and_strings() {
+    let mut rt = runtime("<body></body>");
+    let errors = rt.run_scripts(&[Script::inline(
+        r#"
+        class Point {
+          constructor(x, y) { this.x = x; this.y = y; }
+          sum() { return this.x + this.y; }
+          move(dx) { this.x += dx; return this; }
+        }
+        var p = new Point(2, 3);
+        var before = p.sum();
+        p.move(4);
+        var after = p.sum();
+        class Counter { constructor(start) { this.n = start || 0; } inc() { this.n++; return this.n; } }
+        var c = new Counter(5);
+        var count = c.inc() + c.inc();
+        function Legacy(v) { this.v = v; }
+        Legacy.prototype.double = function() { return this.v * 2; };
+        var legacy = new Legacy(7);
+        var o = {a: 1, b: 2};
+        var keys = Object.keys(o);
+        var vals = Object.values(o);
+        var entries = Object.entries(o);
+        var mapped = [1, 2, 3, 4].map(function(x) { return x * x; });
+        var filtered = [1, 2, 3, 4, 5].filter(function(x) { return x % 2 === 0; });
+        var joined = [1, 2].concat([3, 4], 5);
+        var sp = [1, 2, 3, 4];
+        var removed = sp.splice(1, 2, 9, 8);
+        var replaced = 'hello world'.replace('world', 'there');
+        var methodObj = { base: 10, add(n) { return this.base + n; } };
+        console.log(before, after, count, legacy.double(), keys.join(','), vals.join(','),
+          entries.length, entries[1][0], mapped.join(','), filtered.join(','), joined.join(','),
+          sp.join(','), removed.join(','), replaced, methodObj.add(5));
+        "#,
+    )]);
+    assert!(errors.is_empty(), "{:?}", errors);
+    let logs = rt.take_logs();
+    assert_eq!(
+        logs.last().map(String::as_str),
+        Some("5 9 13 14 a,b 1,2 2 b 1,4,9,16 2,4 1,2,3,4,5 1,9,8,4 2,3 hello there 15")
+    );
+}
+
+#[test]
+fn switch_try_catch_throw_and_error_isolation() {
+    let mut rt = runtime("<body><p id='keep'>keep</p></body>");
+    let errors = rt.run_scripts(&[Script::inline(
+        r#"
+        var sw = '';
+        switch (2) {
+          case 1: sw = 'one'; break;
+          case 2: sw += 'two';
+          case 3: sw += 'three'; break;
+          default: sw = 'other';
+        }
+        var fallback = '';
+        switch ('none') { case 'a': fallback = 'a'; break; default: fallback = 'default'; }
+        var caught = '';
+        try { throw new Error('boom'); } catch (e) { caught = e.message; }
+        var handled = '';
+        try { document.getElementById('missing').textContent = 'x'; } catch (err) { handled = err.message.indexOf('TypeError') >= 0 ? 'handled' : 'wrong'; }
+        var noCatch = '';
+        try { var ok = 1 + 1; noCatch = 'ok'; } catch (e) { noCatch = 'bad'; }
+        console.log(sw, fallback, caught, handled, noCatch);
+        "#,
+    )]);
+    assert!(errors.is_empty(), "{:?}", errors);
+    assert_eq!(
+        rt.take_logs().last().map(String::as_str),
+        Some("twothree default boom handled ok")
+    );
+
+    let errors = rt.run_scripts(&[Script::inline("throw new Error('unhandled');")]);
+    assert_eq!(errors.len(), 1);
+    assert!(errors[0].message.contains("unhandled"), "{:?}", errors[0]);
+    let layout = Layout::build_document(rt.document(), &[], 320);
+    assert!(layout.find_text("keep"));
+}
+
+#[test]
+fn dom_attribute_selectors_classlist_viewport_and_location() {
+    let mut rt = runtime(
+        "<body><section data-role='main'><p class='item active' data-id='7'>One</p><span class='item'>Two</span></section><div data-eid='b'>B</div></body>",
+    );
+    rt.set_viewport(320, 480);
+    let errors = rt.run_scripts(&[Script::inline(
+        r#"
+        var main = document.querySelector('section[data-role="main"] .item.active');
+        var combo = document.querySelectorAll('section[data-role="main"] .item, [data-eid="b"]');
+        var before = main.getAttribute('data-id');
+        main.setAttribute('data-id', '9');
+        var cl = main.classList;
+        cl.add('hot');
+        cl.remove('active');
+        var had = cl.contains('hot');
+        var toggled = cl.toggle('hot');
+        var hotCount = document.querySelectorAll('.item.hot').length;
+        var span = document.querySelector('[data-role="main"] > span');
+        console.log(document.body.tagName, main.tagName, combo.length, before,
+          main.getAttribute('data-id'), had, toggled, hotCount, span.textContent,
+          window.innerWidth, innerHeight, location.href, cl.length, main.className);
+        "#,
+    )]);
+    assert!(errors.is_empty(), "{:?}", errors);
+    assert_eq!(
+        rt.take_logs().last().map(String::as_str),
+        Some("BODY P 3 7 9 true false 0 Two 320 480 https://example.com/index.html 1 item")
+    );
 }
 
 #[test]
@@ -324,6 +437,58 @@ fn local_fixture_page_script_updates_dom() {
     let counter_box = find_box(&after.root, &|b| b.node == Some(counter) && b.style.color == 0xffa0_2020)
         .expect("recolored counter");
     assert_eq!(counter_box.style.color, 0xffa0_2020);
+}
+
+#[test]
+fn local_p3_fixture_uses_class_selectors_and_errors_caught() {
+    let document = html::parse(FIXTURE_P3_HTML);
+    let mut runtime = Runtime::new(document, "https://10.0.2.2:8443/b3_p3_fixture.html");
+    runtime.set_viewport(640, 600);
+    let inline = runtime
+        .document()
+        .nodes
+        .iter()
+        .enumerate()
+        .find(|(index, node)| {
+            node.is_element && node.tag == "script" && runtime.document().attr(*index, "src").is_none()
+        })
+        .map(|(index, _)| runtime.document().text_content(index))
+        .expect("inline script in p3 fixture");
+    let errors = runtime.run_scripts(&[
+        Script::inline(inline),
+        Script::external("b3_p3_app.js", FIXTURE_P3_JS),
+    ]);
+    assert!(errors.is_empty(), "{:?}", errors);
+    let logs = runtime.take_logs();
+    assert!(logs.iter().any(|line| line == "b3p3 inline ready"), "{:?}", logs);
+    assert!(logs.iter().any(|line| line == "b3p3 external ready"), "{:?}", logs);
+    let counter = find_element_id(runtime.document(), "counter");
+    let summary = find_element_id(runtime.document(), "summary");
+    let status = find_element_id(runtime.document(), "status");
+    let card = find_element_id(runtime.document(), "card");
+    assert_eq!(runtime.document().text_content(counter), "Count: 0");
+    assert_eq!(
+        runtime.document().text_content(summary),
+        "selector | caught-by-try | 640x600"
+    );
+    assert_eq!(runtime.document().attr(summary, "data-tags"), Some("tls+js"));
+    assert_eq!(
+        runtime.document().text_content(status),
+        "P-384 TLS OK | /b3_p3_fixture.html"
+    );
+    assert_eq!(runtime.document().attr(card, "class"), Some("card active"));
+    let button = find_element_id(runtime.document(), "inc");
+    assert_eq!(runtime.click_target(button), Some(button));
+    let errors = runtime.dispatch_click(button);
+    assert!(errors.is_empty(), "{:?}", errors);
+    assert_eq!(runtime.document().text_content(counter), "Count: 1");
+    let card_class = runtime.document().attr(card, "class").unwrap_or("");
+    assert!(card_class.contains("hot"), "{}", card_class);
+    assert!(card_class.contains("clicked"), "{}", card_class);
+    assert_eq!(
+        runtime.document().text_content(status),
+        "P-384 TLS OK | 10.0.2.2:8443 | 1"
+    );
 }
 
 #[test]

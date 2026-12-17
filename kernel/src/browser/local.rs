@@ -667,9 +667,11 @@ impl Browser {
         {
             return;
         }
-        let mut runtime = html
-            .as_ref()
-            .map(|source| js::Runtime::new(html::parse(source), &tab.remote_url));
+        let mut runtime = html.as_ref().map(|source| {
+            let mut runtime = js::Runtime::new(html::parse(source), &tab.remote_url);
+            runtime.set_viewport(width.max(1) as usize, 600);
+            runtime
+        });
         let mut script_error = String::new();
         let mut logs = Vec::new();
         if let Some(runtime) = runtime.as_mut() {

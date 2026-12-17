@@ -46,6 +46,8 @@ pub struct Runtime {
     steps_left: usize,
     depth: usize,
     rng: u64,
+    viewport_width: f64,
+    viewport_height: f64,
 }
 
 impl Runtime {
@@ -61,9 +63,19 @@ impl Runtime {
             steps_left: MAX_STEPS,
             depth: 0,
             rng: 0x9e37_79b9_7f4a_7c15,
+            viewport_width: 800.0,
+            viewport_height: 600.0,
         };
         runtime.setup_globals();
         runtime
+    }
+
+    pub fn set_viewport(&mut self, width: usize, height: usize) {
+        self.viewport_width = width.max(1) as f64;
+        self.viewport_height = height.max(1) as f64;
+        let global = self.global_env();
+        Env::declare(&global, "innerWidth", Value::Number(self.viewport_width));
+        Env::declare(&global, "innerHeight", Value::Number(self.viewport_height));
     }
 
     pub fn document(&self) -> &html::Document {
@@ -287,11 +299,19 @@ impl Runtime {
             ("stringify".to_string(), Value::Native(NativeId::JsonStringify)),
             ("parse".to_string(), Value::Native(NativeId::JsonParse)),
         ]);
+        let object = Value::object(vec![
+            ("keys".to_string(), Value::Native(NativeId::ObjectKeys)),
+            ("values".to_string(), Value::Native(NativeId::ObjectValues)),
+            ("entries".to_string(), Value::Native(NativeId::ObjectEntries)),
+        ]);
         Env::declare(&env, "Math", math);
         Env::declare(&env, "console", console);
         Env::declare(&env, "JSON", json);
+        Env::declare(&env, "Object", object);
         Env::declare(&env, "document", Value::Document);
         Env::declare(&env, "window", Value::Window);
+        Env::declare(&env, "innerWidth", Value::Number(self.viewport_width));
+        Env::declare(&env, "innerHeight", Value::Number(self.viewport_height));
         Env::declare(&env, "this", Value::Window);
         Env::declare(&env, "location", Value::Location(self.url.clone()));
         Env::declare(&env, "NaN", Value::Number(f64::NAN));
@@ -303,6 +323,7 @@ impl Runtime {
             ("String", NativeId::StringFn),
             ("Number", NativeId::NumberFn),
             ("Boolean", NativeId::BooleanFn),
+            ("Error", NativeId::ErrorFn),
             ("setTimeout", NativeId::SetTimeout),
             ("clearTimeout", NativeId::ClearTimeout),
             ("alert", NativeId::Alert),
@@ -348,12 +369,12 @@ impl Runtime {
     fn hoist_functions(&mut self, statements: &[Stmt], env: &EnvRef) {
         for statement in statements {
             if let Stmt::FunctionDecl { name, params, body } = statement {
-                let function = Rc::new(Function {
-                    name: Some(name.clone()),
-                    params: params.clone(),
-                    body: Rc::new(body.clone()),
-                    closure: Rc::clone(env),
-                });
+                let function = Function::plain(
+                    Some(name.clone()),
+                    params.clone(),
+                    Rc::new(body.clone()),
+                    Rc::clone(env),
+                );
                 Env::declare(env, name, Value::Function(function));
             }
         }
@@ -463,14 +484,84 @@ impl Runtime {
                 Ok(Flow::Normal)
             }
             Stmt::FunctionDecl { name, params, body } => {
-                let function = Rc::new(Function {
-                    name: Some(name.clone()),
-                    params: params.clone(),
-                    body: Rc::new(body.clone()),
-                    closure: Rc::clone(env),
-                });
+                let function = Function::plain(
+                    Some(name.clone()),
+                    params.clone(),
+                    Rc::new(body.clone()),
+                    Rc::clone(env),
+                );
                 Env::declare(env, name, Value::Function(function));
                 Ok(Flow::Normal)
+            }
+            Stmt::ClassDecl { name, methods } => {
+                let class = self.make_class(Some(name.clone()), methods, env);
+                Env::declare(env, name, class);
+                Ok(Flow::Normal)
+            }
+            Stmt::Switch {
+                discriminant,
+                cases,
+            } => {
+                let value = self.eval_expr(discriminant, env)?;
+                let switch_env = Env::child(env, false);
+                let mut start = None;
+                let mut default_index = None;
+                for (index, case) in cases.iter().enumerate() {
+                    match &case.test {
+                        Some(test) => {
+                            let test_value = self.eval_expr(test, &switch_env)?;
+                            if test_value.strict_eq(&value) {
+                                start = Some(index);
+                                break;
+                            }
+                        }
+                        None => default_index = Some(index),
+                    }
+                }
+                let Some(index) = start.or(default_index) else {
+                    return Ok(Flow::Normal);
+                };
+                for case in &cases[index..] {
+                    self.hoist_functions(&case.body, &switch_env);
+                    for statement in &case.body {
+                        match self.exec_stmt(statement, &switch_env)? {
+                            Flow::Normal => {}
+                            Flow::Break => return Ok(Flow::Normal),
+                            Flow::Continue => return Ok(Flow::Continue),
+                            Flow::Return(value) => return Ok(Flow::Return(value)),
+                        }
+                    }
+                }
+                Ok(Flow::Normal)
+            }
+            Stmt::TryCatch {
+                try_block,
+                catch_name,
+                catch_block,
+            } => {
+                match self.exec_block(try_block, env) {
+                    Ok(flow) => Ok(flow),
+                    Err(error) => {
+                        let catch_env = Env::child(env, false);
+                        if let Some(name) = catch_name {
+                            Env::declare(&catch_env, name, Value::Error(error.message));
+                        }
+                        self.hoist_functions(catch_block, &catch_env);
+                        for statement in catch_block {
+                            match self.exec_stmt(statement, &catch_env)? {
+                                Flow::Normal => {}
+                                Flow::Break => return Ok(Flow::Break),
+                                Flow::Continue => return Ok(Flow::Continue),
+                                Flow::Return(value) => return Ok(Flow::Return(value)),
+                            }
+                        }
+                        Ok(Flow::Normal)
+                    }
+                }
+            }
+            Stmt::Throw(expr) => {
+                let value = self.eval_expr(expr, env)?;
+                Err(JsError::new(value.to_display()))
             }
             Stmt::Return(expr) => {
                 let value = match expr {
@@ -623,12 +714,82 @@ impl Runtime {
                     self.call_value(callable, Value::Undefined, values)
                 }
             }
-            Expr::Function { name, params, body } => Ok(Value::Function(Rc::new(Function {
-                name: name.clone(),
-                params: params.clone(),
-                body: Rc::new(body.clone()),
-                closure: Rc::clone(env),
-            }))),
+            Expr::Function { name, params, body } => Ok(Value::Function(Function::plain(
+                name.clone(),
+                params.clone(),
+                Rc::new(body.clone()),
+                Rc::clone(env),
+            ))),
+            Expr::Class { name, methods } => {
+                Ok(self.make_class(name.clone(), methods, env))
+            }
+            Expr::New { callee, args } => {
+                let callable = self.eval_expr(callee, env)?;
+                let mut values = Vec::with_capacity(args.len());
+                for arg in args {
+                    values.push(self.eval_expr(arg, env)?);
+                }
+                self.construct_value(callable, values)
+            }
+        }
+    }
+
+    fn make_class(&mut self, name: Option<String>, methods: &[ClassMethod], env: &EnvRef) -> Value {
+        let mut params = Vec::new();
+        let mut body = Rc::new(Vec::new());
+        let mut prototype = Vec::new();
+        for method in methods {
+            if method.name == "constructor" {
+                params = method.params.clone();
+                body = Rc::new(method.body.clone());
+            } else {
+                let function = Function::plain(
+                    Some(method.name.clone()),
+                    method.params.clone(),
+                    Rc::new(method.body.clone()),
+                    Rc::clone(env),
+                );
+                prototype.push((method.name.clone(), Value::Function(function)));
+            }
+        }
+        Value::Function(Function::class(
+            name,
+            params,
+            body,
+            Rc::clone(env),
+            prototype,
+        ))
+    }
+
+    fn construct_value(&mut self, callable: Value, args: Vec<Value>) -> Result<Value, JsError> {
+        match callable {
+            Value::Function(function) => {
+                if self.depth >= MAX_DEPTH {
+                    return Err(JsError::depth_limit());
+                }
+                use core::cell::RefCell;
+                let props: ObjectRef = Rc::new(RefCell::new(Vec::new()));
+                let prototype = Rc::clone(&function.prototype.borrow());
+                let instance = Value::Instance {
+                    props: Rc::clone(&props),
+                    prototype,
+                };
+                self.depth += 1;
+                let result = self.call_function_body(&function, instance.clone(), args);
+                self.depth -= 1;
+                let result = result?;
+                match result {
+                    Value::Undefined | Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {
+                        Ok(instance)
+                    }
+                    other => Ok(other),
+                }
+            }
+            Value::Native(NativeId::ErrorFn) => self.call_native(NativeId::ErrorFn, Value::Undefined, args),
+            other => Err(JsError::new(format!(
+                "TypeError: {} is not a constructor",
+                other.to_display()
+            ))),
         }
     }
 
@@ -680,7 +841,14 @@ impl Runtime {
         args: Vec<Value>,
     ) -> Result<Value, JsError> {
         match callable {
-            Value::Function(function) => self.call_function(&function, this, args),
+            Value::Function(function) => {
+                if function.is_class {
+                    return Err(JsError::new(
+                        "TypeError: class constructor cannot be invoked without 'new'",
+                    ));
+                }
+                self.call_function(&function, this, args)
+            }
             Value::Native(id) => self.call_native(id, this, args),
             other => Err(JsError::new(format!(
                 "TypeError: {} is not a function",
@@ -883,6 +1051,14 @@ impl Runtime {
                 self.rng = state;
                 Value::Number((state >> 11) as f64 / (1u64 << 53) as f64)
             }
+            NativeId::ObjectKeys => object_collect(&arg_at(&args, 0), 0),
+            NativeId::ObjectValues => object_collect(&arg_at(&args, 0), 1),
+            NativeId::ObjectEntries => object_collect(&arg_at(&args, 0), 2),
+            NativeId::ErrorFn => Value::Error(if args.is_empty() {
+                "Error".to_string()
+            } else {
+                arg_at(&args, 0).to_display()
+            }),
         };
         Ok(value)
     }
@@ -927,10 +1103,42 @@ impl Runtime {
                 .find(|(name, _)| name == key)
                 .map(|(_, value)| value.clone())
                 .unwrap_or(Value::Undefined)),
+            Value::Instance { props, prototype } => {
+                if let Some((_, value)) = props
+                    .borrow()
+                    .iter()
+                    .rev()
+                    .find(|(name, _)| name == key)
+                {
+                    Ok(value.clone())
+                } else {
+                    Ok(prototype
+                        .borrow()
+                        .iter()
+                        .rev()
+                        .find(|(name, _)| name == key)
+                        .map(|(_, value)| value.clone())
+                        .unwrap_or(Value::Undefined))
+                }
+            }
+            Value::ClassList(node) => Ok(match key {
+                "length" => Value::Number(class_tokens(&self.document, *node).len() as f64),
+                "value" => Value::String(
+                    self.document.attr(*node, "class").unwrap_or("").to_string(),
+                ),
+                _ => Value::Undefined,
+            }),
+            Value::Error(message) => Ok(match key {
+                "message" => Value::String(message.clone()),
+                "name" => Value::String("Error".to_string()),
+                _ => Value::Undefined,
+            }),
             Value::Window => match key {
                 "location" => Ok(Value::Location(self.url.clone())),
                 "document" => Ok(Value::Document),
                 "window" | "self" | "globalThis" => Ok(Value::Window),
+                "innerWidth" | "outerWidth" => Ok(Value::Number(self.viewport_width)),
+                "innerHeight" | "outerHeight" => Ok(Value::Number(self.viewport_height)),
                 _ => Ok(Env::get(&self.env, key).unwrap_or(Value::Undefined)),
             },
             Value::Location(url) => Ok(location_property(url, key)),
@@ -979,6 +1187,7 @@ impl Runtime {
                         Ok(Value::String(self.document.text_content(node)))
                     }
                     "innerHTML" => Ok(Value::String(self.document.inner_html(node))),
+                    "classList" => Ok(Value::ClassList(node)),
                     "style" => Ok(Value::Style(node)),
                     "value" => Ok(Value::String(
                         self.document.attr(node, "value").unwrap_or("").to_string(),
@@ -1076,6 +1285,7 @@ impl Runtime {
             Value::Function(function) => Ok(match key {
                 "length" => Value::Number(function.params.len() as f64),
                 "name" => Value::String(function.name.clone().unwrap_or_default()),
+                "prototype" => Value::Object(Rc::clone(&function.prototype.borrow())),
                 _ => Value::Undefined,
             }),
             _ => Ok(Value::Undefined),
@@ -1243,9 +1453,29 @@ impl Runtime {
                 }
                 Ok(value)
             }
-            Value::String(_) | Value::Number(_) | Value::Bool(_) | Value::Function(_) | Value::Native(_) => {
+            Value::Instance { props, .. } => {
+                let mut borrowed = props.borrow_mut();
+                if let Some(pair) = borrowed.iter_mut().find(|(name, _)| name == key) {
+                    pair.1 = value.clone();
+                } else {
+                    borrowed.push((key.to_string(), value.clone()));
+                }
                 Ok(value)
             }
+            Value::Function(function) => {
+                if key == "prototype" {
+                    if let Value::Object(entries) = &value {
+                        *function.prototype.borrow_mut() = Rc::clone(entries);
+                    }
+                }
+                Ok(value)
+            }
+            Value::String(_)
+            | Value::Number(_)
+            | Value::Bool(_)
+            | Value::Native(_)
+            | Value::ClassList(_)
+            | Value::Error(_) => Ok(value),
         }
     }
 
@@ -1347,7 +1577,7 @@ impl Runtime {
                     ))),
                 }
             }
-            Value::Window | Value::Object(_) => {
+            Value::Window | Value::Object(_) | Value::Instance { .. } => {
                 let member = self.get_property(&receiver, name)?;
                 if matches!(member, Value::Undefined) {
                     if name == "toString" {
@@ -1360,6 +1590,17 @@ impl Runtime {
                 }
                 self.call_value(member, receiver.clone(), args)
             }
+            Value::ClassList(node) => {
+                let node = *node;
+                self.call_class_list_method(node, name, args)
+            }
+            Value::Error(message) => match name {
+                "toString" | "valueOf" => Ok(Value::String(message.clone())),
+                _ => Err(JsError::new(format!(
+                    "TypeError: error has no method '{}'",
+                    name
+                ))),
+            },
             Value::Location(url) => match name {
                 "toString" | "valueOf" => Ok(Value::String(url.clone())),
                 _ => Err(JsError::new(format!(
@@ -1665,6 +1906,63 @@ impl Runtime {
                 }
                 Ok(Value::Undefined)
             }
+            "map" | "filter" => {
+                let callback = arg_at(&args, 0);
+                let snapshot = items.borrow().clone();
+                let array_value = Value::Array(Rc::clone(&items));
+                let mut out = Vec::new();
+                for (index, value) in snapshot.into_iter().enumerate() {
+                    let mapped = self.call_value(
+                        callback.clone(),
+                        Value::Undefined,
+                        vec![value.clone(), Value::Number(index as f64), array_value.clone()],
+                    )?;
+                    if name == "map" {
+                        out.push(mapped);
+                    } else if mapped.is_truthy() {
+                        out.push(value);
+                    }
+                }
+                Ok(Value::array(out))
+            }
+            "concat" => {
+                let mut out = items.borrow().clone();
+                for arg in args {
+                    if let Value::Array(other) = arg {
+                        out.extend(other.borrow().iter().cloned());
+                    } else {
+                        out.push(arg);
+                    }
+                }
+                Ok(Value::array(out))
+            }
+            "splice" => {
+                if args.is_empty() {
+                    return Ok(Value::array(Vec::new()));
+                }
+                let length = items.borrow().len();
+                let start = normalize_slice_index(arg_at(&args, 0).to_number(), length, 0.0);
+                let delete_count = if args.len() < 2 {
+                    length - start
+                } else {
+                    let requested = args[1].to_number();
+                    if !requested.is_finite() || requested <= 0.0 {
+                        0
+                    } else {
+                        (requested as usize).min(length - start)
+                    }
+                };
+                let insertions = if args.len() > 2 {
+                    args[2..].to_vec()
+                } else {
+                    Vec::new()
+                };
+                let removed: Vec<Value> = items
+                    .borrow_mut()
+                    .splice(start..start + delete_count, insertions)
+                    .collect();
+                Ok(Value::array(removed))
+            }
             "toString" => {
                 let borrowed = items.borrow();
                 let mut out = String::new();
@@ -1680,6 +1978,85 @@ impl Runtime {
             }
             _ => Err(JsError::new(format!(
                 "TypeError: array has no method '{}'",
+                name
+            ))),
+        }
+    }
+
+    fn call_class_list_method(
+        &mut self,
+        node: usize,
+        name: &str,
+        args: Vec<Value>,
+    ) -> Result<Value, JsError> {
+        let mut tokens = class_tokens(&self.document, node);
+        match name {
+            "contains" => {
+                let token = arg_at(&args, 0).to_display();
+                Ok(Value::Bool(tokens.iter().any(|item| item == &token)))
+            }
+            "add" => {
+                for arg in &args {
+                    let token = arg.to_display();
+                    if !token.is_empty() && !tokens.iter().any(|item| item == &token) {
+                        tokens.push(token);
+                    }
+                }
+                set_class_tokens(&mut self.document, node, &tokens);
+                Ok(Value::Undefined)
+            }
+            "remove" => {
+                let remove: Vec<String> = args.iter().map(|arg| arg.to_display()).collect();
+                tokens.retain(|item| !remove.iter().any(|gone| gone == item));
+                set_class_tokens(&mut self.document, node, &tokens);
+                Ok(Value::Undefined)
+            }
+            "toggle" => {
+                let token = arg_at(&args, 0).to_display();
+                let present = tokens.iter().any(|item| item == &token);
+                let want = if args.len() > 1 {
+                    args[1].is_truthy()
+                } else {
+                    !present
+                };
+                if want && !present && !token.is_empty() {
+                    tokens.push(token);
+                } else if !want && present {
+                    tokens.retain(|item| item != &token);
+                }
+                set_class_tokens(&mut self.document, node, &tokens);
+                Ok(Value::Bool(want))
+            }
+            "replace" => {
+                let old = arg_at(&args, 0).to_display();
+                let new = arg_at(&args, 1).to_display();
+                let Some(position) = tokens.iter().position(|item| item == &old) else {
+                    return Ok(Value::Bool(false));
+                };
+                tokens[position] = new.clone();
+                let mut deduped: Vec<String> = Vec::new();
+                for token in tokens {
+                    if !deduped.iter().any(|item| item == &token) {
+                        deduped.push(token);
+                    }
+                }
+                set_class_tokens(&mut self.document, node, &deduped);
+                Ok(Value::Bool(true))
+            }
+            "item" => {
+                let index = arg_at(&args, 0).to_number();
+                if !index.is_finite() || index < 0.0 {
+                    return Ok(Value::Null);
+                }
+                Ok(tokens
+                    .get(index as usize)
+                    .cloned()
+                    .map(Value::String)
+                    .unwrap_or(Value::Null))
+            }
+            "toString" | "valueOf" => Ok(Value::String(tokens.join(" "))),
+            _ => Err(JsError::new(format!(
+                "TypeError: classList has no method '{}'",
                 name
             ))),
         }
@@ -1732,6 +2109,77 @@ impl Runtime {
 
 fn arg_at(args: &[Value], index: usize) -> Value {
     args.get(index).cloned().unwrap_or(Value::Undefined)
+}
+
+fn push_object_mode(out: &mut Vec<Value>, key: &str, value: Value, mode: u8) {
+    match mode {
+        0 => out.push(Value::String(key.to_string())),
+        1 => out.push(value),
+        _ => out.push(Value::array(vec![
+            Value::String(key.to_string()),
+            value,
+        ])),
+    }
+}
+
+fn object_collect(value: &Value, mode: u8) -> Value {
+    let mut out = Vec::new();
+    match value {
+        Value::Object(entries) | Value::Instance { props: entries, .. } => {
+            let borrowed = entries.borrow();
+            let mut seen: Vec<String> = Vec::new();
+            for (key, value) in borrowed.iter() {
+                if seen.iter().any(|existing| existing == key) {
+                    continue;
+                }
+                seen.push(key.clone());
+                let actual = borrowed
+                    .iter()
+                    .rev()
+                    .find(|(name, _)| name == key)
+                    .map(|(_, item)| item.clone())
+                    .unwrap_or_else(|| value.clone());
+                push_object_mode(&mut out, key, actual, mode);
+            }
+        }
+        Value::Array(items) => {
+            let borrowed = items.borrow();
+            for (index, value) in borrowed.iter().enumerate() {
+                push_object_mode(&mut out, &index.to_string(), value.clone(), mode);
+            }
+        }
+        Value::String(text) => {
+            for (index, ch) in text.chars().enumerate() {
+                push_object_mode(
+                    &mut out,
+                    &index.to_string(),
+                    Value::String(ch.to_string()),
+                    mode,
+                );
+            }
+        }
+        _ => {}
+    }
+    Value::array(out)
+}
+
+fn class_tokens(doc: &html::Document, node: usize) -> Vec<String> {
+    doc.attr(node, "class")
+        .map(|text| {
+            text.split_whitespace()
+                .map(|token| token.to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn set_class_tokens(doc: &mut html::Document, node: usize, tokens: &[String]) {
+    let text = tokens.join(" ");
+    if text.is_empty() {
+        doc.remove_attr(node, "class");
+    } else {
+        doc.set_attr(node, "class", &text);
+    }
 }
 
 fn apply_binary(op: BinOp, left: &Value, right: &Value) -> Value {
@@ -1959,6 +2407,23 @@ fn call_string_method(text: &str, name: &str, args: &[Value]) -> Result<Value, J
                     }
                 }
             }
+        }
+        "replace" => {
+            let needle = arg_at(&args, 0).to_display();
+            let replacement = arg_at(&args, 1).to_display();
+            let out = if needle.is_empty() {
+                format!("{}{}", replacement, text)
+            } else if let Some(position) = text.find(&needle) {
+                format!(
+                    "{}{}{}",
+                    &text[..position],
+                    replacement,
+                    &text[position + needle.len()..]
+                )
+            } else {
+                text.to_string()
+            };
+            Ok(Value::String(out))
         }
         "toString" | "valueOf" => Ok(Value::String(text.to_string())),
         "concat" => {

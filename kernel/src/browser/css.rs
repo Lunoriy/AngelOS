@@ -167,11 +167,29 @@ impl Style {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttrOp {
+    Present,
+    Equals,
+    Includes,
+    Prefix,
+    Suffix,
+    Substring,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttrSelector {
+    pub name: String,
+    pub op: AttrOp,
+    pub value: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SimpleSelector {
     pub tag: Option<String>,
     pub id: Option<String>,
     pub classes: Vec<String>,
+    pub attrs: Vec<AttrSelector>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -189,7 +207,7 @@ impl Selector {
             if part.id.is_some() {
                 ids += 1;
             }
-            classes += part.classes.len() as u32;
+            classes += (part.classes.len() + part.attrs.len()) as u32;
             if part.tag.is_some() {
                 tags += 1;
             }
@@ -257,6 +275,22 @@ fn simple_matches(selector: &SimpleSelector, doc: &Document, node: usize) -> boo
             if !classes.split_whitespace().any(|class| class == wanted) {
                 return false;
             }
+        }
+    }
+    for attr in &selector.attrs {
+        let Some(actual) = doc.attr(node, &attr.name) else {
+            return false;
+        };
+        let matched = match attr.op {
+            AttrOp::Present => true,
+            AttrOp::Equals => actual == attr.value,
+            AttrOp::Includes => actual.split_whitespace().any(|item| item == attr.value),
+            AttrOp::Prefix => !attr.value.is_empty() && actual.starts_with(&attr.value),
+            AttrOp::Suffix => !attr.value.is_empty() && actual.ends_with(&attr.value),
+            AttrOp::Substring => !attr.value.is_empty() && actual.contains(&attr.value),
+        };
+        if !matched {
+            return false;
         }
     }
     true
@@ -332,15 +366,13 @@ pub fn parse_selector(text: &str) -> Option<Selector> {
         return None;
     }
     // Descendant combinator is whitespace. A child combinator is treated as a
-    // descendant too; sibling combinators and attribute/pseudo selectors are
-    // outside this subset and skip the rule.
-    if text.contains('+') || text.contains('~') || text.contains('[') || text.contains(':') {
+    // descendant too; sibling and pseudo selectors are outside this subset.
+    if text.contains('+') || text.contains('~') || text.contains(':') {
         return None;
     }
-    let normalized = text.replace('>', " ");
     let mut parts = Vec::new();
-    for raw in normalized.split_whitespace() {
-        parts.push(parse_simple_selector(raw)?);
+    for raw in split_selector_parts(text)? {
+        parts.push(parse_simple_selector(&raw)?);
     }
     if parts.is_empty() {
         None
@@ -349,13 +381,115 @@ pub fn parse_selector(text: &str) -> Option<Selector> {
     }
 }
 
+fn split_selector_parts(text: &str) -> Option<Vec<String>> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut bracket_depth = 0usize;
+    let mut quote: Option<char> = None;
+    for ch in text.chars() {
+        if let Some(active) = quote {
+            current.push(ch);
+            if ch == active {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => {
+                quote = Some(ch);
+                current.push(ch);
+            }
+            '[' => {
+                bracket_depth += 1;
+                current.push(ch);
+            }
+            ']' => {
+                if bracket_depth == 0 {
+                    return None;
+                }
+                bracket_depth -= 1;
+                current.push(ch);
+            }
+            ' ' | '\t' | '\r' | '\n' | '>' if bracket_depth == 0 => {
+                if !current.is_empty() {
+                    parts.push(core::mem::take(&mut current));
+                }
+            }
+            _ => current.push(ch),
+        }
+    }
+    if quote.is_some() || bracket_depth != 0 {
+        return None;
+    }
+    if !current.is_empty() {
+        parts.push(current);
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts)
+    }
+}
+
+fn parse_attr_selector(inner: &str) -> Option<AttrSelector> {
+    let inner = inner.trim();
+    if inner.is_empty() {
+        return None;
+    }
+    let valid_name = |name: &str| {
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b':')
+    };
+    for (token, op) in [
+        ("~=", AttrOp::Includes),
+        ("^=", AttrOp::Prefix),
+        ("$=", AttrOp::Suffix),
+        ("*=", AttrOp::Substring),
+        ("|=", AttrOp::Equals),
+        ("=", AttrOp::Equals),
+    ] {
+        if let Some(position) = inner.find(token) {
+            let name = inner[..position].trim();
+            if !valid_name(name) {
+                return None;
+            }
+            let mut value = inner[position + token.len()..].trim();
+            if value.len() >= 2
+                && ((value.starts_with('"') && value.ends_with('"'))
+                    || (value.starts_with('\'') && value.ends_with('\'')))
+            {
+                value = &value[1..value.len() - 1];
+            }
+            if value.is_empty() && !matches!(op, AttrOp::Equals) {
+                return None;
+            }
+            return Some(AttrSelector {
+                name: name.to_ascii_lowercase(),
+                op,
+                value: value.to_string(),
+            });
+        }
+    }
+    if !valid_name(inner) {
+        return None;
+    }
+    Some(AttrSelector {
+        name: inner.to_ascii_lowercase(),
+        op: AttrOp::Present,
+        value: String::new(),
+    })
+}
+
 fn parse_simple_selector(raw: &str) -> Option<SimpleSelector> {
     let bytes = raw.as_bytes();
     let mut index = 0usize;
     let mut tag: Option<String> = None;
     let mut id: Option<String> = None;
     let mut classes = Vec::new();
-    while index < bytes.len() && bytes[index] != b'.' && bytes[index] != b'#' {
+    let mut attrs = Vec::new();
+    while index < bytes.len() && bytes[index] != b'.' && bytes[index] != b'#' && bytes[index] != b'[' {
         index += 1;
     }
     if index > 0 {
@@ -372,12 +506,36 @@ fn parse_simple_selector(raw: &str) -> Option<SimpleSelector> {
     }
     while index < bytes.len() {
         let marker = bytes[index];
+        if marker == b'[' {
+            let start = index + 1;
+            let mut cursor = start;
+            let mut quote: Option<u8> = None;
+            while cursor < bytes.len() {
+                let byte = bytes[cursor];
+                if let Some(active) = quote {
+                    if byte == active {
+                        quote = None;
+                    }
+                } else if byte == b'"' || byte == b'\'' {
+                    quote = Some(byte);
+                } else if byte == b']' {
+                    break;
+                }
+                cursor += 1;
+            }
+            if cursor >= bytes.len() || quote.is_some() {
+                return None;
+            }
+            attrs.push(parse_attr_selector(&raw[start..cursor])?);
+            index = cursor + 1;
+            continue;
+        }
         if marker != b'.' && marker != b'#' {
             return None;
         }
         index += 1;
         let start = index;
-        while index < bytes.len() && bytes[index] != b'.' && bytes[index] != b'#' {
+        while index < bytes.len() && bytes[index] != b'.' && bytes[index] != b'#' && bytes[index] != b'[' {
             index += 1;
         }
         if start == index {
@@ -399,10 +557,15 @@ fn parse_simple_selector(raw: &str) -> Option<SimpleSelector> {
             id = Some(name.to_string());
         }
     }
-    if tag.is_none() && id.is_none() && classes.is_empty() {
+    if tag.is_none() && id.is_none() && classes.is_empty() && attrs.is_empty() {
         return None;
     }
-    Some(SimpleSelector { tag, id, classes })
+    Some(SimpleSelector {
+        tag,
+        id,
+        classes,
+        attrs,
+    })
 }
 
 /// Parse one stylesheet. `start_order` is the source order of its first rule.

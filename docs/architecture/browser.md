@@ -10,7 +10,10 @@ SHA-384/512 `CertificateVerify` support. B3 part 1 adds a CSS parser/cascade,
 a block/inline layout engine and BMP/PNG image decoding, still in `no_std` Rust
 with no external crates. B3 part 2 adds a small from-scratch JavaScript engine,
 a DOM bridge for scripts, inline and HTTPS `src` scripts, click/focus/Enter
-events and re-layout after DOM/style changes, with hard script budgets. Failure
+events and re-layout after DOM/style changes, with hard script budgets. B3
+part 3 adds P-384 ECDSA keys/signatures, ECDSA trust anchors and CRL revocation
+fallback, plus JavaScript classes and prototypes, more built-ins, `switch` and
+`try`/`catch`, attribute selectors, `classList` and viewport size. Failure
 refuses the page; there is no accept-all path and no plain-HTTP fallback.
 Ring-3 isolation of the network and renderer remains for the next B3 part.
 
@@ -25,12 +28,12 @@ Ring-3 isolation of the network and renderer remains for the next B3 part.
 | URL, search and scheme decision | `kernel/src/browser/address.rs`, `local.rs` | implemented, host-tested |
 | Public-key and signature verification | `kernel/src/browser/pk.rs` | implemented, vector- and fixture-tested |
 | X.509 parser and path validation | `kernel/src/browser/x509.rs` | implemented, host-tested |
-| Trust store | `kernel/src/browser/trust_store.rs`, `assets/certs/` | 9 compiled DER roots |
-| TLS 1.3 client and `CertificateVerify` | `kernel/src/browser/tls.rs` | both SHA-256 suites and X25519/P-256 groups, host-tested |
-| OCSP revocation | `kernel/src/browser/revocation.rs` | request/response DER, signature/CertID/time checks, stapling and best-effort fetch, host- and local-server-tested |
+| Trust store | `kernel/src/browser/trust_store.rs`, `assets/certs/` | 19 compiled DER roots (RSA, P-256 and P-384 ECDSA) |
+| TLS 1.3 client and `CertificateVerify` | `kernel/src/browser/tls.rs` | both SHA-256 suites, X25519/P-256 groups and RSA/ECDSA/Ed25519 signatures, host-tested |
+| OCSP and CRL revocation | `kernel/src/browser/revocation.rs` | OCSP request/response DER and CRL fetch/verification, signature/CertID/time checks, stapling and best-effort fetch, host- and local-server-tested |
 | DNS A, ARP next hop, TCP, HTTP `GET` | `kernel/src/browser/{netwire,tcp,http}.rs` | implemented, host-tested; QEMU proofs below |
 | HTML to text, entities, wrapping | `kernel/src/browser/text.rs`, `web.rs` | implemented, host-tested; text fallback kept |
-| HTML DOM, CSS parser/cascade, inline styles | `kernel/src/browser/{html,css}.rs` | implemented, host-tested |
+| HTML DOM, CSS parser/cascade, inline styles | `kernel/src/browser/{html,css}.rs` | implemented with tag/class/id/attribute and descendant selectors, host-tested |
 | Block/inline layout, lists, tables, images | `kernel/src/browser/layout.rs` | implemented, host-tested; QEMU proof below |
 | BMP/PNG decoding and zlib inflate | `kernel/src/browser/image.rs` | implemented, host-tested |
 | JavaScript subset and DOM bridge | `kernel/src/browser/js/` | implemented, host-tested; QEMU proof below |
@@ -57,7 +60,8 @@ an HTTPS URL is refused in the same way. `about:` pages still resolve locally.
 RDRAND for random bytes. It offers `TLS_AES_128_GCM_SHA256` and
 `TLS_CHACHA20_POLY1305_SHA256`, the X25519 and P-256 key exchange groups (one
 key share each), `status_request` for OCSP stapling, and the signature schemes
-ECDSA P-256/SHA-256, RSA-PSS SHA-256/384/512 and Ed25519. The server picks one
+ECDSA P-256/SHA-256, ECDSA P-384/SHA-384, RSA-PSS SHA-256/384/512 and Ed25519.
+The server picks one
 suite and group; the client checks that both were offered and derives the
 handshake keys for the selected suite. The certificate flight is validated
 before any HTTP request is sent:
@@ -67,10 +71,11 @@ before any HTTP request is sent:
   the expected role: BasicConstraints CA and path length, KeyUsage,
   ExtendedKeyUsage `serverAuth`, and unknown critical extensions are refused.
   The chain is limited to 10 certificates. The leaf's AuthorityInfoAccess
-  `id-ad-ocsp` responder URLs are parsed for revocation checks.
+  `id-ad-ocsp` responder URLs and CRL Distribution Points are parsed for
+  revocation checks.
 - Each signature in the path is verified with the issuer's public key. Supported
   algorithms are RSA PKCS#1 v1.5 and RSA-PSS with SHA-256/384/512, ECDSA P-256
-  with SHA-256/384/512, and Ed25519. SHA-1, P-384 and DSA are refused.
+  and P-384 with SHA-256/384/512, and Ed25519. SHA-1 and DSA are refused.
 - The host name must match a SAN `dNSName` entry (or an IPv4 SAN for an IPv4
   literal): exact match, or a wildcard only as the whole leftmost label
   (`*.example.com` matches `www.example.com`, not `a.b.example.com` or
@@ -79,19 +84,24 @@ before any HTTP request is sent:
   `clock::trusted_now()` is `None`, the client returns `ClockUntrusted` before it
   sends a ClientHello.
 - The server's `CertificateVerify` signature is verified with the validated
-  leaf public key and one of the offered schemes (ECDSA P-256/SHA-256, RSA-PSS
-  SHA-256/384/512, Ed25519). Finished is checked against the handshake
-  transcript.
+  leaf public key and one of the offered schemes (ECDSA P-256/SHA-256, ECDSA
+  P-384/SHA-384, RSA-PSS SHA-256/384/512, Ed25519). Finished is checked against
+  the handshake transcript.
 
-The trust store is a fixed list built into the kernel, not a pin table: DigiCert
-Global Root G2, Amazon Root CA 1, GlobalSign R3 and R6, GTS Root R1, ISRG Root
-X1, Sectigo R46, SSL.com RSA 2022 and USERTrust RSA. B2 keeps the same 9 root
-anchors and adds none. A host outside this store, or a chain with an unsupported
-key or signature, is refused.
+The trust store is a fixed list built into the kernel, not a pin table: the 9
+RSA anchors (DigiCert Global Root G2, Amazon Root CA 1, GlobalSign R3 and R6,
+GTS Root R1, ISRG Root X1, Sectigo R46, SSL.com RSA 2022 and USERTrust RSA)
+plus 10 ECDSA anchors added in B3 part 3: ISRG Root X2, DigiCert TLS ECC P384
+Root G5, USERTrust ECC Certification Authority, GTS Root R4, SSL.com TLS ECC
+Root CA 2022, Sectigo Public Server Authentication Root E46, Certum EC-384 CA,
+Amazon Root CA 4, Microsoft ECC Root Certificate Authority 2017 and GlobalSign
+ECC Root CA R4. A host outside this store, or a chain with an unsupported key
+or signature, is refused.
 
-## OCSP revocation policy
+## OCSP and CRL revocation policy
 
-The browser uses OCSP only; it does not fetch CRLs. The request builder creates
+The browser uses OCSP and, when OCSP gives no good answer, CRLs from the leaf's
+first `http://` CRL Distribution Point. The request builder creates
 a DER `OCSPRequest` with the issuer name hash, issuer public-key hash and leaf
 serial, for SHA-1 or SHA-256 CertID. Verification checks a `BasicOCSPResponse`
 signature over the DER `tbsResponseData` first against the validated issuer
@@ -113,22 +123,31 @@ response without `nextUpdate` is accepted for at most 24 hours.
   unverifiable response are logged as `[web ] OCSP SOFT-FAIL` and the page
   proceeds. Normal public HTTPS therefore stays usable when revocation data is
   unavailable.
+- **CRL fallback is best-effort soft-fail, with authentic revocation enforced.**
+  When OCSP is not good (no staple and no OCSP URL, an OCSP soft-fail, or an
+  `unknown` staple) and the leaf has an `http://` CDP, `web.rs` fetches the CRL
+  once with a 2500 ms budget and 512 KiB limit. `verify_crl_response` checks the
+  CRL issuer name and signature against the validated issuer key, requires a
+  fresh `nextUpdate`, and looks up the leaf serial. A valid CRL that lists the
+  leaf refuses the page with `TLS: the server certificate has been revoked
+  (CRL)`; a valid CRL without the serial logs `[web ] CRL fetched good`. No CDP,
+  an `https://` CDP, a timeout, an HTTP error, a malformed, stale, wrong-issuer
+  or badly signed CRL logs `[web ] CRL SOFT-FAIL` and the page proceeds.
 
-Not implemented: CRL fetching, Certificate Transparency, session resumption,
-0-RTT, client certificates, HelloRetryRequest, P-384/DSA keys and ECDSA chains
-rooted outside the 9 anchors. B3 part 1 and part 2 did not add P-384
-verification or the common ECDSA roots; that remains open. Several public ECDSA sites whose chains
-use P-384 intermediates or ECDSA-only roots (for example GTS Root R4,
-USERTrust ECC, ISRG Root X2 and SSL.com ECC) are refused with
-`UnsupportedAlgorithm`; chains rooted in the compiled anchors work. TLS is a
-single-connection client; it is not a general-purpose TLS library.
+Not implemented: Certificates with P-521/DSA keys, IP-address CRL distribution
+points, OCSP over HTTPS, Certificate Transparency, session resumption, 0-RTT,
+client certificates, HelloRetryRequest or ECDSA chains rooted outside the 19
+compiled anchors. TLS is a single-connection client; it is not a
+general-purpose TLS library.
 
 ## CSS, layout and images (B3 part 1)
 
 HTML pages are parsed into a small DOM arena (`html.rs`). `<style>` blocks and
 inline `style="..."` attributes feed the CSS parser (`css.rs`). The supported
-selectors are tag, `.class`, `#id` and descendant chains (including compound
-selectors such as `p.note`); specificity, source order and inline styles are
+selectors are tag, `.class`, `#id`, `[attr]`/`[attr=value]`/`[attr~=value]`/
+`[attr^=value]`/`[attr$=value]`/`[attr*=value]` and descendant chains
+(including compound selectors such as `p.note` and `section[data-role] .item`);
+specificity, source order and inline styles are
 applied in that order. Inherited properties pass from parent to child; unknown
 properties and malformed rules are ignored. Supported properties include
 `color`, `background-color`/`background`, `font-size`, `font-weight`,
@@ -145,8 +164,8 @@ italic are drawn by a one-pixel double strike and a small skew. Pages paint
 into the existing framebuffer surface; `j`/`k` scroll by 24 pixels per step.
 Text-only results still use the old text renderer.
 
-Images are fetched over HTTPS with the same DNS, TCP, TLS, certificate and OCSP
-checks as the page, up to four images per page and 5 s per image. BMP decoding
+Images are fetched over HTTPS with the same DNS, TCP, TLS, certificate and
+OCSP/CRL checks as the page, up to four images per page and 5 s per image. BMP decoding
 covers 1/4/8-bit palettes, 16-bit 5-5-5, 24-bit BGR and 32-bit BGRA, bottom-up
 and top-down. PNG decoding covers non-interlaced 1/2/4/8/16-bit grayscale,
 8/16-bit RGB and RGBA, 8-bit palette with `tRNS`, all five PNG filters, CRC and
@@ -158,29 +177,37 @@ The QEMU proof uses a local HTTPS fixture served by `openssl s_server` on
 `10.0.2.2:8443`. To trust that local certificate without weakening the shipped
 trust store, the kernel has a `local-fixture-root` Cargo feature that includes
 `build/local_fixture_root.der` only when `ANGEL_LOCAL_FIXTURE=1` is set for the
-proof build. The default build and every CI gate keep the 9 public anchors and
+proof build. The default build and every CI gate keep the 19 public anchors and
 never enable the feature.
 
-## JavaScript subset (B3 part 2)
+## JavaScript subset (B3 parts 2 and 3)
 
 `js/` contains a lexer, recursive-descent parser and tree-walking interpreter in
 `no_std` Rust with no external crates. Supported syntax: `var`/`let`/`const`,
 numbers, strings, booleans, `null`/`undefined`, arrays and plain objects,
 arithmetic/comparison/logical and `typeof` operators, `if`/`else`, `while`, C-style
-`for`, `break`/`continue`, function declarations and expressions, `return`, calls,
+`for`, `switch` with fallthrough/default, `try`/`catch` and `throw`,
+`break`/`continue`, function declarations and expressions, `return`, calls,
 member access (`a.b`, `a[i]`) and assignment (including `+=`, `-=`, `*=`, `/=`, `%=`
-and `++`/`--`). Functions are closures over their definition environment. There
-are no classes, async/await, regex, modules or `eval`; the parser rejects nesting
-past 64 levels with a syntax error instead of recursing without bound.
+and `++`/`--`). Functions are closures over their definition environment. Class
+declarations and expressions support a constructor and methods; `new` allocates
+an instance with `this` bound to it, and method lookup walks the object's
+prototype (normal functions expose a mutable `.prototype`, and class methods
+live on the class prototype). Object literals accept method shorthand. There is
+no template literal, `class extends`/`static`, `finally` or `instanceof`, nor
+async/await, regex, modules or `eval`; the parser rejects nesting past 64 levels
+with a syntax error instead of recursing without bound.
 
 Built-ins include `Math` (`abs`, `floor`, `ceil`, `round`, `trunc`, `max`, `min`,
 `pow`, `sqrt`, `random`, `PI`, `E`), String `length`, `indexOf`, `lastIndexOf`,
 `slice`, `substring`, `charAt`, `toUpperCase`, `toLowerCase`, `trim`, `split`,
-`startsWith`, `endsWith`, `includes`, `concat`, Array `length`, `push`, `pop`,
-`shift`, `join`, `indexOf`, `includes`, `slice`, `forEach`, `JSON.stringify`/
-`JSON.parse`, `parseInt`, `parseFloat`, `String`, `Number`, `Boolean`, `isNaN`,
-`console.log` (collected to serial as `[js ] ...`) and `setTimeout`/
-`clearTimeout` (a simple deferred FIFO queue).
+`startsWith`, `endsWith`, `includes`, `concat`, `replace` (first plain-text
+match), Array `length`, `push`, `pop`, `shift`, `join`, `indexOf`, `includes`,
+`slice`, `forEach`, `map`, `filter`, `concat`, `splice`, `Object.keys`/
+`values`/`entries`, `Error`, `JSON.stringify`/`JSON.parse`, `parseInt`,
+`parseFloat`, `String`, `Number`, `Boolean`, `isNaN`, `console.log` (collected
+to serial as `[js ] ...`) and `setTimeout`/`clearTimeout` (a simple deferred
+FIFO queue).
 
 Every script, event dispatch and timer callback starts with a fresh budget:
 100000 instruction ticks and a call depth of 32. DOM scans, large string
@@ -189,18 +216,21 @@ cannot hide a lot of work. Exceeding either limit returns a clear `step limit
 reached` or `call depth limit reached` error; the browser logs it, keeps the
 page alive, and paints a red `JS error:` banner at the bottom of the page.
 
-`document` exposes `getElementById`, `querySelector`/`querySelectorAll` for the
-same tag/class/id/descendant selectors as CSS, `createElement`, `createTextNode`,
-`write`/`writeln`, `body`, `head`, `documentElement`, `title`, `URL` and
-`location`. Elements expose `id`, `className`, `tagName`, `textContent`,
-`innerHTML` (text-level serialization plus fragment parsing), `style` properties
-with camelCase mapping, attributes, `children`/`parentNode`, `appendChild`,
-`removeChild`, `setAttribute`/`getAttribute`/`removeAttribute`, `onclick`,
-`addEventListener('click', ...)`, `click()`, `focus()` and `remove()`. Element
-references are stable DOM node ids; appends reject cycles and the 20000-node
-limit, and removed nodes stay detached without invalidating other references.
-Shrinking or growing arrays and changing styles/text re-runs CSS, layout and
-paint from the mutated `Document` (`Layout::build_document`).
+`document` exposes `getElementById`, `querySelector`/`querySelectorAll` for tag,
+class, id, attribute and descendant selectors plus comma-separated selector
+lists, `createElement`, `createTextNode`, `write`/`writeln`, `body`, `head`,
+`documentElement`, `title`, `URL` and `location`. Elements expose `id`,
+`className`, `tagName`, `textContent`, `innerHTML` (text-level serialization
+plus fragment parsing), `style` properties with camelCase mapping, attributes,
+`classList` (`add`/`remove`/`toggle`/`contains`/`replace`/`item`/`length`),
+`children`/`parentNode`, `appendChild`, `removeChild`, `setAttribute`/
+`getAttribute`/`removeAttribute`, `onclick`, `addEventListener('click', ...)`,
+`click()`, `focus()` and `remove()`. `window.innerWidth`/`innerHeight` report the
+page viewport (the local browser passes its page width and a 600 px height).
+Element references are stable DOM node ids; appends reject cycles and the
+20000-node limit, and removed nodes stay detached without invalidating other
+references. Shrinking or growing arrays and changing styles/text re-runs CSS,
+layout and paint from the mutated `Document` (`Layout::build_document`).
 
 Events use the existing input path: clicking a page hit-tests the layout box
 tree to a DOM node, focuses the nearest clickable ancestor (element with a click
@@ -214,16 +244,17 @@ per drain and 64 queued timers.
 
 `web::fetch` collects `<script>` nodes in document order. Inline scripts run as
 written; a script with `src` is resolved relative to the page and fetched over
-the same HTTPS DNS/ARP/TCP/TLS/certificate/OCSP path as pages and images (up to
+the same HTTPS DNS/ARP/TCP/TLS/certificate/OCSP/CRL path as pages and images (up to
 six scripts, 5 s per script, 64 KiB per script). Failed or oversized external
 scripts are logged as `[web ] script ...` and skipped. Scripts run after the DOM
 is parsed and before the first layout; `finish_page_with_scripts` then runs timers
 and lays out the resulting DOM. Existing HTML/CSS/image pages keep working with
 an empty script list.
 
-Not implemented in this part: P-384 verification and common ECDSA roots remain
-open, as do Ring-3 isolation of the network/renderer, classes, async, regex,
-non-click events, full DOM APIs and CSS layout outside the B3 part 1 subset.
+Not implemented in this part: template literals, `class extends`/`static`,
+async/await, regex, `finally`/`instanceof`, non-click events, full DOM APIs and
+CSS layout outside the B3 part 1 subset remain open, as do Ring-3 isolation of
+the network/renderer and ECDSA chains outside the compiled anchors.
 
 ## Fetch path
 
@@ -233,12 +264,13 @@ non-click events, full DOM APIs and CSS layout outside the B3 part 1 subset.
 2. Resolves the host with the kernel DNS cache (`netwire::resolve`).
 3. Resolves the next hop (peer on the local subnet, otherwise the gateway) over
    ARP and opens TCP to the peer.
-4. Runs the TLS handshake with the trust store and trusted time, including
-   stapled OCSP validation.
+4. Runs the TLS handshake with the trust store and trusted time, logs the leaf
+   key type (`[web ] TLS leaf key ...`) and validates stapled OCSP.
 5. Logs the revocation result: a staple logs `OCSP stapled good` or
    `OCSP SOFT-FAIL`; without a staple it runs the bounded best-effort OCSP fetch
-   described above (2500 ms; 750 ms for the OCSP next-hop ARP) before deciding
-   whether to continue.
+   described above (2500 ms; 750 ms for the OCSP next-hop ARP). If OCSP is not
+   good, it tries the leaf's CRL distribution point with the same soft-fail
+   policy (2500 ms; 750 ms ARP) before deciding whether to continue.
 6. Sends `GET <path> HTTP/1.0` with `Host`, `Connection: close`, reads the
    response up to 576 KiB, and accepts only a 2xx textual response.
 7. For HTML, parses the DOM, collects inline scripts and fetches up to six
@@ -247,9 +279,9 @@ non-click events, full DOM APIs and CSS layout outside the B3 part 1 subset.
    lays the resulting DOM out. The HTML-to-text conversion is still kept as a
    bounded 16 KiB fallback for non-HTML responses and old text-only callers.
 
-Budgets are 1500 ms for ARP, 750 ms for OCSP next-hop ARP, 2500 ms for an OCSP
-fetch, 10 s for the page TCP + TLS + HTTP transfer and 5 s per image; SYN is
-retried every 500 ms. A failure returns a sentence shown on the error page and
+Budgets are 1500 ms for ARP, 750 ms for OCSP/CRL next-hop ARP, 2500 ms for an
+OCSP fetch or CRL fetch, 10 s for the page TCP + TLS + HTTP transfer and 5 s
+per image; SYN is retried every 500 ms. A failure returns a sentence shown on the error page and
 logged on serial as `[web ] HTTPS REFUSED <url> | <detail>`. A success logs
 `[web ] HTTPS OK <url> | <status> | <content-type> | <bytes>`; decoded images
 log `[web ] image <src> <width>x<height>`.
@@ -267,6 +299,7 @@ Moving untrusted network and rendering into ring-3 processes is B3.
 | TCP failure | `Fetch failed`: `TCP: no answer to the TCP handshake` / reset / timeout |
 | Certificate chain, host, EKU or date | `Secure connection failed`: `TLS: ...` from the verifier |
 | Revoked certificate (stapled or fetched OCSP) | `Secure connection failed`: `TLS: the server certificate has been revoked (OCSP)` |
+| Revoked certificate (fetched CRL) | `Secure connection failed`: `TLS: the server certificate has been revoked (CRL)` |
 | Malformed, stale or badly signed stapled OCSP | `Secure connection failed`: TLS/OCSP error |
 | `CertificateVerify` or Finished failure | `Secure connection failed`: TLS error |
 | Non-2xx, non-text or malformed HTTP | `Fetch failed`, with status or media type |
@@ -309,19 +342,25 @@ generation cannot overwrite a newer navigation.
   deep nesting), value/closure/built-in semantics, script order and external
   sources, step and call-depth limits, DOM reads/writes/styles/innerHTML,
   `document.write`, events, timers, read-only `window.location`, DOM error
-  handling, layout re-render, the local fixture page in `tests/assets/`, and
-  browser click/focus/Enter plus in-page script error state.
+  handling, layout re-render, the local fixtures in `tests/assets/`, classes,
+  `new`/`this`/prototypes, Object/Array/String additions, `switch`,
+  `try`/`catch`/`throw`, attribute/descendant/comma selectors, `classList`,
+  viewport size, and browser click/focus/Enter plus in-page script error state.
 - `tests/tls13.rs` — recorded TLS 1.3 session, key schedule, CertificateVerify,
-  clock refusal, trust-store parsing, certificate rejection cases, SHA-1 and
-  ChaCha20-Poly1305 published vectors, and an OpenSSL P-256 ECDH vector.
+  clock refusal, trust-store parsing, certificate rejection cases, offered
+  `0x0503`, SHA-1 and ChaCha20-Poly1305 published vectors, and an OpenSSL P-256
+  ECDH vector.
 - `tests/revocation.rs` — OCSP request DER against OpenSSL, direct/delegated/
   SHA-256/byKey responses, good/revoked/unknown/stale status, tampered
-  signatures and unauthorized responders, URL/HTTP request policy, and local
-  `openssl s_server` cases: ChaCha20-Poly1305 + P-256 and AES-128-GCM + X25519
-  with a good staple, revoked, expired, stale and unknown staples.
-- `tests/x509.rs` — RSA, ECDSA P-256 and Ed25519 chains; wrong host, wildcard
-  rules, expired and not-yet-valid, self-signed and untrusted roots, broken
-  chains, tampered signatures, EKU and BasicConstraints, compiled roots.
+  signatures and unauthorized responders, URL/HTTP request policy, CRL URL and
+  HTTP request tests, CRL good/revoked/stale/issuer-mismatch/bad-signature/
+  malformed verification, and local `openssl s_server` cases: ChaCha20-Poly1305
+  + P-256 and AES-128-GCM + X25519 with a good staple, revoked, expired, stale
+  and unknown staples, plus a P-384 chain server handshake.
+- `tests/x509.rs` — RSA, ECDSA P-256/P-384 and Ed25519 chains; wrong host,
+  wildcard rules, expired and not-yet-valid, self-signed and untrusted roots,
+  broken chains, tampered signatures, EKU and BasicConstraints, compiled roots
+  including at least 10 ECDSA anchors.
 - `tests/rtc.rs` — clock conversion, leap rules, trusted range and tick layer.
 
 The B2 QEMU proof booted the release image with an Intel e1000 and QEMU
@@ -364,6 +403,26 @@ focus outline. Real framebuffer frames from that run:
 ![Counter after mouse click with focus ring and changed color](../images/browser-b3-js-clicked.png)
 
 ![Counter after Enter on the focused button](../images/browser-b3-js-enter.png)
+
+The B3 part 3 QEMU proof loaded
+`https://10.0.2.2:8443/b3_p3_fixture.html` from a local HTTPS server whose leaf,
+intermediate and root keys are P-384 ECDSA (the leaf has an IP SAN for
+`10.0.2.2`, signed by the test intermediate under the local P-384 fixture
+root). The page uses a `class` counter with `new`/`this`, attribute and
+comma selectors, `classList.toggle`/`add`, `Object.keys`, `switch`,
+`try`/`catch`/`throw`, `setAttribute` and `window.innerWidth`/`innerHeight`.
+The serial log showed `[web ] TLS leaf key ECDSA P-384`,
+`[web ] script b3_p3_app.js 340 B`,
+`[web ] HTTPS OK https://10.0.2.2:8443/b3_p3_fixture.html | 200 ok | text/html | 2318 B`,
+`[js ] b3p3 inline ready`, `[js ] b3p3 external ready`, then mouse click and
+Enter logged `[js ] b3p3 count 1` and `[js ] b3p3 count 2`. Real framebuffer
+frames from that run:
+
+![P-384 local HTTPS fixture with class counter and selectors](../images/browser-b3-p3-initial.png)
+
+![Fixture after mouse click: hot card and count 1](../images/browser-b3-p3-clicked.png)
+
+![Fixture after Enter: count 2 and restored card](../images/browser-b3-p3-enter.png)
 
 B2 frames are kept as `browser-b2-https-ok.png` and `browser-b2-refused.png`;
 B1 frames are kept as `browser-https-ok.png` and `browser-https-refused.png`.
