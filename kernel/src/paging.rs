@@ -25,6 +25,9 @@ use core::arch::asm;
 
 use crate::{arch, cpu, kimage, memmap};
 
+#[path = "ring3.rs"]
+mod ring3;
+
 const PRESENT: u64 = 1 << 0;
 const WRITE: u64 = 1 << 1;
 const USER: u64 = 1 << 2;
@@ -619,16 +622,24 @@ pub fn create_user_root() -> Option<u64> {
     }
     let root = memmap::alloc_zeroed_frame()?;
     let pdpt = memmap::alloc_zeroed_frame()?;
+    let root_entry = match ring3::user_kernel_root_entry(pdpt) {
+        Some(entry) => entry,
+        None => {
+            memmap::free_frames(root, 1);
+            memmap::free_frames(pdpt, 1);
+            return None;
+        }
+    };
     // SAFETY: both frames come from the buddy allocator and are zeroed; the
     // kernel PDPT is a live page-table frame owned by the kernel.
     unsafe {
-        // Keep the kernel's lower-half mappings. Their leaves are supervisor
-        // only, so setting U/S here does not expose kernel memory to ring 3.
-        for index in 0..ENTRIES {
-            let value = core::ptr::read_volatile((kernel_pdpt as *const u64).add(index));
-            core::ptr::write_volatile((pdpt as *mut u64).add(index), value);
-        }
-        core::ptr::write_volatile(root as *mut u64, pdpt | PRESENT | WRITE | USER);
+        // Keep the kernel's lower-half mappings verbatim. Their leaves are
+        // supervisor only, so U/S on the root entry does not expose kernel
+        // memory to ring 3.
+        let kernel = &*(kernel_pdpt as *const [u64; ENTRIES]);
+        let out = &mut *(pdpt as *mut [u64; ENTRIES]);
+        ring3::copy_kernel_pdpt(kernel, out);
+        core::ptr::write_volatile(root as *mut u64, root_entry);
     }
     // PML4[1] (= USER_BASE, 512 GiB) is deliberately left empty, and
     // walk_in() allocates its tables. The identity map never populates it,
@@ -675,7 +686,11 @@ unsafe fn walk_in(root: u64, va: u64, create: bool) -> Option<*mut u64> {
                 return None;
             }
             let next = memmap::alloc_zeroed_frame()?;
-            unsafe { core::ptr::write_volatile(slot, next | PRESENT | WRITE | USER) };
+            let Some(entry) = ring3::user_table_entry(next) else {
+                memmap::free_frames(next, 1);
+                return None;
+            };
+            unsafe { core::ptr::write_volatile(slot, entry) };
             table = next;
         } else {
             if value & HUGE != 0 {
@@ -723,18 +738,16 @@ pub fn map_user_page(root: u64, va: u64, pa: u64, writable: bool, executable: bo
         || pa % PAGE != 0
         || va < USER_BASE
         || va >= USER_LIMIT
-        || (writable && executable)
     {
         return false;
     }
+    let Some(flags) = ring3::user_leaf_flags(writable, executable) else {
+        return false;
+    };
     let slot = match unsafe { walk_in(root, va, true) } {
         Some(slot) => slot,
         None => return false,
     };
-    let flags = PRESENT
-        | USER
-        | if writable { WRITE } else { 0 }
-        | if executable { 0 } else { NX };
     unsafe { core::ptr::write_volatile(slot, pa | flags) };
     let active = current_cr3();
     if active == root {
@@ -768,27 +781,19 @@ pub fn unmap_user_page(root: u64, va: u64) -> bool {
 /// with at least the requested permissions in `root`. This is the syscall
 /// pointer validator; it never dereferences the pointer.
 pub fn user_range_ok(root: u64, address: u64, length: u64, writable: bool, executable: bool) -> bool {
-    if root == 0 || length == 0 {
-        return length == 0;
+    if length == 0 {
+        return true;
     }
-    let Some(end) = address.checked_add(length) else {
-        return false;
-    };
-    if address < USER_BASE || end > USER_LIMIT || end < address {
+    if root == 0 || !ring3::user_range_in_window(address, length, USER_BASE, USER_LIMIT) {
         return false;
     }
+    let end = address + length;
     let mut page = address & !(PAGE - 1);
     while page < end {
         let Some(leaf) = (unsafe { user_leaf(root, page) }) else {
             return false;
         };
-        if leaf.entry & USER == 0 {
-            return false;
-        }
-        if writable && leaf.entry & WRITE == 0 {
-            return false;
-        }
-        if executable && leaf.entry & NX != 0 {
+        if !ring3::user_entry_allows(leaf.entry, writable, executable) {
             return false;
         }
         page += PAGE;
