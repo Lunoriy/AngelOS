@@ -999,6 +999,76 @@ pub fn p256_from_point(point: &[u8]) -> Result<PublicKey, Error> {
     Ok(PublicKey::EcP256 { x, y })
 }
 
+fn p256_scalar(bytes: &[u8; 32]) -> Result<U256, Error> {
+    let scalar = u256_from_be(bytes);
+    if scalar == ZERO256 || cmp256(scalar, N256) >= 0 {
+        return Err(Error::BadKey);
+    }
+    Ok(scalar)
+}
+
+fn p256_affine(point: Jacobian) -> Result<(U256, U256), Error> {
+    if point.is_infinity() {
+        return Err(Error::BadKey);
+    }
+    let z_inv = fe_inv(point.z);
+    let z_inv2 = fe_sq(z_inv);
+    let x = fe_mul(point.x, z_inv2);
+    let y = fe_mul(point.y, fe_mul(z_inv2, z_inv));
+    Ok((x, y))
+}
+
+/// Derive a P-256 ECDH scalar and uncompressed public point from 32 bytes of
+/// caller entropy. The scalar comes from SHA-256(seed || domain || counter),
+/// reduced into 1..n-1; X25519 uses the same seed under a different domain.
+pub fn p256_keypair_from_seed(seed: &[u8; 32]) -> Result<([u8; 32], [u8; 65]), Error> {
+    let domain = b"AngelOS P-256 ECDH v1";
+    for counter in 0u8..16 {
+        let mut input = Vec::with_capacity(seed.len() + domain.len() + 1);
+        input.extend_from_slice(seed);
+        input.extend_from_slice(domain);
+        input.push(counter);
+        let digest = super::crypto::sha256(&input);
+        let mut scalar = u256_from_be(&digest);
+        if cmp256(scalar, N256) >= 0 {
+            scalar = sub256(scalar, N256).0;
+        }
+        if scalar == ZERO256 {
+            continue;
+        }
+        let point = Jacobian::point(GX256, GY256).scalar_mul(scalar);
+        let (x, y) = p256_affine(point)?;
+        let scalar_bytes = u256_to_be(scalar);
+        let mut public = [0u8; 65];
+        public[0] = 0x04;
+        public[1..33].copy_from_slice(&u256_to_be(x));
+        public[33..65].copy_from_slice(&u256_to_be(y));
+        return Ok((scalar_bytes, public));
+    }
+    Err(Error::BadKey)
+}
+
+/// P-256 ECDH shared secret: the x-coordinate of `scalar * peer_point`.
+/// `peer_point` must be an uncompressed point on P-256.
+pub fn p256_ecdh(scalar: &[u8; 32], peer_point: &[u8]) -> Result<[u8; 32], Error> {
+    let d = p256_scalar(scalar)?;
+    if peer_point.len() != 65 || peer_point[0] != 0x04 {
+        return Err(Error::BadKey);
+    }
+    let mut x = [0u8; 32];
+    let mut y = [0u8; 32];
+    x.copy_from_slice(&peer_point[1..33]);
+    y.copy_from_slice(&peer_point[33..65]);
+    let px = u256_from_be(&x);
+    let py = u256_from_be(&y);
+    if !p256_on_curve(px, py) {
+        return Err(Error::BadKey);
+    }
+    let point = Jacobian::point(px, py).scalar_mul(d);
+    let (shared_x, _) = p256_affine(point)?;
+    Ok(u256_to_be(shared_x))
+}
+
 pub fn ed25519_from_bytes(key: &[u8]) -> Result<PublicKey, Error> {
     let key: [u8; 32] = key.try_into().map_err(|_| Error::BadKey)?;
     Ok(PublicKey::Ed25519(key))
@@ -1018,6 +1088,8 @@ pub fn verify_tls(key: &PublicKey, scheme: u16, message: &[u8], signature: &[u8]
             verify_ecdsa_p256(key, Hash::Sha256, message, signature)
         }
         (0x0804, PublicKey::Rsa { .. }) => verify_pss(key, Hash::Sha256, message, signature, Some(32)),
+        (0x0805, PublicKey::Rsa { .. }) => verify_pss(key, Hash::Sha384, message, signature, Some(48)),
+        (0x0806, PublicKey::Rsa { .. }) => verify_pss(key, Hash::Sha512, message, signature, Some(64)),
         _ => false,
     }
 }

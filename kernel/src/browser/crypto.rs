@@ -1,9 +1,10 @@
 //! The cryptography the TLS 1.3 client needs, and nothing else.
 //!
-//! Four pieces: SHA-256, HMAC-SHA256 and HKDF for the key schedule, AES-128-GCM
-//! for the records, and X25519 for the key exchange. They are written for a
-//! `no_std` kernel, so they allocate nothing and panic only on a programming
-//! error (a wrong-length input is rejected with `false` or `None`).
+//! The pieces: SHA-256, SHA-1 (for OCSP CertID hashes), HMAC-SHA256 and HKDF for
+//! the key schedule, AES-128-GCM and ChaCha20-Poly1305 for the records, and
+//! X25519 for the key exchange. They are written for a `no_std` kernel, so they
+//! panic only on a programming error (a wrong-length input is rejected with
+//! `false` or `None`).
 //!
 //! This is the part of the browser where a mistake is not cosmetic, so each
 //! primitive is checked against published vectors on the host:
@@ -165,6 +166,73 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(data);
     hash.finish()
+}
+
+// ---------------------------------------------------------------------------
+// SHA-1 (FIPS 180-4), used only for OCSP CertID issuer hashes (RFC 6960).
+// ---------------------------------------------------------------------------
+
+/// SHA-1 of `data`. OCSP responders commonly use SHA-1 in CertID; the OCSP
+/// signature itself is still verified with SHA-256/384/512 and never SHA-1.
+pub fn sha1(data: &[u8]) -> [u8; 20] {
+    let mut state: [u32; 5] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0];
+    let bit_length = (data.len() as u64).wrapping_mul(8);
+    let mut message = data.to_vec();
+    message.push(0x80);
+    while message.len() % 64 != 56 {
+        message.push(0);
+    }
+    message.extend_from_slice(&bit_length.to_be_bytes());
+    for block in message.chunks_exact(64) {
+        let mut w = [0u32; 80];
+        for index in 0..16 {
+            let offset = index * 4;
+            w[index] = u32::from_be_bytes([
+                block[offset],
+                block[offset + 1],
+                block[offset + 2],
+                block[offset + 3],
+            ]);
+        }
+        for index in 16..80 {
+            w[index] = (w[index - 3] ^ w[index - 8] ^ w[index - 14] ^ w[index - 16])
+                .rotate_left(1);
+        }
+        let mut a = state[0];
+        let mut b = state[1];
+        let mut c = state[2];
+        let mut d = state[3];
+        let mut e = state[4];
+        for (index, word) in w.iter().enumerate() {
+            let (f, k) = match index {
+                0..=19 => ((b & c) | ((!b) & d), 0x5a827999),
+                20..=39 => (b ^ c ^ d, 0x6ed9eba1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1bbcdc),
+                _ => (b ^ c ^ d, 0xca62c1d6),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(*word);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+    }
+    let mut out = [0u8; 20];
+    for (index, word) in state.iter().enumerate() {
+        out[index * 4..index * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -558,6 +626,262 @@ fn ghash_mul(x: &[u8; 16], h: &[u8; 16]) -> [u8; 16] {
         }
     }
     z
+}
+
+// ---------------------------------------------------------------------------
+// ChaCha20-Poly1305 AEAD (RFC 8439).
+// ---------------------------------------------------------------------------
+
+fn chacha_quarter(state: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
+    state[a] = state[a].wrapping_add(state[b]);
+    state[d] ^= state[a];
+    state[d] = state[d].rotate_left(16);
+    state[c] = state[c].wrapping_add(state[d]);
+    state[b] ^= state[c];
+    state[b] = state[b].rotate_left(12);
+    state[a] = state[a].wrapping_add(state[b]);
+    state[d] ^= state[a];
+    state[d] = state[d].rotate_left(8);
+    state[c] = state[c].wrapping_add(state[d]);
+    state[b] ^= state[c];
+    state[b] = state[b].rotate_left(7);
+}
+
+fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
+    let mut initial = [0u32; 16];
+    initial[0] = 0x6170_7865;
+    initial[1] = 0x3320_646e;
+    initial[2] = 0x7962_2d32;
+    initial[3] = 0x6b20_6574;
+    for index in 0..8 {
+        let offset = index * 4;
+        initial[4 + index] = u32::from_le_bytes([
+            key[offset],
+            key[offset + 1],
+            key[offset + 2],
+            key[offset + 3],
+        ]);
+    }
+    initial[12] = counter;
+    for index in 0..3 {
+        let offset = index * 4;
+        initial[13 + index] = u32::from_le_bytes([
+            nonce[offset],
+            nonce[offset + 1],
+            nonce[offset + 2],
+            nonce[offset + 3],
+        ]);
+    }
+    let mut state = initial;
+    for _ in 0..10 {
+        chacha_quarter(&mut state, 0, 4, 8, 12);
+        chacha_quarter(&mut state, 1, 5, 9, 13);
+        chacha_quarter(&mut state, 2, 6, 10, 14);
+        chacha_quarter(&mut state, 3, 7, 11, 15);
+        chacha_quarter(&mut state, 0, 5, 10, 15);
+        chacha_quarter(&mut state, 1, 6, 11, 12);
+        chacha_quarter(&mut state, 2, 7, 8, 13);
+        chacha_quarter(&mut state, 3, 4, 9, 14);
+    }
+    let mut out = [0u8; 64];
+    for index in 0..16 {
+        let word = state[index].wrapping_add(initial[index]);
+        out[index * 4..index * 4 + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    out
+}
+
+fn chacha20_xor(key: &[u8; 32], counter: u32, nonce: &[u8; 12], data: &[u8]) -> alloc::vec::Vec<u8> {
+    let mut out = alloc::vec::Vec::with_capacity(data.len());
+    let mut block_counter = counter;
+    for chunk in data.chunks(64) {
+        let block = chacha20_block(key, block_counter, nonce);
+        block_counter = block_counter.wrapping_add(1);
+        for (index, byte) in chunk.iter().enumerate() {
+            out.push(byte ^ block[index]);
+        }
+    }
+    out
+}
+
+fn poly1305_mac(one_time_key: &[u8; 32], data: &[u8]) -> [u8; 16] {
+    fn load32(bytes: &[u8], offset: usize) -> u64 {
+        let mut buf = [0u8; 4];
+        for index in 0..4 {
+            if offset + index < bytes.len() {
+                buf[index] = bytes[offset + index];
+            }
+        }
+        u32::from_le_bytes(buf) as u64
+    }
+    const MASK26: u64 = 0x3ff_ffff;
+    let t0 = load32(one_time_key, 0);
+    let t1 = load32(one_time_key, 4);
+    let t2 = load32(one_time_key, 8);
+    let t3 = load32(one_time_key, 12);
+    let r0 = t0 & 0x3ff_ffff;
+    let r1 = ((t0 >> 26) | (t1 << 6)) & 0x3ff_ff03;
+    let r2 = ((t1 >> 20) | (t2 << 12)) & 0x3ff_c0ff;
+    let r3 = ((t2 >> 14) | (t3 << 18)) & 0x3f0_3fff;
+    let r4 = (t3 >> 8) & 0x00f_ffff;
+    let s1 = r1 * 5;
+    let s2 = r2 * 5;
+    let s3 = r3 * 5;
+    let s4 = r4 * 5;
+    let mut h0 = 0u64;
+    let mut h1 = 0u64;
+    let mut h2 = 0u64;
+    let mut h3 = 0u64;
+    let mut h4 = 0u64;
+    let mut offset = 0usize;
+    while offset < data.len() {
+        let remaining = data.len() - offset;
+        let take = remaining.min(16);
+        let block = &data[offset..offset + take];
+        let hibit = if take == 16 { 1u64 << 24 } else { 0 };
+        let d0 = load32(block, 0);
+        let d1 = if take > 3 { load32(block, 3) >> 2 } else { 0 };
+        let d2 = if take > 6 { load32(block, 6) >> 4 } else { 0 };
+        let d3 = if take > 9 { load32(block, 9) >> 6 } else { 0 };
+        let d4 = if take > 12 { load32(block, 12) >> 8 } else { 0 };
+        h0 += d0 & MASK26;
+        h1 += d1 & MASK26;
+        h2 += d2 & MASK26;
+        h3 += d3 & MASK26;
+        h4 += d4 | hibit;
+        let p0 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1;
+        let p1 = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2;
+        let p2 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3;
+        let p3 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s4;
+        let p4 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0;
+        let mut carry = p0 >> 26;
+        h0 = p0 & MASK26;
+        let p1 = p1 + carry;
+        carry = p1 >> 26;
+        h1 = p1 & MASK26;
+        let p2 = p2 + carry;
+        carry = p2 >> 26;
+        h2 = p2 & MASK26;
+        let p3 = p3 + carry;
+        carry = p3 >> 26;
+        h3 = p3 & MASK26;
+        let p4 = p4 + carry;
+        carry = p4 >> 26;
+        h4 = p4 & MASK26;
+        h0 += carry * 5;
+        carry = h0 >> 26;
+        h0 &= MASK26;
+        h1 += carry;
+        offset += take;
+    }
+    let mut carry = h1 >> 26;
+    h1 &= MASK26;
+    h2 += carry;
+    carry = h2 >> 26;
+    h2 &= MASK26;
+    h3 += carry;
+    carry = h3 >> 26;
+    h3 &= MASK26;
+    h4 += carry;
+    carry = h4 >> 26;
+    h4 &= MASK26;
+    h0 += carry * 5;
+    carry = h0 >> 26;
+    h0 &= MASK26;
+    h1 += carry;
+
+    let g0 = h0 + 5;
+    carry = g0 >> 26;
+    let g0 = g0 & MASK26;
+    let g1 = h1 + carry;
+    carry = g1 >> 26;
+    let g1 = g1 & MASK26;
+    let g2 = h2 + carry;
+    carry = g2 >> 26;
+    let g2 = g2 & MASK26;
+    let g3 = h3 + carry;
+    carry = g3 >> 26;
+    let g3 = g3 & MASK26;
+    let g4 = h4.wrapping_add(carry).wrapping_sub(1 << 26);
+    let select = (g4 >> 63).wrapping_sub(1);
+    let h0 = (h0 & !select) | (g0 & select);
+    let h1 = (h1 & !select) | (g1 & select);
+    let h2 = (h2 & !select) | (g2 & select);
+    let h3 = (h3 & !select) | (g3 & select);
+    let h4 = (h4 & !select) | (g4 & select);
+
+    let f0 = (h0 | (h1 << 26)) as u32;
+    let f1 = ((h1 >> 6) | (h2 << 20)) as u32;
+    let f2 = ((h2 >> 12) | (h3 << 14)) as u32;
+    let f3 = ((h3 >> 18) | (h4 << 8)) as u32;
+    let pad0 = load32(one_time_key, 16) as u32;
+    let pad1 = load32(one_time_key, 20) as u32;
+    let pad2 = load32(one_time_key, 24) as u32;
+    let pad3 = load32(one_time_key, 28) as u32;
+    let mut out = [0u8; 16];
+    let sum0 = f0 as u64 + pad0 as u64;
+    out[0..4].copy_from_slice(&(sum0 as u32).to_le_bytes());
+    let sum1 = f1 as u64 + pad1 as u64 + (sum0 >> 32);
+    out[4..8].copy_from_slice(&(sum1 as u32).to_le_bytes());
+    let sum2 = f2 as u64 + pad2 as u64 + (sum1 >> 32);
+    out[8..12].copy_from_slice(&(sum2 as u32).to_le_bytes());
+    let sum3 = f3 as u64 + pad3 as u64 + (sum2 >> 32);
+    out[12..16].copy_from_slice(&(sum3 as u32).to_le_bytes());
+    out
+}
+
+/// ChaCha20-Poly1305 AEAD (RFC 8439) with a 256-bit key and 96-bit nonce.
+pub struct ChaCha20Poly1305 {
+    key: [u8; 32],
+}
+
+impl ChaCha20Poly1305 {
+    pub fn new(key: &[u8; 32]) -> Self {
+        ChaCha20Poly1305 { key: *key }
+    }
+
+    /// Seal `plaintext`; the output is ciphertext followed by the 16-byte tag.
+    pub fn seal(&self, nonce: &[u8; 12], aad: &[u8], plaintext: &[u8]) -> alloc::vec::Vec<u8> {
+        let one_time = chacha20_block(&self.key, 0, nonce);
+        let mut one_time_key = [0u8; 32];
+        one_time_key.copy_from_slice(&one_time[..32]);
+        let mut result = chacha20_xor(&self.key, 1, nonce, plaintext);
+        let tag = self.tag(&one_time_key, aad, &result);
+        result.extend_from_slice(&tag);
+        result
+    }
+
+    /// Open `sealed` (ciphertext and tag). Returns `None` if the tag fails;
+    /// unauthenticated plaintext is never returned.
+    pub fn open(&self, nonce: &[u8; 12], aad: &[u8], sealed: &[u8]) -> Option<alloc::vec::Vec<u8>> {
+        if sealed.len() < 16 {
+            return None;
+        }
+        let (ciphertext, tag) = sealed.split_at(sealed.len() - 16);
+        let one_time = chacha20_block(&self.key, 0, nonce);
+        let mut one_time_key = [0u8; 32];
+        one_time_key.copy_from_slice(&one_time[..32]);
+        let expected = self.tag(&one_time_key, aad, ciphertext);
+        if !constant_time_eq(&expected, tag) {
+            return None;
+        }
+        Some(chacha20_xor(&self.key, 1, nonce, ciphertext))
+    }
+
+    fn tag(&self, one_time_key: &[u8; 32], aad: &[u8], ciphertext: &[u8]) -> [u8; 16] {
+        let mut input = alloc::vec::Vec::with_capacity(aad.len() + 15 + ciphertext.len() + 15 + 16);
+        input.extend_from_slice(aad);
+        while input.len() % 16 != 0 {
+            input.push(0);
+        }
+        input.extend_from_slice(ciphertext);
+        while input.len() % 16 != 0 {
+            input.push(0);
+        }
+        input.extend_from_slice(&(aad.len() as u64).to_le_bytes());
+        input.extend_from_slice(&(ciphertext.len() as u64).to_le_bytes());
+        poly1305_mac(one_time_key, &input)
+    }
 }
 
 // ---------------------------------------------------------------------------

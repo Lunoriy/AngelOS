@@ -2,12 +2,18 @@
 //!
 //! # What this is
 //!
-//! A client for one TLS 1.3 connection (RFC 8446): X25519 key exchange, the
-//! handshake messages one page needs, AES-128-GCM records and SHA-256 for the
-//! transcript and the key schedule. It speaks exactly one cipher suite,
-//! `TLS_AES_128_GCM_SHA256`, and refuses every other one. There is no session
-//! resumption, no 0-RTT, no HRR, no client certificate and no cipher suite
-//! negotiation beyond "the server must pick the one suite offered".
+//! A client for one TLS 1.3 connection (RFC 8446): X25519 and P-256 key
+//! exchange, the handshake messages one page needs, AES-128-GCM and
+//! ChaCha20-Poly1305 records, and SHA-256 for the transcript and the key
+//! schedule. The ClientHello offers `TLS_AES_128_GCM_SHA256` and
+//! `TLS_CHACHA20_POLY1305_SHA256`, and both key shares (P-256 and X25519), so
+//! the server can pick either without HelloRetryRequest. Other suites and
+//! 0-RTT/client certificates/session resumption are refused or not offered.
+//!
+//! OCSP stapling is requested with the `status_request` extension (type 5). A
+//! stapled BasicOCSPResponse is validated in `revocation.rs`; a revoked or
+//! invalid staple refuses the handshake. When no staple is sent the handshake
+//! succeeds here and `web.rs` applies the documented soft-fail fetch policy.
 //!
 //! # Certificates: real chain validation
 //!
@@ -28,9 +34,11 @@
 //! header. Sequence numbers reset to zero when the application keys take over.
 
 use super::crypto::{
-    constant_time_eq, hkdf_expand_label, hkdf_extract, sha256, Aes128Gcm, Sha256, X25519_BASE,
+    constant_time_eq, hkdf_expand_label, hkdf_extract, sha256, Aes128Gcm, ChaCha20Poly1305, Sha256,
+    X25519_BASE,
 };
 use super::pk::{self, PublicKey};
+use super::revocation::{self, RevocationError, RevocationStatus};
 use super::x509::{self, VerifyError};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -56,13 +64,18 @@ pub const HANDSHAKE_CERTIFICATE: u8 = 11;
 pub const HANDSHAKE_CERTIFICATE_VERIFY: u8 = 15;
 pub const HANDSHAKE_FINISHED: u8 = 20;
 
-/// The one cipher suite this client offers.
+/// Cipher suites offered, in preference order.
 pub const TLS_AES_128_GCM_SHA256: u16 = 0x1301;
-/// X25519, the one key exchange group this client offers.
+pub const TLS_CHACHA20_POLY1305_SHA256: u16 = 0x1303;
+pub const CIPHER_SUITES: [u16; 2] = [TLS_AES_128_GCM_SHA256, TLS_CHACHA20_POLY1305_SHA256];
+/// Key exchange groups offered; both key shares are sent in the ClientHello.
 pub const GROUP_X25519: u16 = 0x001d;
+pub const GROUP_SECP256R1: u16 = 0x0017;
 /// Signature schemes offered for CertificateVerify: ECDSA P-256/SHA-256,
-/// RSA-PSS/SHA-256, Ed25519.
-pub const OFFERED_SIGNATURE_SCHEMES: [u16; 3] = [0x0403, 0x0804, 0x0807];
+/// RSA-PSS/SHA-256, RSA-PSS/SHA-384, RSA-PSS/SHA-512, Ed25519.
+pub const OFFERED_SIGNATURE_SCHEMES: [u16; 5] = [0x0403, 0x0804, 0x0805, 0x0806, 0x0807];
+/// Largest stapled OCSP response accepted in a CertificateEntry extension.
+pub const MAX_OCSP_RESPONSE: usize = revocation::MAX_RESPONSE_BYTES;
 
 /// The ServerHello random value that marks a HelloRetryRequest.
 const HRR_RANDOM: [u8; 32] = [
@@ -102,6 +115,10 @@ pub enum TlsError {
     BadCertificate,
     /// The caller supplied an all-zero key share or the server's is all-zero.
     BadKeyShare,
+    /// The stapled OCSP response says the leaf certificate was revoked.
+    CertificateRevoked,
+    /// A stapled OCSP response failed parsing, signature, CertID or time checks.
+    Revocation(RevocationError),
 }
 
 impl TlsError {
@@ -114,7 +131,7 @@ impl TlsError {
             TlsError::BadVersion => "TLS: the peer does not speak TLS 1.3",
             TlsError::BadHandshake => "TLS: a handshake message arrived out of order",
             TlsError::Unsupported => "TLS: the peer chose a cipher suite or group that was not offered",
-            TlsError::MissingKeyShare => "TLS: no X25519 key share (a retry request is not supported)",
+            TlsError::MissingKeyShare => "TLS: no supported key share (a retry request is not supported)",
             TlsError::Alert(2) => "TLS: the peer sent a handshake failure alert",
             TlsError::Alert(40) => "TLS: the peer sent a handshake failure alert",
             TlsError::Alert(42) => "TLS: the peer rejected our certificate request",
@@ -131,7 +148,9 @@ impl TlsError {
             TlsError::BadFinished => "TLS: the peer's Finished value does not match the transcript",
             TlsError::TooLarge => "TLS: a handshake message is larger than this client keeps",
             TlsError::BadCertificate => "TLS: the certificate message is malformed",
-            TlsError::BadKeyShare => "TLS: the key share is not a usable X25519 point",
+            TlsError::BadKeyShare => "TLS: the key share is not a usable curve point",
+            TlsError::CertificateRevoked => "TLS: the server certificate has been revoked (OCSP)",
+            TlsError::Revocation(error) => error.text(),
         }
     }
 }
@@ -176,7 +195,8 @@ pub fn derive_secret(secret: &[u8; 32], label: &str, transcript_hash: &[u8; 32])
     out
 }
 
-/// Traffic keys for one direction and one epoch.
+/// Traffic keys for one direction and one epoch (AES-128-GCM helper kept for
+/// the existing record-layer tests and RFC 8448 vectors).
 #[derive(Clone, Copy)]
 pub struct Keys {
     pub key: [u8; 16],
@@ -193,6 +213,57 @@ impl Keys {
     }
 }
 
+/// The two TLS 1.3 cipher suites this client implements. Both use SHA-256 for
+/// the transcript and HKDF, so the key schedule is shared.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CipherSuite {
+    Aes128GcmSha256,
+    ChaCha20Poly1305Sha256,
+}
+
+impl CipherSuite {
+    pub fn from_id(id: u16) -> Option<Self> {
+        match id {
+            TLS_AES_128_GCM_SHA256 => Some(CipherSuite::Aes128GcmSha256),
+            TLS_CHACHA20_POLY1305_SHA256 => Some(CipherSuite::ChaCha20Poly1305Sha256),
+            _ => None,
+        }
+    }
+
+    pub fn id(self) -> u16 {
+        match self {
+            CipherSuite::Aes128GcmSha256 => TLS_AES_128_GCM_SHA256,
+            CipherSuite::ChaCha20Poly1305Sha256 => TLS_CHACHA20_POLY1305_SHA256,
+        }
+    }
+
+    fn key_len(self) -> usize {
+        match self {
+            CipherSuite::Aes128GcmSha256 => 16,
+            CipherSuite::ChaCha20Poly1305Sha256 => 32,
+        }
+    }
+}
+
+/// Traffic keys with the suite needed to choose the AEAD. `key[..key_len]` is
+/// used; the rest is zero.
+#[derive(Clone, Copy)]
+pub struct CipherKeys {
+    pub suite: CipherSuite,
+    pub key: [u8; 32],
+    pub iv: [u8; 12],
+}
+
+impl CipherKeys {
+    pub fn new(suite: CipherSuite, secret: &[u8; 32]) -> CipherKeys {
+        let mut key = [0u8; 32];
+        let mut iv = [0u8; 12];
+        let _ = hkdf_expand_label(secret, "key", &[], &mut key[..suite.key_len()]);
+        let _ = hkdf_expand_label(secret, "iv", &[], &mut iv);
+        CipherKeys { suite, key, iv }
+    }
+}
+
 /// The handshake epoch of one connection.
 pub struct HandshakeKeys {
     pub handshake_secret: [u8; 32],
@@ -203,8 +274,20 @@ pub struct HandshakeKeys {
 }
 
 /// Run the key schedule from the ECDHE shared secret to the handshake traffic
-/// keys. `transcript_hash` is the hash of ClientHello..ServerHello.
+/// keys. `transcript_hash` is the hash of ClientHello..ServerHello. Both
+/// offered cipher suites use SHA-256, so the suite only selects the AEAD in
+/// `Client`; this compatibility wrapper returns AES-128-GCM `Keys`.
 pub fn handshake_keys(shared: &[u8; 32], transcript_hash: &[u8; 32]) -> HandshakeKeys {
+    handshake_keys_for(CipherSuite::Aes128GcmSha256, shared, transcript_hash)
+}
+
+/// Key schedule for a specific cipher suite (the secrets are suite-independent
+/// for both SHA-256 suites).
+pub fn handshake_keys_for(
+    _suite: CipherSuite,
+    shared: &[u8; 32],
+    transcript_hash: &[u8; 32],
+) -> HandshakeKeys {
     let zeros = [0u8; 32];
     let early_secret = hkdf_extract(&[], &zeros);
     let derived = derive_secret(&early_secret, "derived", &sha256(&[]));
@@ -258,6 +341,28 @@ fn nonce(iv: &[u8; 12], sequence: u64) -> [u8; 12] {
 
 /// Seal one record. The header carries the TLS 1.3 legacy record version.
 pub fn seal_record(keys: &Keys, sequence: u64, content_type: u8, plaintext: &[u8]) -> Vec<u8> {
+    let mut key = [0u8; 32];
+    key[..16].copy_from_slice(&keys.key);
+    seal_record_for(
+        &CipherKeys {
+            suite: CipherSuite::Aes128GcmSha256,
+            key,
+            iv: keys.iv,
+        },
+        sequence,
+        content_type,
+        plaintext,
+    )
+}
+
+/// Seal one record with either offered AEAD. The header carries the TLS 1.3
+/// legacy record version.
+pub fn seal_record_for(
+    keys: &CipherKeys,
+    sequence: u64,
+    content_type: u8,
+    plaintext: &[u8],
+) -> Vec<u8> {
     let mut inner = Vec::with_capacity(plaintext.len() + 1);
     inner.extend_from_slice(plaintext);
     inner.push(content_type);
@@ -268,8 +373,17 @@ pub fn seal_record(keys: &Keys, sequence: u64, content_type: u8, plaintext: &[u8
     header[2] = 0x03;
     header[3] = (length >> 8) as u8;
     header[4] = (length & 0xff) as u8;
-    let gcm = Aes128Gcm::new(&keys.key);
-    let sealed = gcm.seal(&nonce(&keys.iv, sequence), &header, &inner);
+    let counter = nonce(&keys.iv, sequence);
+    let sealed = match keys.suite {
+        CipherSuite::Aes128GcmSha256 => {
+            let mut key = [0u8; 16];
+            key.copy_from_slice(&keys.key[..16]);
+            Aes128Gcm::new(&key).seal(&counter, &header, &inner)
+        }
+        CipherSuite::ChaCha20Poly1305Sha256 => {
+            ChaCha20Poly1305::new(&keys.key).seal(&counter, &header, &inner)
+        }
+    };
     let mut record = Vec::with_capacity(5 + sealed.len());
     record.extend_from_slice(&header);
     record.extend_from_slice(&sealed);
@@ -281,6 +395,26 @@ pub fn seal_record(keys: &Keys, sequence: u64, content_type: u8, plaintext: &[u8
 /// The caller passes the complete record, header included, because the header is
 /// the additional data of the AEAD.
 pub fn open_record(keys: &Keys, sequence: u64, record: &[u8]) -> Result<(u8, Vec<u8>), TlsError> {
+    let mut key = [0u8; 32];
+    key[..16].copy_from_slice(&keys.key);
+    open_record_for(
+        &CipherKeys {
+            suite: CipherSuite::Aes128GcmSha256,
+            key,
+            iv: keys.iv,
+        },
+        sequence,
+        record,
+    )
+}
+
+/// Open one record with either offered AEAD and return `(content_type,
+/// plaintext)`.
+pub fn open_record_for(
+    keys: &CipherKeys,
+    sequence: u64,
+    record: &[u8],
+) -> Result<(u8, Vec<u8>), TlsError> {
     if record.len() < 5 + 16 || record.len() > 5 + MAX_CIPHERTEXT {
         return Err(TlsError::BadRecord);
     }
@@ -291,10 +425,19 @@ pub fn open_record(keys: &Keys, sequence: u64, record: &[u8]) -> Result<(u8, Vec
     if declared + 5 != record.len() {
         return Err(TlsError::BadRecord);
     }
-    let gcm = Aes128Gcm::new(&keys.key);
-    let plaintext = match gcm.open(&nonce(&keys.iv, sequence), &record[..5], &record[5..]) {
-        Some(value) => value,
-        None => return Err(TlsError::BadRecord),
+    let counter = nonce(&keys.iv, sequence);
+    let plaintext = match keys.suite {
+        CipherSuite::Aes128GcmSha256 => {
+            let mut key = [0u8; 16];
+            key.copy_from_slice(&keys.key[..16]);
+            Aes128Gcm::new(&key).open(&counter, &record[..5], &record[5..])
+        }
+        CipherSuite::ChaCha20Poly1305Sha256 => {
+            ChaCha20Poly1305::new(&keys.key).open(&counter, &record[..5], &record[5..])
+        }
+    };
+    let Some(plaintext) = plaintext else {
+        return Err(TlsError::BadRecord);
     };
     // Strip the zero padding and read the real content type.
     let mut end = plaintext.len();
@@ -399,7 +542,17 @@ fn push_u24(out: &mut Vec<u8>, value: usize) {
 // ---------------------------------------------------------------------------
 
 /// Build the ClientHello handshake message (type and length included).
-pub fn client_hello(host: &str, random: &[u8; 32], public: &[u8; 32]) -> Vec<u8> {
+///
+/// Offers both SHA-256 cipher suites, both groups with one key share each, the
+/// five signature schemes, and `status_request` (OCSP, no responder IDs, no
+/// request extensions). The P-256 share comes before X25519; the X25519 share
+/// stays last so the extension ends with its 32 public bytes.
+pub fn client_hello(
+    host: &str,
+    random: &[u8; 32],
+    public: &[u8; 32],
+    p256_public: &[u8; 65],
+) -> Vec<u8> {
     let mut extensions = Vec::new();
 
     // server_name (0)
@@ -412,16 +565,24 @@ pub fn client_hello(host: &str, random: &[u8; 32], public: &[u8; 32]) -> Vec<u8>
     push_u16(&mut extensions, name.len());
     extensions.extend_from_slice(&name);
 
-    // supported_groups (10): x25519 only
-    push_u16(&mut extensions, 10);
-    push_u16(&mut extensions, 4);
-    push_u16(&mut extensions, 2);
-    push_u16(&mut extensions, GROUP_X25519 as usize);
+    // status_request (5): status_type = ocsp(1), no responder_id_list, no
+    // request_extensions. This asks for a stapled OCSPResponse.
+    push_u16(&mut extensions, 5);
+    push_u16(&mut extensions, 5);
+    extensions.extend_from_slice(&[0x01, 0x00, 0x00, 0x00, 0x00]);
 
-    // signature_algorithms (13): ECDSA P-256/SHA-256, RSA-PSS/SHA-256, Ed25519.
-    push_u16(&mut extensions, 13);
-    push_u16(&mut extensions, 8);
+    // supported_groups (10): x25519, secp256r1
+    push_u16(&mut extensions, 10);
     push_u16(&mut extensions, 6);
+    push_u16(&mut extensions, 4);
+    push_u16(&mut extensions, GROUP_X25519 as usize);
+    push_u16(&mut extensions, GROUP_SECP256R1 as usize);
+
+    // signature_algorithms (13): ECDSA P-256/SHA-256, RSA-PSS/SHA-256/384/512,
+    // Ed25519.
+    push_u16(&mut extensions, 13);
+    push_u16(&mut extensions, 2 + OFFERED_SIGNATURE_SCHEMES.len() * 2);
+    push_u16(&mut extensions, OFFERED_SIGNATURE_SCHEMES.len() * 2);
     for scheme in OFFERED_SIGNATURE_SCHEMES {
         push_u16(&mut extensions, scheme as usize);
     }
@@ -432,10 +593,14 @@ pub fn client_hello(host: &str, random: &[u8; 32], public: &[u8; 32]) -> Vec<u8>
     extensions.push(2);
     push_u16(&mut extensions, 0x0304);
 
-    // key_share (51): one x25519 share
+    // key_share (51): one P-256 share and one X25519 share.
+    let shares_len = 4 + 65 + 4 + 32;
     push_u16(&mut extensions, 51);
-    push_u16(&mut extensions, 38);
-    push_u16(&mut extensions, 36);
+    push_u16(&mut extensions, 2 + shares_len);
+    push_u16(&mut extensions, shares_len);
+    push_u16(&mut extensions, GROUP_SECP256R1 as usize);
+    push_u16(&mut extensions, 65);
+    extensions.extend_from_slice(p256_public);
     push_u16(&mut extensions, GROUP_X25519 as usize);
     push_u16(&mut extensions, 32);
     extensions.extend_from_slice(public);
@@ -444,8 +609,10 @@ pub fn client_hello(host: &str, random: &[u8; 32], public: &[u8; 32]) -> Vec<u8>
     body.extend_from_slice(&[0x03, 0x03]); // legacy_version
     body.extend_from_slice(random);
     body.push(0); // legacy_session_id: empty
-    push_u16(&mut body, 2);
-    push_u16(&mut body, TLS_AES_128_GCM_SHA256 as usize);
+    push_u16(&mut body, CIPHER_SUITES.len() * 2);
+    for suite in CIPHER_SUITES {
+        push_u16(&mut body, suite as usize);
+    }
     body.push(1);
     body.push(0); // null compression
     push_u16(&mut body, extensions.len());
@@ -460,7 +627,12 @@ pub fn client_hello(host: &str, random: &[u8; 32], public: &[u8; 32]) -> Vec<u8>
 
 /// The parts of ServerHello this client needs.
 pub struct ServerHello {
+    /// X25519 public value (all zero when the server chose P-256).
     pub public: [u8; 32],
+    /// P-256 uncompressed public point when the server chose secp256r1.
+    pub p256_public: Option<[u8; 65]>,
+    pub group: u16,
+    pub cipher: CipherSuite,
     /// The legacy session id the server echoed. TLS 1.3 middlebox
     /// compatibility requires the client to check it against its own; this
     /// client sends an empty one, so `connect` requires an empty echo.
@@ -491,9 +663,8 @@ pub fn parse_server_hello(body: &[u8]) -> Result<ServerHello, TlsError> {
         return Err(TlsError::MissingKeyShare);
     }
     let session_id = reader.vec8()?;
-    if reader.u16()? != TLS_AES_128_GCM_SHA256 {
-        return Err(TlsError::Unsupported);
-    }
+    let cipher_id = reader.u16()?;
+    let cipher = CipherSuite::from_id(cipher_id).ok_or(TlsError::Unsupported)?;
     if reader.u8()? != 0 {
         return Err(TlsError::BadHandshake);
     }
@@ -509,25 +680,49 @@ pub fn parse_server_hello(body: &[u8]) -> Result<ServerHello, TlsError> {
         return Err(TlsError::Unsupported);
     }
     let share = find_extension(extensions, 51).ok_or(TlsError::MissingKeyShare)?;
-    if share.len() != 36 {
+    if share.len() < 4 {
         return Err(TlsError::MissingKeyShare);
     }
     let group = u16::from_be_bytes([share[0], share[1]]);
     let length = u16::from_be_bytes([share[2], share[3]]) as usize;
-    if group != GROUP_X25519 || length != 32 {
+    if length + 4 != share.len() {
         return Err(TlsError::MissingKeyShare);
     }
+    let key_bytes = &share[4..];
     let mut public = [0u8; 32];
-    public.copy_from_slice(&share[4..36]);
-    let mut zero = true;
-    for byte in public.iter() {
-        zero &= *byte == 0;
-    }
-    if zero {
-        return Err(TlsError::BadKeyShare);
+    let mut p256_public = None;
+    match group {
+        GROUP_X25519 => {
+            if length != 32 {
+                return Err(TlsError::MissingKeyShare);
+            }
+            public.copy_from_slice(key_bytes);
+            let mut zero = true;
+            for byte in public.iter() {
+                zero &= *byte == 0;
+            }
+            if zero {
+                return Err(TlsError::BadKeyShare);
+            }
+        }
+        GROUP_SECP256R1 => {
+            if length != 65 {
+                return Err(TlsError::MissingKeyShare);
+            }
+            let mut point = [0u8; 65];
+            point.copy_from_slice(key_bytes);
+            if pk::p256_from_point(&point).is_err() {
+                return Err(TlsError::BadKeyShare);
+            }
+            p256_public = Some(point);
+        }
+        _ => return Err(TlsError::Unsupported),
     }
     Ok(ServerHello {
         public,
+        p256_public,
+        group,
+        cipher,
         session_id_echo: session_id.to_vec(),
     })
 }
@@ -535,6 +730,15 @@ pub fn parse_server_hello(body: &[u8]) -> Result<ServerHello, TlsError> {
 // ---------------------------------------------------------------------------
 // The client.
 // ---------------------------------------------------------------------------
+
+/// What the handshake learned about OCSP stapling. When no staple was sent,
+/// `web.rs` may try the leaf's OCSP URL under the documented soft-fail policy.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RevocationOutcome {
+    NoStaple,
+    StapleGood,
+    StapleUnknown,
+}
 
 pub struct Client {
     host: String,
@@ -544,19 +748,22 @@ pub struct Client {
     raw: Vec<u8>,
     handshake: Vec<u8>,
     plaintext: Vec<u8>,
-    read_keys: Option<Keys>,
-    write_keys: Option<Keys>,
+    read_keys: Option<CipherKeys>,
+    write_keys: Option<CipherKeys>,
     read_sequence: u64,
     write_sequence: u64,
     closed: bool,
     server_name: String,
     certificate_sha256: Option<[u8; 32]>,
+    verified: Option<x509::VerifiedServer>,
+    revocation_outcome: RevocationOutcome,
 }
 
 impl Client {
-    /// `random` is the ClientHello random and `private_key` is the X25519 scalar.
-    /// Both must come from the caller's entropy source; this module has none of
-    /// its own and does not fall back to a counter.
+    /// `random` is the ClientHello random and `private_key` is the X25519 scalar
+    /// (the P-256 ECDH scalar is derived from it under a separate label). Both
+    /// must come from the caller's entropy source; this module has none of its
+    /// own and does not fall back to a counter.
     pub fn new(host: &str, random: [u8; 32], private_key: [u8; 32]) -> Client {
         let mut zero = true;
         for byte in private_key.iter() {
@@ -577,6 +784,8 @@ impl Client {
             closed: false,
             server_name: host.to_string(),
             certificate_sha256: None,
+            verified: None,
+            revocation_outcome: RevocationOutcome::NoStaple,
         };
         if zero {
             // An all-zero scalar is not a key. Mark it by failing at connect.
@@ -594,6 +803,16 @@ impl Client {
         self.certificate_sha256
     }
 
+    /// Validated leaf and issuer data, available after `connect` succeeds.
+    pub fn verified_server(&self) -> Option<&x509::VerifiedServer> {
+        self.verified.as_ref()
+    }
+
+    /// What the handshake learned about stapled OCSP.
+    pub fn revocation_outcome(&self) -> RevocationOutcome {
+        self.revocation_outcome
+    }
+
     /// Run the handshake. On success the client holds application keys and the
     /// transport is ready for one request.
     pub fn connect<T: Transport>(
@@ -602,8 +821,10 @@ impl Client {
         now_unix: Option<i64>,
         roots: &[&[u8]],
     ) -> Result<(), TlsError> {
+        self.certificate_sha256 = None;
+        self.verified = None;
+        self.revocation_outcome = RevocationOutcome::NoStaple;
         if self.write_keys.is_some() || self.closed {
-            self.certificate_sha256 = None;
             return Err(TlsError::BadHandshake);
         }
         let mut zero = true;
@@ -618,7 +839,9 @@ impl Client {
             return Err(TlsError::ClockUntrusted);
         }
         let public = super::crypto::x25519(&self.private_key, &X25519_BASE);
-        let hello = client_hello(&self.host.clone(), &self.random, &public);
+        let (p256_scalar, p256_public) =
+            pk::p256_keypair_from_seed(&self.private_key).map_err(|_| TlsError::BadKeyShare)?;
+        let hello = client_hello(&self.host.clone(), &self.random, &public, &p256_public);
         self.transcript.update(&hello);
         self.send_plain(transport, CONTENT_HANDSHAKE, &hello)?;
 
@@ -633,17 +856,36 @@ impl Client {
         }
         self.transcript.update(&sh_bytes);
         let transcript_hash = self.transcript.clone().finish();
-        let shared = super::crypto::x25519(&self.private_key, &parsed.public);
-        let mut all_zero = true;
-        for byte in shared.iter() {
-            all_zero &= *byte == 0;
-        }
-        if all_zero {
-            return Err(TlsError::BadKeyShare);
-        }
-        let handshake = handshake_keys(&shared, &transcript_hash);
-        self.read_keys = Some(handshake.server);
-        self.write_keys = Some(handshake.client);
+        let shared = match parsed.group {
+            GROUP_X25519 => {
+                let value = super::crypto::x25519(&self.private_key, &parsed.public);
+                let mut all_zero = true;
+                for byte in value.iter() {
+                    all_zero &= *byte == 0;
+                }
+                if all_zero {
+                    return Err(TlsError::BadKeyShare);
+                }
+                value
+            }
+            GROUP_SECP256R1 => {
+                let peer = parsed.p256_public.as_ref().ok_or(TlsError::MissingKeyShare)?;
+                let value = pk::p256_ecdh(&p256_scalar, peer).map_err(|_| TlsError::BadKeyShare)?;
+                let mut all_zero = true;
+                for byte in value.iter() {
+                    all_zero &= *byte == 0;
+                }
+                if all_zero {
+                    return Err(TlsError::BadKeyShare);
+                }
+                value
+            }
+            _ => return Err(TlsError::Unsupported),
+        };
+        let suite = parsed.cipher;
+        let handshake = handshake_keys_for(suite, &shared, &transcript_hash);
+        self.read_keys = Some(CipherKeys::new(suite, &handshake.server_secret));
+        self.write_keys = Some(CipherKeys::new(suite, &handshake.client_secret));
         self.read_sequence = 0;
         self.write_sequence = 0;
 
@@ -660,11 +902,20 @@ impl Client {
             return Err(TlsError::BadHandshake);
         }
         self.transcript.update(&body);
-        let certificates = self.parse_certificate(&body[4..])?;
+        let (certificates, stapled_ocsp) = self.parse_certificate(&body[4..])?;
         let verified = x509::verify_server_chain(&certificates, roots, &self.server_name, now)
             .map_err(TlsError::Certificate)?;
+        let revocation_outcome = match stapled_ocsp {
+            Some(response) => match revocation::verify_ocsp_response(&response, &verified, now) {
+                Ok(RevocationStatus::Good) => RevocationOutcome::StapleGood,
+                Ok(RevocationStatus::Unknown) => RevocationOutcome::StapleUnknown,
+                Ok(RevocationStatus::Revoked { .. }) => return Err(TlsError::CertificateRevoked),
+                Err(error) => return Err(TlsError::Revocation(error)),
+            },
+            None => RevocationOutcome::NoStaple,
+        };
         let digest = verified.leaf_sha256;
-        let public_key = verified.public_key;
+        let public_key = verified.public_key.clone();
 
         let (kind, body) = self.read_handshake_message(transport, Some(TlsError::BadHandshake))?;
         if kind != HANDSHAKE_CERTIFICATE_VERIFY {
@@ -697,12 +948,14 @@ impl Client {
         self.send_encrypted(transport, CONTENT_HANDSHAKE, &finished)?;
 
         self.certificate_sha256 = Some(digest);
+        self.verified = Some(verified);
+        self.revocation_outcome = revocation_outcome;
         // RFC 8446 section 7.1 ends the application traffic transcript at
         // server Finished, before the client Finished message.
         let master = master_secret(&handshake.handshake_secret);
         let (client_app, server_app) = application_secrets(&master, &transcript_hash);
-        self.write_keys = Some(Keys::new(&client_app));
-        self.read_keys = Some(Keys::new(&server_app));
+        self.write_keys = Some(CipherKeys::new(suite, &client_app));
+        self.read_keys = Some(CipherKeys::new(suite, &server_app));
         self.write_sequence = 0;
         self.read_sequence = 0;
         Ok(())
@@ -766,7 +1019,7 @@ impl Client {
         let mut offset = 0usize;
         loop {
             let take = (data.len() - offset).min(MAX_PLAINTEXT);
-            let record = seal_record(&keys, self.write_sequence, kind, &data[offset..offset + take]);
+            let record = seal_record_for(&keys, self.write_sequence, kind, &data[offset..offset + take]);
             self.write_sequence = self.write_sequence.wrapping_add(1);
             if !transport.send(&record) {
                 return Err(TlsError::Io);
@@ -844,7 +1097,7 @@ impl Client {
                         return Err(plaintext_error);
                     }
                     let sequence = self.read_sequence;
-                    let (kind, body) = open_record(&keys, sequence, &record)?;
+                    let (kind, body) = open_record_for(&keys, sequence, &record)?;
                     self.read_sequence = self.read_sequence.wrapping_add(1);
                     match kind {
                         CONTENT_HANDSHAKE => self.handshake.extend_from_slice(&body),
@@ -874,7 +1127,7 @@ impl Client {
             return Err(TlsError::BadRecord);
         }
         let keys = self.read_keys.ok_or(TlsError::BadHandshake)?;
-        let (kind, body) = open_record(&keys, self.read_sequence, &record)?;
+        let (kind, body) = open_record_for(&keys, self.read_sequence, &record)?;
         self.read_sequence = self.read_sequence.wrapping_add(1);
         match kind {
             CONTENT_APPLICATION_DATA => self.plaintext.extend_from_slice(&body),
@@ -906,28 +1159,60 @@ impl Client {
         Ok(())
     }
 
-    /// Parse the Certificate message and return every DER certificate, leaf
-    /// first. The list may hold a leaf and intermediates; the trust anchor is
-    /// looked up in the trust store, not trusted because the server sent it.
-    fn parse_certificate<'a>(&self, body: &'a [u8]) -> Result<Vec<&'a [u8]>, TlsError> {
+    /// Parse the Certificate message and return every DER certificate (leaf
+    /// first) and the leaf's stapled OCSPResponse, if status_request was sent.
+    /// The list may hold a leaf and intermediates; the trust anchor is looked
+    /// up in the trust store, not trusted because the server sent it.
+    fn parse_certificate<'a>(
+        &self,
+        body: &'a [u8],
+    ) -> Result<(Vec<&'a [u8]>, Option<Vec<u8>>), TlsError> {
         let mut reader = Reader::new(body);
-        let context = reader.vec8()?;
+        let context = reader.vec8().map_err(|_| TlsError::BadCertificate)?;
         if !context.is_empty() {
             return Err(TlsError::BadCertificate);
         }
-        let list = reader.vec24()?;
+        let list = reader.vec24().map_err(|_| TlsError::BadCertificate)?;
         if reader.remaining() != 0 {
             return Err(TlsError::BadCertificate);
         }
         let mut entries = Reader::new(list);
         let mut chain = Vec::new();
+        let mut stapled = None;
         while entries.remaining() > 0 {
-            let length = entries.u24()?;
+            let length = entries.u24().map_err(|_| TlsError::BadCertificate)?;
             if length == 0 || length > MAX_CERTIFICATE {
                 return Err(TlsError::BadCertificate);
             }
-            let der = entries.bytes(length)?;
-            let _extensions = entries.vec16()?;
+            let der = entries.bytes(length).map_err(|_| TlsError::BadCertificate)?;
+            let extensions = entries.vec16().map_err(|_| TlsError::BadCertificate)?;
+            let leaf_index = chain.len();
+            let mut ext_reader = Reader::new(extensions);
+            while ext_reader.remaining() > 0 {
+                let kind = ext_reader.u16().map_err(|_| TlsError::BadCertificate)?;
+                let length = ext_reader.u16().map_err(|_| TlsError::BadCertificate)? as usize;
+                let body = ext_reader.bytes(length).map_err(|_| TlsError::BadCertificate)?;
+                if kind == 5 {
+                    // status_request in a CertificateEntry: CertificateStatus
+                    // from RFC 6066/8446 = status_type(1) + OCSPResponse<1..2^24-1>.
+                    if leaf_index != 0 || stapled.is_some() {
+                        return Err(TlsError::BadCertificate);
+                    }
+                    let mut status = Reader::new(body);
+                    let status_type = status.u8().map_err(|_| TlsError::BadCertificate)?;
+                    if status_type != 1 {
+                        return Err(TlsError::BadCertificate);
+                    }
+                    let ocsp = status.vec24().map_err(|_| TlsError::BadCertificate)?;
+                    if status.remaining() != 0
+                        || ocsp.is_empty()
+                        || ocsp.len() > MAX_OCSP_RESPONSE
+                    {
+                        return Err(TlsError::BadCertificate);
+                    }
+                    stapled = Some(ocsp.to_vec());
+                }
+            }
             chain.push(der);
             if chain.len() > x509::MAX_CHAIN {
                 return Err(TlsError::BadCertificate);
@@ -936,7 +1221,7 @@ impl Client {
         if chain.is_empty() {
             return Err(TlsError::BadCertificate);
         }
-        Ok(chain)
+        Ok((chain, stapled))
     }
 
     fn parse_certificate_verify(&self, body: &[u8], key: &PublicKey) -> Result<(), TlsError> {
