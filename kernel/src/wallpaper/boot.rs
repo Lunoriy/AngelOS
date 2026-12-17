@@ -180,7 +180,7 @@ impl SectorReader for DiskReader {
 
 /// Read one file from the ESP: GPT, then the FAT32 volume, then the short name.
 /// `None` at the first field that is missing or out of bounds.
-fn boot_volume_file(path: &str) -> Option<Vec<u8>> {
+pub(crate) fn boot_volume_file(path: &str) -> Option<Vec<u8>> {
     let mut reader = DiskReader;
     let mut header = [0u8; plan::SECTOR_BYTES];
     if !reader.read(1, &mut header) {

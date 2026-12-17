@@ -1,33 +1,12 @@
-branch=p7-browser
-base=64957fd99588266258795a36af56210e78bdf82c
-reapply=false
-Switched to a new branch 'integrate/p7-browser'
-M	build/gates.txt
-branch 'integrate/p7-browser' set up to track 'origin/main'.
-checkout code=0
-Auto-merging kernel/src/gfx/mod.rs
-Auto-merging kernel/src/input.rs
-Auto-merging kernel/src/main.rs
-Auto-merging kernel/src/shell/part02.rs
-Auto-merging kernel/src/shell/part12.rs
-Auto-merging kernel/src/syscall.rs
-CONFLICT (content): Merge conflict in kernel/src/syscall.rs
-Auto-merging kernel/src/user.rs
-Auto-merging scripts/build-user.sh
-Auto-merging scripts/smoke.sh
-CONFLICT (content): Merge conflict in scripts/smoke.sh
-Auto-merging scripts/test.sh
-Automatic merge failed; fix conflicts and then commit the result.
-merge code=1
-unmerged: kernel/src/syscall.rs scripts/smoke.sh
-main.rs: no conflict
-Updated 1 path from the index
-theirs kernel/src/syscall.rs code=0
-Updated 1 path from the index
-theirs scripts/smoke.sh code=0
-commit code=0
-head is now 624f426
-624f426 feat(browser): merge p7-browser
-stage gates
-gate check=0 build=0 docs=0 smoke=0
-stage record
+branch=p6-h264
+base=c65cbf7be84c3ffa6938e45c7d7e7679e0771730
+date=2026-12-17
+build: PASS (bash scripts/build.sh)
+cargo-check-workspace: PASS
+check-docs: PASS (97 files, every relative link resolves)
+smoke: PASS (kernel boot, shell, VFS/heap self-tests, ush, orbital)
+h264-host-test: PASS (18/18 tests: MP4 boxes incl. stco/co64 and malformed,
+  SPS/PPS/Exp-Golomb/RBSP/Annex B/CAVLC units, baseline.mp4 and motion.mp4
+  byte-exact against ffmpeg raw yuv420p)
+qemu-probe: PASS (video mp4 boot plays WALL.MP4; pause/stop accepted;
+  three distinct 1280x800 framebuffer screendumps)

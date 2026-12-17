@@ -111,6 +111,9 @@ pub fn stats() -> (VideoStats, bool, Option<&'static str>) {
 /// Called by the same thread that owns input and composition. Decoder failure
 /// restores the still wallpaper; otherwise the last good frame stays visible.
 pub fn poll() {
+    if super::player::poll() {
+        return;
+    }
     let (frame, failure) = {
         let mut state = STATE.lock();
         let elapsed = now_ms().saturating_sub(state.epoch_ms);
