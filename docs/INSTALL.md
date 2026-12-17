@@ -19,3 +19,12 @@ After booting the target disk alone, set the root password on the first boot, ru
 - Secure Boot is not supported: the loader and kernel are not signed by UEFI tools.
 - NVMe support uses the existing namespace 1 driver and 512-byte LBA format. Other namespaces and non-512-byte formats are not listed as targets.
 - Proof in QEMU/OVMF: `bash scripts/install-disk-proof.sh dist/AngelOS-0.1.0-x86_64.iso`. It installs and boots both a SATA disk and a 1 GiB NVMe namespace; the screenshot is `docs/images/install-nvme-target.png` and the serial log is `docs/images/install-nvme-serial.log`. Real SATA and NVMe hardware still needs to be tried by hand.
+
+## First start
+
+After the installed disk boots, the first-start wizard asks for a keyboard layout
+(`us` or `de`), hostname, time zone (`UTC` or `Europe/Berlin`) and the first
+administrator account. Passwords are masked and stored as salted PBKDF2 hashes.
+The RTC is kept in UTC. The setup marker prevents the wizard from running again;
+root can run `setup` later to change these choices. The live ISO retains its
+`angel` account for the live session; installed systems have no default login.
