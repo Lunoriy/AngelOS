@@ -490,6 +490,34 @@ logged `[js ] b4 key r`/`[js ] b4 input r`, `b4 input re`, `b4 input reg` and
 B2 frames are kept as `browser-b2-https-ok.png` and `browser-b2-refused.png`;
 B1 frames are kept as `browser-https-ok.png` and `browser-https-refused.png`.
 
+The B4 part 2 QEMU proof first loaded
+`https://10.0.2.2:8443/start` from a local Python TLS 1.3 fixture server.
+The server answered `/start` with `302 Location: /page.html` and
+`Set-Cookie: sid=angel; Path=/; Max-Age=3600`, then required that cookie on
+`/page.html`, `/pic.jpg`, `/cookie.gif`, `/bg.jpg` and `/api/data`. The page
+used chunked transfer encoding with extensions/trailers, gzip
+`Content-Encoding`, an external stylesheet, a JPEG image, a GIF image, a CSS
+background image, a float/clear layout and a POST `fetch()` body. The serial
+log showed the redirect, `decompressed gzip 1089 B -> 2176 B`, stylesheet and
+image fetches, `fetch POST /api/data HTTP 200 34 B`, the POST JSON result
+`b4web fetch POST q=angel`, remote back/forward reloads of both pages, and
+`HTTPS OK https://10.0.2.2:8443/page.html | 200 OK | text/html | chunked`.
+The full log is kept at `browser-b4-web-serial.log`. Real framebuffer frames:
+
+![Local HTTPS B4 web fixture with layout, images, float and POST fetch](../images/browser-b4-web.png)
+
+![Second page after forward history reload](../images/browser-b4-web-history.png)
+
+The second QEMU proof confirmed outbound user networking reaches a real public
+site: the browser loaded `https://example.com/` with verified TLS (ECDSA P-256
+leaf, stapled OCSP good), gzip decompression, script fetch `/s.js` and
+`HTTPS OK https://example.com/ | 200 OK | text/html | chunked`; the page title
+and readable text were shown. Its small script calls `insertAdjacentHTML`,
+which the JavaScript DOM subset does not implement yet, so the JS error banner
+is visible in the frame. The serial log is `browser-b4-web-real-serial.log`.
+
+![Real https://example.com/ rendered over QEMU user networking](../images/browser-b4-web-real.png)
+
 ## See also
 
 - [Documentation index](../README.md)
