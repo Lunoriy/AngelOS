@@ -180,34 +180,57 @@ trust store, the kernel has a `local-fixture-root` Cargo feature that includes
 proof build. The default build and every CI gate keep the 19 public anchors and
 never enable the feature.
 
-## JavaScript subset (B3 parts 2 and 3)
+## JavaScript subset (B3 parts 2 and 3, B4 part 1)
 
 `js/` contains a lexer, recursive-descent parser and tree-walking interpreter in
 `no_std` Rust with no external crates. Supported syntax: `var`/`let`/`const`,
-numbers, strings, booleans, `null`/`undefined`, arrays and plain objects,
-arithmetic/comparison/logical and `typeof` operators, `if`/`else`, `while`, C-style
-`for`, `switch` with fallthrough/default, `try`/`catch` and `throw`,
-`break`/`continue`, function declarations and expressions, `return`, calls,
+numbers, strings, booleans, template literals with `${}` substitution,
+`null`/`undefined`, arrays and plain objects, regex literals, spread in arrays
+and calls (`...`), arithmetic/comparison/logical and `typeof`/`instanceof`
+operators, optional chaining (`?.`) and nullish coalescing (`??`), `if`/`else`,
+`while`, C-style `for`, `for...of` over arrays and strings, `switch` with
+fallthrough/default, `try`/`catch`/`finally` and `throw`, `break`/`continue`,
+function declarations and expressions, arrow functions (`=>`) with default and
+rest parameters, `return`, `await`, calls, `new`, `super()`/`super.method()`,
 member access (`a.b`, `a[i]`) and assignment (including `+=`, `-=`, `*=`, `/=`, `%=`
-and `++`/`--`). Functions are closures over their definition environment. Class
-declarations and expressions support a constructor and methods; `new` allocates
-an instance with `this` bound to it, and method lookup walks the object's
-prototype (normal functions expose a mutable `.prototype`, and class methods
-live on the class prototype). Object literals accept method shorthand. There is
-no template literal, `class extends`/`static`, `finally` or `instanceof`, nor
-async/await, regex, modules or `eval`; the parser rejects nesting past 64 levels
-with a syntax error instead of recursing without bound.
+and `++`/`--`). `let`/`const` are block scoped and `var` is function scoped.
+Functions are closures over their definition environment; arrow functions keep
+the defining `this`. Classes support constructors, methods, instance fields,
+`static` methods/fields, `extends` and `super`; `new` allocates an instance and
+method lookup walks the prototype chain. Object literals accept shorthand
+properties and methods. There are still no modules, generators, destructuring,
+spread objects, getters/setters or `eval`; the parser rejects nesting past 64
+levels with a syntax error instead of recursing without bound.
 
 Built-ins include `Math` (`abs`, `floor`, `ceil`, `round`, `trunc`, `max`, `min`,
 `pow`, `sqrt`, `random`, `PI`, `E`), String `length`, `indexOf`, `lastIndexOf`,
 `slice`, `substring`, `charAt`, `toUpperCase`, `toLowerCase`, `trim`, `split`,
-`startsWith`, `endsWith`, `includes`, `concat`, `replace` (first plain-text
-match), Array `length`, `push`, `pop`, `shift`, `join`, `indexOf`, `includes`,
-`slice`, `forEach`, `map`, `filter`, `concat`, `splice`, `Object.keys`/
-`values`/`entries`, `Error`, `JSON.stringify`/`JSON.parse`, `parseInt`,
-`parseFloat`, `String`, `Number`, `Boolean`, `isNaN`, `console.log` (collected
-to serial as `[js ] ...`) and `setTimeout`/`clearTimeout` (a simple deferred
-FIFO queue).
+`startsWith`, `endsWith`, `includes`, `concat`, `replace`/`replaceAll`,
+`match`, `search`, Array `length`, `push`, `pop`, `shift`, `join`, `indexOf`,
+`includes`, `slice`, `forEach`, `map`, `filter`, `concat`, `splice`,
+`Array.isArray`, `Object.keys`/`values`/`entries`/`assign`, `Error`, `RegExp`,
+`JSON.stringify`/`JSON.parse`, `parseInt`, `parseFloat`, `String`, `Number`,
+`Boolean`, `isNaN`, `console.log` (collected to serial as `[js ] ...`),
+`setTimeout`/`clearTimeout` (a simple deferred FIFO queue), `Promise`
+(`new Promise`, `then`, `catch`, `Promise.resolve`/`reject`/`all`) with a
+microtask queue, and `fetch`.
+
+`js/regex.rs` is a small backtracking engine in `no_std` Rust. It supports
+literal characters, `.`, `*`, `+`, `?`, `{m,n}`, character classes and ranges,
+negated classes, `^`/`$` (with multiline flag), `\d`, `\w`, `\s` and their
+negations, capturing and non-capturing groups, alternation and flags `g`, `i`,
+`m`, `s`. `RegExp.test`/`exec` and String `match`/`replace`/`replaceAll`/
+`search`/`split` use it; replacements expand `$&`, `$$` and `$1..$9`.
+
+`fetch(url)` returns a Promise of a Response with `ok`, `status`, `statusText`,
+`json()` and `text()`. Data URLs are decoded locally (`data:` and base64), and
+relative/HTTPS URLs are served from resources prefetched by `web::fetch` from
+literal `fetch('...')` calls in page scripts (up to eight, 64 KiB each).
+Promises settle synchronously where possible and reactions run from the
+microtask queue after scripts, timers and events; `async` functions return a
+Promise and `await` unwraps fulfilled promises or rejects with the reason. This
+is enough for fetch-JSON-and-update-DOM pages, not a complete network fetch
+API (no request options, POST addresses, CORS, streaming or Request/Headers).
 
 Every script, event dispatch and timer callback starts with a fresh budget:
 100000 instruction ticks and a call depth of 32. DOM scans, large string
@@ -224,8 +247,15 @@ lists, `createElement`, `createTextNode`, `write`/`writeln`, `body`, `head`,
 plus fragment parsing), `style` properties with camelCase mapping, attributes,
 `classList` (`add`/`remove`/`toggle`/`contains`/`replace`/`item`/`length`),
 `children`/`parentNode`, `appendChild`, `removeChild`, `setAttribute`/
-`getAttribute`/`removeAttribute`, `onclick`, `addEventListener('click', ...)`,
-`click()`, `focus()` and `remove()`. `window.innerWidth`/`innerHeight` report the
+`getAttribute`/`removeAttribute`, `onclick`/`oninput`/`onchange`/`onsubmit`/
+`onkeydown`, `addEventListener`/`removeEventListener` for `click`, `input`,
+`change`, `submit` and `keydown` (multiple listeners, bubble to ancestors and
+`document`/`window` root listeners), `click()`, `focus()` and `remove()`.
+Event objects expose `type`, `target`, `currentTarget`, `key`, `value`,
+`checked`, `preventDefault()` and `stopPropagation()` (the latter two are
+no-ops). Clicking a checkbox toggles `checked` and fires `input`/`change`;
+clicking or pressing Enter on a submit button dispatches `submit` on the form;
+Enter in a focused input fires `change` and `submit`. `window.innerWidth`/`innerHeight` report the
 page viewport (the local browser passes its page width and a 600 px height).
 Element references are stable DOM node ids; appends reject cycles and the
 20000-node limit, and removed nodes stay detached without invalidating other
@@ -235,8 +265,11 @@ layout and paint from the mutated `Document` (`Layout::build_document`).
 Events use the existing input path: clicking a page hit-tests the layout box
 tree to a DOM node, focuses the nearest clickable ancestor (element with a click
 handler/attribute, `button`, `a`, `input`, `select`, `textarea` or `tabindex`),
-and dispatches `onclick` handlers up the ancestor chain. Enter on a focused page
-element activates it again; the focused box gets a blue outline. `window.location`
+and dispatches click handlers up the ancestor chain. Enter on a focused button
+or link activates it; Enter in a focused input/textarea dispatches keydown,
+change and form submit. Printable keys and Backspace edit a focused input
+`value` (or textarea text), dispatch `keydown` and `input` each time, and the
+page re-lays out immediately. The focused box gets a blue outline. `window.location`
 and `location` are read-only (`href`, `protocol`, `host`, `hostname`, `pathname`,
 `search`, `hash`, `origin`); attempts to assign them are ignored. `setTimeout`
 callbacks are drained after scripts and after each event, bounded to 32 callbacks
@@ -246,15 +279,19 @@ per drain and 64 queued timers.
 written; a script with `src` is resolved relative to the page and fetched over
 the same HTTPS DNS/ARP/TCP/TLS/certificate/OCSP/CRL path as pages and images (up to
 six scripts, 5 s per script, 64 KiB per script). Failed or oversized external
-scripts are logged as `[web ] script ...` and skipped. Scripts run after the DOM
-is parsed and before the first layout; `finish_page_with_scripts` then runs timers
-and lays out the resulting DOM. Existing HTML/CSS/image pages keep working with
-an empty script list.
+scripts are logged as `[web ] script ...` and skipped. Literal `fetch('...')`
+URLs in the collected scripts are prefetched the same way (up to eight, 64 KiB
+each) and passed to the runtime before scripts run, logging
+`[web ] fetch <url> HTTP <status> <bytes>`. Scripts run after the DOM is parsed
+and before the first layout; `finish_page_with_scripts` then runs timers,
+microtasks and `DOMContentLoaded`/`load` root listeners, and lays out the
+resulting DOM. Existing HTML/CSS/image pages keep working with an empty script
+list.
 
-Not implemented in this part: template literals, `class extends`/`static`,
-async/await, regex, `finally`/`instanceof`, non-click events, full DOM APIs and
-CSS layout outside the B3 part 1 subset remain open, as do Ring-3 isolation of
-the network/renderer and ECDSA chains outside the compiled anchors.
+Not implemented in B4 part 1: full network `fetch` request/response semantics
+(options, POST, CORS), Promise combinators beyond `resolve`/`reject`/`all` and
+`finally`, `stopPropagation`/`preventDefault` semantics, getters/setters,
+modules, full DOM APIs, and Ring-3 isolation of the network/renderer.
 
 ## Fetch path
 
@@ -273,10 +310,11 @@ the network/renderer and ECDSA chains outside the compiled anchors.
    policy (2500 ms; 750 ms ARP) before deciding whether to continue.
 6. Sends `GET <path> HTTP/1.0` with `Host`, `Connection: close`, reads the
    response up to 576 KiB, and accepts only a 2xx textual response.
-7. For HTML, parses the DOM, collects inline scripts and fetches up to six
-   HTTPS `src` scripts (5 s and 64 KiB each) and up to four HTTPS images (5 s
-   each), decodes BMP/PNG, runs scripts with the JavaScript budgets above and
-   lays the resulting DOM out. The HTML-to-text conversion is still kept as a
+7. For HTML, parses the DOM, collects inline scripts, fetches up to six HTTPS
+   `src` scripts (5 s and 64 KiB each), up to four HTTPS images (5 s each) and
+   up to eight literal `fetch('...')` resources (5 s and 64 KiB each), decodes
+   BMP/PNG, runs scripts with the JavaScript budgets above and lays the
+   resulting DOM out. The HTML-to-text conversion is still kept as a
    bounded 16 KiB fallback for non-HTML responses and old text-only callers.
 
 Budgets are 1500 ms for ARP, 750 ms for OCSP/CRL next-hop ARP, 2500 ms for an
@@ -345,7 +383,14 @@ generation cannot overwrite a newer navigation.
   handling, layout re-render, the local fixtures in `tests/assets/`, classes,
   `new`/`this`/prototypes, Object/Array/String additions, `switch`,
   `try`/`catch`/`throw`, attribute/descendant/comma selectors, `classList`,
-  viewport size, and browser click/focus/Enter plus in-page script error state.
+  viewport size, browser click/focus/Enter plus in-page script error state, and
+  the B4 fixture with classes, template literals, fetch, regex and input events.
+- `tests/browser_b4_js.rs` — template literals, arrows, defaults/rest/spread,
+  `for...of`, block scope, optional chaining/`??`, `finally`, `instanceof`,
+  `class extends`/`super`/`static`, the backtracking regex engine and String
+  `match`/`replace`/`search`/`split`/RegExp `test`, Promise/`async`/`await`,
+  fetch JSON updating the DOM, form/list DOM events, inline handlers, and local
+  browser typing/backspace/Enter into an input with layout re-render.
 - `tests/tls13.rs` — recorded TLS 1.3 session, key schedule, CertificateVerify,
   clock refusal, trust-store parsing, certificate rejection cases, offered
   `0x0503`, SHA-1 and ChaCha20-Poly1305 published vectors, and an OpenSSL P-256
@@ -423,6 +468,24 @@ frames from that run:
 ![Fixture after mouse click: hot card and count 1](../images/browser-b3-p3-clicked.png)
 
 ![Fixture after Enter: count 2 and restored card](../images/browser-b3-p3-enter.png)
+
+The B4 part 1 QEMU proof loaded `https://10.0.2.2:8443/b4_fixture.html`
+from the local P-384 HTTPS fixture. The page uses a `class extends` store/view
+with `super` and `static`, template literals, a `fetch('/b4_data.json')`
+Promise chain that fills a list, a `RegExp` filter driven by an input `input`
+event, and CSS percentages/padding/borders. The serial log showed
+`[web ] TLS leaf key ECDSA P-384`, `[web ] script b4_app.js 1936 B`,
+`[web ] fetch /b4_data.json HTTP 200 123 B`,
+`[web ] HTTPS OK https://10.0.2.2:8443/b4_fixture.html | 200 ok | text/html | 1252 B`,
+`[js ] b4 fetch ready 5`, then a mouse click in the input followed by typing
+logged `[js ] b4 key r`/`[js ] b4 input r`, `b4 input re`, `b4 input reg` and
+`b4 input regx`. Real framebuffer frames from that run:
+
+![B4 fixture after classes, template literals, fetch JSON and regex render](../images/browser-b4-initial.png)
+
+![B4 fixture after clicking the input and typing reg: one regex match](../images/browser-b4-filtered.png)
+
+![B4 fixture after typing regx: zero matches and updated status](../images/browser-b4-empty.png)
 
 B2 frames are kept as `browser-b2-https-ok.png` and `browser-b2-refused.png`;
 B1 frames are kept as `browser-https-ok.png` and `browser-https-refused.png`.

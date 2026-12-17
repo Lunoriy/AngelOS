@@ -1,5 +1,7 @@
 [US] root@angelos:/root# write /tmp/r3src Hello from the VFS
-[vfs] write     /tmp/r3src (18 bytes, mode=0o644)[init] pid=1
+[vfs] write     /tmp/r3src (18 bytes, mode=0o644)
+[US] root@angelos:/root# run r3hello
+[run] boot       r3hello.ELF | 9120 bytes from the boot volume[init] pid=1
 [init] angel-init service supervisor
 [init] config     /etc/init.conf missing; using built-in default service
 [init] start attempt=1
@@ -7,24 +9,22 @@
 [svc] simulated failure
 [init] child pid=2
 
-[US] root@angelos:/root# run r3hello
-[run] boot       r3hello.ELF | 9120 bytes from the boot volume
 Ring3 boot-volume ELF: hello from ring 3
 Ring3 pid 3 | write syscall ok | chosen exit status 42
-[init] child exit=1
-[init] restart policy: starting next attempt
-[init] start attempt=2
-[init] child pid=2
-[svc] start attempt=2
-[svc] heartbeat
 [run] r3hello pid 3 exit status 42
 [US] root@angelos:/root# run r3cat /tmp/r3src /tmp/r3dst extra
 [run] boot       r3cat.ELF | 9344 bytes from the boot volume
+[init] child exit=1
+[init] restart policy: starting next attempt
+[init] start attempt=2
 r3cat argc=4
 r3cat argv[0]=r3cat
 r3cat argv[1]=/tmp/r3src
+[init] child pid=2
 r3cat argv[2]=/tmp/r3dst
 r3cat argv[3]=extra
+[svc] start attempt=2
+[svc] heartbeat
 r3cat read /tmp/r3src
 Hello from the VFS
 r3cat read /tmp/r3src (18 bytes)
@@ -42,16 +42,16 @@ r3cat read /tmp/r3dst
 Hello from the VFS
 r3cat read /tmp/r3dst (18 bytes)
 [run] r3cat pid 3 exit status 0
-[US] root@angelos:/root# run r3cat /tmp[init] child exit=0
+[US] root@angelos:/root# run r3cat /tmp
+[run] boot       r3cat.ELF | 9344 bytes from the boot volume[init] child exit=0
 [init] restart policy: starting next attempt
 [init] start attempt=3
 [init] child pid=2
 [init] long-lived service started
+[init] status     source=builtin | service=running(pid=2,restarts=2)
 [svc] start attempt=3
 [svc] long-lived
-[init] status     source=builtin | service=running(pid=2,restarts=2)
 
-[run] boot       r3cat.ELF | 9344 bytes from the boot volume
 r3cat argc=2
 r3cat argv[0]=r3cat
 r3cat argv[1]=/tmp

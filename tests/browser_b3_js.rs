@@ -37,6 +37,9 @@ const FIXTURE_HTML: &str = include_str!("assets/b3_js_fixture.html");
 const FIXTURE_JS: &str = include_str!("assets/b3_js_app.js");
 const FIXTURE_P3_HTML: &str = include_str!("assets/b3_p3_fixture.html");
 const FIXTURE_P3_JS: &str = include_str!("assets/b3_p3_app.js");
+const FIXTURE_B4_HTML: &str = include_str!("assets/b4_fixture.html");
+const FIXTURE_B4_JS: &str = include_str!("assets/b4_app.js");
+const FIXTURE_B4_DATA: &str = include_str!("assets/b4_data.json");
 
 fn runtime(html_text: &str) -> Runtime {
     Runtime::new(html::parse(html_text), "https://example.com/index.html")
@@ -598,4 +601,61 @@ fn browser_script_step_limit_is_shown_and_stays_alive() {
     let layout = tab.remote_layout.as_ref().expect("layout still alive");
     assert!(layout.find_text("Loop"));
     assert!(layout.find_text("safe"));
+}
+
+#[test]
+fn local_b4_fixture_uses_classes_templates_fetch_regex_and_input() {
+    let document = html::parse(FIXTURE_B4_HTML);
+    let mut runtime = Runtime::new(document, "https://10.0.2.2:8443/b4_fixture.html");
+    runtime.set_viewport(640, 600);
+    runtime.add_fetch_resource(
+        "https://10.0.2.2:8443/b4_data.json",
+        FIXTURE_B4_DATA,
+        200,
+    );
+    let errors = runtime.run_scripts(&[Script::external("b4_app.js", FIXTURE_B4_JS)]);
+    assert!(errors.is_empty(), "{:?}", errors);
+    let logs = runtime.take_logs();
+    assert!(logs.iter().any(|line| line == "b4 fetch ready 5"), "{:?}", logs);
+    let headline = find_element_id(runtime.document(), "headline");
+    let status = find_element_id(runtime.document(), "status");
+    let list = find_element_id(runtime.document(), "list");
+    let needle = find_element_id(runtime.document(), "needle");
+    let card = find_element_id(runtime.document(), "card");
+    assert_eq!(runtime.document().text_content(headline), "Fetched: AngelOS B4");
+    assert_eq!(runtime.document().text_content(status), "5 items loaded | showing 5");
+    let all_text = runtime.document().text_content(list);
+    assert!(all_text.contains("1. Template literals"), "{}", all_text);
+    assert!(all_text.contains("5. Input events"), "{}", all_text);
+    assert_eq!(runtime.document().attr(status, "class"), Some("ok"));
+
+    for ch in b"reg" {
+        let errors = runtime.press_key(needle, *ch, false);
+        assert!(errors.is_empty(), "{:?}", errors);
+    }
+    assert_eq!(runtime.document().attr(needle, "value"), Some("reg"));
+    assert_eq!(runtime.document().text_content(status), "5 items loaded | showing 1");
+    let filtered = runtime.document().text_content(list);
+    assert!(filtered.contains("1. Regex filter"), "{}", filtered);
+    assert!(!filtered.contains("Template literals"), "{}", filtered);
+    let logs = runtime.take_logs();
+    assert!(logs.iter().any(|line| line == "b4 input reg"), "{:?}", logs);
+    assert!(logs.iter().any(|line| line == "b4 key r"), "{:?}", logs);
+
+    for ch in b"xyz" {
+        let errors = runtime.press_key(needle, *ch, false);
+        assert!(errors.is_empty(), "{:?}", errors);
+    }
+    assert_eq!(runtime.document().text_content(status), "5 items loaded | showing 0");
+    assert_eq!(runtime.document().attr(status, "class"), Some(""));
+
+    let layout = Layout::build_document(runtime.document(), &[], 640);
+    let card_box = find_box(&layout.root, &|b| b.node == Some(card) && b.style.background.is_some())
+        .expect("card box");
+    assert_eq!(card_box.style.background, Some(0xffff_ffff));
+    assert!(card_box.w > 0 && card_box.w < 640, "card width {}", card_box.w);
+    let title = find_element_id(runtime.document(), "title");
+    let title_box = find_box(&layout.root, &|b| b.node == Some(title) && b.style.font_size == 28)
+        .expect("title font size 28");
+    assert_eq!(title_box.style.font_size, 28);
 }

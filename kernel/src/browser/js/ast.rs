@@ -10,6 +10,8 @@ pub enum UnaryOp {
     Pos,
     Not,
     Typeof,
+    Void,
+    Await,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,12 +29,14 @@ pub enum BinOp {
     Le,
     Gt,
     Ge,
+    InstanceOf,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LogicalOp {
     And,
     Or,
+    Nullish,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,14 +50,46 @@ pub enum AssignOp {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct Param {
+    pub name: String,
+    pub default: Option<Expr>,
+    pub rest: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClassMethod {
+    pub name: String,
+    pub params: Vec<Param>,
+    pub body: Vec<Stmt>,
+    pub is_static: bool,
+    pub is_async: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClassField {
+    pub name: String,
+    pub value: Option<Expr>,
+    pub is_static: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum Expr {
     Number(f64),
     String(String),
+    Regex {
+        pattern: String,
+        flags: String,
+    },
+    Template {
+        parts: Vec<String>,
+        exprs: Vec<Expr>,
+    },
     Bool(bool),
     Null,
     Undefined,
     Ident(String),
     Array(Vec<Expr>),
+    Spread(Box<Expr>),
     Object(Vec<(String, Expr)>),
     Unary {
         op: UnaryOp,
@@ -87,10 +123,12 @@ pub enum Expr {
     Member {
         object: Box<Expr>,
         property: Box<Expr>,
+        optional: bool,
     },
     Call {
         callee: Box<Expr>,
         args: Vec<Expr>,
+        optional: bool,
     },
     New {
         callee: Box<Expr>,
@@ -98,20 +136,23 @@ pub enum Expr {
     },
     Function {
         name: Option<String>,
-        params: Vec<String>,
+        params: Vec<Param>,
         body: Vec<Stmt>,
+        is_async: bool,
+        is_arrow: bool,
     },
     Class {
         name: Option<String>,
+        super_class: Option<Box<Expr>>,
         methods: Vec<ClassMethod>,
+        fields: Vec<ClassField>,
     },
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct ClassMethod {
-    pub name: String,
-    pub params: Vec<String>,
-    pub body: Vec<Stmt>,
+    Await(Box<Expr>),
+    SuperCall(Vec<Expr>),
+    SuperMember {
+        property: Box<Expr>,
+        optional: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,14 +186,23 @@ pub enum Stmt {
         update: Option<Expr>,
         body: Box<Stmt>,
     },
+    ForOf {
+        kind: Option<VarKind>,
+        name: String,
+        iterable: Expr,
+        body: Box<Stmt>,
+    },
     FunctionDecl {
         name: String,
-        params: Vec<String>,
+        params: Vec<Param>,
         body: Vec<Stmt>,
+        is_async: bool,
     },
     ClassDecl {
         name: String,
+        super_class: Option<Box<Expr>>,
         methods: Vec<ClassMethod>,
+        fields: Vec<ClassField>,
     },
     Switch {
         discriminant: Expr,
@@ -162,6 +212,7 @@ pub enum Stmt {
         try_block: Vec<Stmt>,
         catch_name: Option<String>,
         catch_block: Vec<Stmt>,
+        finally_block: Option<Vec<Stmt>>,
     },
     Throw(Expr),
     Return(Option<Expr>),

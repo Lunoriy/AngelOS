@@ -69,6 +69,7 @@ mod installer;
 mod interrupts;
 mod irq;
 mod log;
+mod madt;
 mod mask;
 mod memmap;
 mod multitouch;
@@ -86,6 +87,7 @@ mod pkg_sig;
 mod power;
 mod process;
 mod pty;
+mod runqueue;
 mod profile;
 mod sched;
 mod serial;
@@ -93,6 +95,7 @@ mod settings;
 mod shell;
 mod signals;
 mod smp;
+mod smp_abi;
 mod splash;
 mod store;
 mod sync;
@@ -344,7 +347,8 @@ fn kernel_main() -> usize {
     }
     bootinfo::adopt_acpi_root();
     kprintln!(
-        "[ core ] bootinfo     validated | framebuffer {} | rsdp {:#x} | map {} bytes | kernel {} KiB",
+        "[ core ] bootinfo     validated | medium {} | framebuffer {} | rsdp {:#x} | map {} bytes | kernel {} KiB",
+        bootinfo::medium_name(handoff.boot_medium),
         if handoff.framebuffer.valid { "yes" } else { "none" },
         handoff.rsdp,
         handoff.memory_map_bytes,
@@ -482,7 +486,7 @@ fn kernel_main() -> usize {
 
     // A single-sector path is the prerequisite for the GPT parser and the store. A
     // missing disk is reported honestly and does not abort the boot.
-    let ahci = ahci::init();
+    let ahci = ahci::init_for(bootinfo::info().boot_medium);
     if ahci.found {
         kprintln!(
             "[ ahci ] controller  BAR5={:#x} | version {:#x} | PI={:#x} | port {}",
@@ -705,6 +709,20 @@ fn kernel_main() -> usize {
     );
     if smp.failed != 0 {
         kprintln!("[ smp ] error      {} AP(s) failed: {}", smp.failed, smp.error);
+    }
+    if smp.online == 0 {
+        kprintln!(
+            "[ smp ] online     {} CPU online | single-CPU fallback | boot CPU apic {}",
+            smp::online_cpus(),
+            smp.bsp_apic_id
+        );
+    } else {
+        kprintln!(
+            "[ smp ] online     {} CPUs online | boot CPU apic {} | {} AP(s) scheduling",
+            smp::online_cpus(),
+            smp.bsp_apic_id,
+            smp.online
+        );
     }
     if smp.online != 0 {
         let (parallel, count, delta) = smp::parallel_test();

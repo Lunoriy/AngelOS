@@ -432,6 +432,39 @@ fn command_dhcp() {
     command_ip_renew();
 }
 
+fn command_ping(args: &[&str]) {
+    let Some(text) = args.first().copied() else {
+        crate::kprintln!("[ping] usage      ping <ipv4>");
+        return;
+    };
+    let Some(address) = net::parse_ip(text) else {
+        crate::kprintln!("[ping] usage      ping <ipv4> (got '{}')", text);
+        return;
+    };
+    let report = net::ping(address, 3, 500);
+    match report.resolved {
+        Some(mac) => crate::kprintln!(
+            "[ping] {} | mac {} | {}/{} replies | rtt {} us | {} timeouts",
+            net::ip_text(report.target),
+            net::mac_text(mac),
+            report.replies,
+            report.sent,
+            if report.rtt_us == u64::MAX {
+                0
+            } else {
+                report.rtt_us
+            },
+            report.timeouts
+        ),
+        None => crate::kprintln!(
+            "[ping] {} | arp unresolved | 0/{} replies | {} timeouts",
+            net::ip_text(report.target),
+            report.sent,
+            report.timeouts
+        ),
+    }
+}
+
 /// Ask before a destructive session command. `-y` skips the question; the older
 /// `now` spelling stays accepted so existing scripts keep working.
 fn confirmed(args: &[&str], action: &str, usage: &str) -> bool {
@@ -651,10 +684,10 @@ fn execute(text: &str) {
         },
         "reload" => {
             if reload_config(false) { crate::kprintln!("[shell] config    reloaded"); }
-        }
+        },
         "config" if args == ["reload"] => {
             if reload_config(false) { crate::kprintln!("[shell] config    reloaded"); }
-        }
+        },
         "sysinfo" | "info" => print_sysinfo(),
         "hw" | "cpu" => print_hardware(),
         "arch" => print_arch(),
@@ -675,6 +708,7 @@ fn execute(text: &str) {
         "apic" => command_apic(args),
         "irq" => command_irq(args),
         "smp" => command_smp(args),
+        "cpus" => command_cpus(args),
         "sched" => command_sched(args),
         "user" => command_user(args),
         "video" => match args {
@@ -816,11 +850,12 @@ fn execute(text: &str) {
         "date" => command_date(args),
         "time" => command_time(),
         "ip" => command_ip(args),
+        "ping" => command_ping(args),
         "dns" => command_dns(args),
         "dhcp" => command_dhcp(),
         #[cfg(feature = "desktop-pet")]
         "mai" => crate::gfx::desktop_pet::command(args),
-        "install" => installer::run(),
+        "install" => crate::installer::command(args),
         other => {
             if crate::pkg_shell::run_if_installed(other, args) {
                 return;

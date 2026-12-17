@@ -72,13 +72,13 @@ framebuffer renderer; VGA text mode is not used anywhere on this path.
 ## Handoff structure
 
 Both sides compile `libs/angel-bootinfo`. The structure is `repr(C)`, version
-2, 160 bytes on x86-64. Offsets are bytes from the start of the structure.
+3, 168 bytes on x86-64. Offsets are bytes from the start of the structure.
 
 | Offset | Size | Field | Meaning |
 | --- | --- | --- | --- |
 | 0 | 8 | `magic` | `0x414E47454C424F4F` ("ANGELBOO") |
-| 8 | 4 | `version` | 2 |
-| 12 | 4 | `size` | `size_of::<BootInfo>()`, 160 |
+| 8 | 4 | `version` | 3 |
+| 12 | 4 | `size` | `size_of::<BootInfo>()`, 168 |
 | 16 | 56 | `framebuffer` | `Screen`, see below |
 | 72 | 8 | `rsdp` | physical RSDP address, 0 when the firmware table has none |
 | 80 | 8 | `memory_map_addr` | physical address of the loader copy of the UEFI map |
@@ -91,7 +91,8 @@ Both sides compile `libs/angel-bootinfo`. The structure is `repr(C)`, version
 | 128 | 8 | `kernel_base` | physical load base, `0x0400_0000` |
 | 136 | 8 | `kernel_size` | bytes covered by the loaded segments |
 | 144 | 8 | `kernel_entry` | ELF `e_entry`, the address the loader jumps to |
-| 152 | 8 | `checksum` | over the scalar fields, padding excluded |
+| 152 | 4 | `boot_medium` | 0 unknown, 1 disk, 2 CD-ROM, 3 USB |
+| 160 | 8 | `checksum` | over the scalar fields, padding excluded |
 
 `Screen` (offset 16, 56 bytes):
 
@@ -202,8 +203,8 @@ AngelOS! UEFI loader
 [loader] file       KERNEL.ELF (753992 bytes)
 [loader] kernel     12189 KiB at 0x4000000, entry 0x4000000
 [loader] handoff    ExitBootServices
-[loader] bootinfo   v2 160 bytes, 125 regions, 125 descriptors, 455 MiB usable
-[loader] jump       bootinfo 0x1e047000, magic 0x414e47454c424f4f, size 160
+[loader] bootinfo   v3 168 bytes, 125 regions, 125 descriptors, 455 MiB usable
+[loader] jump       bootinfo 0x1e047000, magic 0x414e47454c424f4f, size 168
 [ core ] loader       UEFI loader released firmware; kernel entry reached
 [ mem  ] bootinfo     memory map re-parsed from handoff | 125 regions / 125 descriptors
 [ gop  ] runtime      framebuffer mapped for live console: yes

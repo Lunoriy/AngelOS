@@ -22,6 +22,7 @@
 //! stale free-list link can never be interpreted as a present entry.
 
 use core::arch::asm;
+use core::sync::atomic::Ordering;
 
 use crate::{arch, cpu, kimage, memmap};
 
@@ -651,6 +652,9 @@ pub fn switch_user_root(root: u64) {
     if root == 0 {
         return;
     }
+    crate::smp::current()
+        .active_root
+        .store(root, Ordering::Release);
     // A CR3 write invalidates the TLB even when the value is unchanged. Kernel
     // threads all share the kernel root, so skipping the no-op switch avoids a
     // full TLB flush on every kernel-to-kernel context switch. Explicit page
@@ -753,6 +757,8 @@ pub fn map_user_page(root: u64, va: u64, pa: u64, writable: bool, executable: bo
     if active == root {
         unsafe { asm!("invlpg [{}]", in(reg) va, options(nostack, preserves_flags)) };
     }
+    // If another CPU currently runs this address space, reload its CR3.
+    let _ = crate::smp::tlb_shootdown_root(root);
     true
 }
 
@@ -774,6 +780,7 @@ pub fn unmap_user_page(root: u64, va: u64) -> bool {
     if current_cr3() == root {
         unsafe { asm!("invlpg [{}]", in(reg) va, options(nostack, preserves_flags)) };
     }
+    let _ = crate::smp::tlb_shootdown_root(root);
     true
 }
 

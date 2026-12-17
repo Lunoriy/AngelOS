@@ -1102,6 +1102,12 @@ fn find_controller() -> Option<pci::Device> {
 
 /// Find the controller, bring up one ATA port and read LBA 0. Read-only.
 pub fn init() -> Info {
+    init_for(crate::bootinfo::MEDIUM_UNKNOWN)
+}
+
+/// Bring up the port that matches the boot medium: an ATAPI CD-ROM when the
+/// loader came from a CD, otherwise the first ATA disk (falling back to ATAPI).
+pub fn init_for(boot_medium: u32) -> Info {
     let mut report = Info {
         error: "",
         ..Info::EMPTY
@@ -1146,9 +1152,13 @@ pub fn init() -> Info {
             atapi = Some((port, ssts, signature));
         }
     }
-    let Some((port, ssts, signature, is_atapi)) = ata
-        .map(|item| (item.0, item.1, item.2, false))
-        .or_else(|| atapi.map(|item| (item.0, item.1, item.2, true)))
+    let chosen = if boot_medium == crate::bootinfo::MEDIUM_CD && atapi.is_some() {
+        atapi.map(|item| (item.0, item.1, item.2, true))
+    } else {
+        ata.map(|item| (item.0, item.1, item.2, false))
+            .or_else(|| atapi.map(|item| (item.0, item.1, item.2, true)))
+    };
+    let Some((port, ssts, signature, is_atapi)) = chosen
     else {
         report.error = "no ATA disk or ATAPI CD-ROM on an implemented AHCI port";
         unsafe { INFO = report };

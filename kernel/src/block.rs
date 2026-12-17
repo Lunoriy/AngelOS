@@ -49,17 +49,27 @@ impl Device {
 /// existing bare-metal disk path first and makes the two ISO boot paths work
 /// on a machine without another disk.
 pub fn boot_device() -> Device {
+    match crate::bootinfo::info().boot_medium {
+        crate::bootinfo::MEDIUM_CD if ahci::atapi_available() => return Device::Cd,
+        crate::bootinfo::MEDIUM_USB if ehci::available() || usb_ready() => return Device::Usb,
+        _ => {}
+    }
     if ahci::ata_available() {
         Device::Ahci
     } else if info(Device::Nvme).available {
         Device::Nvme
-    } else if ehci::available() {
+    } else if ehci::available() || usb_ready() {
         Device::Usb
     } else if ahci::atapi_available() {
         Device::Cd
     } else {
         Device::Ahci
     }
+}
+
+fn usb_ready() -> bool {
+    let report = usb_storage::info();
+    report.present && report.ready
 }
 
 /// True when the media cannot take writes.

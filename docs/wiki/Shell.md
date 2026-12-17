@@ -10,7 +10,7 @@ The prompt is `name@angelos:/current/path#` for root and `name@angelos:/current/
 
 | Job | Commands |
 | --- | --- |
-| System and firmware | `help` (`?`), `sysinfo` (`info`), `hw` (`cpu`), `arch`, `bootinfo`, `acpi`, `apic`, `irq`, `smp`, `bluetooth`, `splash`, `version`, `uptime`, `date`, `time`, `clear`, `echo` |
+| System and firmware | `help` (`?`), `sysinfo` (`info`), `hw` (`cpu`), `arch`, `bootinfo`, `acpi`, `apic`, `irq`, `smp`, `cpus`, `bluetooth`, `splash`, `version`, `uptime`, `date`, `time`, `clear`, `echo` |
 | Memory and performance | `mem`, `heap`, `vm`, `profile`, `bench` (`perf`), `sched` |
 | CPUs, buses and devices | `pci`, `manager` (`ports`), `block`, `ahci`, `nvme`, `gpt` |
 | Files and filesystems | `vfs`, `angelfs`, `ls`, `mkdir`, `rmdir`, `write`, `cat`, `edit`, `rm`, `cd`, `pwd`, `home` |

@@ -159,7 +159,7 @@ pub fn run_session() {
                 match web::fetch(&request) {
                     Ok(page) => {
                         crate::kprintln!("[web ] HTTPS OK {} | {}", request.url, page.summary);
-                        browser.finish_page_with_scripts(
+                        browser.finish_page_with_scripts_and_fetches(
                             index,
                             generation,
                             page.title,
@@ -168,6 +168,7 @@ pub fn run_session() {
                             page.images,
                             w,
                             page.scripts,
+                            page.fetch_resources,
                         );
                         for line in browser.take_js_log() {
                             crate::kprintln!("[js ] {}", line);
