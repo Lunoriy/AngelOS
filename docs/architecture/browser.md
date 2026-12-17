@@ -513,10 +513,22 @@ site: the browser loaded `https://example.com/` with verified TLS (ECDSA P-256
 leaf, stapled OCSP good), gzip decompression, script fetch `/s.js` and
 `HTTPS OK https://example.com/ | 200 OK | text/html | chunked`; the page title
 and readable text were shown. Its small script calls `insertAdjacentHTML`,
-which the JavaScript DOM subset does not implement yet, so the JS error banner
-is visible in the frame. The serial log is `browser-b4-web-real-serial.log`.
+which the JavaScript DOM subset did not implement at that stage. The DOM2
+work below adds adjacent HTML insertion so this call is supported. The serial
+log is `browser-b4-web-real-serial.log`.
 
 ![Real https://example.com/ rendered over QEMU user networking](../images/browser-b4-web-real.png)
+
+The DOM2 host fixture exercises `insertAdjacentHTML`, document fragments,
+`preventDefault`, dataset, in-memory `localStorage`, JSON round-tripping,
+delayed timers and flex/grid placement. A rerun of the public proof loaded
+`example.com` with its `/s.js` DOM updates and no JS error banner. `example.org`
+also loaded cleanly (same example-domain content). The IANA reserved-domains
+page rendered headings, paragraphs, links and a table, but its larger script
+ended with a line-1 syntax error; the page remained readable. Frames and logs
+are `browser-b4-dom-example.png/.log`, `browser-b4-dom-example-org.png/.log`
+and `browser-b4-dom-iana.png/.log`. Progressive JPEG remains a clean
+unsupported-image fallback.
 
 ## See also
 
