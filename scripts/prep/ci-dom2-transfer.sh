@@ -9,3 +9,5 @@ sha=$(git rev-parse refs/remotes/dom2/branch)
 test "$sha" = "36f169aa81137f836ef1916d8e74e3c2049bea6b"
 git push --force origin "$sha:refs/heads/p7-browser-b4-dom2"
 echo "pushed p7-browser-b4-dom2 at $sha"
+
+exit 1
