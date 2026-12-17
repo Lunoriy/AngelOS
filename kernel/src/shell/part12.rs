@@ -432,39 +432,6 @@ fn command_dhcp() {
     command_ip_renew();
 }
 
-fn command_ping(args: &[&str]) {
-    let Some(text) = args.first().copied() else {
-        crate::kprintln!("[ping] usage      ping <ipv4>");
-        return;
-    };
-    let Some(address) = net::parse_ip(text) else {
-        crate::kprintln!("[ping] usage      ping <ipv4> (got '{}')", text);
-        return;
-    };
-    let report = net::ping(address, 3, 500);
-    match report.resolved {
-        Some(mac) => crate::kprintln!(
-            "[ping] {} | mac {} | {}/{} replies | rtt {} us | {} timeouts",
-            net::ip_text(report.target),
-            net::mac_text(mac),
-            report.replies,
-            report.sent,
-            if report.rtt_us == u64::MAX {
-                0
-            } else {
-                report.rtt_us
-            },
-            report.timeouts
-        ),
-        None => crate::kprintln!(
-            "[ping] {} | arp unresolved | 0/{} replies | {} timeouts",
-            net::ip_text(report.target),
-            report.sent,
-            report.timeouts
-        ),
-    }
-}
-
 /// Ask before a destructive session command. `-y` skips the question; the older
 /// `now` spelling stays accepted so existing scripts keep working.
 fn confirmed(args: &[&str], action: &str, usage: &str) -> bool {
@@ -778,10 +745,10 @@ fn execute(text: &str) {
         "run" => {
             let name = args.first().copied().unwrap_or("");
             if name.is_empty() {
-                crate::kprintln!("[run] usage      run <name>  (boot-volume ELF, built-in image or VFS path)");
+                crate::kprintln!("[run] usage      run <name> [args...]  (boot-volume ELF, built-in image or VFS path)");
             } else {
                 let account = users::shell_account();
-                let _ = user::run_command(name, account.uid, account.gid);
+                let _ = user::run_command(name, &args[1..], account.uid, account.gid);
             }
         }
         "linux-run" => command_linux_run(args),
@@ -849,7 +816,6 @@ fn execute(text: &str) {
         "date" => command_date(args),
         "time" => command_time(),
         "ip" => command_ip(args),
-        "ping" => command_ping(args),
         "dns" => command_dns(args),
         "dhcp" => command_dhcp(),
         #[cfg(feature = "desktop-pet")]
