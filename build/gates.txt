@@ -1,19 +1,20 @@
-branch=fix/release-hardening
-base=829004241799efad9d1d44def86643d78a2e25eb
+branch=p7-browser-b3-tls-js2
+base=bf61b772c1ff8317edb4f3c07cc29e523d11a33d
 reapply=false
-Switched to a new branch 'integrate/fix/release-hardening'
+Switched to a new branch 'integrate/p7-browser-b3-tls-js2'
 M	build/gates.txt
-branch 'integrate/fix/release-hardening' set up to track 'origin/main'.
+branch 'integrate/p7-browser-b3-tls-js2' set up to track 'origin/main'.
 checkout code=0
-Automatic merge went well; stopped before committing as requested
-merge code=0
-unmerged: 
+Auto-merging CHANGELOG.md
+CONFLICT (content): Merge conflict in CHANGELOG.md
+Automatic merge failed; fix conflicts and then commit the result.
+merge code=1
+unmerged: CHANGELOG.md
 main.rs: no conflict
+md union CHANGELOG.md code=0
 commit code=0
-head is now b3cc35d
-b3cc35d fix: mask password prompts and apply Europe/Berlin DST
+head is now 69d9728
+69d9728 Browser B3 part 3: P-384/CRL support and JS/DOM extensions
 stage gates
 gate check=0 build=0 docs=0 smoke=0
 stage record
-stage gates
-gate check=0 build=0 docs=0 smoke=0
