@@ -1,17 +1,17 @@
-branch=ui-hyprland
-base=97a1cff12e3f32f8194ab0ef39ffd1fed31cca69
+branch=p7-browser-b3
+base=81e0e39772723555de01fa0d677986d939e88459
 reapply=false
-Switched to a new branch 'integrate/ui-hyprland'
+Switched to a new branch 'integrate/p7-browser-b3'
 M	build/gates.txt
-branch 'integrate/ui-hyprland' set up to track 'origin/main'.
+branch 'integrate/p7-browser-b3' set up to track 'origin/main'.
 checkout code=0
 Automatic merge went well; stopped before committing as requested
 merge code=0
 unmerged: 
 main.rs: no conflict
 commit code=0
-head is now e6d8970
-e6d8970 feat(desktop): glass polish pass for terminals, tiling and top bar
+head is now b82e14a
+b82e14a feat(browser): merge p7-browser-b3 (B3 part 1 CSS, layout and PNG/BMP images)
 stage gates
 gate check=0 build=0 docs=0 smoke=0
 stage record
