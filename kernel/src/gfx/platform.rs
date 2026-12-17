@@ -85,6 +85,16 @@ pub fn compositor() -> Option<&'static mut Compositor> {
 
 /// Allocate the back buffer for the current framebuffer geometry.
 pub fn init() -> bool {
+    set_tsc_hz(crate::cpu::info().tsc_hz);
+    if let Some((target, width, height)) = virtio_gpu::target() {
+        if let Some(mut compositor) = init_compositor(target, width, height) {
+            compositor.set_scanout_flush(target, virtio_gpu::flush);
+            *state() = Some(compositor);
+            return true;
+        }
+        crate::kprintln!("[ gpu ] compositor allocation failed; trying firmware framebuffer");
+    }
+
     let screen = splash::info();
     if !screen.valid || screen.base == 0 || screen.width == 0 || screen.height == 0 {
         set_error("no framebuffer geometry");
@@ -94,30 +104,30 @@ pub fn init() -> bool {
         set_error("GOP pixel format is not supported by the compositor");
         return false;
     }
-    let Some(mut compositor) = Compositor::new(
-        screen.width as i32,
-        screen.height as i32,
-        SHELL_BACKGROUND,
-    ) else {
-        set_error("back buffer allocation refused");
-        return false;
-    };
-    compositor.attach(Framebuffer {
+    let target = Framebuffer {
         base: screen.base,
         stride: screen.stride as i32,
         format: screen.format,
         mask: screen.mask,
-    });
-    set_tsc_hz(crate::cpu::info().tsc_hz);
-    let cursor_x = (screen.width as i32 / 2 - 6).max(0);
-    let cursor_y = (screen.height as i32 / 2 - 9).max(0);
+    };
+    *state() = init_compositor(target, screen.width as i32, screen.height as i32);
+    state().is_some()
+}
+
+fn init_compositor(target: Framebuffer, width: i32, height: i32) -> Option<Compositor> {
+    let Some(mut compositor) = Compositor::new(width, height, SHELL_BACKGROUND) else {
+        set_error("back buffer allocation refused");
+        return None;
+    };
+    compositor.attach(target);
+    let cursor_x = (width / 2 - 6).max(0);
+    let cursor_y = (height / 2 - 9).max(0);
     if compositor.add_cursor(cursor_x, cursor_y).is_none() {
         set_error("cursor surface not allocated");
-        return false;
+        return None;
     }
-    *state() = Some(compositor);
     set_error("ok");
-    true
+    Some(compositor)
 }
 
 fn set_error(message: &'static str) {
@@ -585,7 +595,7 @@ struct NativeState {
     /// True once output 0 was switched through the bochs VBE registers, so
     /// its scanout target is the native BAR0 geometry instead of firmware GOP.
     primary_native: bool,
-    gop: Framebuffer,
+    primary_target: Framebuffer,
     poll_tick: u64,
     probe_fail_logged: bool,
 }
@@ -616,13 +626,13 @@ fn push_scanouts(host: &AppHost) -> Option<alloc::vec::Vec<Scanout>> {
     for wm_output in host.wm.outputs() {
         let Some(entry) = state.set.get(wm_output.id) else { return None; };
         let target = if wm_output.id == 0 && !state.primary_native {
-            state.gop
+            state.primary_target
         } else {
             let device = state.devices.iter()
                 .find(|device| device.online && device.output == Some(wm_output.id));
             match device {
                 Some(device) => device.device.framebuffer(entry.mode)?,
-                None if wm_output.id == 0 => state.gop,
+                None if wm_output.id == 0 => state.primary_target,
                 None => return None,
             }
         };
@@ -647,24 +657,26 @@ fn configure_scanouts(host: &AppHost, compositor: &mut Compositor) -> bool {
     true
 }
 
-/// Install every native output discovered at boot. Output 0 is the firmware
-/// GOP surface, optionally adopted by the bochs driver when the GOP scanout is
-/// that device's VRAM. Independent bochs outputs are programmed and added to
+/// Register the primary scanout and install independent bochs outputs.
+/// The bochs driver can adopt a GOP scanout backed by its VRAM. Other bochs
+/// devices are programmed and added to
 /// the window manager and the compositor canvas.
 pub fn init_native(host: &mut AppHost, compositor: &mut Compositor) -> bool {
     if native().is_some() {
         return true;
     }
     let screen = splash::info();
-    let gop = Framebuffer {
-        base: screen.base,
-        stride: screen.stride as i32,
-        format: screen.format,
-        mask: screen.mask,
+    let Some(primary_target) = compositor.target() else {
+        return false;
     };
-    let gop_mode = Mode::new(screen.width as i32, screen.height as i32);
+    let primary_kind = if virtio_gpu::target().is_some_and(|(target, _, _)| target.base == primary_target.base) {
+        OutputKind::VirtioGpu
+    } else {
+        OutputKind::Gop
+    };
+    let primary_mode = Mode::new(compositor.width(), compositor.height());
     let mut set = OutputSet::new();
-    let Some(primary) = set.add(OutputKind::Gop, gop_mode) else {
+    let Some(primary) = set.add(primary_kind, primary_mode) else {
         return false;
     };
     let mut devices = Vec::new();
@@ -672,14 +684,14 @@ pub fn init_native(host: &mut AppHost, compositor: &mut Compositor) -> bool {
     for mut device in opened {
         let base = device.vram_base;
         let end = base.saturating_add(device.info.vram_bytes);
-        let is_primary = screen.base >= base && screen.base < end;
+        let is_primary = primary_kind == OutputKind::Gop && screen.base >= base && screen.base < end;
         if is_primary {
             crate::kprintln!(
                 "[ gfx ] output     id {} {} {}x{} | driver bochs-display (GOP) | vram {} KiB | primary",
                 primary,
                 OutputKind::Gop.name(),
-                gop_mode.width,
-                gop_mode.height,
+                primary_mode.width,
+                primary_mode.height,
                 device.info.vram_bytes / 1024
             );
             devices.push(NativeOutputDevice {
@@ -749,13 +761,13 @@ pub fn init_native(host: &mut AppHost, compositor: &mut Compositor) -> bool {
         set,
         devices,
         primary_native: false,
-        gop,
+        primary_target,
         poll_tick: crate::interrupts::ticks(),
         probe_fail_logged: false,
     });
     if native().as_ref().is_some_and(|state| state.set.online_count() > 1)
         && !configure_scanouts(host, compositor) {
-        crate::kprintln!("[ gfx ] output     keeping the single GOP scanout after a configuration failure");
+        crate::kprintln!("[ gfx ] output     keeping the single primary scanout after a configuration failure");
     }
     crate::kprintln!(
         "[ gfx ] output     {} output(s) online | canvas {}x{}",
@@ -1020,7 +1032,9 @@ pub fn output_info(sink: &mut dyn core::fmt::Write) -> core::fmt::Result {
     };
     let mut count = 0;
     for entry in state.set.entries() {
-        let driver = if entry.kind == OutputKind::Gop {
+        let driver = if entry.kind == OutputKind::VirtioGpu {
+            "virtio-gpu"
+        } else if entry.kind == OutputKind::Gop {
             let adopted = state.devices.iter()
                 .any(|device| device.output == Some(entry.id));
             if state.primary_native {

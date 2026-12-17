@@ -541,9 +541,8 @@ else
     FAILED_HOST=1
 fi
 
-# P8 host tests: independent output sets and layout, HID report decoding with
-# the multi-touch swipe state machine, and USB hotplug classification.
-for name in output multitouch usb_hotplug smp; do
+# Host tests for scanout, output layout, input and CPU discovery.
+for name in output virtio_gpu multitouch usb_hotplug smp; do
     HOST_LOG="$ROOT/build/$name-host.log"
     echo "[test] $name host test"
     if "$RUSTC" --edition 2021 --test "$ROOT/tests/$name.rs" -o "$ROOT/build/${name}_test" \

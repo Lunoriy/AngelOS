@@ -702,6 +702,7 @@ fn execute(text: &str) {
         "usbdev" => command_usbdev(args),
         "mount" => command_mount(args),
         "nvme" => command_nvme(args),
+        "gpu" => { let _ = crate::gfx::virtio_gpu::info(&mut crate::gfx::shell::Console); }
         "pci" => command_pci(args),
         "ahci" => command_ahci(args),
         "gpt" => command_gpt(args),

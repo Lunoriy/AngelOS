@@ -497,7 +497,17 @@ const MAX_MMIO_PAGES: usize = 1 << 16;
 /// Identity-map a device MMIO window: writable, non-executable and uncached
 /// (`PCD`/`PWT`). Used for LAPIC, IOAPIC and HPET registers.
 pub fn map_mmio(pa: u64, bytes: usize) -> bool {
-    if pa % PAGE != 0 || bytes == 0 {
+    map_mmio_range(pa, pa, bytes, false)
+}
+
+/// Map a device window at an unused address shared by user roots. Use this
+/// before creating processes, so each copy of the kernel PDPT sees the mapping.
+pub fn map_boot_mmio(va: u64, pa: u64, bytes: usize) -> bool {
+    map_mmio_range(va, pa, bytes, true)
+}
+
+fn map_mmio_range(va: u64, pa: u64, bytes: usize, shared: bool) -> bool {
+    if va % PAGE != 0 || pa % PAGE != 0 || bytes == 0 {
         return false;
     }
     let Some(rounded) = bytes.checked_add(PAGE as usize - 1) else {
@@ -507,14 +517,29 @@ pub fn map_mmio(pa: u64, bytes: usize) -> bool {
     if pages > MAX_MMIO_PAGES {
         return false;
     }
+    let span = pages as u64 * PAGE;
+    if pa.checked_add(span - PAGE).is_none_or(|last| last & !ADDR_MASK != 0) {
+        return false;
+    }
+    if shared {
+        if va.checked_add(span).is_none_or(|end| end > IDENTITY_LIMIT) {
+            return false;
+        }
+        for index in 0..pages {
+            if unsafe { leaf(va + index as u64 * PAGE) }.is_some() {
+                return false;
+            }
+        }
+    }
     for index in 0..pages {
-        let address = pa + index as u64 * PAGE;
+        let offset = index as u64 * PAGE;
+        let address = va + offset;
         let slot = match unsafe { walk(address, true) } {
             Some(slot) => slot,
             None => return false,
         };
         let flags = PRESENT | WRITE | NX | PWT | PCD;
-        unsafe { core::ptr::write_volatile(slot, address | flags) };
+        unsafe { core::ptr::write_volatile(slot, (pa + offset) | flags) };
         unsafe { asm!("invlpg [{}]", in(reg) address, options(nostack, preserves_flags)) };
     }
     true

@@ -25,7 +25,6 @@ impl fmt::Write for Console {
 /// surface count, cursor position and the measured time of the first
 /// compose in microseconds.
 pub fn boot_line(sink: &mut dyn fmt::Write) -> fmt::Result {
-    let screen = crate::splash::info();
     let Some(compositor) = platform::compositor() else {
         return writeln!(
             sink,
@@ -37,8 +36,8 @@ pub fn boot_line(sink: &mut dyn fmt::Write) -> fmt::Result {
     writeln!(
         sink,
         "[ gfx ] compositor  back buffer {}x{} | {} KiB | {} surfaces | cursor {},{} | first compose {} us | damage tracking on | present: damaged rectangles only",
-        screen.width,
-        screen.height,
+        compositor.width(),
+        compositor.height(),
         compositor.back_buffer_bytes() / 1024,
         compositor.surfaces().len(),
         cursor_x,

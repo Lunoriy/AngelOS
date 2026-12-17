@@ -82,12 +82,14 @@ impl Mode {
 pub enum OutputKind {
     Gop,
     BochsDisplay,
+    VirtioGpu,
 }
 
 impl OutputKind {
     pub fn name(self) -> &'static str {
         match self {
             OutputKind::Gop => "GOP",
+            OutputKind::VirtioGpu => "virtio-gpu",
             OutputKind::BochsDisplay => "bochs-display",
         }
     }

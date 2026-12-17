@@ -798,3 +798,42 @@ fn two_independent_outputs_receive_only_their_own_region() {
         target: o.target,
     }).collect::<Vec<_>>()));
 }
+
+#[test]
+fn flushes_only_the_damaged_region_in_output_coordinates() {
+    use std::sync::Mutex;
+    static FLUSHED: Mutex<Vec<Rect>> = Mutex::new(Vec::new());
+    fn record(rect: Rect) {
+        FLUSHED.lock().unwrap().push(rect);
+    }
+
+    let mut left = [0u32; 16 * 16];
+    let mut right = [0u32; 16 * 16];
+    let target = |pixels: &mut [u32]| gfx::Framebuffer {
+        base: pixels.as_mut_ptr() as u64,
+        stride: 16,
+        format: 1,
+        mask: [0; 3],
+    };
+    let left_target = target(&mut left);
+    let right_target = target(&mut right);
+    let mut compositor = gfx::Compositor::new(32, 16, 0xff01_0101).unwrap();
+    assert!(compositor.configure_outputs(&[
+        gfx::Scanout { rect: Rect::new(0, 0, 16, 16), target: left_target },
+        gfx::Scanout { rect: Rect::new(16, 0, 16, 16), target: right_target },
+    ]));
+    compositor.set_scanout_flush(right_target, record);
+    compositor.frame();
+    compositor.frame();
+    assert_eq!(*FLUSHED.lock().unwrap(), [Rect::new(0, 0, 16, 16)]);
+
+    let id = compositor.add_surface(5, 3).unwrap();
+    let surface = compositor.surface_mut(id).unwrap();
+    surface.x = 14;
+    surface.y = 5;
+    surface.fill_rect(Rect::new(0, 0, 5, 3), 0xffab_cdef);
+    compositor.frame();
+    assert_eq!(*FLUSHED.lock().unwrap(), [Rect::new(0, 0, 16, 16), Rect::new(0, 5, 3, 3)]);
+    assert_eq!(left[5 * 16 + 14], 0xffab_cdef);
+    assert_eq!(right[5 * 16 + 2], 0xffab_cdef);
+}

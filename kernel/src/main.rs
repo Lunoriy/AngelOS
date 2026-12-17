@@ -420,18 +420,6 @@ fn kernel_main() -> usize {
         heap_stats.slab_pages
     );
 
-    // Graphics: the compositor takes the framebuffer once the heap can hold the
-    // back buffer. A refused allocation is logged and the boot continues on the
-    // direct console.
-    if gfx::platform::init() {
-        let _ = gfx::shell::boot_line(&mut gfx::shell::Console);
-    } else {
-        kprintln!(
-            "[ gfx ] error        compositor unavailable: {} | console stays direct",
-            gfx::platform::last_error()
-        );
-    }
-
     if acpi::init() {
         let acpi = acpi::info();
         kprintln!(
@@ -482,6 +470,19 @@ fn kernel_main() -> usize {
     }
     if pci.truncated {
         kprintln!("[ pci ] warning    device table truncated at {} entries", pci::MAX_DEVICES);
+    }
+
+    gfx::virtio_gpu::init();
+    // Graphics: the compositor takes the framebuffer once the heap can hold the
+    // back buffer. A refused allocation is logged and the boot continues on the
+    // direct console.
+    if gfx::platform::init() {
+        let _ = gfx::shell::boot_line(&mut gfx::shell::Console);
+    } else {
+        kprintln!(
+            "[ gfx ] error        compositor unavailable: {} | console stays direct",
+            gfx::platform::last_error()
+        );
     }
 
     // A single-sector path is the prerequisite for the GPT parser and the store. A
