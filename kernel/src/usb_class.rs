@@ -1,7 +1,8 @@
 //! ANGEL USB CLASS — descriptor parsing and the class decision per device.
 //!
 //! A configuration descriptor is walked once and turned into one
-//! [`DeviceClass`]: a HID boot keyboard, a HID boot mouse, a mass-storage
+//! [`DeviceClass`]: a HID boot keyboard, a HID boot mouse, a HID report-protocol
+//! pointer or touch digitizer (subclass 1, protocol 0), a mass-storage
 //! interface with class 8, subclass 6, protocol 0x50, or unsupported. The
 //! driver serves one interface per root port. HID wins when a composite device
 //! carries both, and a storage interface is never treated as HID.
@@ -18,6 +19,8 @@ pub struct HidInterface {
     pub endpoint: u8,
     pub max_packet: u16,
     pub interval: u8,
+    /// wDescriptorLength of the HID class descriptor (report descriptor size).
+    pub report_length: u16,
 }
 
 impl HidInterface {
@@ -28,6 +31,7 @@ impl HidInterface {
         endpoint: 0,
         max_packet: 0,
         interval: 0,
+        report_length: 0,
     };
 }
 
@@ -36,6 +40,7 @@ impl HidInterface {
 pub enum Role {
     Keyboard,
     Mouse,
+    Report,
 }
 
 /// Walk a configuration descriptor for a HID boot interface.
@@ -47,10 +52,13 @@ pub enum Role {
 pub fn scan_configuration(bytes: &[u8]) -> Option<(HidInterface, Role)> {
     let mut config_value = 0u8;
     let mut current: Option<(u8, u8, u8)> = None; // number, subclass bits, protocol
+    let mut current_report_length = 0u16;
     let mut keyboard = HidInterface::EMPTY;
     let mut mouse = HidInterface::EMPTY;
+    let mut report = HidInterface::EMPTY;
     let mut found_keyboard = false;
     let mut found_mouse = false;
+    let mut found_report = false;
     let mut offset = 0usize;
     while offset + 2 <= bytes.len() {
         let length = bytes[offset] as usize;
@@ -65,11 +73,18 @@ pub fn scan_configuration(bytes: &[u8]) -> Option<(HidInterface, Role)> {
                 let class = bytes[offset + 5];
                 let subclass = bytes[offset + 6];
                 let protocol = bytes[offset + 7];
+                current_report_length = 0;
                 current = if class == 0x03 {
                     Some((number, subclass, protocol))
                 } else {
                     None
                 };
+            }
+            0x21 if length >= 9 => {
+                if current.is_some() {
+                    current_report_length =
+                        (bytes[offset + 7] as u16) | ((bytes[offset + 8] as u16) << 8);
+                }
             }
             5 if length >= 7 => {
                 if let Some((number, subclass, protocol)) = current {
@@ -84,6 +99,7 @@ pub fn scan_configuration(bytes: &[u8]) -> Option<(HidInterface, Role)> {
                             max_packet: (bytes[offset + 4] as u16)
                                 | ((bytes[offset + 5] as u16) << 8),
                             interval: bytes[offset + 6],
+                            report_length: current_report_length,
                         };
                         if subclass == 0x01 && protocol == 0x01 && !found_keyboard {
                             keyboard = entry;
@@ -91,6 +107,9 @@ pub fn scan_configuration(bytes: &[u8]) -> Option<(HidInterface, Role)> {
                         } else if subclass == 0x01 && protocol == 0x02 && !found_mouse {
                             mouse = entry;
                             found_mouse = true;
+                        } else if (subclass == 0x01 || subclass == 0x00) && protocol == 0x00 && !found_report {
+                            report = entry;
+                            found_report = true;
                         }
                     }
                 }
@@ -103,6 +122,8 @@ pub fn scan_configuration(bytes: &[u8]) -> Option<(HidInterface, Role)> {
         Some((keyboard, Role::Keyboard))
     } else if found_mouse {
         Some((mouse, Role::Mouse))
+    } else if found_report {
+        Some((report, Role::Report))
     } else {
         None
     }
@@ -212,6 +233,7 @@ pub fn scan_storage(bytes: &[u8]) -> Option<MscInterface> {
 pub enum DeviceClass {
     Keyboard(HidInterface),
     Mouse(HidInterface),
+    Report(HidInterface),
     Storage(MscInterface),
     Unsupported,
 }
@@ -225,6 +247,7 @@ pub fn classify(bytes: &[u8]) -> DeviceClass {
         return match role {
             Role::Keyboard => DeviceClass::Keyboard(interface),
             Role::Mouse => DeviceClass::Mouse(interface),
+            Role::Report => DeviceClass::Report(interface),
         };
     }
     match scan_storage(bytes) {

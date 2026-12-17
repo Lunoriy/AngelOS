@@ -736,3 +736,85 @@ impl Pointer {
         self.events
     }
 }
+
+
+// ---------------------------------------------------------------------------
+// HID report protocol absolute pointer
+// ---------------------------------------------------------------------------
+
+/// One absolute pointer report: tablet coordinates in `x_min..=x_max` and
+/// `y_min..=y_max`, plus the button bits. The desktop maps them onto the
+/// active output without a relative delta guess.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct AbsPointer {
+    pub buttons: u8,
+    pub x: i32,
+    pub y: i32,
+    pub x_min: i32,
+    pub x_max: i32,
+    pub y_min: i32,
+    pub y_max: i32,
+}
+
+impl AbsPointer {
+    pub const NONE: AbsPointer = AbsPointer {
+        buttons: 0,
+        x: 0,
+        y: 0,
+        x_min: 0,
+        x_max: 0,
+        y_min: 0,
+        y_max: 0,
+    };
+}
+
+/// Short ring of absolute pointer reports, matching `MouseQueue` so a burst
+/// survives until the next input poll. A full ring drops the newest report.
+#[derive(Clone, Copy)]
+pub struct AbsQueue {
+    events: [AbsPointer; 8],
+    head: u8,
+    len: u8,
+    drops: u32,
+}
+
+impl AbsQueue {
+    pub const fn new() -> AbsQueue {
+        AbsQueue {
+            events: [AbsPointer::NONE; 8],
+            head: 0,
+            len: 0,
+            drops: 0,
+        }
+    }
+
+    pub fn push(&mut self, event: AbsPointer) -> bool {
+        if self.len as usize == self.events.len() {
+            self.drops += 1;
+            return false;
+        }
+        let tail = (self.head as usize + self.len as usize) % self.events.len();
+        self.events[tail] = event;
+        self.len += 1;
+        true
+    }
+
+    pub fn pop(&mut self) -> Option<AbsPointer> {
+        if self.len == 0 {
+            return None;
+        }
+        let event = self.events[self.head as usize];
+        self.head = (self.head + 1) % self.events.len() as u8;
+        self.len -= 1;
+        Some(event)
+    }
+
+    pub fn clear(&mut self) {
+        self.head = 0;
+        self.len = 0;
+    }
+
+    pub fn drops(&self) -> u32 {
+        self.drops
+    }
+}

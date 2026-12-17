@@ -631,13 +631,14 @@ fn arm_endpoint(ctl: &mut Controller, device: usize) {
     }
     let report = ctl.report_index[index] % REPORT_BUFFERS as u8;
     ctl.armed_report[index] = report;
+    let slot_len = ctl.report_bytes[index].clamp(1, REPORT_STRIDE as u16) as u32;
     let buffer =
-        device_page(ptr::addr_of_mut!(REPORTS), index) + report as u64 * REPORT_BYTES as u64;
+        device_page(ptr::addr_of_mut!(REPORTS), index) + report as u64 * REPORT_STRIDE as u64;
     ctl.queue_report(
         index,
         Trb {
             param: buffer,
-            status: REPORT_BYTES as u32,
+            status: slot_len,
             control: TRB_IOC | TRB_ISP | (TRB_NORMAL << TRB_TYPE_SHIFT),
         },
     );

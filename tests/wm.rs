@@ -351,3 +351,171 @@ fn floating_terminal_keeps_work_area_margins_and_glass_layer() {
     assert_eq!(layer.blur_radius, 24);
     assert_eq!(host.route(&mut compositor, InputEvent::Key).unwrap().unwrap().id, terminal);
 }
+
+#[test]
+fn independent_outputs_keep_workspaces_and_pointer_selects_active() {
+    let mut wm = WindowManager::new(1280, 800).unwrap();
+    wm.add_output(1, Rect::new(1280, 0, 1024, 768)).unwrap();
+    assert_eq!(wm.add_output(1, Rect::new(0, 0, 100, 100)), Err(WmError::InvalidOutput));
+    let left = wm.open_tiled(tile_min(), None).unwrap();
+    wm.switch_workspace(2).unwrap();
+    let left_two = wm.open_tiled(tile_min(), None).unwrap();
+    assert_eq!(wm.layout().unwrap().rect(left), None);
+    assert_eq!(wm.layout().unwrap().rect(left_two), Some(Rect::new(0, 32, 1280, 768)));
+
+    // A pointer click on the second output makes it active and leaves the
+    // first output's active workspace untouched.
+    assert_eq!(wm.click(1500, 100).unwrap(), None);
+    assert_eq!(wm.active_output(), 1);
+    assert_eq!(wm.active_workspace(), 1);
+    let right = wm.open_tiled(tile_min(), None).unwrap();
+    assert_eq!(wm.layout().unwrap().rect(right), Some(Rect::new(1280, 32, 1024, 736)));
+    assert_eq!(wm.output_layout(1).unwrap().output, 1);
+    assert_eq!(wm.window_output(right), Some(1));
+    assert_eq!(wm.visible_rect(right), Some(Rect::new(1280, 32, 1024, 736)));
+    wm.switch_workspace(2).unwrap();
+    assert_eq!(wm.focused(), None);
+    assert_eq!(wm.visible_rect(right), None);
+    wm.switch_workspace(1).unwrap();
+    assert_eq!(wm.focused(), Some(right));
+    assert_eq!(wm.cycle_output(true), None);
+    assert_eq!(wm.cycle_output(false), Some(0));
+    assert_eq!(wm.active_workspace(), 2);
+    assert_eq!(wm.focused(), Some(left_two));
+    assert_eq!(wm.click(100, 100).unwrap(), Some(left_two));
+    let layout = wm.layout().unwrap();
+    assert_partition(&layout);
+}
+
+#[test]
+fn output_disconnect_migrates_every_workspace_clamps_floats_and_keeps_focus() {
+    let mut wm = WindowManager::new(1280, 800).unwrap();
+    wm.add_output(1, Rect::new(1280, 0, 1024, 768)).unwrap();
+    let kept = wm.open_tiled(tile_min(), None).unwrap();
+    wm.set_active_output(1).unwrap();
+    let a = wm.open_tiled(tile_min(), None).unwrap();
+    let b = wm.open_tiled(tile_min(), Some(Axis::LeftRight)).unwrap();
+    let floating = wm.open_float(Rect::new(1700, 400, 480, 400), MIN_FLOAT).unwrap();
+    wm.move_to_workspace(a, 2).unwrap();
+    wm.switch_workspace(2).unwrap();
+    let g = wm.open_float(Rect::new(1900, 500, 400, 300), MIN_FLOAT).unwrap();
+    wm.switch_workspace(1).unwrap();
+    let before_ids = wm.ids();
+    assert_eq!(wm.focused(), Some(floating));
+
+    wm.remove_output(1).unwrap();
+    assert_eq!(wm.outputs().len(), 1);
+    assert_eq!(wm.active_output(), 0);
+    // The output that stayed keeps its own focus; the migrated windows are
+    // all present, none dropped.
+    assert_eq!(wm.focused(), Some(kept));
+    let mut after_ids = wm.ids();
+    let mut before_sorted = before_ids.clone();
+    let mut after_sorted = after_ids.clone();
+    before_sorted.sort();
+    after_sorted.sort();
+    assert_eq!(after_sorted, before_sorted);
+    assert!(!after_ids.is_empty());
+    after_ids.clear();
+
+    let work = wm.work_area();
+    let layout = wm.layout().unwrap();
+    let order: Vec<WindowId> = layout.tiles.iter().map(|tile| tile.id).collect();
+    assert_eq!(order, vec![kept, b]);
+    let float_rect = layout.rect(floating).unwrap();
+    assert!(work.contains_rect(&float_rect), "float must be clamped into the remaining work area");
+    assert_eq!(float_rect.width, 480);
+    wm.switch_workspace(2).unwrap();
+    let layout_two = wm.layout().unwrap();
+    assert_eq!(layout_two.tiles.iter().map(|tile| tile.id).collect::<Vec<_>>(), vec![a]);
+    let g_rect = layout_two.rect(g).unwrap();
+    assert!(wm.work_area().contains_rect(&g_rect));
+    assert_eq!(wm.remove_output(0), Err(WmError::InvalidOutput));
+
+    // Reconnecting an output restores it without stealing the active output.
+    wm.add_output(2, Rect::new(1280, 0, 1024, 768)).unwrap();
+    assert_eq!(wm.active_output(), 0);
+    assert_eq!(wm.active_workspace(), 2);
+    assert_eq!(wm.focused(), Some(g));
+    wm.set_active_output(2).unwrap();
+    assert_eq!(wm.focused(), None);
+    let fresh = wm.open_tiled(tile_min(), None).unwrap();
+    assert_eq!(wm.layout().unwrap().rect(fresh), Some(Rect::new(1280, 32, 1024, 736)));
+    wm.remove_output(2).unwrap();
+    assert_eq!(wm.focused(), Some(g));
+}
+
+#[test]
+fn app_host_syncs_canvas_bars_and_surfaces_for_two_outputs() {
+    let mut compositor = gfx::Compositor::new(1280, 800, gfx::BACKGROUND).unwrap();
+    let mut host = AppHost::new(&mut compositor).unwrap();
+    let left = host.open_tiled(&mut compositor, AppKind::Terminal, tile_min(), None).unwrap();
+    host.add_output(&mut compositor, 1, Rect::new(1280, 0, 1024, 768)).unwrap();
+    assert_eq!(compositor.width(), 2304);
+    assert_eq!(compositor.height(), 800);
+    let ui = host.ui.surface();
+    assert_eq!(compositor.surface(ui).unwrap().width, 2304);
+    // Both output bars are painted, and the second one starts at x=1280.
+    host.draw(&mut compositor, |_, _, rect, _, surface| {
+        surface.fill_rect(Rect::new(0, 0, rect.width, rect.height), 0xFF20_2020);
+    });
+    compositor.compose();
+    assert_eq!(compositor.back_pixel(8, 30), Some(gfx::tokens::FOCUS));
+    assert_eq!(compositor.back_pixel(1280 + 8, 30), Some(gfx::tokens::FOCUS));
+    assert_eq!(compositor.back_pixel(1300, 200), Some(gfx::BACKGROUND));
+
+    // Clicking the second output switches active output; the new window is
+    // created there while the left window stays on the left.
+    assert!(host.route(&mut compositor, InputEvent::PointerPress { x: 1500, y: 100 }).unwrap().is_none());
+    assert_eq!(host.wm.active_output(), 1);
+    let right = host.open_tiled(&mut compositor, AppKind::Files, tile_min(), None).unwrap();
+    assert_eq!(host.wm.visible_rect(right), Some(Rect::new(1280, 32, 1024, 736)));
+    assert_eq!(host.wm.visible_rect(left), Some(Rect::new(0, 32, 1280, 768)));
+    host.draw(&mut compositor, |kind, _, rect, _, surface| {
+        let ink = if kind == AppKind::Terminal { 0xFF20_2020 } else { 0xFF60_6060 };
+        surface.fill_rect(Rect::new(0, 0, rect.width, rect.height), ink);
+    });
+    assert!(compositor.compose() > 0);
+    assert_eq!(compositor.back_pixel(100, 200), Some(0xFF20_2020));
+    assert_eq!(compositor.back_pixel(1500, 200), Some(0xFF60_6060));
+
+    // Disconnecting the second output migrates its window and shrinks the
+    // canvas back to the remaining output.
+    host.remove_output(&mut compositor, 1).unwrap();
+    assert_eq!(compositor.width(), 1280);
+    assert_eq!(compositor.height(), 800);
+    assert_eq!(host.wm.active_output(), 0);
+    assert!(host.wm.visible_rect(right).is_some());
+    host.draw(&mut compositor, |_, _, rect, _, surface| {
+        surface.fill_rect(Rect::new(0, 0, rect.width, rect.height), 0xFF40_4040);
+    });
+    assert!(compositor.compose() > 0);
+    assert_eq!(compositor.back_pixel(100, 200), Some(0xFF40_4040));
+    for y in 0..800 {
+        for x in 0..1280 {
+            let pixel = compositor.back_pixel(x, y).unwrap();
+            assert_eq!((pixel >> 16) & 255, (pixel >> 8) & 255);
+            assert_eq!((pixel >> 8) & 255, pixel & 255);
+        }
+    }
+}
+
+#[test]
+fn output_rect_move_and_mode_change_keep_floats_inside_their_output() {
+    let mut wm = WindowManager::new(1024, 768).unwrap();
+    wm.add_output(1, Rect::new(1024, 0, 1024, 768)).unwrap();
+    wm.set_active_output(1).unwrap();
+    let tile = wm.open_tiled(tile_min(), None).unwrap();
+    let floating = wm.open_float(Rect::new(1600, 300, 400, 300), MIN_FLOAT).unwrap();
+    assert_eq!(wm.visible_rect(tile), Some(Rect::new(1024, 32, 1024, 736)));
+    assert_eq!(wm.visible_rect(floating), Some(Rect::new(1600, 300, 400, 300)));
+    // Grow the second output to 1280x800 and move it to the origin.
+    wm.set_output_rect(1, Rect::new(0, 0, 1280, 800)).unwrap();
+    assert_eq!(wm.visible_rect(tile), Some(Rect::new(0, 32, 1280, 768)));
+    let rect = wm.visible_rect(floating).unwrap();
+    assert!(wm.work_area().contains_rect(&rect));
+    // A shrink that cannot fit the float is refused without touching state.
+    let before = wm.clone();
+    assert_eq!(wm.set_output_rect(1, Rect::new(0, 0, 200, 180)), Err(WmError::NoSpace));
+    assert_eq!(wm, before);
+}

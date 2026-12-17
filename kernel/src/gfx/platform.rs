@@ -214,6 +214,21 @@ pub fn cursor() -> Option<(i32, i32)> {
     compositor().map(|compositor| compositor.cursor())
 }
 
+/// Logical output dimensions of the compositor, or `None` before init.
+pub fn screen_bounds() -> Option<(i32, i32)> {
+    compositor().map(|compositor| {
+        let bounds = compositor.bounds();
+        (bounds.width, bounds.height)
+    })
+}
+
+/// Place the cursor at an absolute screen position, for an absolute tablet or
+/// report-protocol pointer. The compositor still clamps to the screen.
+pub fn place_cursor(x: i32, y: i32) -> Option<(Rect, i64, i64)> {
+    let (cx, cy) = cursor()?;
+    move_cursor(x - cx, y - cy)
+}
+
 /// Rows of the 5x7 title font. Only the characters the title needs are here;
 /// anything else draws nothing, which is the same rule the console font uses.
 fn glyph_rows(byte: u8) -> Option<[u8; 7]> {
@@ -543,4 +558,506 @@ pub fn open_demo_window(index: u32) -> Option<u32> {
         _ => "Window",
     };
     window_open(title, Rect::new(x, y, width, height))
+}
+
+// ---------------------------------------------------------------------------
+// Native outputs
+// ---------------------------------------------------------------------------
+
+use alloc::vec::Vec;
+
+use super::bochs::{self, BochsDevice};
+use super::output::{self, Mode, OutputKind, OutputSet};
+use super::wm::AppHost;
+use crate::pci;
+
+const HOTPLUG_POLL_TICKS: u64 = 25;
+
+struct NativeOutputDevice {
+    device: BochsDevice,
+    output: Option<u8>,
+    online: bool,
+}
+
+struct NativeState {
+    set: OutputSet,
+    devices: Vec<NativeOutputDevice>,
+    /// True once output 0 was switched through the bochs VBE registers, so
+    /// its scanout target is the native BAR0 geometry instead of firmware GOP.
+    primary_native: bool,
+    gop: Framebuffer,
+    poll_tick: u64,
+    probe_fail_logged: bool,
+}
+
+static mut NATIVE: Option<NativeState> = None;
+
+fn native() -> &'static mut Option<NativeState> {
+    // SAFETY: single writer, the boot/shell thread, like the compositor state.
+    unsafe { &mut *core::ptr::addr_of_mut!(NATIVE) }
+}
+
+fn mode_error(error: output::BochsError) -> &'static str {
+    match error {
+        output::BochsError::Unmapped => "PCI BAR is not mapped",
+        output::BochsError::BadQext => "bochs QEXT window did not answer",
+        output::BochsError::BadByteOrder => "bochs QEXT byte order write failed",
+        output::BochsError::NoVbe => "bochs VBE interface did not answer",
+        output::BochsError::NoMode => "no mode fits the video memory",
+        output::BochsError::ModeTooLarge => "mode is outside the supported range",
+        output::BochsError::ModeOutsideVram => "mode does not fit the video memory",
+        output::BochsError::Readback => "mode readback did not match",
+    }
+}
+
+fn push_scanouts(host: &AppHost) -> Option<alloc::vec::Vec<Scanout>> {
+    let state = native().as_ref()?;
+    let mut scanouts = Vec::new();
+    for wm_output in host.wm.outputs() {
+        let Some(entry) = state.set.get(wm_output.id) else { return None; };
+        let target = if wm_output.id == 0 && !state.primary_native {
+            state.gop
+        } else {
+            let device = state.devices.iter()
+                .find(|device| device.online && device.output == Some(wm_output.id));
+            match device {
+                Some(device) => device.device.framebuffer(entry.mode)?,
+                None if wm_output.id == 0 => state.gop,
+                None => return None,
+            }
+        };
+        scanouts.push(Scanout { rect: wm_output.rect, target });
+    }
+    Some(scanouts)
+}
+
+fn configure_scanouts(host: &AppHost, compositor: &mut Compositor) -> bool {
+    let Some(scanouts) = push_scanouts(host) else {
+        return false;
+    };
+    if !compositor.configure_outputs(&scanouts) {
+        crate::kprintln!(
+            "[ gfx ] output     scanout configuration failed ({} outputs, canvas {}x{})",
+            scanouts.len(),
+            compositor.width(),
+            compositor.height()
+        );
+        return false;
+    }
+    true
+}
+
+/// Install every native output discovered at boot. Output 0 is the firmware
+/// GOP surface, optionally adopted by the bochs driver when the GOP scanout is
+/// that device's VRAM. Independent bochs outputs are programmed and added to
+/// the window manager and the compositor canvas.
+pub fn init_native(host: &mut AppHost, compositor: &mut Compositor) -> bool {
+    if native().is_some() {
+        return true;
+    }
+    let screen = splash::info();
+    let gop = Framebuffer {
+        base: screen.base,
+        stride: screen.stride as i32,
+        format: screen.format,
+        mask: screen.mask,
+    };
+    let gop_mode = Mode::new(screen.width as i32, screen.height as i32);
+    let mut set = OutputSet::new();
+    let Some(primary) = set.add(OutputKind::Gop, gop_mode) else {
+        return false;
+    };
+    let mut devices = Vec::new();
+    let opened = bochs::open_all();
+    for mut device in opened {
+        let base = device.vram_base;
+        let end = base.saturating_add(device.info.vram_bytes);
+        let is_primary = screen.base >= base && screen.base < end;
+        if is_primary {
+            crate::kprintln!(
+                "[ gfx ] output     id {} {} {}x{} | driver bochs-display (GOP) | vram {} KiB | primary",
+                primary,
+                OutputKind::Gop.name(),
+                gop_mode.width,
+                gop_mode.height,
+                device.info.vram_bytes / 1024
+            );
+            devices.push(NativeOutputDevice {
+                device,
+                output: Some(primary),
+                online: true,
+            });
+            continue;
+        }
+        let mode = match output::select_mode(None, &device.info) {
+            Ok(mode) => mode,
+            Err(error) => {
+                crate::kprintln!(
+                    "[ gfx ] output     skip bochs-display {:02x}:{:02x}.{}: {}",
+                    device.pci.bus,
+                    device.pci.device,
+                    device.pci.function,
+                    mode_error(error)
+                );
+                continue;
+            }
+        };
+        if let Err(error) = output::set_bochs_mode(&mut device.bus, mode, device.info.vram_bytes) {
+            crate::kprintln!(
+                "[ gfx ] output     skip bochs-display {:02x}:{:02x}.{}: {}",
+                device.pci.bus,
+                device.pci.device,
+                device.pci.function,
+                mode_error(error)
+            );
+            continue;
+        }
+        let Some(id) = set.add(OutputKind::BochsDisplay, mode) else {
+            crate::kprintln!("[ gfx ] output     skip bochs-display: output limit reached");
+            continue;
+        };
+        let rect = set.get(id).map(|entry| entry.rect)
+            .unwrap_or(Rect::new(0, 0, mode.width, mode.height));
+        if host.add_output(compositor, id, rect).is_err() {
+            set.disconnect(id);
+            crate::kprintln!(
+                "[ gfx ] output     skip bochs-display {:02x}:{:02x}.{}: window manager refused the output",
+                device.pci.bus,
+                device.pci.device,
+                device.pci.function
+            );
+            continue;
+        }
+        crate::kprintln!(
+            "[ gfx ] output     id {} {} {}x{} at {},{} | vram {} KiB | mode set",
+            id,
+            OutputKind::BochsDisplay.name(),
+            mode.width,
+            mode.height,
+            rect.x,
+            rect.y,
+            device.info.vram_bytes / 1024
+        );
+        devices.push(NativeOutputDevice {
+            device,
+            output: Some(id),
+            online: true,
+        });
+    }
+    let output_count = set.online_count();
+    *native() = Some(NativeState {
+        set,
+        devices,
+        primary_native: false,
+        gop,
+        poll_tick: crate::interrupts::ticks(),
+        probe_fail_logged: false,
+    });
+    if native().as_ref().is_some_and(|state| state.set.online_count() > 1)
+        && !configure_scanouts(host, compositor) {
+        crate::kprintln!("[ gfx ] output     keeping the single GOP scanout after a configuration failure");
+    }
+    crate::kprintln!(
+        "[ gfx ] output     {} output(s) online | canvas {}x{}",
+        output_count,
+        compositor.width(),
+        compositor.height()
+    );
+    true
+}
+
+fn apply_topology(host: &mut AppHost, compositor: &mut Compositor) -> bool {
+    let Some(online) = native().as_ref().map(|state| {
+        state.set.online().map(|entry| (entry.id, entry.rect)).collect::<Vec<_>>()
+    }) else {
+        return false;
+    };
+    let wm_ids: Vec<u8> = host.wm.outputs().iter().map(|output| output.id).collect();
+    for id in wm_ids {
+        if !online.iter().any(|(online_id, _)| *online_id == id)
+            && host.remove_output(compositor, id).is_err() {
+            return false;
+        }
+    }
+    for (id, rect) in online {
+        let existing = host.wm.outputs().iter()
+            .find(|output| output.id == id)
+            .map(|output| output.rect);
+        match existing {
+            None => {
+                if host.add_output(compositor, id, rect).is_err() {
+                    return false;
+                }
+            }
+            Some(old) if old != rect => {
+                if host.set_output_rect(compositor, id, rect).is_err() {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    configure_scanouts(host, compositor)
+}
+
+/// Program a new mode on one native output and recalculate its scanout and
+/// workspace layout. Refuses the request without changes when the window
+/// manager cannot fit its existing tiles and floats at the new size.
+pub fn set_output_mode(host: &mut AppHost, compositor: &mut Compositor, id: u8,
+    width: i32, height: i32) -> Result<(Mode, Mode, Rect), &'static str> {
+    let requested = Mode::new(width, height);
+    let (old_mode, mode, rect) = {
+        let Some(state) = native().as_mut() else {
+            return Err("native outputs are not started");
+        };
+        let old = state.set.get(id).copied().filter(|entry| entry.online)
+            .ok_or("no such online output")?;
+        let device_index = state.devices.iter()
+            .position(|device| device.online && device.output == Some(id))
+            .ok_or("output has no native driver")?;
+        let mode = output::select_mode(Some(requested), &state.devices[device_index].device.info)
+            .map_err(mode_error)?;
+        let mut set_next = state.set.clone();
+        if !set_next.set_mode(id, mode) {
+            return Err("output mode refused");
+        }
+        let mut wm_next = host.wm.clone();
+        for entry in set_next.online() {
+            let current = wm_next.outputs().iter()
+                .find(|output| output.id == entry.id)
+                .map(|output| output.rect);
+            match current {
+                Some(current) if current == entry.rect => {}
+                Some(_) => {
+                    wm_next.set_output_rect(entry.id, entry.rect)
+                        .map_err(|_| "windows do not fit the new output size")?;
+                }
+                None => {
+                    wm_next.add_output(entry.id, entry.rect)
+                        .map_err(|_| "output layout refused")?;
+                }
+            }
+        }
+        let device = &mut state.devices[device_index];
+        output::set_bochs_mode(&mut device.device.bus, mode, device.device.info.vram_bytes)
+            .map_err(mode_error)?;
+        if id == 0 {
+            state.primary_native = true;
+        }
+        let new_rect = set_next.get(id).map(|entry| entry.rect).unwrap_or(old.rect);
+        state.set = set_next;
+        (old.mode, mode, new_rect)
+    };
+    let online: Vec<(u8, Rect)> = native().as_ref().map(|state| {
+        state.set.online().map(|entry| (entry.id, entry.rect)).collect()
+    }).unwrap_or_default();
+    for (online_id, target) in online {
+        let current = host.wm.outputs().iter()
+            .find(|output| output.id == online_id)
+            .map(|output| output.rect);
+        match current {
+            Some(current) if current == target => {}
+            Some(_) => {
+                host.set_output_rect(compositor, online_id, target)
+                    .map_err(|_| "window manager refused the new output rect")?;
+            }
+            None => {
+                host.add_output(compositor, online_id, target)
+                    .map_err(|_| "window manager refused the output")?;
+            }
+        }
+    }
+    configure_scanouts(host, compositor);
+    crate::kprintln!(
+        "[ gfx ] output     id {} mode {}x{} -> {}x{} at {},{} | bochs-display readback ok",
+        id, old_mode.width, old_mode.height, mode.width, mode.height, rect.x, rect.y
+    );
+    Ok((old_mode, mode, rect))
+}
+
+fn poll_hotplug_devices() -> bool {
+    let Some(state) = native().as_mut() else {
+        return false;
+    };
+    let mut changed = false;
+    let mut disconnected = Vec::new();
+    let occupied: Vec<u8> = state.devices.iter()
+        .filter(|device| device.online)
+        .map(|device| device.device.pci.bus)
+        .collect();
+    if bochs::service_slots(&occupied) {
+        changed = true;
+    }
+    for device in state.devices.iter_mut() {
+        if device.online && device.output != Some(0) && !bochs::present(&device.device.pci) {
+            device.online = false;
+            if let Some(id) = device.output {
+                disconnected.push(id);
+            }
+        }
+    }
+    for id in disconnected {
+        if state.set.disconnect(id) {
+            crate::kprintln!("[ gfx ] hotplug    disconnected id {} bochs-display", id);
+            changed = true;
+        }
+    }
+    let buses = bochs::bridge_buses();
+    for bus in buses {
+        for slot in 0..32u8 {
+            let Some(candidate) = pci::probe_function(bus, slot, 0) else {
+                continue;
+            };
+            if !output::is_bochs_display(candidate.vendor, candidate.device_id, candidate.class, candidate.subclass) {
+                continue;
+            }
+            if state.devices.iter().any(|device| {
+                device.online && device.device.pci.bus == candidate.bus
+                    && device.device.pci.device == candidate.device
+                    && device.device.pci.function == candidate.function
+            }) {
+                continue;
+            }
+            let mut opened = match bochs::open(candidate) {
+                Ok(opened) => opened,
+                Err(error) => {
+                    if !state.probe_fail_logged {
+                        state.probe_fail_logged = true;
+                        crate::kprintln!(
+                            "[ gfx ] hotplug    bochs-display {:02x}:{:02x}.{} not ready: {}",
+                            bus, slot, 0, mode_error(error)
+                        );
+                    }
+                    continue;
+                }
+            };
+            state.probe_fail_logged = false;
+            if opened.assigned_bars {
+                crate::kprintln!(
+                    "[ gfx ] hotplug    assigned BARs for bochs-display {:02x}:{:02x}.{}: vram {:#x} mmio {:#x}",
+                    opened.pci.bus, opened.pci.device, opened.pci.function,
+                    opened.vram_base, opened.mem_base
+                );
+            }
+            let offline = state.set.entries().iter()
+                .find(|entry| !entry.online && entry.kind == OutputKind::BochsDisplay)
+                .map(|entry| (entry.id, entry.mode));
+            let (id, mode) = if let Some((id, previous)) = offline {
+                let mode = output::select_mode(Some(previous), &opened.info)
+                    .or_else(|_| output::select_mode(None, &opened.info));
+                let Ok(mode) = mode else { continue; };
+                if output::set_bochs_mode(&mut opened.bus, mode, opened.info.vram_bytes).is_err() {
+                    continue;
+                }
+                if !state.set.reconnect(id, mode) {
+                    continue;
+                }
+                (id, mode)
+            } else {
+                let Ok(mode) = output::select_mode(None, &opened.info) else { continue; };
+                if output::set_bochs_mode(&mut opened.bus, mode, opened.info.vram_bytes).is_err() {
+                    continue;
+                }
+                let Some(id) = state.set.add(OutputKind::BochsDisplay, mode) else {
+                    crate::kprintln!("[ gfx ] hotplug    output limit reached");
+                    continue;
+                };
+                (id, mode)
+            };
+            let rect = state.set.get(id).map(|entry| entry.rect)
+                .unwrap_or(Rect::new(0, 0, mode.width, mode.height));
+            if let Some(device) = state.devices.iter_mut()
+                .find(|device| device.output == Some(id) && !device.online) {
+                device.device = opened;
+                device.online = true;
+            } else {
+                state.devices.push(NativeOutputDevice {
+                    device: opened,
+                    output: Some(id),
+                    online: true,
+                });
+            }
+            crate::kprintln!(
+                "[ gfx ] hotplug    connected id {} bochs-display {}x{} at {},{}",
+                id, mode.width, mode.height, rect.x, rect.y
+            );
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Poll PCIe bridges for removed or newly added bochs-display functions. The
+/// active output and focus are preserved: disconnecting migrates workspaces,
+/// connecting adds an empty output next to the existing ones.
+pub fn poll_hotplug(host: &mut AppHost, compositor: &mut Compositor) -> bool {
+    let now = crate::interrupts::ticks();
+    {
+        let Some(state) = native().as_mut() else {
+            return false;
+        };
+        if now < state.poll_tick.saturating_add(HOTPLUG_POLL_TICKS) {
+            return false;
+        }
+        state.poll_tick = now;
+    }
+    let changed = poll_hotplug_devices();
+    if changed {
+        apply_topology(host, compositor);
+    }
+    changed
+}
+
+/// Serial summary for `gfx output`.
+pub fn output_info(sink: &mut dyn core::fmt::Write) -> core::fmt::Result {
+    let screen = splash::info();
+    let Some(state) = native().as_ref() else {
+        return writeln!(
+            sink,
+            "[ gfx ] output     id 0 GOP {}x{} | native discovery starts with the desktop",
+            screen.width, screen.height
+        );
+    };
+    let mut count = 0;
+    for entry in state.set.entries() {
+        let driver = if entry.kind == OutputKind::Gop {
+            let adopted = state.devices.iter()
+                .any(|device| device.output == Some(entry.id));
+            if state.primary_native {
+                "bochs-display"
+            } else if adopted {
+                "bochs-display (GOP)"
+            } else {
+                "GOP"
+            }
+        } else {
+            "bochs-display"
+        };
+        let state_text = if entry.online { "online" } else { "offline" };
+        if entry.online {
+            count += 1;
+        }
+        writeln!(
+            sink,
+            "[ gfx ] output     id {} {} {}x{} at {},{} | driver {} | {}",
+            entry.id,
+            entry.kind.name(),
+            entry.mode.width,
+            entry.mode.height,
+            entry.rect.x,
+            entry.rect.y,
+            driver,
+            state_text
+        )?;
+    }
+    writeln!(
+        sink,
+        "[ gfx ] output     {} online | canvas {}x{} | active id {}",
+        count,
+        state.set.canvas().width,
+        state.set.canvas().height,
+        crate::gfx::desktop::active_output()
+            .or_else(|| state.set.primary())
+            .unwrap_or(0)
+    )
 }

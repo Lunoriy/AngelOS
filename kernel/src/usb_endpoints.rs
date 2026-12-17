@@ -23,6 +23,7 @@ pub enum Kind {
     Pending,
     Keyboard,
     Mouse,
+    Report,
     Storage,
 }
 
@@ -31,7 +32,7 @@ impl Kind {
     /// after the port scan. A storage device has none: its bulk rings are only
     /// used while one command is in flight.
     pub const fn arms_interrupt(self) -> bool {
-        matches!(self, Kind::Keyboard | Kind::Mouse)
+        matches!(self, Kind::Keyboard | Kind::Mouse | Kind::Report)
     }
 
     pub const fn name(self) -> &'static str {
@@ -39,6 +40,7 @@ impl Kind {
             Kind::Pending => "pending",
             Kind::Keyboard => "keyboard",
             Kind::Mouse => "mouse",
+            Kind::Report => "report",
             Kind::Storage => "storage",
         }
     }

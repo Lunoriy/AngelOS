@@ -18,7 +18,7 @@
 //! SMP; the atomics-free data structures are shared-nothing until then.
 //!
 //! Limits: one slab is one page, so at most 504 objects per class; one large
-//! allocation is one buddy block, so at most 4 MiB. Both limits are enforced
+//! allocation is one buddy block, so at most 16 MiB. Both limits are enforced
 //! by returning null, never by silently truncating.
 
 use core::alloc::{GlobalAlloc, Layout};
@@ -45,8 +45,8 @@ pub const MAX_SLAB: usize = 1024;
 /// path, which knows how to align inside its block.
 pub const MAX_SLAB_ALIGN: usize = 16;
 /// Extra guard space for large allocations, after the requested bytes.
-/// Largest block the buddy can hand out (2^10 frames = 4 MiB).
-const MAX_BLOCK: usize = 1024;
+/// Largest block the buddy can hand out (2^12 frames = 16 MiB).
+const MAX_BLOCK: usize = 4096;
 
 const SLAB_MAGIC: u32 = 0x414E_5342; // "ANSB"
 const LARGE_MAGIC: u32 = 0x414E_4C42; // "ANLB"
@@ -541,7 +541,7 @@ unsafe fn try_large_free(pointer: *mut u8) -> bool {
     if header.check != large_check(base, header.order, header.size) {
         return false;
     }
-    if base % PAGE != 0 || header.order as usize > 10 || address < base {
+    if base % PAGE != 0 || header.order as usize > 12 || address < base {
         return false;
     }
     let block = (1usize << header.order) * PAGE;

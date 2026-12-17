@@ -97,6 +97,9 @@ pub fn cycles_to_us(cycles: u64) -> u64 {
 
 mod geometry;
 pub use geometry::*;
+pub mod output;
+#[cfg(any(target_os = "none", target_os = "uefi"))]
+pub mod bochs;
 
 // ---------------------------------------------------------------------------
 // Surfaces
@@ -436,7 +439,7 @@ pub struct Compositor {
     cursor_y: i32,
     next_id: u32,
     force_full: bool,
-    target: Option<Framebuffer>,
+    outputs: Vec<Scanout>,
     stats: FrameStats,
 }
 
@@ -448,6 +451,18 @@ pub struct Framebuffer {
     pub format: u32,
     /// GOP PixelBitMask channels, in red, green, blue order.
     pub mask: [u32; 3],
+}
+
+/// One independent scanout inside the compositor's virtual canvas.
+///
+/// `rect` is the part of the composed canvas this output shows; the target is
+/// its own framebuffer, with its own stride, format and masks. Presenting
+/// clips every damaged rectangle to each output, so two outputs never write
+/// into each other's memory.
+#[derive(Clone, Copy)]
+pub struct Scanout {
+    pub rect: Rect,
+    pub target: Framebuffer,
 }
 
 /// Reject masks that overlap, are fragmented, or leave no colour channel.
@@ -569,7 +584,7 @@ impl Compositor {
             cursor_y: 0,
             next_id: 1,
             force_full: true,
-            target: None,
+            outputs: Vec::new(),
             stats: FrameStats::default(),
         })
     }
@@ -608,12 +623,89 @@ impl Compositor {
     }
 
     pub fn attach(&mut self, target: Framebuffer) {
-        self.target = Some(target);
+        self.outputs.clear();
+        self.outputs.push(Scanout { rect: self.bounds(), target });
         self.force_full = true;
     }
 
+    /// Primary scanout target, kept for callers that only read one pixel or
+    /// check that a framebuffer is attached.
     pub fn target(&self) -> Option<Framebuffer> {
-        self.target
+        self.outputs.first().map(|output| output.target)
+    }
+
+    pub fn outputs(&self) -> &[Scanout] {
+        &self.outputs
+    }
+
+    /// Resize the virtual canvas that holds every output. Existing surface
+    /// pixels stay; the caller repaints what it owns. Fails cleanly when the
+    /// new buffers cannot be allocated or exceed the pixel cap.
+    pub fn set_canvas(&mut self, width: i32, height: i32) -> bool {
+        if width <= 0 || height <= 0 {
+            return false;
+        }
+        let pixels = match (width as i64).checked_mul(height as i64) {
+            Some(pixels) if pixels > 0 && pixels <= MAX_PIXELS => pixels,
+            _ => return false,
+        };
+        let mut back = Vec::new();
+        if back.try_reserve_exact(pixels as usize).is_err() {
+            return false;
+        }
+        back.resize(pixels as usize, 0);
+        let mut work = Vec::new();
+        if work.try_reserve_exact(pixels as usize).is_err() {
+            return false;
+        }
+        work.resize(pixels as usize, self.background);
+        let mut blur_base = Vec::new();
+        if blur_base.try_reserve_exact(pixels as usize).is_err() {
+            return false;
+        }
+        blur_base.resize(pixels as usize, self.background);
+        self.width = width;
+        self.height = height;
+        self.stride = width;
+        self.back = back;
+        self.work = work;
+        self.blur_base = blur_base;
+        self.repaint.clear();
+        self.removed_damage = Rect::EMPTY;
+        self.force_full = true;
+        true
+    }
+
+    /// Install the complete set of independent outputs. The canvas grows to
+    /// the bounding rectangle of all outputs; when it changes, the new buffers
+    /// are allocated before anything is committed.
+    pub fn configure_outputs(&mut self, outputs: &[Scanout]) -> bool {
+        if outputs.is_empty() || outputs.len() > output::MAX_OUTPUTS {
+            return false;
+        }
+        let mut canvas = Rect::EMPTY;
+        for output in outputs {
+            if output.rect.is_empty() || output.target.stride < output.rect.width {
+                return false;
+            }
+            canvas = if canvas.is_empty() {
+                output.rect
+            } else {
+                canvas.union(&output.rect)
+            };
+        }
+        if canvas.x != 0 || canvas.y != 0 {
+            return false;
+        }
+        if self.width != canvas.width || self.height != canvas.height {
+            if !self.set_canvas(canvas.width, canvas.height) {
+                return false;
+            }
+        }
+        self.outputs.clear();
+        self.outputs.extend_from_slice(outputs);
+        self.force_full = true;
+        true
     }
 
     /// Create a surface and return its id.
@@ -713,6 +805,10 @@ impl Compositor {
 
     /// Move the cursor by a delta. Only the area it leaves and the area it
     /// covers are damaged, which is the point of the whole damage pass.
+    pub fn has_output(&self, rect: Rect) -> bool {
+        self.outputs.iter().any(|output| output.rect == rect)
+    }
+
     pub fn move_cursor(&mut self, dx: i32, dy: i32) -> bool {
         let Some(id) = self.cursor_surface else {
             return false;
@@ -914,32 +1010,45 @@ impl Compositor {
     /// Returns the number of pixels written. Nothing is written when the frame
     /// is unchanged, so an idle frame costs no bus traffic at all.
     pub fn present(&mut self) -> i64 {
-        let Some(target) = self.target else {
+        if self.outputs.is_empty() {
             return 0;
-        };
+        }
         let start = now_cycles();
         let mut written = 0i64;
         let mut rects = 0u64;
         let stride = self.stride;
-        for rect in self.repaint.iter().copied() {
-            if rect.is_empty() {
+        let bounds = self.bounds();
+        for output in self.outputs.iter().copied() {
+            let target = output.target;
+            let visible = output.rect.intersect(&bounds);
+            if visible.is_empty() {
                 continue;
             }
-            rects += 1;
-            for y in rect.y..rect.bottom() {
-                let source_row = y as usize * stride as usize;
-                let destination_row = target.base + (y as u64 * target.stride as u64) * 4;
-                for x in rect.x..rect.right() {
-                    let pixel = self.back[source_row + x as usize];
-                    let encoded = encode_scanout(target, pixel);
-                    let address = destination_row + x as u64 * 4;
-                    // SAFETY: the base and stride come from the validated GOP
-                    // surface; the rectangle is clipped to the screen above.
-                    unsafe {
-                        core::ptr::write_volatile(address as *mut u32, encoded);
-                    }
+            for rect in self.repaint.iter().copied() {
+                let clipped = rect.intersect(&visible);
+                if clipped.is_empty() {
+                    continue;
                 }
-                written += rect.width as i64;
+                rects += 1;
+                for y in clipped.y..clipped.bottom() {
+                    let source_row = y as usize * stride as usize;
+                    let local_y = (y - output.rect.y) as u64;
+                    let destination_row =
+                        target.base + local_y * target.stride as u64 * 4;
+                    for x in clipped.x..clipped.right() {
+                        let pixel = self.back[source_row + x as usize];
+                        let encoded = encode_scanout(target, pixel);
+                        let local_x = (x - output.rect.x) as u64;
+                        let address = destination_row + local_x * 4;
+                        // SAFETY: the base and stride come from the validated
+                        // output framebuffer; the rectangle is clipped to the
+                        // output geometry above.
+                        unsafe {
+                            core::ptr::write_volatile(address as *mut u32, encoded);
+                        }
+                    }
+                    written += clipped.width as i64;
+                }
             }
         }
         let elapsed = now_cycles().saturating_sub(start);

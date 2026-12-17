@@ -373,7 +373,11 @@ fn class_decision_picks_keyboard_mouse_storage_or_unsupported() {
     }
 
     assert_eq!(classify(&hub_descriptor()), DeviceClass::Unsupported);
-    assert_eq!(classify(&report_hid_descriptor()), DeviceClass::Unsupported);
+    let report = report_hid_descriptor();
+    let parsed = scan_configuration(&report).expect("report protocol HID");
+    assert_eq!(parsed.1, Role::Report);
+    assert_eq!(parsed.0.protocol, 0);
+    assert!(matches!(classify(&report), DeviceClass::Report(_)));
     assert_eq!(classify(&[]), DeviceClass::Unsupported);
 }
 

@@ -11,8 +11,10 @@
 //! IRQ handler and therefore neither can race the scheduler or the timer.
 
 use crate::keymap;
+use crate::multitouch::{Gesture, Swipe};
 use crate::serial;
-use crate::xhci_core::{MouseEvent, Pointer};
+use crate::xhci::PointerReport;
+use crate::xhci_core::{AbsPointer, MouseEvent, Pointer};
 
 const STATUS: u16 = 0x64;
 const DATA: u16 = 0x60;
@@ -34,6 +36,15 @@ static mut PENDING_INDEX: usize = 0;
 static mut PENDING_LEN: usize = 0;
 /// A byte a panel read but does not own. Returned before any device byte.
 static mut UNREAD: i16 = -1;
+/// True when the byte returned by `try_read` came from the serial UART. The
+/// desktop still delivers serial bytes to the shell when the active output has
+/// no focused window; a keyboard byte stays with the visible app.
+static mut FROM_SERIAL: bool = false;
+
+pub fn from_serial() -> bool {
+    // SAFETY: only the shell thread reads and writes this flag.
+    unsafe { FROM_SERIAL }
+}
 
 /// Give one byte back to the reader. The Files window uses this when a key it
 /// does not handle closes it, so the shell still receives that key.
@@ -122,7 +133,7 @@ fn pop_pending() -> Option<u8> {
     }
 }
 
-fn translate(code: u8, browser: bool) -> Option<u8> {
+fn translate(code: u8) -> Option<u8> {
     if code == 0xE0 {
         // SAFETY: only the shell thread calls the input driver.
         unsafe {
@@ -150,6 +161,21 @@ fn translate(code: u8, browser: bool) -> Option<u8> {
                 return None;
             }
             if SUPER {
+                if !released {
+                    match make {
+                        0x49 => {
+                            if SHIFT { crate::gfx::desktop::cycle_output(false); }
+                            else { crate::gfx::desktop::workspace_step(false); }
+                            return None;
+                        }
+                        0x51 => {
+                            if SHIFT { crate::gfx::desktop::cycle_output(true); }
+                            else { crate::gfx::desktop::workspace_step(true); }
+                            return None;
+                        }
+                        _ => {}
+                    }
+                }
                 let direction = match make {
                     0x4B => Some(crate::gfx::wm::Direction::Left),
                     0x4D => Some(crate::gfx::wm::Direction::Right),
@@ -236,10 +262,7 @@ fn translate(code: u8, browser: bool) -> Option<u8> {
         // Window-layer keys. The layer is told about the event here, from the
         // keyboard driver that owns the scancodes; it never polls the keyboard
         // itself. A consumed chord is not passed on to the console reader.
-        if browser && CONTROL && make == 0x0F {
-            return Some(b'\t');
-        }
-        if ALT && !browser {
+        if ALT {
             match make {
                 0x0F => {
                     if !crate::gfx::desktop::alt_tab(SHIFT) {
@@ -279,12 +302,12 @@ fn translate(code: u8, browser: bool) -> Option<u8> {
     }
 }
 
-fn poll_keyboard(browser: bool) -> Option<u8> {
+fn poll_keyboard() -> Option<u8> {
     // A controller can deliver a make and a release byte back to back; consume
     // both without blocking so the shell never loses the printable key.
     for _ in 0..8 {
         let code = poll_scancode()?;
-        if let Some(byte) = translate(code, browser) {
+        if let Some(byte) = translate(code) {
             return Some(byte);
         }
     }
@@ -298,28 +321,30 @@ fn poll_keyboard(browser: bool) -> Option<u8> {
 /// machine whose USB controller has no keyboard attached exactly as it was, and
 /// the USB path is still polled last so the first USB key can start it.
 pub fn try_read() -> Option<u8> {
-    read_event(false).map(|e| e.0)
-}
-
-pub fn read_event(browser: bool) -> Option<(u8, bool, bool, bool)> {
-    crate::browser::worker::reap_detached();
-    // SAFETY: the input thread owns the PS/2 decoder and pending bytes.
-    let ps2 = |byte| unsafe { (byte, SHIFT, CONTROL, LEFT_ALT) };
+    // SAFETY: only the shell thread writes this flag.
+    unsafe { FROM_SERIAL = false; }
     if let Some(byte) = pop_unread() {
-        return Some((byte, false, false, false));
+        return Some(byte);
     }
     if let Some(byte) = pop_pending() {
-        return Some(ps2(byte));
+        return Some(byte);
     }
     if let Some(byte) = serial::try_read() {
-        return Some((byte, false, false, false));
+        // SAFETY: only the shell thread writes this flag.
+        unsafe { FROM_SERIAL = true; }
+        return Some(byte);
     }
     crate::net::background_tick();
     if crate::xhci::keyboard_live() {
-        crate::xhci::try_event().or_else(|| poll_keyboard(browser).map(ps2))
-    } else {
-        poll_keyboard(browser).map(ps2).or_else(crate::xhci::try_event)
+        if let Some(byte) = crate::xhci::try_read() {
+            return Some(byte);
+        }
+        return poll_keyboard();
     }
+    if let Some(byte) = poll_keyboard() {
+        return Some(byte);
+    }
+    crate::xhci::try_read()
 }
 
 /// Blocking read used by the shell. `hlt` keeps the machine idle between polls;
@@ -329,16 +354,10 @@ pub fn read_event(browser: bool) -> Option<(u8, bool, bool, bool)> {
 /// between keys. A mouse that moves on its own therefore needs no key press: the
 /// move is composed and presented before the machine goes back to sleep.
 pub fn read_byte() -> u8 {
-    read_byte_with_idle(|| {})
-}
-
-pub(crate) fn read_byte_with_idle(mut idle_work: impl FnMut()) -> u8 {
     loop {
         crate::wallpaper::runtime::poll();
         pump_pointer();
-        crate::gfx::desktop::tick();
-        if crate::gfx::desktop::logout_pending() { return 0x03; }
-        idle_work();
+        crate::gfx::desktop::poll_outputs();
         if let Some(byte) = try_read() {
             if let Some(owner_byte) = crate::gfx::desktop::route_key(byte) {
                 return owner_byte;
@@ -358,6 +377,88 @@ pub fn try_mouse() -> Option<MouseEvent> {
     crate::xhci::try_mouse()
 }
 
+/// State of the three-finger horizontal swipe tracker and the geometry it was
+/// last armed with. Only the shell thread touches it.
+static mut GESTURE: Gesture = Gesture::new();
+static mut TOUCH_ARMED: bool = false;
+static mut TOUCH_KEY: (i32, i32, i32, i32, i32, i32) = (0, 0, 0, 0, 0, 0);
+/// Last left-button state of an absolute pointer, for one click per press.
+static mut ABS_BUTTONS: u8 = 0;
+
+fn handle_absolute(abs: AbsPointer) {
+    let Some((width, height)) = crate::gfx::platform::screen_bounds() else {
+        return;
+    };
+    let map = |value: i32, min: i32, max: i32, extent: i32| -> i32 {
+        if max <= min || extent <= 1 {
+            return 0;
+        }
+        let clamped = value.clamp(min, max) as i64 - min as i64;
+        ((clamped * (extent as i64 - 1)) / (max as i64 - min as i64)) as i32
+    };
+    let x = map(abs.x, abs.x_min, abs.x_max, width);
+    let y = map(abs.y, abs.y_min, abs.y_max, height);
+    let _ = crate::gfx::platform::place_cursor(x, y);
+    let buttons = abs.buttons & 0x07;
+    // SAFETY: only the shell thread reads and writes this button state.
+    let previous = unsafe { ABS_BUTTONS };
+    unsafe { ABS_BUTTONS = buttons; }
+    if buttons & MOUSE_LEFT != 0 && previous & MOUSE_LEFT == 0 {
+        let (cx, cy) = crate::gfx::platform::cursor().unwrap_or((x, y));
+        if !crate::gfx::desktop::pointer_click(cx, cy) {
+            crate::gfx::platform::window_pointer_click(cx, cy);
+        }
+        crate::kprintln!(
+            "[mouse] click      buttons 0x{:02x} at {},{} | absolute pointer",
+            buttons, cx, cy
+        );
+    }
+}
+
+/// Pair the attached digitizer's declared geometry with the gesture tracker.
+/// The tracker arms only for a multi-touch descriptor and is detached on
+/// unplug or a geometry change, cancelling any gesture in progress.
+fn pump_touch() {
+    let now = crate::interrupts::ticks();
+    let geometry = crate::xhci::touch_geometry();
+    let screen = crate::gfx::platform::screen_bounds().unwrap_or((1280, 800));
+    // SAFETY: only the shell thread touches the gesture state.
+    let gesture = unsafe { &mut *core::ptr::addr_of_mut!(GESTURE) };
+    match geometry {
+        Some(shape) => {
+            let key = (shape.x_min, shape.x_max, shape.y_min, shape.y_max, screen.0, screen.1);
+            if unsafe { key != TOUCH_KEY } {
+                let armed = gesture.attach_geometry(&shape, screen.0, screen.1);
+                unsafe {
+                    TOUCH_KEY = key;
+                    TOUCH_ARMED = armed;
+                }
+            }
+            while let Some(frame) = crate::xhci::try_touch_frame() {
+                if let Some(swipe) = gesture.feed(&frame, now) {
+                    let forward = swipe == Swipe::Next;
+                    let _ = crate::gfx::desktop::workspace_step(forward);
+                    let workspace = crate::gfx::desktop::active_workspace().unwrap_or(0);
+                    crate::kprintln!(
+                        "[touch] gesture    three-finger swipe {} -> workspace {}",
+                        if forward { "left (next)" } else { "right (previous)" },
+                        workspace
+                    );
+                }
+            }
+        }
+        None => {
+            if unsafe { TOUCH_ARMED } {
+                gesture.detach();
+                unsafe {
+                    TOUCH_ARMED = false;
+                    TOUCH_KEY = (0, 0, 0, 0, 0, 0);
+                }
+            }
+        }
+    }
+}
+
 /// Take every mouse report that has arrived, move the cursor by their sum and
 /// report a button press.
 ///
@@ -366,9 +467,16 @@ pub fn try_mouse() -> Option<MouseEvent> {
 /// the result to the screen, so a large delta stops at the edge.
 pub fn pump_pointer() {
     let mut received = false;
-    while let Some(event) = try_mouse() {
-        pointer().feed(event);
-        received = true;
+    while let Some(report) = crate::xhci::try_pointer_report() {
+        match report {
+            PointerReport::Relative(event) => {
+                pointer().feed(event);
+                received = true;
+            }
+            PointerReport::Absolute(abs) => {
+                handle_absolute(abs);
+            }
+        }
     }
     // The PS/2 mouse is polled here too when it exists: the window layer needs
     // clicks and movement even on a machine with no USB mouse.
@@ -382,6 +490,7 @@ pub fn pump_pointer() {
             received = true;
         }
     }
+    pump_touch();
     if !received {
         return;
     }

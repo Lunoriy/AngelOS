@@ -196,6 +196,30 @@ pub fn config_read_u16(device: &Device, offset: u16) -> Option<u16> {
     Some(unsafe { read_u16(address, offset) })
 }
 
+/// Read one 32-bit dword from a function's standard header.
+pub fn config_read_u32(device: &Device, offset: u16) -> Option<u32> {
+    let acpi = acpi::info();
+    if !acpi.valid || acpi.ecam_base == 0 || offset % 4 != 0 || offset >= CONFIG_BYTES as u16 - 3 {
+        return None;
+    }
+    let address = config_address(acpi.ecam_base, device.bus, device.device, device.function);
+    Some(unsafe { read_u32(address, offset) })
+}
+
+/// Write one 32-bit dword to a function's standard header. Used by the native
+/// display driver to size and assign unassigned BARs on a hot-plugged device.
+pub fn config_write_u32(device: &Device, offset: u16, value: u32) -> bool {
+    let acpi = acpi::info();
+    if !acpi.valid || acpi.ecam_base == 0 || offset % 4 != 0 || offset >= CONFIG_BYTES as u16 - 3 {
+        return false;
+    }
+    let address = config_address(acpi.ecam_base, device.bus, device.device, device.function);
+    // SAFETY: `init` or `probe_function` mapped this function's ECAM page
+    // writable and uncached, and the offset is 4-byte aligned inside it.
+    unsafe { ptr::write_volatile((address + offset as u64) as *mut u32, value) }
+    true
+}
+
 /// Write one 16-bit word to a function's standard header.
 ///
 /// Enumeration stays read-only. The only writer is the e1000 driver, which sets
@@ -462,6 +486,21 @@ pub fn init() -> Report {
         REPORT = report;
     }
     report
+}
+
+/// Probe one function by address, mapping its ECAM page when ECAM is
+/// available. Used by native output discovery to notice a function that was
+/// hot-plugged after the boot-time enumeration.
+pub fn probe_function(bus: u8, device: u8, function: u8) -> Option<Device> {
+    let acpi = acpi::info();
+    if acpi.valid && acpi.ecam_base != 0 {
+        if !map_function(acpi.ecam_base, bus, device, function) {
+            return None;
+        }
+        read_function(&Access::ecam(acpi.ecam_base, bus, device, function))
+    } else {
+        read_function(&Access::legacy(bus, device, function))
+    }
 }
 
 pub fn pin_name(pin: u8) -> &'static str {

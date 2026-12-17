@@ -634,6 +634,9 @@ fn execute(text: &str) {
     match command {
         "" => {}
         "help" | "?" => print_help(),
+        "gfx" => {
+            let _ = crate::gfx::shell::run(args, &mut crate::gfx::shell::Console);
+        }
         "banner" => match args {
             [] => print_welcome(),
             ["on"] => {
