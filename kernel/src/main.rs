@@ -944,6 +944,11 @@ fn kernel_main() -> usize {
             audio.path_len,
             audio.gain
         );
+        kprintln!(
+            "[audio] volume     {}% | mute {}",
+            audio::volume().unwrap_or(100),
+            if audio::muted() { "on" } else { "off" }
+        );
         match audio::play_tone(audio::BOOT_BEEP_HZ, audio::BOOT_BEEP_MS) {
             Ok(beep) => kprintln!(
                 "[audio] boot beep   {} Hz {} ms | frames {} | refills {} | {} ms | ok",

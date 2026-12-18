@@ -215,7 +215,7 @@ impl Desktop {
         }
         self.host.ui.set_clock(time);
         self.host.ui.set_quick_state(crate::profile::current().short(),
-            crate::audio::volume(), crate::notifications::enabled());
+            crate::audio::volume(), crate::audio::muted(), crate::notifications::enabled());
         self.host.ui.set_notification(crate::notifications::latest());
         self.host.ui.set_power_armed(self.power_armed);
         self.host.ui.set_popup_radius(if corner_setting() == crate::settings::Corners::Square {
@@ -240,6 +240,23 @@ impl Desktop {
 pub fn route_key(byte: u8) -> Option<u8> {
     let Some(desktop) = state().as_mut() else { return Some(byte); };
     let Some(compositor) = platform::compositor() else { return None; };
+    // The open quick-settings panel owns its volume keys: M mutes, + and -
+    // step the level, 0..9 jump to tens of percent, Escape closes the panel.
+    if desktop.host.ui.panel_open() {
+        let mut handled = true;
+        match byte {
+            0x1B => desktop.host.ui.close_panel(),
+            b'm' | b'M' => { toggle_mute(); }
+            b'+' | b'=' => { change_volume(5); }
+            b'-' | b'_' => { change_volume(-5); }
+            b'0'..=b'9' => { change_volume_to((byte - b'0') * 10); }
+            _ => handled = false,
+        }
+        if handled {
+            desktop.refresh(compositor);
+            return None;
+        }
+    }
     let Some(owner) = desktop.host.route(compositor, InputEvent::Key).ok().flatten() else {
         // Serial is the host console, not a keyboard on a hidden window: it
         // still reaches the shell when the active output has no focused app.
@@ -495,15 +512,7 @@ pub fn wheel(delta: i32, x: i32, y: i32) -> bool {
         return true;
     }
     if desktop.host.ui.panel_open() {
-        if let Some(current) = crate::audio::volume() {
-            let next = if delta > 0 {
-                current.saturating_add(10).min(100)
-            } else {
-                current.saturating_sub(10)
-            };
-            if crate::audio::set_volume(next).is_ok() {
-                crate::notifications::post("Volume changed");
-            }
+        if let Some(next) = change_volume(if delta > 0 { 10 } else { -10 }) {
             desktop.refresh(compositor);
             crate::kprintln!(
                 "[mouse] wheel      panel at {},{} | delta {} | volume {}",
@@ -558,6 +567,40 @@ pub fn wheel(delta: i32, x: i32, y: i32) -> bool {
     true
 }
 
+fn change_volume(delta: i32) -> Option<u8> {
+    let current = crate::audio::volume()?;
+    let next = (current as i32 + delta).clamp(0, 100) as u8;
+    change_volume_to(next)
+}
+
+fn change_volume_to(percent: u8) -> Option<u8> {
+    let percent = percent.min(100);
+    match crate::audio::set_volume(percent) {
+        Ok(applied) => {
+            crate::notifications::post("Volume changed");
+            Some(applied)
+        }
+        Err(error) => {
+            crate::kprintln!("[audio] volume     {}% | error: {}", percent, error);
+            None
+        }
+    }
+}
+
+fn toggle_mute() -> bool {
+    match crate::audio::toggle_muted() {
+        Ok(muted) => {
+            crate::notifications::post(if muted { "Audio muted" } else { "Audio unmuted" });
+            crate::kprintln!("[audio] mute       {} | ok", if muted { "on" } else { "off" });
+            true
+        }
+        Err(error) => {
+            crate::kprintln!("[audio] mute       error: {}", error);
+            false
+        }
+    }
+}
+
 fn handle_panel_action(desktop: &mut Desktop, compositor: &mut Compositor, action: PanelAction) {
     match action {
         PanelAction::Toggle => desktop.host.ui.toggle_panel(),
@@ -599,14 +642,10 @@ fn handle_panel_action(desktop: &mut Desktop, compositor: &mut Compositor, actio
             crate::notifications::post("Performance profile changed");
             desktop.host.ui.close_panel();
         }
-        PanelAction::VolumeDown | PanelAction::VolumeUp => {
-            if let Some(current) = crate::audio::volume() {
-                let next = if action == PanelAction::VolumeDown {
-                    current.saturating_sub(10)
-                } else { current.saturating_add(10).min(100) };
-                if crate::audio::set_volume(next).is_ok() { crate::notifications::post("Volume changed"); }
-            }
-        }
+        PanelAction::VolumeDown => { change_volume(-10); }
+        PanelAction::VolumeUp => { change_volume(10); }
+        PanelAction::VolumeSet(percent) => { change_volume_to(percent); }
+        PanelAction::VolumeMute => { toggle_mute(); }
         PanelAction::Notifications => {
             crate::notifications::set_enabled(!crate::notifications::enabled());
         }

@@ -273,6 +273,20 @@ pub fn amp_payload(
     payload
 }
 
+/// Scale a 0..100 volume percent onto a codec amplifier's gain steps. The
+/// result is rounded to the nearest step and never exceeds `max_gain`.
+pub fn gain_for_percent(max_gain: u8, percent: u8) -> u8 {
+    let percent = percent.min(100) as u16;
+    ((max_gain as u16 * percent + 50) / 100) as u8
+}
+
+/// Amplifier payload for a volume percent and mute flag. Both channels are
+/// set together; a zero percent also mutes the amplifier.
+pub fn volume_amp_payload(max_gain: u8, percent: u8, muted: bool) -> u16 {
+    let gain = gain_for_percent(max_gain, percent);
+    amp_payload(gain, true, false, 0, true, true, muted || percent == 0)
+}
+
 /// 32-bit codec command: address in 31:28, node in 27:20, verb in 19:8 and
 /// payload in 7:0 (12-bit verbs) or verb nibble in 19:16 and payload in 15:0
 /// (4-bit verbs).

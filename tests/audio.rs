@@ -14,6 +14,8 @@ mod protocol;
 mod wave;
 #[path = "../kernel/src/audio/codec.rs"]
 mod codec;
+#[path = "../kernel/src/audio/wav.rs"]
+mod wav;
 
 use codec::{configure, OutputPath, Transport};
 use protocol::*;
@@ -21,6 +23,7 @@ use wave::{
     frames_for_ms, peak, rms, Refill, ToneGenerator, FRAME_BYTES, FRAGMENTS, FRAGMENT_BYTES,
     FRAGMENT_FRAMES, RING_BYTES, SAMPLE_RATE,
 };
+use wav::{output_frames, parse as parse_wav, PcmSource, WavInfo};
 
 // ---------------------------------------------------------------------------
 // Protocol helpers
@@ -948,4 +951,186 @@ fn codec_rejects_bad_stream_format_and_routing() {
 
     let mut wrong_cad = rich_codec(4);
     assert_eq!(configure(&mut wrong_cad, 5).unwrap_err(), "wrong codec address");
+}
+
+// ---------------------------------------------------------------------------
+// Volume conversion and WAV parsing/resampling
+
+#[test]
+fn volume_percent_maps_to_amp_gain_and_mute_bit() {
+    assert_eq!(gain_for_percent(66, 0), 0);
+    assert_eq!(gain_for_percent(66, 50), 33);
+    assert_eq!(gain_for_percent(66, 100), 66);
+    assert_eq!(gain_for_percent(66, 200), 66);
+    assert_eq!(gain_for_percent(0, 100), 0);
+    assert_eq!(gain_for_percent(1, 50), 1);
+    assert_eq!(gain_for_percent(66, 25), 17);
+
+    // 100 % on a 66-step amplifier: output amp, both channels, gain 66.
+    assert_eq!(volume_amp_payload(66, 100, false), 0xB042);
+    // 0 % is always muted, even when the mute flag is clear.
+    assert_eq!(volume_amp_payload(66, 0, false), 0xB080);
+    // Muted keeps the gain for a later unmute.
+    assert_eq!(volume_amp_payload(66, 50, true), 0xB0A1);
+    assert_eq!(volume_amp_payload(66, 50, false), 0xB021);
+}
+
+fn wav_bytes(rate: u32, channels: u16, bits: u16, format: u16, frames: &[(i16, i16)]) -> Vec<u8> {
+    let mut data = Vec::new();
+    for (left, right) in frames {
+        data.extend_from_slice(&left.to_le_bytes());
+        if channels == 2 {
+            data.extend_from_slice(&right.to_le_bytes());
+        }
+    }
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(36u32 + data.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(b"WAVE");
+    bytes.extend_from_slice(b"fmt ");
+    bytes.extend_from_slice(&16u32.to_le_bytes());
+    bytes.extend_from_slice(&format.to_le_bytes());
+    bytes.extend_from_slice(&channels.to_le_bytes());
+    bytes.extend_from_slice(&rate.to_le_bytes());
+    bytes.extend_from_slice(&(rate * channels as u32 * (bits as u32 / 8)).to_le_bytes());
+    bytes.extend_from_slice(&(channels * (bits / 8)).to_le_bytes());
+    bytes.extend_from_slice(&bits.to_le_bytes());
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&data);
+    bytes
+}
+
+#[test]
+fn wav_parser_accepts_16bit_44k_mono_and_stereo() {
+    let stereo = wav_bytes(44_100, 2, 16, 1, &[(100, -100), (200, -200), (300, -300)]);
+    let info = parse_wav(&stereo).expect("stereo WAV");
+    assert_eq!(info, WavInfo {
+        sample_rate: 44_100,
+        channels: 2,
+        bits: 16,
+        data_offset: 44,
+        data_len: 12,
+        frames: 3,
+    });
+
+    let mono = wav_bytes(44_100, 1, 16, 1, &[(100, 0), (200, 0)]);
+    let info = parse_wav(&mono).expect("mono WAV");
+    assert_eq!(info.channels, 1);
+    assert_eq!(info.data_offset, 44);
+    assert_eq!(info.data_len, 4);
+    assert_eq!(info.frames, 2);
+
+    // Extra chunks before fmt and data, with odd padding, are skipped.
+    let mut extra = Vec::new();
+    extra.extend_from_slice(b"RIFF");
+    extra.extend_from_slice(&0u32.to_le_bytes());
+    extra.extend_from_slice(b"WAVE");
+    extra.extend_from_slice(b"JUNK");
+    extra.extend_from_slice(&3u32.to_le_bytes());
+    extra.extend_from_slice(&[1, 2, 3, 0]);
+    let base = wav_bytes(44_100, 2, 16, 1, &[(7, 8)]);
+    extra.extend_from_slice(&base[12..]);
+    let info = parse_wav(&extra).expect("WAV with junk chunk");
+    assert_eq!(info.data_offset, 12 + 12 + 32);
+    assert_eq!(info.frames, 1);
+}
+
+#[test]
+fn wav_parser_rejects_wrong_formats_with_clear_errors() {
+    let frames = [(0i16, 0i16)];
+    assert_eq!(parse_wav(&wav_bytes(48_000, 2, 16, 1, &frames)).unwrap_err(),
+        "unsupported sample rate (need 44100 Hz)");
+    assert_eq!(parse_wav(&wav_bytes(44_100, 1, 8, 1, &frames)).unwrap_err(),
+        "unsupported WAV sample size (need 16-bit)");
+    assert_eq!(parse_wav(&wav_bytes(44_100, 3, 16, 1, &frames)).unwrap_err(),
+        "unsupported channel count (need mono or stereo)");
+    assert_eq!(parse_wav(&wav_bytes(44_100, 2, 16, 3, &frames)).unwrap_err(),
+        "unsupported WAV encoding (need PCM)");
+    assert_eq!(parse_wav(&vec![0u8; 4]).unwrap_err(), "file is too small for a WAV header");
+    assert_eq!(parse_wav(b"RIFF\0\0\0\0AVI ").unwrap_err(), "not a RIFF/WAVE file");
+    let mut truncated = wav_bytes(44_100, 2, 16, 1, &[(0, 0)]);
+    truncated.truncate(30);
+    assert_eq!(parse_wav(&truncated).unwrap_err(), "chunk extends past end of file");
+    let mut no_data = wav_bytes(44_100, 2, 16, 1, &[]);
+    no_data.truncate(36);
+    assert_eq!(parse_wav(&no_data).unwrap_err(), "missing data chunk");
+    let mut empty = wav_bytes(44_100, 2, 16, 1, &[]);
+    empty.extend_from_slice(&0u32.to_le_bytes());
+    assert_eq!(parse_wav(&empty).unwrap_err(), "WAV has no audio frames");
+}
+
+#[test]
+fn wav_resampler_converts_44k_to_48k_stereo_with_silence_tail() {
+    assert_eq!(output_frames(44_100), 48_000);
+    assert_eq!(output_frames(441), 480);
+    let frames = vec![(1000i16, -1000i16); 441];
+    let bytes = wav_bytes(44_100, 2, 16, 1, &frames);
+    let info = parse_wav(&bytes).unwrap();
+    let mut source = PcmSource::new(&bytes, &info).unwrap();
+    assert_eq!(source.total_frames(), 480);
+    let mut ring = [0u8; RING_BYTES];
+    for fragment in 0..FRAGMENTS {
+        assert_eq!(source.fill_fragment(&mut ring, fragment), FRAGMENT_FRAMES);
+    }
+    assert_eq!(source.generated_frames(), FRAGMENTS as u64 * FRAGMENT_FRAMES as u64);
+    // Constant input stays constant through interpolation on both channels.
+    assert_eq!(sample(&ring, 0, 0), 1000);
+    assert_eq!(sample(&ring, 0, 1), -1000);
+    assert_eq!(sample(&ring, 479, 0), 1000);
+    assert_eq!(sample(&ring, 479, 1), -1000);
+    // After the converted audio the ring carries silence.
+    assert_eq!(sample(&ring, 480, 0), 0);
+    assert_eq!(sample(&ring, 480, 1), 0);
+    assert_eq!(sample(&ring, 1024, 0), 0);
+}
+
+#[test]
+fn wav_resampler_duplicates_mono_and_interpolates_ramps() {
+    // A mono ramp: 0, 1000, 2000 over three source frames. At 48 kHz the
+    // samples between them come from linear interpolation, on both channels.
+    let mono = wav_bytes(44_100, 1, 16, 1, &[(0, 0), (1000, 0), (2000, 0)]);
+    let info = parse_wav(&mono).unwrap();
+    assert_eq!(info.frames, 3);
+    let mut source = PcmSource::new(&mono, &info).unwrap();
+    assert_eq!(source.total_frames(), 3);
+    let mut ring = [0u8; RING_BYTES];
+    source.fill_fragment(&mut ring, 0);
+    assert_eq!(sample(&ring, 0, 0), 0);
+    assert_eq!(sample(&ring, 0, 1), 0);
+    // Output frame 1 is source position 44.1/48 = 0.91875 -> 919.
+    let middle = sample(&ring, 1, 0);
+    assert!(middle >= 918 && middle <= 920, "interpolated {}", middle);
+    assert_eq!(sample(&ring, 1, 1), middle);
+    // Output frame 2 sits at source position 1.8375: between 1000 and 2000.
+    let second = sample(&ring, 2, 0);
+    assert_eq!(sample(&ring, 2, 1), second);
+    assert!(second >= 1800 && second <= 1900, "second {}", second);
+    assert_eq!(sample(&ring, 3, 0), 0);
+}
+
+#[test]
+fn wav_resampler_fills_multiple_rings_without_resetting_phase() {
+    let frames = vec![(500i16, 500i16); 44_100];
+    let bytes = wav_bytes(44_100, 2, 16, 1, &frames);
+    let info = parse_wav(&bytes).unwrap();
+    let mut source = PcmSource::new(&bytes, &info).unwrap();
+    let mut ring = [0u8; RING_BYTES];
+    let mut non_zero = 0usize;
+    for round in 0..12 {
+        for fragment in 0..FRAGMENTS {
+            source.fill_fragment(&mut ring, fragment);
+        }
+        for frame in 0..FRAGMENTS * FRAGMENT_FRAMES {
+            let at = round * FRAGMENTS * FRAGMENT_FRAMES + frame;
+            let value = sample(&ring, frame, 0);
+            if at < 48_000 {
+                assert_eq!(value, 500, "frame {}", at);
+                non_zero += 1;
+            } else {
+                assert_eq!(value, 0, "tail frame {}", at);
+            }
+        }
+    }
+    assert_eq!(non_zero, 48_000);
 }

@@ -11,6 +11,7 @@ use core::sync::atomic::{fence, AtomicBool, Ordering};
 use super::codec::{self, OutputPath};
 use super::protocol::*;
 use super::wave::{frames_for_ms, Refill, ToneGenerator, FRAGMENT_BYTES, FRAGMENTS, RING_BYTES};
+use super::wav::{self, PcmSource, WavInfo};
 use crate::paging;
 use crate::pci;
 use crate::sync::SpinLock;
@@ -307,6 +308,7 @@ struct State {
     plays: u64,
     frames: u64,
     volume_pct: u8,
+    muted: bool,
 }
 
 static STATE: SpinLock<State> = SpinLock::new(State {
@@ -319,6 +321,7 @@ static STATE: SpinLock<State> = SpinLock::new(State {
     plays: 0,
     frames: 0,
     volume_pct: 100,
+    muted: false,
 });
 
 static PLAYING: AtomicBool = AtomicBool::new(false);
@@ -369,6 +372,22 @@ const EMPTY_REPORT: Report = Report {
 };
 
 #[derive(Clone, Copy)]
+pub struct WavReport {
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub bits: u16,
+    pub source_frames: u64,
+    pub frames: u64,
+    pub refills: u64,
+    pub elapsed_ms: u64,
+    pub codec_address: u8,
+    pub dac_nid: u8,
+    pub pin_nid: u8,
+    pub pin_name: &'static str,
+    pub gain: u8,
+}
+
+#[derive(Clone, Copy)]
 pub struct ToneReport {
     pub hz: u32,
     pub ms: u32,
@@ -416,16 +435,34 @@ pub fn volume() -> Option<u8> {
     } else { None }
 }
 
+pub fn muted() -> bool {
+    STATE.lock().muted
+}
+
 pub fn set_volume(percent: u8) -> Result<u8, &'static str> {
     let percent = percent.min(100);
     let mut state = STATE.lock();
     let path = state.output.ok_or("no audio output")?;
     if !state.ready || path.gain_nid == 0 { return Err("output has no volume amplifier"); }
-    let gain = ((path.gain as u16 * percent as u16 + 50) / 100) as u8;
-    let payload = amp_payload(gain, true, false, 0, true, true, percent == 0);
+    let payload = volume_amp_payload(path.gain, percent, state.muted);
     state.rings.command(path.codec_address, path.gain_nid, VERB_SET_AMP_GAIN_MUTE, payload)?;
     state.volume_pct = percent;
     Ok(percent)
+}
+
+pub fn set_muted(mute: bool) -> Result<bool, &'static str> {
+    let mut state = STATE.lock();
+    let path = state.output.ok_or("no audio output")?;
+    if !state.ready || path.gain_nid == 0 { return Err("output has no volume amplifier"); }
+    let payload = volume_amp_payload(path.gain, state.volume_pct, mute);
+    state.rings.command(path.codec_address, path.gain_nid, VERB_SET_AMP_GAIN_MUTE, payload)?;
+    state.muted = mute;
+    Ok(mute)
+}
+
+pub fn toggle_muted() -> Result<bool, &'static str> {
+    let muted = muted();
+    set_muted(!muted)
 }
 
 pub fn stats() -> (u64, u64) {
@@ -591,6 +628,7 @@ pub fn init() -> Report {
         state.plays = 0;
         state.frames = 0;
         state.volume_pct = 100;
+        state.muted = false;
     }
     report.ready = true;
     report.codec_address = output.codec_address;
@@ -658,7 +696,11 @@ fn stop_stream(bar: u64, stream: u32) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn play_tone_inner(hz: u32, ms: u32) -> Result<ToneReport, &'static str> {
+fn play_stream(
+    total_frames: u64,
+    timeout_ms: u64,
+    mut fill: impl FnMut(&mut [u8], usize),
+) -> Result<(u64, u64, u64, OutputPath), &'static str> {
     let (bar, stream_offset, output) = {
         let state = STATE.lock();
         if !state.ready {
@@ -671,15 +713,13 @@ fn play_tone_inner(hz: u32, ms: u32) -> Result<ToneReport, &'static str> {
         (state.bar, state.stream_offset, output)
     };
     let stream = stream_offset;
-    let total_frames = frames_for_ms(ms);
     let target_frames = total_frames + DRAIN_FRAMES;
-    let mut generator = ToneGenerator::new(hz, total_frames);
     let ring = unsafe { ring_mut() };
     let bdl = unsafe { bdl_mut() };
     let ring_base = ring_address();
     let mut index = 0usize;
     while index < FRAGMENTS {
-        generator.fill_fragment(ring, index);
+        fill(ring, index);
         let address = ring_base + (index * FRAGMENT_BYTES) as u64;
         build_bdl_entry(
             &mut bdl[index],
@@ -725,7 +765,7 @@ fn play_tone_inner(hz: u32, ms: u32) -> Result<ToneReport, &'static str> {
     }
 
     let start_ms = now_ms();
-    let deadline_ms = start_ms.saturating_add(ms as u64 + 2000);
+    let deadline_ms = start_ms.saturating_add(timeout_ms + 2000);
     let mut refill = Refill::new();
     let mut refills = 0u64;
     let poll_result: Result<(), &'static str> = loop {
@@ -734,7 +774,7 @@ fn play_tone_inner(hz: u32, ms: u32) -> Result<ToneReport, &'static str> {
         if progress.count > 0 {
             let mut advanced = 0usize;
             while advanced < progress.count {
-                generator.fill_fragment(ring, progress.fragments[advanced] as usize);
+                fill(ring, progress.fragments[advanced] as usize);
                 refills += 1;
                 advanced += 1;
             }
@@ -768,10 +808,20 @@ fn play_tone_inner(hz: u32, ms: u32) -> Result<ToneReport, &'static str> {
         state.plays = state.plays.saturating_add(1);
         state.frames = state.frames.saturating_add(total_frames);
     }
+    Ok((total_frames, refills, elapsed_ms, output))
+}
+
+fn play_tone_inner(hz: u32, ms: u32) -> Result<ToneReport, &'static str> {
+    let total_frames = frames_for_ms(ms);
+    let mut generator = ToneGenerator::new(hz, total_frames);
+    let (frames, refills, elapsed_ms, output) =
+        play_stream(total_frames, ms as u64, |ring, fragment| {
+            generator.fill_fragment(ring, fragment);
+        })?;
     Ok(ToneReport {
         hz,
         ms,
-        frames: total_frames,
+        frames,
         refills,
         elapsed_ms,
         codec_address: output.codec_address,
@@ -803,3 +853,48 @@ pub fn play_tone(hz: u32, ms: u32) -> Result<ToneReport, &'static str> {
     result
 }
 
+fn play_wav_inner(data: &[u8]) -> Result<WavReport, &'static str> {
+    let info: WavInfo = wav::parse(data)?;
+    let total_frames = wav::output_frames(info.frames);
+    let duration_ms = total_frames * 1000 / super::wave::SAMPLE_RATE as u64;
+    if duration_ms > 60_000 {
+        return Err("WAV is too long (max 60 s)");
+    }
+    let mut source = PcmSource::new(data, &info)?;
+    let (frames, refills, elapsed_ms, output) =
+        play_stream(total_frames, duration_ms, |ring, fragment| {
+            source.fill_fragment(ring, fragment);
+        })?;
+    Ok(WavReport {
+        sample_rate: info.sample_rate,
+        channels: info.channels,
+        bits: info.bits,
+        source_frames: info.frames,
+        frames,
+        refills,
+        elapsed_ms,
+        codec_address: output.codec_address,
+        dac_nid: output.dac_nid,
+        pin_nid: output.pin_nid,
+        pin_name: output.pin_name,
+        gain: output.gain,
+    })
+}
+
+/// Play a 44.1 kHz, 16-bit mono or stereo PCM WAV file through the output
+/// stream, resampled to the controller's 48 kHz stereo format. The stream is
+/// stopped after the last converted frame and a short silent drain.
+pub fn play_wav(data: &[u8]) -> Result<WavReport, &'static str> {
+    if !ready() {
+        return Err("no audio output");
+    }
+    if PLAYING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err("audio busy");
+    }
+    let result = play_wav_inner(data);
+    PLAYING.store(false, Ordering::Release);
+    result
+}

@@ -727,6 +727,73 @@ fn command_tone(args: &[&str]) {
     }
 }
 
+fn command_volume(args: &[&str]) {
+    let status = match (crate::audio::volume(), crate::audio::muted()) {
+        (Some(volume), muted) => alloc::format!("{}% | mute {}", volume, if muted { "on" } else { "off" }),
+        (None, _) => "unavailable | no audio output".into(),
+    };
+    match args.first().copied() {
+        None => crate::kprintln!("[audio] volume     {}", status),
+        Some("mute") | Some("unmute") => {
+            let mute = args[0] == "mute";
+            match crate::audio::set_muted(mute) {
+                Ok(applied) => crate::kprintln!(
+                    "[audio] volume     {}% | mute {} | ok",
+                    crate::audio::volume().unwrap_or(100),
+                    if applied { "on" } else { "off" }
+                ),
+                Err(error) => crate::kprintln!("[audio] volume     error: {}", error),
+            }
+        }
+        Some(value) => match value.parse::<u8>() {
+            Ok(percent) if percent <= 100 => match crate::audio::set_volume(percent) {
+                Ok(applied) => crate::kprintln!(
+                    "[audio] volume     {}% | mute {} | ok",
+                    applied,
+                    if crate::audio::muted() { "on" } else { "off" }
+                ),
+                Err(error) => crate::kprintln!("[audio] volume     error: {}", error),
+            },
+            _ => crate::kprintln!("[audio] usage      volume [0..100|mute|unmute]  (got '{}')", value),
+        },
+    }
+}
+
+fn command_play(args: &[&str]) {
+    let Some(path) = args.first().copied() else {
+        crate::kprintln!("[audio] usage      play <file.wav>  (PCM 16-bit, 44100 Hz, mono or stereo)");
+        return;
+    };
+    if !crate::audio::ready() {
+        crate::kprintln!("[audio] play       {} | error: no audio output", path);
+        return;
+    }
+    let creds = users::shell_credentials();
+    let data = match vfs::read_file_as(path, creds) {
+        Ok(bytes) => bytes,
+        Err(error) => match crate::wallpaper::boot::boot_volume_file_any(path) {
+            Some(bytes) => bytes,
+            None => {
+                crate::kprintln!("[audio] play       {} | error: cannot read file ({})", path, error.message);
+                return;
+            }
+        },
+    };
+    match crate::audio::play_wav(&data) {
+        Ok(report) => crate::kprintln!(
+            "[audio] play       {} | {} Hz {} ch 16-bit | source {} frames | stream {} frames | refills {} | {} ms | ok",
+            path,
+            report.sample_rate,
+            report.channels,
+            report.source_frames,
+            report.frames,
+            report.refills,
+            report.elapsed_ms
+        ),
+        Err(error) => crate::kprintln!("[audio] play       {} | error: {}", path, error),
+    }
+}
+
 fn command_alias(command: &str, text: &str, args: &[&str]) -> i64 {
     let config = shell().config.get_or_insert_with(config::Config::default);
     if command == "unalias" {
@@ -1006,6 +1073,8 @@ fn execute(text: &str, aliases: bool) -> Option<i64> {
         "bootinfo" => print_bootinfo(),
         "bluetooth" => command_bluetooth(args),
         "tone" => command_tone(args),
+        "play" => command_play(args),
+        "volume" => command_volume(args),
         "manager" | "ports" => command_manager(args),
         "block" => command_block(args),
         "usb" => command_usb(args),

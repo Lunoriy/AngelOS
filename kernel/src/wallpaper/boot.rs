@@ -182,30 +182,71 @@ impl SectorReader for DiskReader {
 /// Read one file from the ESP: GPT, then the FAT32 volume, then the short name.
 /// `None` at the first field that is missing or out of bounds.
 pub(crate) fn boot_volume_file(path: &str) -> Option<Vec<u8>> {
+    boot_volume_file_mode(path, false)
+}
+
+/// Like [`boot_volume_file`], but also accepts a bare FAT or MBR volume at
+/// LBA 0. Development runs attach the ESP as a directory without a GPT disk;
+/// `play` needs to find its WAV there without changing the boot wallpaper path.
+pub(crate) fn boot_volume_file_any(path: &str) -> Option<Vec<u8>> {
+    boot_volume_file_mode(path, true)
+}
+
+fn boot_volume_file_mode(path: &str, allow_bare_fat: bool) -> Option<Vec<u8>> {
     let mut reader = DiskReader;
+    let mut bpb = [0u8; plan::SECTOR_BYTES];
     let mut header = [0u8; plan::SECTOR_BYTES];
-    if !reader.read(1, &mut header) {
-        return None;
-    }
-    let mut table = Vec::new();
-    if table.try_reserve_exact(plan::GPT_TABLE_BYTES).is_err() {
-        return None;
-    }
-    table.resize(plan::GPT_TABLE_BYTES, 0u8);
-    for sector in 0..plan::GPT_TABLE_SECTORS {
-        let mut data = [0u8; plan::SECTOR_BYTES];
-        if !reader.read(2 + sector as u64, &mut data) {
+    let mut volume = None;
+    if reader.read(1, &mut header) && &header[0..8] == b"EFI PART" {
+        let mut table = Vec::new();
+        if table.try_reserve_exact(plan::GPT_TABLE_BYTES).is_err() {
             return None;
         }
-        let offset = sector * plan::SECTOR_BYTES;
-        table[offset..offset + plan::SECTOR_BYTES].copy_from_slice(&data);
+        table.resize(plan::GPT_TABLE_BYTES, 0u8);
+        let mut ok = true;
+        for sector in 0..plan::GPT_TABLE_SECTORS {
+            let mut data = [0u8; plan::SECTOR_BYTES];
+            if !reader.read(2 + sector as u64, &mut data) {
+                ok = false;
+                break;
+            }
+            let offset = sector * plan::SECTOR_BYTES;
+            table[offset..offset + plan::SECTOR_BYTES].copy_from_slice(&data);
+        }
+        if ok {
+            if let Ok(esp) = plan::esp_partition(&header, &table) {
+                if reader.read(esp.first_lba, &mut bpb) {
+                    volume = plan::parse_fat(&bpb, esp.first_lba);
+                }
+            }
+        }
     }
-    let esp = plan::esp_partition(&header, &table).ok()?;
-    let mut bpb = [0u8; plan::SECTOR_BYTES];
-    if !reader.read(esp.first_lba, &mut bpb) {
-        return None;
+    // A directory-backed ESP in development runs has no GPT partition table:
+    // the FAT volume starts at LBA 0. Fall back to that layout so the boot
+    // volume file reader works there too.
+    if allow_bare_fat && volume.is_none() && reader.read(0, &mut bpb) {
+        volume = plan::parse_fat(&bpb, 0);
+        // Some virtual drives expose an MBR with one FAT partition.
+        let mut slot = 0;
+        while volume.is_none() && slot < 4 {
+            let entry = 446 + slot * 16;
+            let kind = bpb[entry + 4];
+            if kind != 0 && kind != 0xEE {
+                let start = u32::from_le_bytes([
+                    bpb[entry + 8], bpb[entry + 9], bpb[entry + 10], bpb[entry + 11],
+                ]) as u64;
+                let mut part = [0u8; plan::SECTOR_BYTES];
+                if start != 0 && reader.read(start, &mut part) {
+                    if let Some(found) = plan::parse_fat(&part, start) {
+                        bpb = part;
+                        volume = Some(found);
+                    }
+                }
+            }
+            slot += 1;
+        }
     }
-    let volume = plan::parse_fat(&bpb, esp.first_lba)?;
+    let volume = volume?;
     let entry = plan::open_path(&volume, &mut reader, path)?;
     if entry.size == 0 || entry.size as usize > MAX_WALLPAPER_BYTES {
         return None;

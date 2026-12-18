@@ -1,4 +1,4 @@
-use alloc::vec::Vec;
+use alloc::{format, vec::Vec};
 
 use super::{OutputLayout, WindowManager, WORKSPACES};
 use crate::gfx::font::{self, Font};
@@ -6,7 +6,8 @@ use crate::gfx::{tokens, Compositor, Rect, Surface, OPAQUE};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PanelAction {
-    Toggle, Profile, VolumeDown, VolumeUp, Notifications, Shutdown, Reboot, Logout, Dismiss,
+    Toggle, Profile, VolumeDown, VolumeUp, VolumeSet(u8), VolumeMute,
+    Notifications, Shutdown, Reboot, Logout, Dismiss,
     ToggleStart, OpenTerminal, OpenFiles, OpenSettings, CloseWindow,
 }
 
@@ -54,6 +55,7 @@ pub struct OutputUi {
     context_pos: (i32, i32),
     profile: &'static str,
     volume: Option<u8>,
+    muted: bool,
     notifications: bool,
     notification: Option<&'static str>,
     power_armed: Option<PanelAction>,
@@ -109,7 +111,7 @@ impl OutputUi {
             last_active: Rect::new(0, 0, width, height), last_active_output: 0,
             clock: *b"--:--", panel_open: false, start_open: false, context_open: false,
             context_pos: (0, 0),
-            profile: "max", volume: None, notifications: true, notification: None,
+            profile: "max", volume: None, muted: false, notifications: true, notification: None,
             power_armed: None, popup_radius: tokens::POPUP_RADIUS,
         })
     }
@@ -124,9 +126,10 @@ impl OutputUi {
         if self.clock != clock { self.clock = clock; self.last_layouts.clear(); }
     }
 
-    pub fn set_quick_state(&mut self, profile: &'static str, volume: Option<u8>, notifications: bool) {
-        if self.profile != profile || self.volume != volume || self.notifications != notifications {
-            self.profile = profile; self.volume = volume; self.notifications = notifications;
+    pub fn set_quick_state(&mut self, profile: &'static str, volume: Option<u8>, muted: bool, notifications: bool) {
+        if self.profile != profile || self.volume != volume || self.muted != muted || self.notifications != notifications {
+            self.profile = profile; self.volume = volume; self.muted = muted;
+            self.notifications = notifications;
             self.last_layouts.clear();
         }
     }
@@ -226,13 +229,24 @@ impl OutputUi {
             return PanelAction::Profile;
         }
         if local_y >= VOLUME_TOP && local_y < VOLUME_TOP + 64 {
-            if local_x >= rect.width - 96 && local_x < rect.width - 52 {
-                return PanelAction::VolumeDown;
+            if local_y < VOLUME_TOP + 36 {
+                if local_x >= rect.width - 152 && local_x < rect.width - 96 {
+                    return PanelAction::VolumeMute;
+                }
+                if local_x >= rect.width - 92 && local_x < rect.width - 52 {
+                    return PanelAction::VolumeDown;
+                }
+                if local_x >= rect.width - 48 {
+                    return PanelAction::VolumeUp;
+                }
+                return PanelAction::Dismiss;
             }
-            if local_x >= rect.width - 48 {
-                return PanelAction::VolumeUp;
-            }
-            return PanelAction::Dismiss;
+            // The slider track spans x = 28..width-28. A click sets the level
+            // to the nearest percent under the pointer.
+            let track_x = 28;
+            let track_w = (rect.width - 56).max(1);
+            let percent = (((local_x - track_x) * 100) / track_w).clamp(0, 100) as u8;
+            return PanelAction::VolumeSet(percent);
         }
         if local_y >= NOTIFY_TOP && local_y < NOTIFY_TOP + 44 {
             return PanelAction::Notifications;
@@ -404,22 +418,27 @@ impl OutputUi {
         // Volume row with the slider underneath the label.
         paint_card(surface, 16, VOLUME_TOP, w - 32, 64, false);
         font::draw(surface, ui, 28, VOLUME_TOP + 8, "Volume", tokens::PRIMARY);
-        if let Some(volume) = self.volume {
-            let pair = [b'0' + (volume / 10) % 10, b'0' + volume % 10];
-            let text = core::str::from_utf8(&pair).unwrap_or("00");
-            font::draw_right(surface, ui, w - 16 - 100, VOLUME_TOP + 8, text, tokens::SECONDARY);
+        if self.muted {
+            font::draw_right(surface, ui, w - 160, VOLUME_TOP + 8, "Muted", tokens::PRIMARY);
+        } else if let Some(volume) = self.volume {
+            let text = format!("{}%", volume);
+            font::draw_right(surface, ui, w - 160, VOLUME_TOP + 8, &text, tokens::SECONDARY);
         } else {
-            font::draw_right(surface, ui, w - 16 - 100, VOLUME_TOP + 8, "Audio off", tokens::DISABLED);
+            font::draw_right(surface, ui, w - 160, VOLUME_TOP + 8, "Audio off", tokens::DISABLED);
         }
-        paint_step_button(surface, ui, w - 96, VOLUME_TOP + 4, 40, 28, "-", false);
+        paint_step_button(surface, ui, w - 152, VOLUME_TOP + 4, 56, 28, "Mute", self.muted);
+        paint_step_button(surface, ui, w - 92, VOLUME_TOP + 4, 40, 28, "-", false);
         paint_step_button(surface, ui, w - 48, VOLUME_TOP + 4, 40, 28, "+", false);
         let track = Rect::new(28, VOLUME_TOP + 46, (w - 56).max(1), 4);
         surface.fill_round_rect(track, 2, tokens::RULE);
         if let Some(volume) = self.volume {
-            let fill = (track.width * volume as i32 / 100).max(0);
+            let fill = if self.muted { 0 } else { (track.width * volume as i32 / 100).max(0) };
             if fill > 0 {
                 surface.fill_round_rect(Rect::new(track.x, track.y, fill, track.height), 2, tokens::PRIMARY);
             }
+            let knob_x = track.x + (track.width * volume as i32 / 100 - 4).clamp(0, track.width - 8);
+            surface.fill_round_rect(Rect::new(knob_x, track.y - 4, 8, 12), 4,
+                if self.muted { tokens::DISABLED } else { tokens::PRIMARY });
         }
 
         // Notifications switch.

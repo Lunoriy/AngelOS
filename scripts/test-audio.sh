@@ -55,9 +55,19 @@ if [ "${1:-}" = "--driver" ]; then
     send_keys root
     wait_for 'Password: ' 15 || exit 1
     send_keys angelos
-    wait_for '[[:alnum:]_.-]+@angelos:[^[:space:]]*[#$] ' 15 || exit 1
+    wait_for 'root@[^[:space:]]*[#$] ' 15 || exit 1
     send_keys "tone 440 300"
     wait_for '\[audio\] tone .*440 Hz 300 ms.*ok' 15 || exit 1
+    send_keys "volume 35"
+    wait_for '\[audio\] volume     35% .*ok' 15 || exit 1
+    send_keys "volume mute"
+    wait_for '\[audio\] volume     35% \| mute on \| ok' 15 || exit 1
+    send_keys "volume unmute"
+    wait_for '\[audio\] volume     35% \| mute off \| ok' 15 || exit 1
+    send_keys "cat /etc/settings.conf"
+    wait_for 'mute=false' 10 || exit 1
+    send_keys "play TONE.WAV"
+    wait_for '\[audio\] play .*TONE.WAV.*44100 Hz 2 ch 16-bit.*ok' 15 || exit 1
     python3 - "$MON" <<'PY'
 import socket, sys, time
 
@@ -125,6 +135,28 @@ cp -f "$OVMF_VARS" "$VARS"
 export ROOT LOG WAV VARS MON
 export TEST_LOG="$LOG" TEST_CLEAN="$CLEAN" TEST_WINDOW="$WINDOW"
 
+# A 44.1 kHz, 16-bit stereo WAV on the boot volume for the shell `play` path.
+python3 - "$ROOT/build/esp/TONE.WAV" <<'PY'
+import math
+import struct
+import sys
+import wave
+
+path = sys.argv[1]
+rate = 44100
+frames = 13230  # 300 ms
+with wave.open(path, 'wb') as out:
+    out.setnchannels(2)
+    out.setsampwidth(2)
+    out.setframerate(rate)
+    data = bytearray()
+    for index in range(frames):
+        value = int(12000 * math.sin(2 * math.pi * 440 * index / rate))
+        data += struct.pack('<hh', value, value)
+    out.writeframes(data)
+print(f'[audio] test wav   {path} ({len(data) + 44} bytes, 44100 Hz stereo 16-bit)')
+PY
+
 echo "[audio] booting QEMU with intel-hda + hda-output and a WAV capture (limit ${LIMIT}s)"
 timeout -k 2 "$LIMIT" bash -c '
     "$ROOT/scripts/test-audio.sh" --driver | "$ANGEL_QEMU" \
@@ -183,6 +215,23 @@ if grep -qE -- '\[audio\] tone .*440 Hz 300 ms .* ok' "$CLEAN"; then
 else
     fail "shell tone 440 300 did not report ok"
 fi
+if grep -qE -- '\[audio\] volume     35% .* ok' "$CLEAN" \
+    && grep -qE -- '\[audio\] volume     35% \| mute on \| ok' "$CLEAN" \
+    && grep -qE -- '\[audio\] volume     35% \| mute off \| ok' "$CLEAN"; then
+    pass "shell volume set, mute and unmute completed"
+else
+    fail "shell volume/mute commands did not report ok"
+fi
+if grep -qF -- 'volume=35' "$CLEAN" && grep -qF -- 'mute=false' "$CLEAN"; then
+    pass "volume and mute saved to /etc/settings.conf"
+else
+    fail "volume/mute settings were not saved"
+fi
+if grep -qE -- '\[audio\] play .*TONE.WAV.*44100 Hz 2 ch 16-bit.* ok' "$CLEAN"; then
+    pass "shell play TONE.WAV completed (44.1 kHz stereo WAV via HDA)"
+else
+    fail "shell play TONE.WAV did not report ok"
+fi
 
 echo "[audio] capture analysis"
 if [ ! -s "$WAV" ]; then
@@ -226,11 +275,14 @@ PY
     fi
 fi
 
-sed -n '/\[audio\]/p' "$CLEAN" | head -n 12
+sed -n '/\[audio\]/p' "$CLEAN" | head -n 24
 
 if [ "$FAILED" -ne 0 ]; then
     echo "[audio] $FAILED probe assertion(s) failed; serial log: $CLEAN" >&2
     tail -n 25 "$CLEAN" >&2
     exit 1
 fi
-echo "[audio] PASS - HDA controller, codec, stream and WAV capture agree"
+mkdir -p "$ROOT/docs/images/latest"
+cp "$CLEAN" "$ROOT/docs/images/latest/audio-hda.log"
+echo "[audio] log       docs/images/latest/audio-hda.log"
+echo "[audio] PASS - HDA controller, codec, stream, WAV playback and capture agree"
