@@ -1,25 +1,27 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="2700" height="2210" viewBox="0 0 2700 2210" font-family="DejaVu Sans, Helvetica, Arial, sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" width="3200" height="2460" viewBox="0 0 3200 2460" font-family="DejaVu Sans, Helvetica, Arial, sans-serif">
 <rect width="100%" height="100%" fill="#0f1115"/>
 <defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#5d6675"/></marker></defs>
 <style>.b{fill:#1d232c;stroke:#e0b13c;stroke-opacity:.5}.r{fill:#161a21;stroke:#242a33}.e{fill:none;stroke:#5d6675;stroke-width:1.3}.c{fill:#0f1115}.t{fill:#e6e8ec;font-size:16px;font-weight:600}.s{fill:#8b93a1;font-size:10.5px}.f{fill:#6f7886;font-size:10px}.l{fill:#8b93a1;font-size:10.5px}.k{fill:#8b93a1;font-size:11px;letter-spacing:1.6px}</style>
 <text x="80" y="54" fill="#e6e8ec" font-size="27" font-weight="600">AngelOS: how the components connect</text>
 <text x="80" y="80" fill="#8b93a1" font-size="14">One box per module or file group, one arrow per call or data path. The label says what travels.</text>
-<rect class="r" x="68" y="140" width="2564" height="156" rx="12"/>
+<rect class="r" x="68" y="140" width="3064" height="156" rx="12"/>
 <text class="k" x="78" y="162">FIRMWARE AND LOADER</text>
-<rect class="r" x="68" y="390" width="2564" height="156" rx="12"/>
+<rect class="r" x="68" y="390" width="3064" height="156" rx="12"/>
 <text class="k" x="78" y="412">INTERRUPTS AND TIME</text>
-<rect class="r" x="68" y="640" width="2564" height="156" rx="12"/>
+<rect class="r" x="68" y="640" width="3064" height="156" rx="12"/>
 <text class="k" x="78" y="662">BUS, DEVICES AND DMA</text>
-<rect class="r" x="68" y="890" width="2564" height="156" rx="12"/>
+<rect class="r" x="68" y="890" width="3064" height="156" rx="12"/>
 <text class="k" x="78" y="912">BLOCK, PARTITIONS, STORE</text>
-<rect class="r" x="68" y="1140" width="2564" height="156" rx="12"/>
+<rect class="r" x="68" y="1140" width="3064" height="156" rx="12"/>
 <text class="k" x="78" y="1162">VFS, ACCOUNTS, THREADS</text>
-<rect class="r" x="68" y="1390" width="2564" height="156" rx="12"/>
+<rect class="r" x="68" y="1390" width="3064" height="156" rx="12"/>
 <text class="k" x="78" y="1412">SYSCALLS AND RING 3</text>
-<rect class="r" x="68" y="1640" width="2564" height="156" rx="12"/>
-<text class="k" x="78" y="1662">INPUT AND SHELL</text>
-<rect class="r" x="68" y="1890" width="2564" height="156" rx="12"/>
-<text class="k" x="78" y="1912">COMPOSITOR</text>
+<rect class="r" x="68" y="1640" width="3064" height="156" rx="12"/>
+<text class="k" x="78" y="1662">INPUT, SHELL AND APPS</text>
+<rect class="r" x="68" y="1890" width="3064" height="156" rx="12"/>
+<text class="k" x="78" y="1912">DESKTOP AND COMPOSITOR</text>
+<rect class="r" x="68" y="2140" width="3064" height="156" rx="12"/>
+<text class="k" x="78" y="2162">GPU, BROWSER AND BOOT VISUALS</text>
 <path class="e" d="M 383.0 224.0 L 513.0 224.0" marker-end="url(#a)"/>
 <rect class="c" x="392.9" y="205.0" width="110.3" height="14" rx="3"/>
 <text class="l" x="448.0" y="216.0" text-anchor="middle">loads the EFI app</text>
@@ -47,9 +49,18 @@
 <path class="e" d="M 823.0 974.0 L 953.0 974.0" marker-end="url(#a)"/>
 <rect class="c" x="835.8" y="955.0" width="104.4" height="14" rx="3"/>
 <text class="l" x="888.0" y="966.0" text-anchor="middle">AngelData extent</text>
+<path class="e" d="M 1263.0 974.0 L 1393.0 974.0" marker-end="url(#a)"/>
+<rect class="c" x="1293.5" y="955.0" width="69.0" height="14" rx="3"/>
+<text class="l" x="1328.0" y="966.0" text-anchor="middle">page cache</text>
 <path class="e" d="M 383.0 1224.0 L 513.0 1224.0" marker-end="url(#a)"/>
 <rect class="c" x="416.4" y="1205.0" width="63.1" height="14" rx="3"/>
 <text class="l" x="448.0" y="1216.0" text-anchor="middle">home dirs</text>
+<path class="e" d="M 823.0 1224.0 L 953.0 1224.0" marker-end="url(#a)"/>
+<rect class="c" x="859.4" y="1205.0" width="57.2" height="14" rx="3"/>
+<text class="l" x="888.0" y="1216.0" text-anchor="middle">uid, gid</text>
+<path class="e" d="M 1263.0 1224.0 L 1393.0 1224.0" marker-end="url(#a)"/>
+<rect class="c" x="1302.3" y="1205.0" width="51.3" height="14" rx="3"/>
+<text class="l" x="1328.0" y="1216.0" text-anchor="middle">threads</text>
 <path class="e" d="M 383.0 1474.0 L 513.0 1474.0" marker-end="url(#a)"/>
 <rect class="c" x="386.9" y="1455.0" width="122.1" height="14" rx="3"/>
 <text class="l" x="448.0" y="1466.0" text-anchor="middle">SYSCALL instruction</text>
@@ -60,11 +71,47 @@
 <rect class="c" x="1311.2" y="1455.0" width="33.6" height="14" rx="3"/>
 <text class="l" x="1328.0" y="1466.0" text-anchor="middle">load</text>
 <path class="e" d="M 383.0 1724.0 L 513.0 1724.0" marker-end="url(#a)"/>
-<rect class="c" x="416.4" y="1705.0" width="63.1" height="14" rx="3"/>
-<text class="l" x="448.0" y="1716.0" text-anchor="middle">make code</text>
+<rect class="c" x="407.6" y="1705.0" width="80.8" height="14" rx="3"/>
+<text class="l" x="448.0" y="1716.0" text-anchor="middle">scancode map</text>
+<path class="e" d="M 1263.0 1724.0 L 1393.0 1724.0" marker-end="url(#a)"/>
+<rect class="c" x="1293.5" y="1705.0" width="69.0" height="14" rx="3"/>
+<text class="l" x="1328.0" y="1716.0" text-anchor="middle">edit files</text>
+<path class="e" d="M 383.0 1974.0 L 513.0 1974.0" marker-end="url(#a)"/>
+<rect class="c" x="410.6" y="1955.0" width="74.9" height="14" rx="3"/>
+<text class="l" x="448.0" y="1966.0" text-anchor="middle">cell damage</text>
+<path class="e" d="M 823.0 1974.0 L 953.0 1974.0" marker-end="url(#a)"/>
+<rect class="c" x="865.3" y="1955.0" width="45.4" height="14" rx="3"/>
+<text class="l" x="888.0" y="1966.0" text-anchor="middle">frames</text>
+<path class="e" d="M 1263.0 1974.0 L 1393.0 1974.0" marker-end="url(#a)"/>
+<rect class="c" x="1293.5" y="1955.0" width="69.0" height="14" rx="3"/>
+<text class="l" x="1328.0" y="1966.0" text-anchor="middle">app window</text>
+<path class="e" d="M 383.0 2224.0 L 513.0 2224.0" marker-end="url(#a)"/>
+<rect class="c" x="401.7" y="2205.0" width="92.6" height="14" rx="3"/>
+<text class="l" x="448.0" y="2216.0" text-anchor="middle">scanout, VirGL</text>
+<path class="e" d="M 1703.0 2224.0 L 1833.0 2224.0" marker-end="url(#a)"/>
+<rect class="c" x="1736.5" y="2205.0" width="63.1" height="14" rx="3"/>
+<text class="l" x="1768.0" y="2216.0" text-anchor="middle">boot mask</text>
+<path class="e" d="M 1562.0 262.0 L 1562.0 436.0" marker-end="url(#a)"/>
+<rect class="c" x="1566.0" y="299.8" width="15" height="98.5" rx="3"/>
+<text class="l" x="1578.0" y="349.0" text-anchor="middle" transform="rotate(-90 1578.0 349.0)">bring-up stages</text>
+<path class="e" d="M 2442.0 762.0 L 2442.0 936.0" marker-end="url(#a)"/>
+<rect class="c" x="2446.0" y="808.6" width="15" height="80.8" rx="3"/>
+<text class="l" x="2458.0" y="849.0" text-anchor="middle" transform="rotate(-90 2458.0 849.0)">bulk sectors</text>
 <path class="e" d="M 1122.0 1686.0 L 1122.0 1512.0" marker-end="url(#a)"/>
 <rect class="c" x="1126.0" y="1564.5" width="15" height="69.0" rx="3"/>
 <text class="l" x="1138.0" y="1599.0" text-anchor="middle" transform="rotate(-90 1138.0 1599.0)">run, spawn</text>
+<path class="e" d="M 2442.0 1762.0 L 2442.0 1936.0" marker-end="url(#a)"/>
+<rect class="c" x="2446.0" y="1814.5" width="15" height="69.0" rx="3"/>
+<text class="l" x="2458.0" y="1849.0" text-anchor="middle" transform="rotate(-90 2458.0 1849.0)">saved look</text>
+<path class="e" d="M 682.0 2186.0 L 682.0 2012.0" marker-end="url(#a)"/>
+<rect class="c" x="686.0" y="2043.8" width="15" height="110.3" rx="3"/>
+<text class="l" x="698.0" y="2099.0" text-anchor="middle" transform="rotate(-90 698.0 2099.0)">composited frames</text>
+<path class="e" d="M 1122.0 2186.0 L 1122.0 2012.0" marker-end="url(#a)"/>
+<rect class="c" x="1126.0" y="2058.6" width="15" height="80.8" rx="3"/>
+<text class="l" x="1138.0" y="2099.0" text-anchor="middle" transform="rotate(-90 1138.0 2099.0)">page surface</text>
+<path class="e" d="M 2002.0 2186.0 L 2002.0 2012.0" marker-end="url(#a)"/>
+<rect class="c" x="2006.0" y="2043.8" width="15" height="110.3" rx="3"/>
+<text class="l" x="2018.0" y="2099.0" text-anchor="middle" transform="rotate(-90 2018.0 2099.0)">hands off display</text>
 <path class="e" d="M 230.0 686.0 L 230.0 556.0 L 1110.0 556.0 L 1110.0 686.0" marker-end="url(#a)"/>
 <rect class="c" x="653.2" y="540.0" width="33.6" height="14" rx="3"/>
 <text class="l" x="670.0" y="551.0" text-anchor="middle">BAR5</text>
@@ -72,38 +119,65 @@
 <rect class="c" x="873.2" y="555.0" width="33.6" height="14" rx="3"/>
 <text class="l" x="890.0" y="566.0" text-anchor="middle">BAR0</text>
 <path class="e" d="M 230.0 686.0 L 230.0 586.0 L 1990.0 586.0 L 1990.0 686.0" marker-end="url(#a)"/>
-<rect class="c" x="1075.5" y="570.0" width="69.0" height="14" rx="3"/>
-<text class="l" x="1110.0" y="581.0" text-anchor="middle">e1000 BAR0</text>
+<rect class="c" x="1081.4" y="570.0" width="57.2" height="14" rx="3"/>
+<text class="l" x="1110.0" y="581.0" text-anchor="middle">NIC BAR0</text>
 <path class="e" d="M 230.0 686.0 L 230.0 601.0 L 2430.0 601.0 L 2430.0 686.0" marker-end="url(#a)"/>
 <rect class="c" x="1313.2" y="585.0" width="33.6" height="14" rx="3"/>
 <text class="l" x="1330.0" y="596.0" text-anchor="middle">BAR0</text>
-<path class="e" d="M 670.0 762.0 L 670.0 826.0 L 1550.0 826.0 L 1550.0 762.0" marker-end="url(#a)"/>
-<rect class="c" x="1072.5" y="810.0" width="74.9" height="14" rx="3"/>
-<text class="l" x="1110.0" y="821.0" text-anchor="middle">queue pages</text>
-<path class="e" d="M 1110.0 762.0 L 1110.0 841.0 L 230.0 841.0 L 230.0 936.0" marker-end="url(#a)"/>
-<rect class="c" x="644.4" y="825.0" width="51.3" height="14" rx="3"/>
-<text class="l" x="670.0" y="836.0" text-anchor="middle">sectors</text>
-<path class="e" d="M 1550.0 762.0 L 1550.0 856.0 L 230.0 856.0 L 230.0 936.0" marker-end="url(#a)"/>
-<rect class="c" x="864.4" y="840.0" width="51.3" height="14" rx="3"/>
-<text class="l" x="890.0" y="851.0" text-anchor="middle">sectors</text>
-<path class="e" d="M 230.0 1012.0 L 230.0 1076.0 L 1550.0 1076.0 L 1550.0 1012.0" marker-end="url(#a)"/>
-<rect class="c" x="843.7" y="1060.0" width="92.6" height="14" rx="3"/>
-<text class="l" x="890.0" y="1071.0" text-anchor="middle">record sectors</text>
-<path class="e" d="M 670.0 1012.0 L 670.0 1091.0 L 1550.0 1091.0 L 1550.0 1012.0" marker-end="url(#a)"/>
-<rect class="c" x="1057.8" y="1075.0" width="104.4" height="14" rx="3"/>
-<text class="l" x="1110.0" y="1086.0" text-anchor="middle">AngelData extent</text>
-<path class="e" d="M 1990.0 1012.0 L 1990.0 1106.0 L 1110.0 1106.0 L 1110.0 1012.0" marker-end="url(#a)"/>
-<rect class="c" x="1494.8" y="1090.0" width="110.3" height="14" rx="3"/>
-<text class="l" x="1550.0" y="1101.0" text-anchor="middle">/var/log/boot.log</text>
-<path class="e" d="M 1550.0 1012.0 L 1550.0 1121.0 L 230.0 1121.0 L 230.0 1186.0" marker-end="url(#a)"/>
-<rect class="c" x="864.4" y="1105.0" width="51.3" height="14" rx="3"/>
-<text class="l" x="890.0" y="1116.0" text-anchor="middle">records</text>
-<path class="e" d="M 670.0 1436.0 L 670.0 1326.0 L 1110.0 1326.0 L 1110.0 1262.0" marker-end="url(#a)"/>
-<rect class="c" x="861.4" y="1310.0" width="57.2" height="14" rx="3"/>
-<text class="l" x="890.0" y="1321.0" text-anchor="middle">pid, fds</text>
+<path class="e" d="M 230.0 686.0 L 230.0 616.0 L 2870.0 616.0 L 2870.0 686.0" marker-end="url(#a)"/>
+<rect class="c" x="1521.4" y="600.0" width="57.2" height="14" rx="3"/>
+<text class="l" x="1550.0" y="611.0" text-anchor="middle">HDA BAR0</text>
+<path class="e" d="M 1110.0 762.0 L 1110.0 826.0 L 230.0 826.0 L 230.0 936.0" marker-end="url(#a)"/>
+<rect class="c" x="644.4" y="810.0" width="51.3" height="14" rx="3"/>
+<text class="l" x="670.0" y="821.0" text-anchor="middle">sectors</text>
+<path class="e" d="M 1550.0 762.0 L 1550.0 841.0 L 230.0 841.0 L 230.0 936.0" marker-end="url(#a)"/>
+<rect class="c" x="864.4" y="825.0" width="51.3" height="14" rx="3"/>
+<text class="l" x="890.0" y="836.0" text-anchor="middle">sectors</text>
+<path class="e" d="M 230.0 1012.0 L 230.0 1106.0 L 1550.0 1106.0 L 1550.0 1012.0" marker-end="url(#a)"/>
+<rect class="c" x="843.7" y="1090.0" width="92.6" height="14" rx="3"/>
+<text class="l" x="890.0" y="1101.0" text-anchor="middle">record sectors</text>
+<path class="e" d="M 1990.0 1012.0 L 1990.0 1121.0 L 1110.0 1121.0 L 1110.0 1012.0" marker-end="url(#a)"/>
+<rect class="c" x="1494.8" y="1105.0" width="110.3" height="14" rx="3"/>
+<text class="l" x="1550.0" y="1116.0" text-anchor="middle">/var/log/boot.log</text>
+<path class="e" d="M 1550.0 1012.0 L 1550.0 1076.0 L 230.0 1076.0 L 230.0 1186.0" marker-end="url(#a)"/>
+<rect class="c" x="864.4" y="1060.0" width="51.3" height="14" rx="3"/>
+<text class="l" x="890.0" y="1071.0" text-anchor="middle">records</text>
+<path class="e" d="M 2430.0 1012.0 L 2430.0 1091.0 L 230.0 1091.0 L 230.0 1186.0" marker-end="url(#a)"/>
+<rect class="c" x="1295.5" y="1075.0" width="69.0" height="14" rx="3"/>
+<text class="l" x="1330.0" y="1086.0" text-anchor="middle">/usb files</text>
+<path class="e" d="M 1110.0 1262.0 L 1110.0 1356.0 L 1990.0 1356.0 L 1990.0 1262.0" marker-end="url(#a)"/>
+<rect class="c" x="1521.4" y="1340.0" width="57.2" height="14" rx="3"/>
+<text class="l" x="1550.0" y="1351.0" text-anchor="middle">messages</text>
+<path class="e" d="M 670.0 1512.0 L 670.0 1576.0 L 1990.0 1576.0 L 1990.0 1512.0" marker-end="url(#a)"/>
+<rect class="c" x="1292.5" y="1560.0" width="74.9" height="14" rx="3"/>
+<text class="l" x="1330.0" y="1571.0" text-anchor="middle">Linux calls</text>
+<path class="e" d="M 1990.0 1436.0 L 1990.0 1326.0 L 1110.0 1326.0 L 1110.0 1262.0" marker-end="url(#a)"/>
+<rect class="c" x="1491.9" y="1310.0" width="116.2" height="14" rx="3"/>
+<text class="l" x="1550.0" y="1321.0" text-anchor="middle">uid, address space</text>
 <path class="e" d="M 230.0 1762.0 L 230.0 1826.0 L 1110.0 1826.0 L 1110.0 1762.0" marker-end="url(#a)"/>
 <rect class="c" x="638.5" y="1810.0" width="63.1" height="14" rx="3"/>
 <text class="l" x="670.0" y="1821.0" text-anchor="middle">key bytes</text>
+<path class="e" d="M 1110.0 1762.0 L 1110.0 1841.0 L 1990.0 1841.0 L 1990.0 1762.0" marker-end="url(#a)"/>
+<rect class="c" x="1509.6" y="1825.0" width="80.8" height="14" rx="3"/>
+<text class="l" x="1550.0" y="1836.0" text-anchor="middle">pkg commands</text>
+<path class="e" d="M 1110.0 1762.0 L 1110.0 1856.0 L 2430.0 1856.0 L 2430.0 1762.0" marker-end="url(#a)"/>
+<rect class="c" x="1717.8" y="1840.0" width="104.4" height="14" rx="3"/>
+<text class="l" x="1770.0" y="1851.0" text-anchor="middle">settings, Ctrl+S</text>
+<path class="e" d="M 1110.0 1762.0 L 1110.0 1871.0 L 230.0 1871.0 L 230.0 1936.0" marker-end="url(#a)"/>
+<rect class="c" x="629.6" y="1855.0" width="80.8" height="14" rx="3"/>
+<text class="l" x="670.0" y="1866.0" text-anchor="middle">shell output</text>
+<path class="e" d="M 230.0 1762.0 L 230.0 1886.0 L 1110.0 1886.0 L 1110.0 1936.0" marker-end="url(#a)"/>
+<rect class="c" x="626.6" y="1870.0" width="86.7" height="14" rx="3"/>
+<text class="l" x="670.0" y="1881.0" text-anchor="middle">pointer, keys</text>
+<path class="e" d="M 670.0 2012.0 L 670.0 2076.0 L 1990.0 2076.0 L 1990.0 2012.0" marker-end="url(#a)"/>
+<rect class="c" x="1289.6" y="2060.0" width="80.8" height="14" rx="3"/>
+<text class="l" x="1330.0" y="2071.0" text-anchor="middle">card surface</text>
+<path class="e" d="M 2430.0 2012.0 L 2430.0 2091.0 L 670.0 2091.0 L 670.0 2012.0" marker-end="url(#a)"/>
+<rect class="c" x="1494.8" y="2075.0" width="110.3" height="14" rx="3"/>
+<text class="l" x="1550.0" y="2086.0" text-anchor="middle">background pixels</text>
+<path class="e" d="M 670.0 2012.0 L 670.0 2106.0 L 2430.0 2106.0 L 2430.0 2186.0" marker-end="url(#a)"/>
+<rect class="c" x="1512.5" y="2090.0" width="74.9" height="14" rx="3"/>
+<text class="l" x="1550.0" y="2101.0" text-anchor="middle">pet surface</text>
 <path class="e" d="M 2430.0 762.0 L 2430.0 844.0 L 2620.0 844.0 L 2620.0 1622.0 L 230.0 1622.0 L 230.0 1686.0" marker-end="url(#a)"/>
 <rect class="c" x="2608.0" y="1189.7" width="15" height="86.7" rx="3"/>
 <text class="l" x="2620.0" y="1233.0" text-anchor="middle" transform="rotate(-90 2620.0 1233.0)">HID key bytes</text>
@@ -116,6 +190,12 @@
 <path class="e" d="M 1110.0 1686.0 L 1110.0 1573.0 L 854.0 1573.0 L 854.0 1363.0 L 230.0 1363.0 L 230.0 1262.0" marker-end="url(#a)"/>
 <rect class="c" x="842.0" y="1427.6" width="15" height="80.8" rx="3"/>
 <text class="l" x="854.0" y="1468.0" text-anchor="middle" transform="rotate(-90 854.0 1468.0)">paths, files</text>
+<path class="e" d="M 1990.0 762.0 L 1990.0 844.0 L 2174.0 844.0 L 2174.0 2122.0 L 1110.0 2122.0 L 1110.0 2186.0" marker-end="url(#a)"/>
+<rect class="c" x="2162.0" y="1451.5" width="15" height="63.1" rx="3"/>
+<text class="l" x="2174.0" y="1483.0" text-anchor="middle" transform="rotate(-90 2174.0 1483.0)">HTTP, TLS</text>
+<path class="e" d="M 1550.0 262.0 L 1550.0 344.0 L 1734.0 344.0 L 1734.0 1872.0 L 670.0 1872.0 L 670.0 1936.0" marker-end="url(#a)"/>
+<rect class="c" x="1722.0" y="1041.0" width="15" height="133.9" rx="3"/>
+<text class="l" x="1734.0" y="1108.0" text-anchor="middle" transform="rotate(-90 1734.0 1108.0)">gfx::platform::init()</text>
 <rect class="b" x="80.0" y="186.0" width="300" height="76" rx="8"/>
 <text class="t" x="93.0" y="212.0">UEFI firmware</text>
 <text class="s" x="93.0" y="229.0">loads the app, keeps GOP and the map</text>
@@ -142,7 +222,7 @@
 <text class="f" x="533.0" y="494.0">kernel/src/apic.rs</text>
 <rect class="b" x="960.0" y="436.0" width="300" height="76" rx="8"/>
 <text class="t" x="973.0" y="462.0">irq</text>
-<text class="s" x="973.0" y="479.0">vector window 0x60-0xFE, routing</text>
+<text class="s" x="973.0" y="479.0">vector window, routing, affinity</text>
 <text class="f" x="973.0" y="494.0">kernel/src/irq.rs</text>
 <rect class="b" x="1400.0" y="436.0" width="300" height="76" rx="8"/>
 <text class="t" x="1413.0" y="462.0">interrupts</text>
@@ -166,12 +246,16 @@
 <text class="f" x="1413.0" y="744.0">kernel/src/nvme.rs</text>
 <rect class="b" x="1840.0" y="686.0" width="300" height="76" rx="8"/>
 <text class="t" x="1853.0" y="712.0">net</text>
-<text class="s" x="1853.0" y="729.0">e1000, ARP, IPv4, ICMP, UDP</text>
+<text class="s" x="1853.0" y="729.0">e1000/e1000e/r8169, TCP/UDP, DHCP, DNS</text>
 <text class="f" x="1853.0" y="744.0">kernel/src/net</text>
 <rect class="b" x="2280.0" y="686.0" width="300" height="76" rx="8"/>
 <text class="t" x="2293.0" y="712.0">xhci</text>
-<text class="s" x="2293.0" y="729.0">one HID boot keyboard</text>
+<text class="s" x="2293.0" y="729.0">HID keyboard/mouse, USB sticks</text>
 <text class="f" x="2293.0" y="744.0">kernel/src/xhci.rs</text>
+<rect class="b" x="2720.0" y="686.0" width="300" height="76" rx="8"/>
+<text class="t" x="2733.0" y="712.0">audio</text>
+<text class="s" x="2733.0" y="729.0">Intel HDA output and boot beep</text>
+<text class="f" x="2733.0" y="744.0">kernel/src/audio</text>
 <rect class="b" x="80.0" y="936.0" width="300" height="76" rx="8"/>
 <text class="t" x="93.0" y="962.0">block</text>
 <text class="s" x="93.0" y="979.0">one synchronous sector interface</text>
@@ -182,7 +266,7 @@
 <text class="f" x="533.0" y="994.0">kernel/src/gpt.rs</text>
 <rect class="b" x="960.0" y="936.0" width="300" height="76" rx="8"/>
 <text class="t" x="973.0" y="962.0">fs_mount</text>
-<text class="s" x="973.0" y="979.0">AngelFS on AngelData</text>
+<text class="s" x="973.0" y="979.0">AngelFS v2 on AngelData</text>
 <text class="f" x="973.0" y="994.0">kernel/src/fs_mount.rs</text>
 <rect class="b" x="1400.0" y="936.0" width="300" height="76" rx="8"/>
 <text class="t" x="1413.0" y="962.0">store</text>
@@ -192,13 +276,17 @@
 <text class="t" x="1853.0" y="962.0">log</text>
 <text class="s" x="1853.0" y="979.0">boot ring and /var/log/boot.log</text>
 <text class="f" x="1853.0" y="994.0">kernel/src/log.rs</text>
+<rect class="b" x="2280.0" y="936.0" width="300" height="76" rx="8"/>
+<text class="t" x="2293.0" y="962.0">usb_mount</text>
+<text class="s" x="2293.0" y="979.0">read-only FAT32 at /usb</text>
+<text class="f" x="2293.0" y="994.0">kernel/src/xhci/usb_mount.rs</text>
 <rect class="b" x="80.0" y="1186.0" width="300" height="76" rx="8"/>
 <text class="t" x="93.0" y="1212.0">vfs</text>
-<text class="s" x="93.0" y="1229.0">paths, rights, inodes</text>
+<text class="s" x="93.0" y="1229.0">paths, rights, 1024 nodes</text>
 <text class="f" x="93.0" y="1244.0">kernel/src/vfs.rs</text>
 <rect class="b" x="520.0" y="1186.0" width="300" height="76" rx="8"/>
 <text class="t" x="533.0" y="1212.0">users</text>
-<text class="s" x="533.0" y="1229.0">accounts and home dirs</text>
+<text class="s" x="533.0" y="1229.0">accounts, login, home dirs</text>
 <text class="f" x="533.0" y="1244.0">kernel/src/users.rs</text>
 <rect class="b" x="960.0" y="1186.0" width="300" height="76" rx="8"/>
 <text class="t" x="973.0" y="1212.0">process</text>
@@ -208,6 +296,10 @@
 <text class="t" x="1413.0" y="1212.0">sched</text>
 <text class="s" x="1413.0" y="1229.0">kernel threads, per-CPU queues</text>
 <text class="f" x="1413.0" y="1244.0">kernel/src/sched.rs</text>
+<rect class="b" x="1840.0" y="1186.0" width="300" height="76" rx="8"/>
+<text class="t" x="1853.0" y="1212.0">ipc</text>
+<text class="s" x="1853.0" y="1229.0">pipes, signals, PTY, messages</text>
+<text class="f" x="1853.0" y="1244.0">kernel/src/ipc.rs</text>
 <rect class="b" x="80.0" y="1436.0" width="300" height="76" rx="8"/>
 <text class="t" x="93.0" y="1462.0">ush (ring 3)</text>
 <text class="s" x="93.0" y="1479.0">links runtime.c only</text>
@@ -224,21 +316,81 @@
 <text class="t" x="1413.0" y="1462.0">elf</text>
 <text class="s" x="1413.0" y="1479.0">ELF64 check and load, W^X</text>
 <text class="f" x="1413.0" y="1494.0">kernel/src/elf.rs</text>
+<rect class="b" x="1840.0" y="1436.0" width="300" height="76" rx="8"/>
+<text class="t" x="1853.0" y="1462.0">linux ABI</text>
+<text class="s" x="1853.0" y="1479.0">partial Linux x86-64 calls</text>
+<text class="f" x="1853.0" y="1494.0">kernel/src/linux_syscall.rs</text>
 <rect class="b" x="80.0" y="1686.0" width="300" height="76" rx="8"/>
 <text class="t" x="93.0" y="1712.0">input</text>
 <text class="s" x="93.0" y="1729.0">serial first, then PS/2 and USB</text>
 <text class="f" x="93.0" y="1744.0">kernel/src/input.rs</text>
 <rect class="b" x="520.0" y="1686.0" width="300" height="76" rx="8"/>
 <text class="t" x="533.0" y="1712.0">keymap</text>
-<text class="s" x="533.0" y="1729.0">make code to ASCII</text>
+<text class="s" x="533.0" y="1729.0">US/DE layouts, UTF-8</text>
 <text class="f" x="533.0" y="1744.0">kernel/src/keymap.rs</text>
 <rect class="b" x="960.0" y="1686.0" width="300" height="76" rx="8"/>
 <text class="t" x="973.0" y="1712.0">shell</text>
-<text class="s" x="973.0" y="1729.0">command table</text>
-<text class="f" x="973.0" y="1744.0">kernel/src/shell.rs</text>
+<text class="s" x="973.0" y="1729.0">command table, prompt, themes</text>
+<text class="f" x="973.0" y="1744.0">kernel/src/shell</text>
+<rect class="b" x="1400.0" y="1686.0" width="300" height="76" rx="8"/>
+<text class="t" x="1413.0" y="1712.0">editor</text>
+<text class="s" x="1413.0" y="1729.0">full-screen text editor</text>
+<text class="f" x="1413.0" y="1744.0">kernel/src/editor</text>
+<rect class="b" x="1840.0" y="1686.0" width="300" height="76" rx="8"/>
+<text class="t" x="1853.0" y="1712.0">pkg</text>
+<text class="s" x="1853.0" y="1729.0">index, tar, minisign, install</text>
+<text class="f" x="1853.0" y="1744.0">kernel/src/pkg.rs</text>
+<rect class="b" x="2280.0" y="1686.0" width="300" height="76" rx="8"/>
+<text class="t" x="2293.0" y="1712.0">settings</text>
+<text class="s" x="2293.0" y="1729.0">settings window and store</text>
+<text class="f" x="2293.0" y="1744.0">kernel/src/settings</text>
+<rect class="b" x="80.0" y="1936.0" width="300" height="76" rx="8"/>
+<text class="t" x="93.0" y="1962.0">terminal</text>
+<text class="s" x="93.0" y="1979.0">grid, scrollback, 8x16 font</text>
+<text class="f" x="93.0" y="1994.0">kernel/src/terminal</text>
+<rect class="b" x="520.0" y="1936.0" width="300" height="76" rx="8"/>
+<text class="t" x="533.0" y="1962.0">compositor</text>
+<text class="s" x="533.0" y="1979.0">surfaces, damage, blur</text>
+<text class="f" x="533.0" y="1994.0">kernel/src/gfx/mod.rs</text>
 <rect class="b" x="960.0" y="1936.0" width="300" height="76" rx="8"/>
-<text class="t" x="973.0" y="1962.0">gfx</text>
-<text class="s" x="973.0" y="1979.0">compositor; compiled, not called from main yet</text>
-<text class="f" x="973.0" y="1994.0">kernel/src/gfx</text>
-<text x="80" y="2178" fill="#6f7886" font-size="11">Solid arrows are calls or data paths that exist in the code. gfx is compiled but nothing calls it yet.</text>
+<text class="t" x="973.0" y="1962.0">wm</text>
+<text class="s" x="973.0" y="1979.0">tiling, focus, floating windows</text>
+<text class="f" x="973.0" y="1994.0">kernel/src/gfx/wm</text>
+<rect class="b" x="1400.0" y="1936.0" width="300" height="76" rx="8"/>
+<text class="t" x="1413.0" y="1962.0">files_ui</text>
+<text class="s" x="1413.0" y="1979.0">Files window</text>
+<text class="f" x="1413.0" y="1994.0">kernel/src/files_ui.rs</text>
+<rect class="b" x="1840.0" y="1936.0" width="300" height="76" rx="8"/>
+<text class="t" x="1853.0" y="1962.0">login_screen</text>
+<text class="s" x="1853.0" y="1979.0">card over blurred wallpaper</text>
+<text class="f" x="1853.0" y="1994.0">kernel/src/login_screen</text>
+<rect class="b" x="2280.0" y="1936.0" width="300" height="76" rx="8"/>
+<text class="t" x="2293.0" y="1962.0">wallpaper</text>
+<text class="s" x="2293.0" y="1979.0">BMP, gradient, H.264 video</text>
+<text class="f" x="2293.0" y="1994.0">kernel/src/wallpaper</text>
+<rect class="b" x="80.0" y="2186.0" width="300" height="76" rx="8"/>
+<text class="t" x="93.0" y="2212.0">gpu</text>
+<text class="s" x="93.0" y="2229.0">virtio-gpu, bochs, PCI display</text>
+<text class="f" x="93.0" y="2244.0">kernel/src/gfx</text>
+<rect class="b" x="520.0" y="2186.0" width="300" height="76" rx="8"/>
+<text class="t" x="533.0" y="2212.0">virgl</text>
+<text class="s" x="533.0" y="2229.0">scene renderer and scanout</text>
+<text class="f" x="533.0" y="2244.0">kernel/src/gfx/virtio_gpu</text>
+<rect class="b" x="960.0" y="2186.0" width="300" height="76" rx="8"/>
+<text class="t" x="973.0" y="2212.0">browser</text>
+<text class="s" x="973.0" y="2229.0">HTML, CSS, JS, HTTPS, TLS</text>
+<text class="f" x="973.0" y="2244.0">kernel/src/browser</text>
+<rect class="b" x="1400.0" y="2186.0" width="300" height="76" rx="8"/>
+<text class="t" x="1413.0" y="2212.0">orbital</text>
+<text class="s" x="1413.0" y="2229.0">boot mask and animation</text>
+<text class="f" x="1413.0" y="2244.0">kernel/src/orbital.rs</text>
+<rect class="b" x="1840.0" y="2186.0" width="300" height="76" rx="8"/>
+<text class="t" x="1853.0" y="2212.0">splash</text>
+<text class="s" x="1853.0" y="2229.0">boot console and banner</text>
+<text class="f" x="1853.0" y="2244.0">kernel/src/splash.rs</text>
+<rect class="b" x="2280.0" y="2186.0" width="300" height="76" rx="8"/>
+<text class="t" x="2293.0" y="2212.0">desktop_pet</text>
+<text class="s" x="2293.0" y="2229.0">Mai desktop pet</text>
+<text class="f" x="2293.0" y="2244.0">kernel/src/gfx/desktop_pet.rs</text>
+<text x="80" y="2428" fill="#6f7886" font-size="11">Solid arrows are calls or data paths that exist in the code. Every box is connected.</text>
 </svg>

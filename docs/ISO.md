@@ -235,7 +235,7 @@ and `[ vfs ] angelfs    AngelFS volume present (mount with 'angelfs mount /mnt')
    partition. See [Write the ISO to a USB stick](#write-the-iso-to-a-usb-stick).
    Secure Boot must be off; the loader is not signed.
 2. Boot the machine from the stick. The first boot prints the one-time root
-   password setup because no default password ships; set a password and log in
+   password setup because no default root password ships; set a password and log in
    with `root`. Later boots go straight to `angelos login:`; see
    [Login](LOGIN.md).
 3. Mount the preformatted AngelFS volume and save files under its mount point:
@@ -316,7 +316,7 @@ qemu-system-x86_64 \
 
 The driver sends Escape shortly after `to shell prompt` appears to close the
 Files window, as a person would. It answers the first-boot password screen
-with the test value `angelos` on a fresh image and logs in as `root`; on the
+with the test password value from `scripts/login-input.sh` on a fresh image and logs in as `root`; on the
 second USB boot it goes straight to the login prompt because the accounts were
 persisted on `AngelData`. It waits for the ANSI-stripped `root@angelos... #`
 serial prompt, dumps the framebuffer with `screendump` and converts the PPM to

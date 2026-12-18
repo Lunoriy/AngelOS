@@ -55,7 +55,7 @@ persistence.
 - No journal, no multi-call transactions, no rename inside AngelFS itself
   (the Files window implements copy and rename with existing calls).
 - No hard links, no timestamps, no permissions beyond mode/uid/gid.
-- No file I/O from ring 3; only the kernel shell and kernel code read and write
-  files.
+- Ring-3 programs reach files through the native open/read/write/readdir calls
+  ([Ring 3](../RING3.md)); the kernel shell also owns the VFS commands.
 - The VFS still keeps a whole-file buffer for `edit` and the Files viewer; the
   limit is 256 KiB.

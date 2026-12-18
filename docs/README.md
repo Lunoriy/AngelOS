@@ -40,14 +40,13 @@ and line, the control flow, the invariants and the known limits.
 | [Packages](PACKAGES.md) | package archive, index, `pkg` commands, verification and limits |
 | [System calls](architecture/syscalls.md) | the ABI: numbers, registers, returns, errors, limits |
 | [Processes](architecture/process.md) | process table, address space, stack, exit, `wait`, faults |
-| [Userland](architecture/userland.md) | `ush`, `init`, the 27 images, the C runtime |
+| [Userland](architecture/userland.md) | the native userland, ring-3 images, `init`, the runtime |
 | [USB](architecture/usb.md) | xHCI bring-up and one HID boot keyboard, proven and unproven |
 | [Boot log](architecture/boot-log.md) | the ring, the marker, the size cap, reading a failed boot |
 | [Testing](architecture/testing.md) | how the boot tests wait for the log instead of sleeping |
 | [Network](architecture/net.md) | the e1000 driver, Ethernet/ARP/IPv4/ICMP/UDP, DNS, the Bluetooth test double |
 | [Graphics](architecture/graphics.md) | framebuffer console, compositor, terminal widget, what is wired |
 | [Editor](architecture/editor.md) | `edit <file>`: the buffer, the keys, the save path, what it cannot do yet |
-| [Security](architecture/security.md) | W^X, NX, SMEP/SMAP, pointer checks, accounts, prototypes |
 | [Security](architecture/security.md) | W^X, NX, SMEP/SMAP, pointer checks, accounts |
 
 Two pages sit outside that set because they follow one path through the system
@@ -113,7 +112,7 @@ Release artifacts use the Ed25519 minisign key `528903C2D3F6CC92`.
 
 | Page | Covers |
 | --- | --- |
-| [Desktop glass and tiling specification](design/desktop-glass-spec.md) | native desktop, browser, login, shell, ORBITAL and fallback implementation targets; proposed, not built. |
+| [Desktop glass and tiling specification](design/desktop-glass-spec.md) | the interface brief for the desktop, browser, login, shell and ORBITAL; partly implemented. |
 | [Visual direction](design/visual-direction.md) | historical interface brief, superseded for desktop targets. |
 
 ## Older pages in this directory
@@ -131,14 +130,14 @@ disagree with the code, the chapters above are the correction.
 | [AUDIT.md](AUDIT.md) | the read-only project audit, with its `IMPLEMENTED` / `BUILT` / `TESTED IN QEMU` labels |
 | [FAULTS.md](FAULTS.md) | what the kernel guarantees on a fault: five stacks per CPU, report and halt |
 | [STORAGE_FIX.md](STORAGE_FIX.md) | the AHCI PRDT length defect: root cause, fix and the tests that guard it |
-| [wiki/Architecture.md](wiki/Architecture.md) | a one-page tour of the same chain |
-| [wiki/AngelFS.md](wiki/AngelFS.md) | the copy-on-write design that is not implemented |
 | [wiki/Building.md](wiki/Building.md) | a second build walkthrough |
 | [wiki/Booting-on-real-hardware.md](wiki/Booting-on-real-hardware.md) | the installer and USB route |
-| [wiki/ush-Shell.md](wiki/ush-Shell.md) | the four ring-3 shell commands |
+| [wiki/ush-Shell.md](wiki/ush-Shell.md) | the ring-3 shell commands |
 | [wiki/Roadmap.md](wiki/Roadmap.md) | milestones |
-| [wiki/FAQ.md](wiki/FAQ.md) | short answers |
-| [wiki/Home.md](wiki/Home.md) | the wiki front page |
+
+## Wiki
+
+The wiki pages under `wiki/` are a shorter tour of the same tree: [Home](wiki/Home.md), [Build and Run](wiki/Build-and-Run.md), [Boot](wiki/Boot.md), [Architecture](wiki/Architecture.md), [Kernel](wiki/Kernel.md), [Files](wiki/Files.md), [Shell](wiki/Shell.md), [Users and Login](wiki/Users-and-Login.md), [Packages](wiki/Packages.md), [Drivers](wiki/Drivers.md), [Graphics](wiki/Graphics.md), [Network](wiki/Network.md), [Testing](wiki/Testing.md), [AngelFS](wiki/AngelFS.md) and [FAQ](wiki/FAQ.md).
 
 ## How these pages are written
 

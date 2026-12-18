@@ -88,10 +88,9 @@ c8591e5e6780c5e6fd46e71be9ed57da04c1eaae6d13dea90333e59cdbcbddda  hello-1.0.0.ta
 ```
 
 Because the archive is stored in the VFS file table, the archive and every
-installed file must fit **4096 bytes**. The VFS also has a fixed ceiling of 16
-files and 64 directory nodes in this slice. The example package programs are
-therefore tiny single-segment ELFs linked with `user/pkg.ld`, stripped of
-section headers, so each archive is 3584 bytes.
+installed file must fit the VFS limits: 1024 nodes, 620 files and 256 KiB per
+file. The example package programs are tiny single-segment ELFs linked with
+`user/pkg.ld`, stripped of section headers, so each archive is 3584 bytes.
 
 ## Commands
 
@@ -146,11 +145,11 @@ Only when one of those is missing does it fetch the mirror index, then
 `<mirror>/<name>-<version>.tar.minisig`. A machine with no `/etc/pkg.conf`
 keeps the local-only behaviour.
 
-HTTPS uses the browser's TLS 1.3 client. That client trusts only leaf
-certificates pinned in `kernel/src/browser/tls.rs`; in this build the pin list
-contains `example.com` only. A mirror on any other HTTPS host is refused with
-a clear TLS error. Use plain HTTP on a trusted LAN, or add a pin for the mirror
-host before relying on HTTPS.
+HTTPS uses the browser's TLS 1.3 client and its compiled trust store
+(`kernel/src/browser/trust_store.rs`): the certificate chain, host name,
+validity dates and OCSP/CRL revocation are checked. A mirror on a host outside
+the 19 trusted anchors is refused with a clear TLS error. Use plain HTTP on a
+trusted LAN or choose a host that validates against the trust store.
 
 ## What a download checks
 
@@ -336,10 +335,9 @@ The script builds `build/packages` and compiles `tests/packages.rs` with
 
 ## Not there yet
 
-- **HTTPS is pinned, not a CA system.** The TLS client accepts only leaf
-  certificates pinned in `kernel/src/browser/tls.rs`; this build pins
-  `example.com` only. There is no certificate chain, host name check beyond the
-  pin, validity date or revocation check.
+- **HTTPS depends on the browser trust store.** The TLS client checks the
+  chain, host name, validity dates and revocation against the 19 compiled
+  anchors. There is no custom CA store or client certificate.
 - **No redirects, proxies, resume or IPv6.** A mirror must answer the exact URL
   with `200`. Range requests are not used, and the network stack is IPv4 only.
 - **The signature covers the index, not the kernel image.** There is no signed
@@ -352,9 +350,8 @@ The script builds `build/packages` and compiles `tests/packages.rs` with
   system is rolled back cleanly, but power loss between staging and commit is
   not journaled; a stale `.staging-*` directory may remain and is cleaned by the
   next install of that name and version.
-- **Fixed VFS limits.** 16 files, 64 directory nodes and 4096 bytes per file
-  are still the store limits. Only a small number of small packages fit on a
-  volume in this slice. Larger programs need a larger file store or AngelFS.
+- **VFS limits.** The VFS accepts 1024 nodes, 620 files and 256 KiB per file;
+  archives and installed files must fit those limits.
 - **No in-place upgrade.** An installed version must be removed before it can
   be installed again. `pkg remove <name>` removes all installed versions of
   that name.

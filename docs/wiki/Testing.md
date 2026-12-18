@@ -50,7 +50,7 @@ Every boot suite starts QEMU from a script, drives the guest over serial, and ch
 
 `scripts/testlib.sh` is the newer helper: `wait_for`, `wait_for_prompt`, `wait_for_login`, `first_boot_login` and `login_root` poll the serial log with timeouts instead of sleeping. `scripts/test-storage.sh` sources it, and `scripts/test-testlib.sh` checks the helpers; `scripts/test.sh` still contains its older fixed sleeps in the input schedule, so a slow host can type a command before the prompt is ready. Screenshots come from `scripts/screenshot.sh`; the boot video comes from `scripts/boot-video.sh`, which polls QEMU's `screendump` every 100 ms and feeds ffmpeg. Neither is a correctness test by itself, though the video script fails when the boot does not reach the prompt.
 
-The boot suites share `scripts/login-input.sh` and a test password value, `angelos`. That value is created by the first-boot setup in the test; no default root password ships on the image. A green smoke run is the minimal proof that the loader handed off and ring 3 ran. It does not touch storage, SMP, accounts or the installer.
+The boot suites share `scripts/login-input.sh`, which sets the first-boot password during the test; no default root password ships on the image. A green smoke run is the minimal proof that the loader handed off and ring 3 ran. It does not touch storage, SMP, accounts or the installer.
 
 ## Workflow gates
 
@@ -62,24 +62,24 @@ The boot suites share `scripts/login-input.sh` and a test password value, `angel
 | `.github/workflows/release.yml` | Tag `v*` | Builds the raw disk image, writes `SHA256SUMS`, creates a draft release with notes from the changelog; never publishes automatically |
 | `.github/workflows/boot-video.yml` | Manual and schedule `23 2 * * *` | Builds and records the QEMU boot video with `scripts/boot-video.sh`; uploads the MP4 and facts only after a good boot |
 | `.github/workflows/installer-boot.yml` | Manual and push | Runs `scripts/installer-boot-proof.sh` |
-| Owner maintenance workflows | Manual or integration runs | `auto-merge.yml`, `pr-squash.yml`, `integrate.yml`, `integrate-prep.yml`, `apply-patch.yml`, `sync-gate.yml`; these are for the owner's branch/squash flow, not for testing a contributor's feature |
 
 The docs gate is the one required for documentation edits. Run it locally with `python3 scripts/check-docs.py`. It checks every relative link in `README.md` and `docs/**/*.md` (adding `.md` to an extensionless wiki link) and requires a `CHANGELOG.md` section matching the version in `kernel/Cargo.toml` (`0.1.0`). The archive index is [Testing architecture](../architecture/testing.md) and the user guide is [Test](../guides/test.md); note that those pages are written against an older commit and some counts and test lists have moved.
 
-## Feature-branch tests
+## Feature tests
 
-The unmerged branches bring their own host tests and do not change the fact that nothing booted them in QEMU with hardware in the loop:
+These features are in `main` and have host tests:
 
-- `feat/pkg-net`: `tests/packages.rs`, `tests/pkg_net.rs`, `scripts/test-packages.sh`; host fake-volume tests and recorded index/transfer cases. No prepared image boot.
-- `feat/keymap`: `tests/keymap.rs` (both layouts, AltGr, toggle, persistence, UTF-8). No physical keyboard run.
-- `feat/settings`: `tests/settings.rs`, `tests/settings/pages.rs`, `tests/settings/values.rs`; `scripts/test.sh` counts tests declared across all three files. No screen run.
-- `feat/hotplug`: `tests/usb_storage.rs` and `tests/usb_hotplug.rs` (12 hot-plug cases); host tests only, no controller run.
+- Packages: `tests/packages.rs`, `tests/pkg_net.rs`, `scripts/test-packages.sh`; host fake-volume tests and recorded index/transfer cases. No prepared image boot.
+- Keyboard: `tests/keymap.rs` (both layouts, AltGr, toggle, persistence, UTF-8). No physical keyboard run.
+- Settings: `tests/settings.rs`, `tests/settings/pages.rs`, `tests/settings/values.rs`; `scripts/test.sh` runs the settings host test. No physical screen run.
+- USB storage and hot-plug: `tests/usb_storage.rs` and `tests/usb_hotplug.rs` (12 hot-plug cases); host tests only, no controller run.
+- Window manager, windows, multi-touch, audio, Linux ABI, virtual GPU, orbital and video wallpaper: `tests/wm.rs`, `tests/windows.rs`, `tests/multitouch.rs`, `tests/audio.rs`, `tests/linux_syscall*.rs`, `tests/virtio_gpu.rs`, `tests/orbital.rs`, `tests/wallpaper_video.rs`.
 
 ## What is proven, what still needs a real machine
 
 Proven in QEMU/OVMF: the UEFI loader hands off to the kernel; the kernel boots under OVMF with firmware GOP framebuffer; ring 3 runs the embedded images; AHCI, NVMe, GPT, e1000 (QEMU slirp), PS/2 input, the store and AngelFS pass their self-tests and scripted commands; SMP bring-up, APIC routing and timer ticks work under QEMU; the installer can write and boot a target disk in the proof script; login, persistence and recovery pass their multiple-boot tests. Host tests prove parsers and models, not driver transfers.
 
-Still needs a real machine: the first physical x86-64 UEFI boot at all; real UEFI firmware variations (including a machine without OVMF's forgiving setup); a physical AHCI or NVMe disk and real GPT layout; a physical Intel e1000/e1000e or Realtek r8169 NIC (only QEMU e1000/e1000e and a host fake register bus have run; slirp supplies the lease and ping replies; I219 PHY setup and r8169 are untested); PS/2 keyboard and mouse on real hardware; any xHCI controller with a real keyboard, mouse or stick (host tests only, and storage/hot-plug are branch-only); SMP on real APs; ACPI S5 power-off and reset on a real board; timing and performance outside TCG; and Secure Boot, which is absent and not planned in this tree. The [support matrix](../hardware/support-matrix.md) marks every positive row as QEMU-only for this reason.
+Still needs a real machine: the first physical x86-64 UEFI boot at all; real UEFI firmware variations (including a machine without OVMF's forgiving setup); a physical AHCI or NVMe disk and real GPT layout; a physical Intel e1000/e1000e or Realtek r8169 NIC (only QEMU e1000/e1000e and a host fake register bus have run; slirp supplies the lease and ping replies; I219 PHY setup and r8169 are untested); PS/2 keyboard and mouse on real hardware; an xHCI controller with a real keyboard or mouse (QEMU `qemu-xhci` boots cover keyboard and mouse, storage/hot-plug has host tests only); a physical USB stick; a physical GPU and display; SMP on real APs; ACPI S5 power-off and reset on a real board; timing and performance outside TCG; and Secure Boot, which is absent and not planned in this tree. The [support matrix](../hardware/support-matrix.md) marks every positive row as QEMU-only for this reason.
 
 ## Limits
 

@@ -147,8 +147,8 @@ Consequences that follow from the code:
   The counter lives in memory, so a reboot clears it.
 - The credential is checked by the kernel shell only. A ring-3 program cannot
   authenticate, and it cannot read the account table.
-- A fresh system ships no default password: the first boot asks for the root
-  password before the shell starts (`docs/LOGIN.md`).
+- The root account starts with no password: the first boot asks for one before
+  the shell starts (`docs/LOGIN.md`).
 
 ## What is a prototype, not a defence
 

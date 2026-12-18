@@ -79,12 +79,12 @@ The directory ESP has no `AngelData` partition, so a `make run` boot has no pers
 | `emulator-env.sh`, `fetch-emulator.py` | Find or download QEMU and OVMF; export their paths |
 | `smoke.sh`, `test.sh`, `testlib.sh` | Fast smoke check, full boot suite and the shared wait helpers |
 | `test-installer.sh`, `test-persistence.sh`, `test-recovery.sh`, `test-storage.sh`, `test-fault.sh`, `test-net.sh`, `test-angelfs.sh`, `test-bootlog.sh`, `test-testlib.sh` | Focused boot and host suites |
-| `login-input.sh` | Shared login helpers and the test password for the boot scripts |
+| `login-input.sh` | Shared login helpers and test login input for the boot scripts |
 | `screenshot.sh`, `boot-video.sh` | Capture screenshots or record the boot video from QEMU |
 | `installer-boot-proof.sh` | Four-phase installer proof: refusals, install, boot, power-off |
 | `bt-hci-emulator.py` | Bluetooth HCI test double on COM2 |
 | `check-docs.py` | Checks relative links in `README.md` and `docs/**/*.md`, and the changelog version section |
-| `dispatch-verify.sh`, `integrate-merge.sh`, `main-rs-merge.py`, `prep-editor.py`, `architecture-diagram.py` | Repository maintenance and helper scripts |
+| `architecture-diagram.py` | Draws `docs/images/architecture-wiring.svg` |
 
 The exact test coverage is on the [Testing](Testing.md) page. No script here boots a physical machine; all of them use QEMU with OVMF.
 

@@ -17,8 +17,6 @@ fallback, plus JavaScript classes and prototypes, more built-ins, `switch` and
 refuses the page; there is no accept-all path and no plain-HTTP fallback.
 Ring-3 isolation of the network and renderer remains for the next B3 part.
 
-`TASK_QUEUE.md` calls this M7e, task `WP-22-BROWSER-1`.
-
 ## What the browser does
 
 | Step | Code | State |

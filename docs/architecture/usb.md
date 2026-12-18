@@ -1,11 +1,12 @@
 # USB keyboard and mouse
 
 The kernel gets key bytes from three places — the serial console, the 8042
-keyboard controller and an xHCI controller with one USB HID boot keyboard — and
-it gets pointer movement from the same xHCI controller with one USB HID boot
-mouse. All key bytes end in `kernel/src/input.rs` and use the one ASCII table in
-`kernel/src/keymap.rs`. Mouse reports end in the same file and move the cursor of
-the compositor.
+keyboard controller and an xHCI controller with a USB HID boot keyboard — and
+it gets pointer movement from the same xHCI controller with a USB HID boot
+mouse. The controller can also carry up to two read-only mass-storage sticks on
+root ports. All key bytes end in `kernel/src/input.rs` and use the US/DE map in
+`kernel/src/keymap.rs`. Mouse reports end in the same file and move the cursor
+of the compositor.
 
 | File | Role |
 | --- | --- |
@@ -309,14 +310,12 @@ armed as HID. The removed-stick read error is proven in `tests/usb_storage.rs`
 (`reading_stops_when_the_stick_leaves_its_port` and
 `a_removed_stick_refuses_the_next_command_without_waiting`).
 
-Not proven: anything that needs the controller. No xHCI hardware was available,
-so the register sequence, the port reset, enumeration, the interrupt IN transfer,
-the three-byte short packet and the click line are unverified. The same holds for
-the bulk endpoints and the bulk-only transport of a stick, and for the hot-plug
-path: no port status event from a real plug or pull has been handled, Disable
-Slot has never run against hardware, and no device has been enumerated after the
-shell started. Expect the first real boot to need fixes in the TRB flags, the
-port power sequence and the report length of the mouse.
+Not proven on physical hardware: the register sequence, the port reset,
+enumeration, the interrupt IN transfer, the three-byte short packet and the
+click line on a real controller. The same holds for the bulk endpoints and the
+bulk-only transport of a stick, and for the hot-plug path on real ports. QEMU
+`qemu-xhci` boots cover the keyboard and mouse paths below; storage and hot-plug
+have host tests only.
 Proven under QEMU + OVMF without a disk:
 
 * `-device qemu-xhci -device usb-kbd` — the keyboard is addressed, its device

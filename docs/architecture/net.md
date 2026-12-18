@@ -1,11 +1,10 @@
 # Network
 
-This page was written against commit `e091c09`, when the tree had no network
-stack. The network slice has landed since: `kernel/src/net/` brings up an Intel
-e1000 and speaks Ethernet, ARP, IPv4, ICMP echo, UDP and DNS, documented in
-[the network baseline](../NETWORK.md). Line numbers below still refer to
-`e091c09`, and the sections on the PCI inventory and the Bluetooth transport are
-unchanged.
+The network stack lives in `kernel/src/net/`. It brings up Intel e1000/e1000e
+or Realtek r8169 controllers and speaks Ethernet, ARP, IPv4, ICMP echo, UDP,
+DNS, DHCP and TCP segments, documented in [the network reference](../NETWORK.md).
+The browser and package manager use the TCP/TLS client in `kernel/src/browser/`.
+The sections on the PCI inventory and the Bluetooth transport are unchanged.
 
 ## Status by layer
 
@@ -15,8 +14,8 @@ unchanged.
 | Device driver | present | polled Intel e1000/e1000e (`e1000.rs`, `e1000_ring.rs`) and Realtek r8169 (`r8169.rs`, `r8169_core.rs`), 32 receive and 8 transmit descriptors each; QEMU e1000/e1000e tested, r8169 fake-bus host tested only (`docs/NETWORK.md`) |
 | Packet buffer, RX/TX ring | present | fixed buffers in each driver arena, copied into `kernel/src/net/packet.rs` |
 | Link layer (Ethernet/ARP) | present | `kernel/src/net/ethernet.rs`, `kernel/src/net/arp.rs` |
-| IP, ICMP, UDP, TCP | partial | IPv4, ICMP echo, UDP and the DNS client in `kernel/src/net/`; TCP is not written |
-| Sockets and syscalls | missing | the syscall table has no socket or send/recv call |
+| IP, ICMP, UDP, TCP | partial | IPv4, ICMP echo, UDP, DNS, DHCP and TCP/UDP socket state in `kernel/src/net/`; the browser and package manager use their own TCP/TLS client |
+| Sockets and syscalls | partial | the native syscall table has no socket call; `linux-run` has a partial Linux socket ABI |
 | Bluetooth HCI transport | partial | H4 framing over COM2 to a host-side test controller (`kernel/src/bluetooth.rs:1`) |
 
 ## PCI inventory
@@ -124,7 +123,8 @@ format, the parser and the cache live in the `libs/angeldns` crate, so host test
 can feed them captured packets; the kernel side owns the socket, the deadline and
 the retry. Neither half grows a second IP stack: the query leaves through
 `net::udp_send`, which builds Ethernet, IPv4 and UDP on top of the existing ARP
-cache and transmit path.
+cache and transmit path. The shell command `dns <name>` resolves one name and
+`dns` lists the active servers.
 
 | Piece | Where | What it does |
 | --- | --- | --- |
@@ -135,9 +135,7 @@ cache and transmit path.
 | Cache | `libs/angeldns/src/lib.rs` | 32 entries, expiry from the record TTL |
 
 A caller uses `dns::resolve4(&str) -> Result<[u8; 4], DnsError>`, and
-`dns::cache_status()` reports occupancy and counters. A shell command would go
-into `kernel/src/shell.rs`: one entry in the command table, then `resolve4` and
-either `net::ip_text(address)` or `DnsError::as_str()`.
+`dns::cache_status()` reports occupancy and counters.
 
 | Error | Text | When |
 | --- | --- | --- |
@@ -165,9 +163,8 @@ Limits and decisions:
   cached; AAAA is parsed and returned but not stored.
 - A truncated answer (TC set) is refused. There is no TCP fallback and no search
   list; the caller passes a fully qualified name.
-- The server address comes from `/etc/network.conf` (`dns=`), falling back to
-  `10.0.2.3`. There is no DHCP client in this tree, so the file is the only
-  source today.
+- The server address comes from the DHCP lease, `dns=` in `/etc/network.conf`,
+  or `dns set <ipv4>`, falling back to `10.0.2.3`.
 
 Host tests live in `libs/angeldns/tests/resolver.rs` and run on the host:
 `cargo test -p angeldns --target x86_64-unknown-linux-gnu`. They feed the parser
@@ -177,12 +174,12 @@ NXDOMAIN, TTL expiry and the 32-entry limit.
 
 ## Limits
 
-- No TCP and no IPv6, and no socket interface: user space cannot reach the
-  network. UDP exists for the DNS client only.
-- One driver: Intel e1000. There is no Wi-Fi and no virtio-net, and any other
-  network-class function is printed and then ignored.
-- No DHCP client in this tree. The address and the DNS server come from
-  `/etc/network.conf`; `feat/dhcp` has a client that is not merged.
+- No IPv6, no routing table, no forwarding and no firewall.
+- No native socket syscall: ring-3 programs reach the network only through the
+  browser and package client or through the partial Linux socket ABI in
+  `linux-run`.
+- No Wi-Fi and no virtio-net. One NIC is bound; a second supported NIC is
+  ignored. Physical NICs have not been tried; r8169 has host tests only.
 - The Bluetooth path is a protocol test double. It needs a host harness on the
   other end of COM2 and it does no pairing, no L2CAP, no SDP and no GATT.
 - COM2 is a fixed port. A machine without a second UART cannot run the test
@@ -191,8 +188,8 @@ NXDOMAIN, TTL expiry and the 32-entry limit.
   waits for its 1500 ms deadline.
 - No statistics beyond command and event counters, and no error recovery: after
   `fail()` the only way back is another `init()`.
-- USB networking is out of reach. The xHCI driver carries one HID boot keyboard
-  and no other class.
+- USB networking is out of reach: the xHCI driver carries HID devices and
+  mass-storage sticks, not network adapters.
 
 ## See also
 

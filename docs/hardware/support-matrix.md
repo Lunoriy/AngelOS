@@ -35,15 +35,15 @@ machine (`docs/HARDWARE.md`).
 | Item | Status | Evidence |
 | --- | --- | --- |
 | COM1 serial console | `works` | `kernel/src/serial.rs`; first call in both entry paths |
-| PS/2 keyboard | `partial` | polled, no IRQ, US layout only (`kernel/src/input.rs:238`) |
-| PS/2 mouse | `missing` | mouse bytes are skipped (`kernel/src/input.rs:37`) |
-| USB host controller | `partial` | xHCI reset, command and event rings, one root port, one addressed device (`kernel/src/xhci.rs`); no controller was available to test it |
-| USB HID | `partial` | HID boot keyboard through one interrupt IN endpoint (`kernel/src/xhci.rs`); the decoder has a host test, the transfer has no run |
+| PS/2 keyboard | `partial` | polled, no IRQ; US and German layouts with AltGr and a runtime switch (`kernel/src/input.rs`, `kernel/src/keymap.rs`) |
+| PS/2 mouse | `partial` | polled auxiliary-port mouse for the Files window; compositor cursor uses USB HID (`kernel/src/input.rs`) |
+| USB host controller | `partial` | xHCI reset, command and event rings, root ports, up to four tracked devices (`kernel/src/xhci.rs`, `kernel/src/xhci/`); observed in QEMU for keyboard and mouse, storage/hot-plug host-tested only |
+| USB HID | `partial` | HID boot keyboard and mouse on root ports (`kernel/src/xhci_core.rs`); observed in QEMU with `qemu-xhci` |
 | VGA text mode | `missing` | not used on the UEFI path (`docs/UEFI_BOOT.md`) |
 | GOP framebuffer | `works` | `kernel/src/splash.rs:270`; RGB, BGR, bitmask |
 | 24 bpp / palette modes | `missing` | only the three formats above, else no framebuffer (`kernel/src/splash.rs:523`) |
-| Display hotplug / mode change | `missing` | geometry captured once (`kernel/src/splash.rs:79`) |
-| GPU driver, compositor | `partial` | compositor core with surfaces, alpha and damage in `kernel/src/gfx/mod.rs`, host test `tests/gfx.rs`; nothing starts it at boot, no window manager |
+| Display hotplug / mode change | `partial` | independent native outputs and mode changes on bochs/virtio-gpu in QEMU; no physical connector hotplug or EDID handling |
+| GPU driver, compositor | `partial` | compositor starts at boot with surfaces, alpha, damage, blur, tiling WM, floating windows, VirGL/virtio-gpu scanout and software fallback; QEMU only, no physical GPU |
 
 ## Storage
 
@@ -54,7 +54,7 @@ machine (`docs/HARDWARE.md`).
 | AHCI descriptor plan | `partial` | pure arithmetic in `kernel/src/ahci_prdt.rs`, checked on the host by `tests/ahci_prdt.rs`; the QEMU half (`scripts/test-storage.sh:135`) has no recorded run for this commit |
 | NVMe | `works` | reset, admin queue, one I/O queue, read/write/flush (`kernel/src/nvme.rs`); a command that would leave the DMA page is refused and counted (`kernel/src/nvme.rs:411`) |
 | PATA / IDE | `missing` | no code anywhere in `kernel/src` |
-| USB mass storage | `missing` | the xHCI driver carries one HID boot keyboard and no storage class |
+| USB mass storage | `partial` | read-only bulk-only transport on up to two root-port sticks, GPT/FAT32 mounted at `/usb`, hot-plug; host tests only, no controller run |
 | 4K-native drives | `missing` | block layer refuses an NVMe LBA size other than 512 (`kernel/src/block.rs:110`) |
 | AHCI on NVMe-only machine | `partial` | only AHCI carries the store, so an NVMe-only box has no persistent store |
 | GPT read | `works` | header and entry CRC checked (`kernel/src/gpt.rs`) |

@@ -39,10 +39,10 @@ An unknown user prints exactly the same line, so the screen does not tell a
 stranger which accounts exist.
 
 The setup screen is the first-boot choice from the two that were available: the
-system ships **no default password at all**. The alternative, a documented
-default such as `root`/`angelos`, was rejected because a default password is a
-password that works on every machine that forgot to change it, and the tests
-would keep working with it long after a real user would not.
+root account ships with **no password set**. The alternative, a documented
+default password, was rejected because a default password is a password that
+works on every machine that forgot to change it, and the tests would keep
+working with it long after a real user would not.
 
 ## The login screen
 
@@ -169,9 +169,9 @@ lockout counter. `passwd` derives a new salt and a new hash and stores them; it
 never stores the previous password, and an empty new password is refused.
 
 The account commands on top of this check are in [the accounts page](USERS.md):
-`useradd`, `userdel`, `passwd` and `users`. They live in `kernel/src/useradmin.rs`
-and use the same masked editor as `su`: one `*` per character and Backspace
-erases one mark.
+`useradd`, `userdel`, `passwd` and `users`. They live in
+`kernel/src/users/useradmin.rs` and use the same masked editor as `su`: one `*`
+per character and Backspace erases one mark.
 
 ## Tests
 
@@ -193,23 +193,18 @@ rustc --edition 2021 --test tests/login_screen.rs -o build/login_screen_test && 
 
 `scripts/test.sh` runs the crypto, login and login_screen host tests with the
 rest of the host suite and fails the run when one of them fails or does not run;
-the boot part uses the test password from `scripts/login-input.sh`.
-rustc --edition 2021 --test tests/crypto.rs    -o build/crypto_test    && ./build/crypto_test
-rustc --edition 2021 --test tests/login.rs     -o build/login_test     && ./build/login_test
-rustc --edition 2021 --test tests/useradmin.rs -o build/useradmin_test && ./build/useradmin_test
-```
-
-`scripts/test.sh` boots the kernel and logs in with the test password from
+`scripts/test.sh` runs the crypto, login, login_screen and useradmin host tests
+with the rest of the host suite and fails the run when one of them fails or does
+not run; it then boots the kernel and logs in with the test password from
 `scripts/login-input.sh`.
 
 ## What is still weak
 
-- **Only ASCII in a user name or password.** `login::TerminalConsole::read_line`
-  takes bytes 0x20..=0x7E and drops everything above, so a password or user
-  name with German characters (an umlaut, `ß`) cannot be typed at the prompt or
-  on the card. `feat/keymap` brings `text::Utf8Decoder`; when it lands, this
-  read must decode UTF-8 through it. The branch carries a note at the read loop
-  until then.
+- **ASCII user names and card input.** `login::TerminalConsole::read_line`
+  accepts ASCII 0x20..=0x7E for a user name and drops everything above, so a
+  user name with German characters (an umlaut, `ß`) cannot be typed. The text
+  prompt's password path uses `MaskedEditor`, which decodes UTF-8 and masks
+  each code point; the graphical card still accepts ASCII keys only.
 - **No entropy source.** The salt comes from a counter, not from a random
   number generator. It is unique per account, but an attacker who knows the
   counter range can build one dictionary of the likely values; a real random
@@ -225,9 +220,6 @@ rustc --edition 2021 --test tests/useradmin.rs -o build/useradmin_test && ./buil
   person typing, not a script with a reset button.
 - **No password rules.** Only an empty password is refused. Length, a minimum
   length, a dictionary check and a reuse check do not exist.
-- **A demo account ships with a known password.** `angel` has the password
-  `angel`, so the account tests have something to switch to. It must be removed
-  or locked before AngelOS is handed to anyone.
 - **No session record and no idle timeout.** There is no `lastlog`, no `w`-style
   list of sessions, no automatic lock after inactivity and no way to log out and
   return to the prompt; the shell runs until the machine is reset.

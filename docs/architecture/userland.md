@@ -17,12 +17,17 @@
 > the host and `scripts/ring3-proof.sh` proves the exit status, fault kill and
 > shell recovery in QEMU (screenshot `docs/images/latest/ring3-proof.png`).
 >
+> The current native userland also has VFS file and directory calls (`open`,
+> `close`, `stat`, `readdir`, `brk`), pipes, signals, IPC, PTY and a partial
+> Linux x86-64 ABI layer (`linux-run`); see [Ring 3](../RING3.md), [System
+> calls](syscalls.md) and [Processes](../PROCESSES.md).
+>
 > The line-by-line notes below read from commit `e091c09` and cover the older
 > embedded-image userland; they are kept as history.
 
 User programs are freestanding ELF64 executables. They are compiled separately
-from the kernel, embedded in the kernel image as byte arrays, and started by the
-kernel loader. There is no libc, no dynamic linker and no filesystem for them.
+from the kernel, embedded in the kernel image as byte arrays, or loaded from the
+boot volume and the VFS. There is no libc and no dynamic linker on `main`.
 
 ## What an image is
 

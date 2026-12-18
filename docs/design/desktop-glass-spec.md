@@ -409,9 +409,9 @@ password buffers after use, paste disabled initially. Error is generic
 "Invalid username or password"; same flow for unknown user. Use backend
 MAX_FAILURES=3, LOCKOUT_SECS=30; disable submit and password during lockout,
 display monotonic countdown, no UI reset of failure counter. Existing
-per-boot lockout, known demo account, weak salt/KDF and physical access risks
-remain security blockers; see [Login](../LOGIN.md). Remove/lock demo account,
-add secure randomness and strengthened password storage before production.
+per-boot lockout, weak salt/KDF and physical access risks remain security
+blockers; see [Login](../LOGIN.md). Add secure randomness and strengthened
+password storage before production.
 First boot password setup is separate, never auto-unlock by failed setup.
 
 | Time relative to greeter ready | Action |

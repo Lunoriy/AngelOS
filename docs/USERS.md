@@ -6,9 +6,9 @@ remove an account without editing a file by hand. Four shell commands do it:
 and the lockout are described in [the login](LOGIN.md); this page is the
 management side.
 
-The code is in `kernel/src/useradmin.rs` (who may do what, the questions, the
-refusals), `kernel/src/users.rs` (the account table), `kernel/src/vfs.rs` (the
-home directory and the default files) and `kernel/src/shell.rs` (the four
+The code is in `kernel/src/users/useradmin.rs` (who may do what, the questions,
+the refusals), `kernel/src/users.rs` (the account table), `kernel/src/vfs.rs`
+(the home directory and the default files) and `kernel/src/shell/` (the four
 commands and the console they use).
 
 ## The four commands
@@ -179,9 +179,9 @@ changing and removing an account survive real reboots.
 - **No groups.** Every account is its own group (`gid` equals `uid`), there is no
   `groupadd`, no membership list and no file that would hold one. A shared
   directory for several people is not expressible except through a world mode.
-- **No quotas.** A home is limited only by `MAX_NODES` (64 directories) and the
-  file table of the store. There is no per-account byte count, no warning, no
-  refusal when a home grows, and `users` cannot show usage.
+- **No quotas.** A home is limited only by the VFS limits (1024 nodes, 620 files,
+  256 KiB per file) and the legacy store slots. There is no per-account byte
+  count, no warning, no refusal when a home grows, and `users` cannot show usage.
 - **Eight accounts at most** (`MAX_USERS`), and the table is fixed in size.
 - **No password rules.** Only an empty password is refused: no minimum length,
   no dictionary check, no reuse check, and a password is not aged out.
@@ -194,6 +194,3 @@ changing and removing an account survive real reboots.
   session" can only be answered for the shell and for running processes.
 - **`userdel` keeps a non-empty home on purpose.** Turn it into a flag
   (`userdel -r`) before anybody expects the other behaviour.
-- **The demo account is still there.** `angel` ships with the password `angel`
-  for the account tests; it must be removed or locked before anybody else runs
-  this build.
