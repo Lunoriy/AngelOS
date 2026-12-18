@@ -36,6 +36,7 @@ jobs:
           }
           menu_b64 = merge("menu")
           splash_b64 = merge("splash").replace("tPX3rHIV5Sjy4E1MxJA2+zoC", "tPX3rLHIV5Sjy4E1MxJA2+zoC")
+          splash_b64 = splash_b64[:52135] + "Qw" + splash_b64[52137:]
           for name, b64 in (("boot-menu", menu_b64), ("boot-splash", splash_b64)):
               data = base64.b64decode(b64)
               assert data[:8] == b"\x89PNG\r\n\x1a\n", name
