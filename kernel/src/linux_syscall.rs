@@ -14,7 +14,7 @@
 //!   mprotect(10), msync(26, a no-op that returns success); arch_prctl(158)
 //!   returns -ENOSYS;
 //! * files: open(2), close(3), fstat(5), lseek(8), pread64(17), pwrite64(18),
-//!   mkdir(83), unlink(87), getdents64(217), newfstatat(262);
+//!   fsync(74), mkdir(83), unlink(87), getdents64(217), newfstatat(262);
 //! * time: nanosleep(35), clock_gettime(228);
 //! * process start: execve(59), closing close-on-exec descriptors;
 //! * console control: ioctl(16) TCGETS and TCSETS;
@@ -72,6 +72,7 @@ pub const SYS_GETSOCKOPT: u64 = 55;
 pub const SYS_CLONE: u64 = 56;
 pub const SYS_EXECVE: u64 = 59;
 pub const SYS_EXIT: u64 = 60;
+pub const SYS_FSYNC: u64 = 74;
 pub const SYS_MKDIR: u64 = 83;
 pub const SYS_UNLINK: u64 = 87;
 pub const SYS_ARCH_PRCTL: u64 = 158;
@@ -766,6 +767,10 @@ pub trait Services {
     fn open_file(&mut self, path: &str, flags: u32, mode: u32) -> Result<u64, i64>;
     /// Close a descriptor and release its open file. False for a bad fd.
     fn close_fd(&mut self, fd: u64) -> bool;
+    /// Flush the mounted AngelFS volume to its block device.
+    fn fsync(&mut self, _fd: u64) -> Result<(), i64> {
+        Err(ENOSYS)
+    }
     /// Read from an open file at `offset` into a validated user buffer.
     fn file_read(
         &mut self,

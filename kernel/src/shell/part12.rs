@@ -504,6 +504,9 @@ fn command_shutdown(args: &[&str]) {
     } else {
         crate::kprintln!("[angel] shutdown   init stop timeout after {} ms", waited);
     }
+    if let Err(error) = crate::fs_mount::sync() {
+        crate::kprintln!("[angel] flush failed: {}", error);
+    }
     power::init();
     power::shutdown()
 }
@@ -531,6 +534,9 @@ fn command_reboot(args: &[&str]) {
         return;
     }
     crate::kprintln!("[angel] resetting the machine");
+    if let Err(error) = crate::fs_mount::sync() {
+        crate::kprintln!("[angel] flush failed: {}", error);
+    }
     power::init();
     power::reboot()
 }
@@ -827,6 +833,7 @@ fn execute(text: &str, aliases: bool) -> Option<i64> {
         "wget" => return Some(command_wget(args)),
         "vfs" => command_vfs(args),
         "angelfs" => command_angelfs(args),
+        "cache" => command_cache(),
         "git" => {
             let (code, dirty) = crate::git_cmd::command(line);
             shell().checked_dirty = dirty;

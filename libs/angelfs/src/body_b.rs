@@ -1,6 +1,177 @@
-/// An opened AngelFS volume. Every mutating call writes its data blocks to
-/// blocks that the live generation calls free, flushes, writes a complete new
-/// metadata snapshot, flushes, and then writes the other superblock slot.
+struct PendingPage {
+    index: usize,
+    data: [u8; BLOCK_SIZE],
+}
+
+impl PageCache {
+    fn new() -> Self {
+        Self {
+            pages: Vec::new(),
+            clock: 0,
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+            writebacks: 0,
+        }
+    }
+
+    fn stats(&self) -> CacheStats {
+        let mut dirty = 0usize;
+        for page in &self.pages {
+            if page.dirty {
+                dirty += 1;
+            }
+        }
+        CacheStats {
+            capacity: PAGE_CACHE_PAGES,
+            pages_used: self.pages.len(),
+            dirty_pages: dirty,
+            hits: self.hits,
+            misses: self.misses,
+            evictions: self.evictions,
+            writebacks: self.writebacks,
+        }
+    }
+
+    fn has_dirty(&self) -> bool {
+        self.pages.iter().any(|page| page.dirty)
+    }
+
+    fn find(&self, ino: u32, index: u32) -> Option<usize> {
+        self.pages
+            .iter()
+            .position(|page| page.ino == ino && page.index == index)
+    }
+
+    fn touch(&mut self, position: usize) {
+        self.clock = self.clock.wrapping_add(1);
+        if self.clock == 0 {
+            self.clock = 1;
+        }
+        self.pages[position].used = self.clock;
+    }
+
+    fn evict_one<D: BlockDevice>(&mut self, dev: &mut D) -> Result<(), Error> {
+        if self.pages.is_empty() {
+            return Ok(());
+        }
+        let mut victim = 0usize;
+        let mut oldest = self.pages[0].used;
+        for position in 1..self.pages.len() {
+            if self.pages[position].used < oldest {
+                victim = position;
+                oldest = self.pages[position].used;
+            }
+        }
+        if self.pages[victim].dirty {
+            write_block(
+                dev,
+                self.pages[victim].block,
+                &self.pages[victim].data,
+            )?;
+            self.writebacks += 1;
+        }
+        self.pages.remove(victim);
+        self.evictions += 1;
+        Ok(())
+    }
+
+    fn save<D: BlockDevice>(
+        &mut self,
+        dev: &mut D,
+        ino: u32,
+        index: u32,
+        block: u32,
+        data: [u8; BLOCK_SIZE],
+        dirty: bool,
+    ) -> Result<(), Error> {
+        if let Some(position) = self.find(ino, index) {
+            let page = &mut self.pages[position];
+            page.block = block;
+            page.data = data;
+            page.dirty = dirty;
+            self.touch(position);
+            return Ok(());
+        }
+        if self.pages.len() >= PAGE_CACHE_PAGES {
+            self.evict_one(dev)?;
+        }
+        self.clock = self.clock.wrapping_add(1);
+        if self.clock == 0 {
+            self.clock = 1;
+        }
+        self.pages.push(CachePage {
+            ino,
+            index,
+            block,
+            dirty,
+            used: self.clock,
+            data,
+        });
+        Ok(())
+    }
+
+    fn load<D: BlockDevice>(
+        &mut self,
+        dev: &mut D,
+        ino: u32,
+        index: u32,
+        block: u32,
+    ) -> Result<[u8; BLOCK_SIZE], Error> {
+        if let Some(position) = self.find(ino, index) {
+            self.hits += 1;
+            self.touch(position);
+            return Ok(self.pages[position].data);
+        }
+        self.misses += 1;
+        let data = read_block(dev, block)?;
+        self.save(dev, ino, index, block, data, false)?;
+        Ok(data)
+    }
+
+    fn drop_page(&mut self, ino: u32, index: u32) {
+        if let Some(position) = self.find(ino, index) {
+            self.pages.remove(position);
+        }
+    }
+
+    fn truncate_inode(&mut self, ino: u32, keep_blocks: u32) {
+        let mut position = 0usize;
+        while position < self.pages.len() {
+            if self.pages[position].ino == ino && self.pages[position].index >= keep_blocks {
+                self.pages.remove(position);
+            } else {
+                position += 1;
+            }
+        }
+    }
+
+    fn drop_inode(&mut self, ino: u32) {
+        self.truncate_inode(ino, 0);
+    }
+
+    fn flush_all<D: BlockDevice>(&mut self, dev: &mut D) -> Result<(), Error> {
+        for position in 0..self.pages.len() {
+            if !self.pages[position].dirty {
+                continue;
+            }
+            write_block(
+                dev,
+                self.pages[position].block,
+                &self.pages[position].data,
+            )?;
+            self.pages[position].dirty = false;
+            self.writebacks += 1;
+        }
+        Ok(())
+    }
+}
+
+/// An opened AngelFS volume. Mutating calls update the metadata model and the
+/// page cache; blocks and metadata snapshots are written by `sync`, the
+/// background flusher, or another commit. A metadata snapshot is always
+/// preceded by a flush of every dirty page so a crash sees the old state or the
+/// new state, never a mix.
 pub struct Volume<D: BlockDevice> {
     dev: D,
     version: u32,
@@ -13,6 +184,9 @@ pub struct Volume<D: BlockDevice> {
     dir_used: u64,
     recovered: bool,
     poisoned: bool,
+    cache: PageCache,
+    dirty_meta: bool,
+    pending_generations: u32,
     /// Returns seconds since the UNIX epoch for inode timestamps.
     clock: alloc::boxed::Box<dyn Fn() -> u64 + Send>,
 }
@@ -94,6 +268,9 @@ impl<D: BlockDevice> Volume<D> {
             dir_used: 1,
             recovered: false,
             poisoned: false,
+            cache: PageCache::new(),
+            dirty_meta: false,
+            pending_generations: 0,
             clock: alloc::boxed::Box::new(|| 0u64),
         };
 
@@ -250,17 +427,66 @@ impl<D: BlockDevice> Volume<D> {
             dir_used: snapshot.dir_used,
             recovered,
             poisoned: false,
+            cache: PageCache::new(),
+            dirty_meta: false,
+            pending_generations: 0,
             clock: alloc::boxed::Box::new(clock),
         })
     }
 
-    /// Flush buffered writes. All mutations flush as part of their commit;
-    /// `sync` exists for unmount and for callers that want an extra barrier.
+    /// Flush dirty cache pages and publish pending metadata. Calling this on
+    /// a clean volume only issues a device barrier.
     pub fn sync(&mut self) -> Result<(), Error> {
-        self.dev.flush()
+        if self.poisoned {
+            return Err(Error::Poisoned);
+        }
+        self.flush_dirty_pages()?;
+        if self.dirty_meta {
+            self.commit_pending()
+        } else {
+            self.dev.flush()
+        }
+    }
+
+    /// True when the cache or metadata still has unwritten state.
+    pub fn has_pending(&self) -> bool {
+        self.dirty_meta || self.cache.has_dirty()
+    }
+
+    /// Current page-cache counters.
+    pub fn cache_stats(&self) -> CacheStats {
+        self.cache.stats()
+    }
+
+    fn flush_dirty_pages(&mut self) -> Result<(), Error> {
+        if self.poisoned {
+            return Err(Error::Poisoned);
+        }
+        if let Err(error) = self.cache.flush_all(&mut self.dev) {
+            self.poisoned = true;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Read a page for a partial write merge. A hit updates LRU order without
+    /// changing the read hit/miss counters; a miss reads the mapped block but
+    /// does not insert it, because the caller replaces it with a dirty page.
+    fn peek_page(
+        &mut self,
+        ino: u32,
+        index: u32,
+        block: u32,
+    ) -> Result<[u8; BLOCK_SIZE], Error> {
+        if let Some(position) = self.cache.find(ino, index) {
+            self.cache.touch(position);
+            return Ok(self.cache.pages[position].data);
+        }
+        read_block(&mut self.dev, block)
     }
 
     pub fn info(&self) -> VolumeInfo {
+        let pending = self.dirty_meta && !self.poisoned;
         VolumeInfo {
             version: self.version,
             total_blocks: self.total_blocks,
@@ -268,8 +494,13 @@ impl<D: BlockDevice> Volume<D> {
             used_inodes: count_used_inodes(&self.inodes),
             files: self.count_kind(KIND_FILE),
             dirs: self.count_kind(KIND_DIR),
-            generation: self.generation,
-            slot: self.live_slot,
+            generation: if pending {
+                self.generation
+                    .wrapping_add(self.pending_generations.max(1))
+            } else {
+                self.generation
+            },
+            slot: if pending { 1 - self.live_slot } else { self.live_slot },
             recovered_from_previous: self.recovered,
         }
     }
@@ -345,11 +576,25 @@ impl<D: BlockDevice> Volume<D> {
     /// superblock slot is written and flushed. This is the only place where a
     /// metadata change becomes visible.
     fn commit(&mut self) -> Result<(), Error> {
+        let steps = self.pending_generations.saturating_add(1);
+        self.commit_steps(steps)
+    }
+
+    /// Publish metadata that was only deferred by write-back operations. The
+    /// generation advances once per coalesced mutation, matching the numbering
+    /// individual commits would have produced.
+    fn commit_pending(&mut self) -> Result<(), Error> {
+        let steps = self.pending_generations.max(1);
+        self.commit_steps(steps)
+    }
+
+    fn commit_steps(&mut self, steps: u32) -> Result<(), Error> {
         if self.poisoned {
             return Err(Error::Poisoned);
         }
+        self.flush_dirty_pages()?;
         let target = 1 - self.live_slot;
-        let generation = self.generation.wrapping_add(1);
+        let generation = self.generation.wrapping_add(steps.max(1));
         // A version 2 volume keeps its geometry but upgrades to the current
         // inode layout on its first write. Version 1 stays version 1.
         if self.version == VERSION_2 {
@@ -365,6 +610,8 @@ impl<D: BlockDevice> Volume<D> {
             Ok(()) => {
                 self.live_slot = target;
                 self.generation = generation;
+                self.dirty_meta = false;
+                self.pending_generations = 0;
                 Ok(())
             }
             Err(error) => {
@@ -776,7 +1023,9 @@ impl<D: BlockDevice> Volume<D> {
             let pointer = *pointers
                 .get(logical)
                 .ok_or(Error::Damaged("file is missing a block pointer"))?;
-            let block = read_block(&mut self.dev, pointer)?;
+            let block = self
+                .cache
+                .load(&mut self.dev, ino, logical as u32, pointer)?;
             out[copied..copied + chunk].copy_from_slice(&block[in_block..in_block + chunk]);
             copied += chunk;
         }
@@ -856,9 +1105,9 @@ impl<D: BlockDevice> Volume<D> {
         Ok(ino)
     }
 
-    /// Replace a whole file in one atomic commit. New data goes to free blocks
-    /// block by block; unchanged blocks keep their old pointer. On a power cut
-    /// the old file or the new file is visible, never a mix.
+    /// Replace a whole file. New data goes to fresh blocks block by block and
+    /// changed pages become dirty in the cache; unchanged blocks keep their old
+    /// pointer. A sync or metadata commit publishes the new file atomically.
     pub fn write_file(&mut self, path: &str, data: &[u8]) -> Result<(), Error> {
         let ino = self.resolve(path)?;
         if !self.inodes[ino as usize].is_file() {
@@ -883,6 +1132,7 @@ impl<D: BlockDevice> Volume<D> {
             return Err(Error::TooLarge);
         }
         let mut new_map = vec![NONE; new_blocks];
+        let mut changed = vec![false; new_blocks];
         let mut fresh: Vec<u32> = Vec::new();
         let mut buffer = [0u8; BLOCK_SIZE];
         let mut index = 0usize;
@@ -894,7 +1144,7 @@ impl<D: BlockDevice> Volume<D> {
             let mut reused = false;
             if index < old_map.len() && old_map[index] != NONE {
                 let old_pointer = old_map[index];
-                match read_block(&mut self.dev, old_pointer) {
+                match self.peek_page(ino, index as u32, old_pointer) {
                     Ok(old_block) => {
                         if old_block == buffer {
                             new_map[index] = old_pointer;
@@ -916,12 +1166,8 @@ impl<D: BlockDevice> Volume<D> {
                     }
                 };
                 fresh.push(block);
-                if let Err(error) = write_block(&mut self.dev, block, &buffer) {
-                    self.release_allocated(&fresh);
-                    self.poisoned = true;
-                    return Err(error);
-                }
                 new_map[index] = block;
+                changed[index] = true;
             }
             index += 1;
         }
@@ -961,10 +1207,13 @@ impl<D: BlockDevice> Volume<D> {
             NONE
         };
 
-        if let Err(error) = self.dev.flush() {
-            self.release_allocated(&fresh);
-            self.poisoned = true;
-            return Err(error);
+        self.cache.truncate_inode(ino, new_blocks as u32);
+        let mut index = 0usize;
+        while index < new_blocks {
+            if changed[index] {
+                self.cache.drop_page(ino, index as u32);
+            }
+            index += 1;
         }
 
         {
@@ -995,14 +1244,38 @@ impl<D: BlockDevice> Volume<D> {
         if old_indirect != NONE && old_indirect != new_indirect {
             self.release_block(old_indirect);
         }
-        self.commit()
+        self.dirty_meta = true;
+
+        let mut index = 0usize;
+        while index < new_blocks {
+            if changed[index] {
+                buffer.fill(0);
+                let start = index * BLOCK_SIZE;
+                let amount = (data.len() - start).min(BLOCK_SIZE);
+                buffer[..amount].copy_from_slice(&data[start..start + amount]);
+                if let Err(error) = self.cache.save(
+                    &mut self.dev,
+                    ino,
+                    index as u32,
+                    new_map[index],
+                    buffer,
+                    true,
+                ) {
+                    self.poisoned = true;
+                    return Err(error);
+                }
+            }
+            index += 1;
+        }
+        self.pending_generations = self.pending_generations.saturating_add(1);
+        Ok(())
     }
 
     /// Write `data` at `offset` without replacing untouched blocks. Only the
     /// blocks touched by this range (plus one indirect block when the file
     /// grows past the direct pointers) are allocated; a block-wise write never
-    /// needs a second copy of the whole file. The call is one commit, so a
-    /// power cut leaves the old content or the new content of this call.
+    /// needs a second copy of the whole file. Touched pages become dirty in
+    /// the cache and a sync or metadata commit publishes them atomically.
     pub fn write_at(&mut self, path: &str, offset: usize, data: &[u8]) -> Result<(), Error> {
         let ino = self.resolve(path)?;
         if !self.inodes[ino as usize].is_file() {
@@ -1051,12 +1324,43 @@ impl<D: BlockDevice> Volume<D> {
         let first_block = offset / BLOCK_SIZE;
         let last_block = (end - 1) / BLOCK_SIZE;
         let mut fresh: Vec<u32> = Vec::new();
+        let mut pending: Vec<PendingPage> = Vec::with_capacity(new_blocks);
         let mut buffer = [0u8; BLOCK_SIZE];
+
+        // If a partial tail block is not touched by the write itself, rewrite
+        // it without the bytes past the old end so an extension reads zeros.
+        if old_size % BLOCK_SIZE != 0 && new_size > old_size && old_blocks > 0 {
+            let tail_index = old_blocks - 1;
+            if tail_index < first_block {
+                let old_pointer = old_map[tail_index];
+                let mut tail = match self.peek_page(ino, tail_index as u32, old_pointer) {
+                    Ok(block) => block,
+                    Err(error) => {
+                        self.release_allocated(&fresh);
+                        return Err(error);
+                    }
+                };
+                let old_end = old_size - tail_index * BLOCK_SIZE;
+                tail[old_end..].fill(0);
+                let block = match self.allocate_block() {
+                    Ok(block) => block,
+                    Err(error) => {
+                        self.release_allocated(&fresh);
+                        return Err(error);
+                    }
+                };
+                fresh.push(block);
+                new_map[tail_index] = block;
+                pending.push(PendingPage {
+                    index: tail_index,
+                    data: tail,
+                });
+            }
+        }
 
         // A gap between the old end and the write offset is zero filled.
         let mut gap = old_blocks;
         while gap < first_block && gap < new_blocks {
-            buffer.fill(0);
             let block = match self.allocate_block() {
                 Ok(block) => block,
                 Err(error) => {
@@ -1065,12 +1369,11 @@ impl<D: BlockDevice> Volume<D> {
                 }
             };
             fresh.push(block);
-            if let Err(error) = write_block(&mut self.dev, block, &buffer) {
-                self.release_allocated(&fresh);
-                self.poisoned = true;
-                return Err(error);
-            }
             new_map[gap] = block;
+            pending.push(PendingPage {
+                index: gap,
+                data: [0u8; BLOCK_SIZE],
+            });
             gap += 1;
         }
 
@@ -1083,7 +1386,7 @@ impl<D: BlockDevice> Volume<D> {
             buffer.fill(0);
             if logical < old_blocks && !covers_block {
                 let old_pointer = old_map[logical];
-                let old_block = match read_block(&mut self.dev, old_pointer) {
+                let old_block = match self.peek_page(ino, logical as u32, old_pointer) {
                     Ok(block) => block,
                     Err(error) => {
                         self.release_allocated(&fresh);
@@ -1091,6 +1394,10 @@ impl<D: BlockDevice> Volume<D> {
                     }
                 };
                 buffer.copy_from_slice(&old_block);
+                if logical + 1 == old_blocks && old_size % BLOCK_SIZE != 0 {
+                    let old_end = old_size - block_start;
+                    buffer[old_end..].fill(0);
+                }
             }
             let target_start = slice_start - block_start;
             let target_end = slice_end - block_start;
@@ -1104,12 +1411,11 @@ impl<D: BlockDevice> Volume<D> {
                 }
             };
             fresh.push(block);
-            if let Err(error) = write_block(&mut self.dev, block, &buffer) {
-                self.release_allocated(&fresh);
-                self.poisoned = true;
-                return Err(error);
-            }
             new_map[logical] = block;
+            pending.push(PendingPage {
+                index: logical,
+                data: buffer,
+            });
             logical += 1;
         }
 
@@ -1148,10 +1454,8 @@ impl<D: BlockDevice> Volume<D> {
             NONE
         };
 
-        if let Err(error) = self.dev.flush() {
-            self.release_allocated(&fresh);
-            self.poisoned = true;
-            return Err(error);
+        for entry in &pending {
+            self.cache.drop_page(ino, entry.index as u32);
         }
 
         {
@@ -1182,12 +1486,28 @@ impl<D: BlockDevice> Volume<D> {
         if old_indirect != NONE && old_indirect != new_indirect {
             self.release_block(old_indirect);
         }
-        self.commit()
+        self.dirty_meta = true;
+
+        for entry in pending {
+            if let Err(error) = self.cache.save(
+                &mut self.dev,
+                ino,
+                entry.index as u32,
+                new_map[entry.index],
+                entry.data,
+                true,
+            ) {
+                self.poisoned = true;
+                return Err(error);
+            }
+        }
+        self.pending_generations = self.pending_generations.saturating_add(1);
+        Ok(())
     }
 
     /// Append to a file. The old blocks stay in place; only the new tail is
-    /// allocated, so appending does not need a second copy of the file and a
-    /// power cut leaves the old file or the extended file.
+    /// allocated, so appending does not need a second copy of the file. A sync
+    /// or metadata commit publishes the extended file atomically.
     pub fn append_file(&mut self, path: &str, data: &[u8]) -> Result<(), Error> {
         let ino = self.resolve(path)?;
         let node = self.inodes[ino as usize];
@@ -1199,6 +1519,168 @@ impl<D: BlockDevice> Volume<D> {
         }
         let size = node.size as usize;
         self.write_at_ino(ino, size, data)
+    }
+
+    /// Set a regular file's length. Shrinking drops the pages of that inode
+    /// and frees its tail blocks; growing zero-fills the new bytes. Pending
+    /// writes are flushed first so the retained prefix is durable.
+    pub fn truncate(&mut self, path: &str, length: usize) -> Result<(), Error> {
+        if self.poisoned {
+            return Err(Error::Poisoned);
+        }
+        let ino = self.resolve(path)?;
+        let node = self.inodes[ino as usize];
+        if !node.is_file() {
+            return Err(if node.is_dir() {
+                Error::IsADirectory
+            } else {
+                Error::NotAFile
+            });
+        }
+        let geo = self.geo();
+        if length > geo.max_file_bytes {
+            return Err(Error::TooLarge);
+        }
+        if self.has_pending() {
+            self.sync()?;
+        }
+        let node = self.inodes[ino as usize];
+        let old_size = node.size as usize;
+        let old_map = self.file_block_pointers(ino)?;
+        let old_blocks = old_map.len();
+        let old_indirect = node.indirect;
+        let new_blocks = blocks_for(length);
+        if new_blocks > geo.max_file_blocks {
+            return Err(Error::TooLarge);
+        }
+        let mut new_map = vec![NONE; new_blocks];
+        let mut index = 0usize;
+        while index < old_blocks && index < new_blocks {
+            new_map[index] = old_map[index];
+            index += 1;
+        }
+        let mut fresh: Vec<u32> = Vec::new();
+
+        if length > old_size {
+            if old_size % BLOCK_SIZE != 0 && old_blocks > 0 {
+                let tail_index = old_blocks - 1;
+                let old_pointer = old_map[tail_index];
+                let mut tail = match read_block(&mut self.dev, old_pointer) {
+                    Ok(block) => block,
+                    Err(error) => {
+                        self.release_allocated(&fresh);
+                        return Err(error);
+                    }
+                };
+                let old_end = old_size - tail_index * BLOCK_SIZE;
+                tail[old_end..].fill(0);
+                let block = match self.allocate_block() {
+                    Ok(block) => block,
+                    Err(error) => {
+                        self.release_allocated(&fresh);
+                        return Err(error);
+                    }
+                };
+                fresh.push(block);
+                if let Err(error) = write_block(&mut self.dev, block, &tail) {
+                    self.release_allocated(&fresh);
+                    self.poisoned = true;
+                    return Err(error);
+                }
+                new_map[tail_index] = block;
+            }
+            let zeros = [0u8; BLOCK_SIZE];
+            let mut block_index = old_blocks;
+            while block_index < new_blocks {
+                let block = match self.allocate_block() {
+                    Ok(block) => block,
+                    Err(error) => {
+                        self.release_allocated(&fresh);
+                        return Err(error);
+                    }
+                };
+                fresh.push(block);
+                if let Err(error) = write_block(&mut self.dev, block, &zeros) {
+                    self.release_allocated(&fresh);
+                    self.poisoned = true;
+                    return Err(error);
+                }
+                new_map[block_index] = block;
+                block_index += 1;
+            }
+        }
+
+        let new_indirect = if new_blocks > geo.direct_blocks {
+            if old_indirect != NONE && new_blocks == old_blocks && length <= old_size {
+                old_indirect
+            } else {
+                let mut indirect_block = [0u8; BLOCK_SIZE];
+                let mut entry = 0usize;
+                while entry < INDIRECT_POINTERS {
+                    put32(&mut indirect_block, entry * 4, NONE);
+                    entry += 1;
+                }
+                let mut block_index = geo.direct_blocks;
+                while block_index < new_blocks {
+                    put32(
+                        &mut indirect_block,
+                        (block_index - geo.direct_blocks) * 4,
+                        new_map[block_index],
+                    );
+                    block_index += 1;
+                }
+                set_block_crc(&mut indirect_block);
+                let block = match self.allocate_block() {
+                    Ok(block) => block,
+                    Err(error) => {
+                        self.release_allocated(&fresh);
+                        return Err(error);
+                    }
+                };
+                fresh.push(block);
+                if let Err(error) = write_block(&mut self.dev, block, &indirect_block) {
+                    self.release_allocated(&fresh);
+                    self.poisoned = true;
+                    return Err(error);
+                }
+                block
+            }
+        } else {
+            NONE
+        };
+
+        self.cache.drop_inode(ino);
+        {
+            let stored = &mut self.inodes[ino as usize];
+            let mut index = 0usize;
+            while index < 16 {
+                stored.pointers[index] = if index < geo.direct_blocks && index < new_blocks {
+                    new_map[index]
+                } else {
+                    NONE
+                };
+                index += 1;
+            }
+            stored.indirect = new_indirect;
+            stored.size = length as u32;
+            stored.blocks = new_blocks as u32;
+            stored.modified = (self.clock)();
+        }
+
+        let mut old_index = 0usize;
+        while old_index < old_map.len() {
+            let pointer = old_map[old_index];
+            if pointer != NONE && !new_map.iter().any(|item| *item == pointer) {
+                self.release_block(pointer);
+            }
+            old_index += 1;
+        }
+        if old_indirect != NONE && old_indirect != new_indirect {
+            self.release_block(old_indirect);
+        }
+        self.dirty_meta = true;
+        self.pending_generations = self.pending_generations.saturating_add(1);
+        Ok(())
     }
 
     /// Move or rename a file or directory inside the volume. The inode and
@@ -1308,6 +1790,7 @@ impl<D: BlockDevice> Volume<D> {
             self.release_block(node.indirect);
         }
         self.inodes[ino as usize] = Inode::EMPTY;
+        self.cache.drop_inode(ino);
         self.commit()
     }
 
@@ -1381,6 +1864,9 @@ impl<D: BlockDevice> Volume<D> {
     /// reads from the device; it never trusts the in-memory model and never
     /// writes.
     pub fn check(&mut self) -> CheckReport {
+        if !self.poisoned && self.has_pending() {
+            let _ = self.sync();
+        }
         check(&mut self.dev)
     }
 
@@ -1389,9 +1875,12 @@ impl<D: BlockDevice> Volume<D> {
         &self.dev
     }
 
-    /// Give the device back. The caller must call [`Volume::sync`] first if it
-    /// needs the media to be durable.
-    pub fn into_device(self) -> D {
+    /// Give the device back, flushing dirty pages and metadata first when the
+    /// volume is still usable.
+    pub fn into_device(mut self) -> D {
+        if !self.poisoned && self.has_pending() {
+            let _ = self.sync();
+        }
         self.dev
     }
 }

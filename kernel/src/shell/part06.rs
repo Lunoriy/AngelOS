@@ -152,6 +152,25 @@ fn command_angelfs(args: &[&str]) {
     }
 }
 
+fn command_cache() {
+    match fs_mount::cache_stats() {
+        Some(stats) => crate::kprintln!(
+            "[cache] pages     {} used / {} | {} dirty | {} hits | {} misses | {} evictions | {} writebacks",
+            stats.pages_used,
+            stats.capacity,
+            stats.dirty_pages,
+            stats.hits,
+            stats.misses,
+            stats.evictions,
+            stats.writebacks
+        ),
+        None => crate::kprintln!(
+            "[cache] pages     0 used / {} | 0 dirty | 0 hits | 0 misses | 0 evictions | 0 writebacks (not mounted)",
+            angelfs::PAGE_CACHE_PAGES
+        ),
+    }
+}
+
 /// The account table, the VFS and the process table as `useradmin` sees them.
 struct KernelDirectory;
 

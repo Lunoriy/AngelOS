@@ -1410,6 +1410,15 @@ extern "C" fn shell_entry(_argument: u64) -> ! {
     crate::shell::run()
 }
 
+const FLUSH_INTERVAL_MS: u64 = 250;
+
+extern "C" fn flusher_entry(_argument: u64) -> ! {
+    loop {
+        sleep_ms(FLUSH_INTERVAL_MS);
+        crate::fs_mount::flush_background();
+    }
+}
+
 extern "C" fn ap_worker_entry(argument: u64) -> ! {
     let index = argument as usize;
     loop {
@@ -1845,6 +1854,7 @@ pub fn start_shell() -> ! {
     let pcpu = smp::current();
     let idle = new_idle(cpu);
     let shell = Thread::new(cpu, 1, shell_entry, 0, "shell");
+    let _ = spawn(cpu, 2, flusher_entry, 0);
     let idle_ptr = idle;
     let shell_ptr = shell;
     interrupts::disable();

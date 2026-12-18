@@ -8,3 +8,4 @@ publish = false
 [[bin]]
 name = "angel-installer"
 path = "src/main.rs"
+test = false

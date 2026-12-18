@@ -203,6 +203,10 @@ pub(super) fn dispatch_inner(frame: *mut SyscallFrame) -> u64 {
             let previous = process::set_umask(index, (rdi & 0o777) as u16);
             previous as u64
         }
+        SYS_FSYNC => match crate::fs_mount::sync() {
+            Ok(()) => 0,
+            Err(_) => ERROR,
+        },
         SYS_PROC_LIST => {
             let Some(root) = current_root() else {
                 return ERROR;

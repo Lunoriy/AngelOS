@@ -14,7 +14,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use angelfs::{BlockDevice, CheckReport, EntryInfo, Error as FsError, Volume, VolumeInfo};
+use angelfs::{BlockDevice, CacheStats, CheckReport, EntryInfo, Error as FsError, Volume, VolumeInfo};
 use crate::block;
 use crate::gpt;
 use crate::sync::SpinLock;
@@ -212,6 +212,43 @@ pub fn unmount() -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Flush dirty pages and metadata when a volume is mounted. Shutdown, reboot,
+/// `fsync(74)` and the background flusher use this entry point.
+pub fn sync() -> Result<(), &'static str> {
+    let mut state = STATE.lock();
+    match state.volume.as_mut() {
+        Some(volume) => match volume.sync() {
+            Ok(()) => {
+                state.error = "ok";
+                Ok(())
+            }
+            Err(error) => {
+                let reason = reason(error);
+                state.error = reason;
+                Err(reason)
+            }
+        },
+        None => Ok(()),
+    }
+}
+
+/// Periodic write-back hook called by the kernel flusher thread.
+pub fn flush_background() {
+    let mut state = STATE.lock();
+    if let Some(volume) = state.volume.as_mut() {
+        if volume.has_pending() {
+            if let Err(error) = volume.sync() {
+                state.error = reason(error);
+            }
+        }
+    }
+}
+
+pub fn cache_stats() -> Option<CacheStats> {
+    let state = STATE.lock();
+    state.volume.as_ref().map(|volume| volume.cache_stats())
+}
+
 pub fn mounted() -> bool {
     STATE.lock().volume.is_some()
 }
@@ -318,6 +355,15 @@ pub fn write_at(path: &str, offset: usize, data: &[u8]) -> Result<(), &'static s
 /// Append to a file; only the new tail is allocated.
 pub fn append_file(path: &str, data: &[u8]) -> Result<(), &'static str> {
     with_volume(&|volume| volume.append_file(path, data))
+}
+
+/// Set the length of a file. Pending pages of that inode are dropped and
+/// growth is zero-filled.
+pub fn truncate(path: &str, length: usize) -> Result<(), &'static str> {
+    if block::boot_read_only() {
+        return Err("read-only media (CD-ROM)");
+    }
+    with_volume(&|volume| volume.truncate(path, length))
 }
 
 /// Move or rename one path inside the mounted volume.

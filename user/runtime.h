@@ -29,6 +29,7 @@ typedef unsigned int u32;
 #define INIT_CTL_DONE 2
 #define SYS_YIELD 18
 #define SYS_MMAP 19
+#define SYS_FSYNC 74
 #define SYS_IPC 28
 #define SYS_VIDEO_FRAME 29
 #define SYS_VIDEO_FAIL 30
@@ -154,6 +155,7 @@ static inline i64 user_read(int fd, void *buffer, u64 length) {
 }
 
 static inline i64 user_getpid(void) { return syscall0(SYS_GETPID); }
+static inline i64 user_fsync(void) { return syscall0(SYS_FSYNC); }
 static inline i64 user_getuid(void) { return syscall0(SYS_GETUID); }
 static inline i64 user_getgid(void) { return syscall0(SYS_GETGID); }
 static inline i64 user_yield(void) { return syscall0(SYS_YIELD); }

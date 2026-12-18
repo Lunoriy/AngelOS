@@ -8,6 +8,7 @@ publish = false
 [[bin]]
 name = "angelos"
 path = "src/main.rs"
+test = false
 
 [features]
 default = []

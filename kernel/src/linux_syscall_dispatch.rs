@@ -527,6 +527,17 @@ pub fn dispatch(
                 error(EBADF)
             }
         }
+        SYS_FSYNC => {
+            let fd = args[0];
+            match services.fd_kind(fd) {
+                FdKind::Closed => error(EBADF),
+                FdKind::ConsoleIn | FdKind::ConsoleOut | FdKind::Socket => error(EINVAL),
+                FdKind::File => match services.fsync(fd) {
+                    Ok(()) => Outcome::Return(0),
+                    Err(errno) => error(errno),
+                },
+            }
+        }
         SYS_FSTAT => {
             let fd = args[0];
             if services.fd_kind(fd) == FdKind::Closed {

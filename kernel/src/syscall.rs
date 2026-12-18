@@ -51,6 +51,7 @@ pub const SYS_THREAD_LIST: u64 = 27;
 pub const SYS_IPC: u64 = 28;
 pub const SYS_VIDEO_FRAME: u64 = 29;
 pub const SYS_VIDEO_FAIL: u64 = 30;
+pub const SYS_FSYNC: u64 = 74;
 pub const SYS_CHMOD: u64 = 90;
 pub const SYS_CHOWN: u64 = 92;
 pub const SYS_UMASK: u64 = 95;
@@ -573,6 +574,14 @@ impl linux_syscall::Services for LinuxServices {
 
     fn close_fd(&mut self, fd: u64) -> bool {
         process::linux_fd_close(self.index, fd)
+    }
+
+    fn fsync(&mut self, fd: u64) -> Result<(), i64> {
+        let (path, is_dir) = self.open_path(fd)?;
+        if is_dir || path.is_empty() {
+            return Err(linux_syscall::EINVAL);
+        }
+        crate::fs_mount::sync().map_err(|_| linux_syscall::EIO)
     }
 
     fn file_read(

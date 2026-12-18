@@ -19,6 +19,7 @@ typedef unsigned char u8;
 #define SYS_msync 26
 #define SYS_getpid 39
 #define SYS_exit 60
+#define SYS_fsync 74
 #define SYS_nanosleep 35
 #define SYS_getdents64 217
 #define SYS_clock_gettime 228
@@ -932,6 +933,43 @@ static int probe_mmap_mode(void) {
     return 0;
 }
 
+static int run_sync_mode(long argc, char **argv) {
+    const char *path = "/tmp/linux-probe-sync.txt";
+    if (argc > 2 && argv[2] != 0 && argv[2][0] != 0) {
+        path = argv[2];
+    }
+    write_str("linux-probe: sync open ");
+    write_str(path);
+    write_str("\n");
+    long fd = checked(
+        "open",
+        syscall3(SYS_open, (long)path, O_WRONLY | O_CREAT | O_TRUNC, 0644));
+    static const char payload[] = "linux-probe sync payload\n";
+    long payload_len = (long)(sizeof(payload) - 1);
+    long written = checked("write", syscall3(SYS_write, fd, (long)payload, payload_len));
+    checked_equal("write", written, payload_len);
+    long synced = checked("fsync", syscall1(SYS_fsync, fd));
+    checked_equal("fsync", synced, 0);
+    write_str("linux-probe: sync fsync=0\n");
+    checked("close", syscall1(SYS_close, fd));
+
+    fd = checked("open", syscall3(SYS_open, (long)path, O_RDONLY, 0));
+    char readback[64];
+    long got = checked("read", syscall3(SYS_read, fd, (long)readback, (long)sizeof(readback)));
+    checked_equal("read", got, payload_len);
+    for (long index = 0; index < payload_len; index++) {
+        if (readback[index] != payload[index]) {
+            probe_fail("read after fsync", -EIO);
+        }
+    }
+    write_str("linux-probe: sync read ");
+    write_dec(got);
+    write_str("\n");
+    checked("close", syscall1(SYS_close, fd));
+    write_str("linux-probe: sync PASS\n");
+    return 0;
+}
+
 int probe_main(long argc, char **argv, char **envp) {
     if (argc > 1 && argv[1] != 0) {
         if (text_equal(argv[1], "mmap")) {
@@ -946,6 +984,9 @@ int probe_main(long argc, char **argv, char **envp) {
         }
         if (text_equal(argv[1], "--net")) {
             return run_net_mode(argc, argv);
+        }
+        if (text_equal(argv[1], "--sync")) {
+            return run_sync_mode(argc, argv);
         }
         if (str_eq(argv[1], "--threads")) {
             return run_threads_mode();

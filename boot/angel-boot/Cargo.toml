@@ -8,6 +8,7 @@ publish = false
 [[bin]]
 name = "angel-boot"
 path = "src/main.rs"
+test = false
 
 [dependencies]
 angel-bootinfo = { path = "../../libs/angel-bootinfo" }

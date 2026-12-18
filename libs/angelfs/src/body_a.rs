@@ -86,6 +86,44 @@ pub const V1_MIN_BLOCKS: u32 = V1_DATA_FIRST_BLOCK + 8;
 /// Marker for "no block" and "no directory slot".
 pub const NONE: u32 = 0xFFFF_FFFF;
 
+/// Maximum number of regular-file pages kept in the in-memory cache.
+pub const PAGE_CACHE_PAGES: usize = 64;
+
+/// Page-cache counters shown by the shell `cache` command and used by tests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct CacheStats {
+    pub capacity: usize,
+    pub pages_used: usize,
+    pub dirty_pages: usize,
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+    pub writebacks: u64,
+}
+
+/// One cached 4096-byte file page. `block` is the current on-disk mapping of
+/// `(ino, index)`; a write allocates a fresh block and leaves the old one to
+/// the metadata commit's free list.
+#[derive(Clone)]
+struct CachePage {
+    ino: u32,
+    index: u32,
+    block: u32,
+    dirty: bool,
+    used: u64,
+    data: [u8; BLOCK_SIZE],
+}
+
+/// Fixed-size LRU page cache for regular files.
+struct PageCache {
+    pages: Vec<CachePage>,
+    clock: u64,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+    writebacks: u64,
+}
+
 /// Inode kind stored on disk.
 pub const KIND_FREE: u16 = 0;
 pub const KIND_FILE: u16 = 1;
