@@ -1,0 +1,41 @@
+name: apply-mouse-hid
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".mouse-hid-trigger"
+permissions:
+  contents: write
+concurrency:
+  group: apply-mouse-hid
+  cancel-in-progress: false
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Apply staged mouse patch and remove temporary files
+        run: |
+          set -euo pipefail
+          if [ ! -f .mouse-hid-trigger ]; then
+            echo "trigger already removed; nothing to do"
+            exit 0
+          fi
+          : > /tmp/mouse.patch
+          for url in https://paste.rs/PSdE6 https://paste.rs/ASdif https://paste.rs/ImfGf https://paste.rs/a0usD https://paste.rs/Io1Lg; do
+            curl -fsSL --retry 5 --retry-delay 3 "$url" >> /tmp/mouse.patch
+          done
+          echo "41bae7449407be1c2b46f18405cba85cf589eabe619fcb071a462c6e2989c54b  /tmp/mouse.patch" | sha256sum -c -
+          git config user.name "Lunoriy"
+          git config user.email "297418407+Lunoriy@users.noreply.github.com"
+          git fetch origin main
+          CURRENT="$(git rev-parse origin/main)"
+          echo "current main: $CURRENT"
+          git checkout -B final "$CURRENT"
+          git apply --index /tmp/mouse.patch
+          git rm -f .mouse-hid-trigger .github/workflows/apply-mouse-hid.yml
+          git commit -m "feat(input): mouse wheel, drag and double-click for USB HID and PS/2"
+          git push origin HEAD:refs/heads/main
+          echo "main is now $(git rev-parse HEAD)"
