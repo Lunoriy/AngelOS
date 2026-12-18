@@ -31,10 +31,13 @@ make run
 
 | | |
 | --- | --- |
-| ![ORBITAL boot animation](docs/images/latest/boot-orbital.png)<br>Boot animation | ![Login card over a blurred wallpaper](docs/images/latest/login.png)<br>Login with blurred wallpaper |
-| ![Desktop with video wallpaper](docs/images/latest/video-wallpaper.png)<br>Video wallpaper | ![Desktop over VirGL at 1920x1080](docs/images/latest/gpu-virgl-1920x1080.png)<br>VirGL desktop at 1920x1080 |
-| ![Shell with zsh-style prompt](docs/images/latest/shell-zsh.png)<br>Shell with zsh-style prompt | ![Quick settings dropdown open](docs/images/latest/quick-settings.png)<br>Quick settings |
-| ![Terminal and Files windows tiled side by side](docs/images/latest/tiling-gap.png)<br>Tiling | ![Browser showing a local HTTPS page](docs/images/latest/browser-https-page.png)<br>HTTPS browser |
-| ![Text editor](docs/images/latest/editor.png)<br>Editor | ![Mai on the desktop](docs/images/latest/mai-desktop.png)<br>Mai on the desktop |
+| ![Boot splash: banner right, live boot log left](docs/images/latest/boot-splash.png)<br>Boot splash | ![UEFI boot menu: banner right, boot log left](docs/images/latest/boot-menu.png)<br>Boot menu |
+| ![Glass login card](docs/images/latest/login.png)<br>Login | ![Glass login card over blurred wallpaper](docs/images/latest/login-blur.png)<br>Login with blurred wallpaper |
+| ![Desktop with centred clock in the top bar](docs/images/latest/desktop.png)<br>Desktop | ![Floating glass terminal with sysinfo](docs/images/latest/terminal.png)<br>Glass terminal |
+| ![Terminal and Files tiled side by side](docs/images/latest/tiling.png)<br>Tiling | ![Shell prompt with version output](docs/images/latest/shell.png)<br>Shell |
+
+![Quick settings dropdown on the right with the top bar clock centred](docs/images/latest/dropdown.png)
+
+Captured in QEMU/OVMF at 1920x1080 with [scripts/capture-latest-screenshots.py](scripts/capture-latest-screenshots.py).
 
 [Wiki](docs/wiki/Home.md)
