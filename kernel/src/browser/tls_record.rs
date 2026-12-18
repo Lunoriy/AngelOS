@@ -267,4 +267,3 @@ pub fn open_record_for(
     }
     Ok((content_type, plaintext[..end - 1].to_vec()))
 }
-
