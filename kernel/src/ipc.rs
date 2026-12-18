@@ -266,7 +266,7 @@ impl Services for KernelServices {
     }
     fn pty_close(&self, id: usize, end: u8) { crate::pty::SERVICE.lock().close(id, end); }
     fn net_create(&self, owner: u32) -> Result<usize, Error> {
-        crate::net::socket::create(owner as usize - 1, true).map_err(|_| Error::Full)
+        crate::net::socket::create(owner as usize - 1, false, false).map_err(|_| Error::Full)
     }
     fn net_connect(&self, id: usize, address: [u8; 4], port: u16) -> Result<(), Error> {
         crate::net::socket::connect(id, address, port).map_err(|error| {
@@ -274,7 +274,7 @@ impl Services for KernelServices {
         })
     }
     fn net_send(&self, id: usize, data: &[u8]) -> Result<(), Error> {
-        match crate::net::socket::send(id, data) {
+        match crate::net::socket::send(id, data, None) {
             Ok(count) if count == data.len() => Ok(()),
             Ok(_) => Err(Error::Full),
             Err(error) if error == crate::linux_syscall::EAGAIN => Err(Error::Empty),
@@ -283,9 +283,11 @@ impl Services for KernelServices {
     }
     fn net_recv(&self, id: usize, data: &mut [u8]) -> Result<usize, Error> {
         crate::net::poll();
-        crate::net::socket::recv(id, data).map_err(|error| {
-            if error == crate::linux_syscall::EAGAIN { Error::Empty } else { Error::Type }
-        })
+        crate::net::socket::recv(id, data)
+            .map(|(count, _)| count)
+            .map_err(|error| {
+                if error == crate::linux_syscall::EAGAIN { Error::Empty } else { Error::Type }
+            })
     }
     fn net_close(&self, id: usize) { crate::net::socket::release(id); }
 }

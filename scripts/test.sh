@@ -133,6 +133,11 @@ cleanup_bt() {
         wait "$BT_PID" 2>/dev/null || true
         BT_PID=""
     fi
+    if [ -n "${SOCKET_HELPER_PID:-}" ]; then
+        kill "$SOCKET_HELPER_PID" 2>/dev/null || true
+        wait "$SOCKET_HELPER_PID" 2>/dev/null || true
+        SOCKET_HELPER_PID=""
+    fi
 }
 trap cleanup_bt EXIT INT TERM
 for _ in $(seq 1 50); do
@@ -141,6 +146,21 @@ for _ in $(seq 1 50); do
 done
 if [ ! -S "$BT_SOCK" ]; then
     echo "[test] HCI test controller did not create $BT_SOCK" >&2
+    exit 1
+fi
+
+# Host TCP/UDP echo servers and the guest-server client used by socket-probe.
+SOCKET_HELPER_LOG="$ROOT/build/socket-helper.log"
+rm -f "$SOCKET_HELPER_LOG"
+python3 "$ROOT/scripts/socket-echo-server.py" --guest-wait 600 >"$SOCKET_HELPER_LOG" 2>&1 &
+SOCKET_HELPER_PID=$!
+for _ in $(seq 1 30); do
+    grep -qF "socket-echo: ready" "$SOCKET_HELPER_LOG" 2>/dev/null && break
+    sleep 0.1
+done
+if ! grep -qF "socket-echo: ready" "$SOCKET_HELPER_LOG" 2>/dev/null; then
+    echo "[test] host socket echo helper did not become ready" >&2
+    cat "$SOCKET_HELPER_LOG" >&2 || true
     exit 1
 fi
 
@@ -434,6 +454,8 @@ echo "[test] booting AngelOS! (headless, scripted shell input, $CPUS vCPUs)"
     sleep 1
     printf 'linux-run /system/bin/linux-probe mmap\r'
     sleep 6
+    printf 'linux-run /system/bin/socket-probe\r'
+    sleep 20
     printf 'echo VECTOR_ALLOC_DONE\r'
     sleep 1
     printf 'fault\r'
@@ -482,6 +504,8 @@ PY
     -chardev socket,id=bt,path="$BT_SOCK" \
     -device isa-serial,iobase=0x3f8,irq=4,chardev=con \
     -device isa-serial,iobase=0x2f8,irq=3,chardev=bt \
+    -netdev user,id=net0,hostfwd=tcp:127.0.0.1:47203-:47203 \
+    -device e1000,netdev=net0,mac=52:54:00:12:34:56 \
     -no-reboot \
     -drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE" \
     -drive if=pflash,format=raw,file="$VARS" \
@@ -861,6 +885,31 @@ else
     FAILED_HOST=1
 fi
 
+# Host tests for the user-space socket table and the socket syscall ABI.
+SOCKET_CORE_HOST_LOG="$ROOT/build/socket-core-host.log"
+echo "[test] socket table host test"
+if "$RUSTC" --edition 2021 --test "$ROOT/tests/socket_core.rs" -o "$ROOT/build/socket_core_test" \
+    >"$SOCKET_CORE_HOST_LOG" 2>&1 && "$ROOT/build/socket_core_test" >>"$SOCKET_CORE_HOST_LOG" 2>&1; then
+    if ! host_result "socket table host test" "$SOCKET_CORE_HOST_LOG" "$ROOT/tests/socket_core.rs"; then
+        FAILED_HOST=1
+    fi
+else
+    echo "  FAIL  socket table host test did not build or run, see build/socket-core-host.log"
+    FAILED_HOST=1
+fi
+
+SOCKET_SYSCALL_HOST_LOG="$ROOT/build/socket-syscall-host.log"
+echo "[test] socket syscall host test"
+if "$RUSTC" --edition 2021 --test "$ROOT/tests/socket_syscalls.rs" -o "$ROOT/build/socket_syscalls_test" \
+    >"$SOCKET_SYSCALL_HOST_LOG" 2>&1 && "$ROOT/build/socket_syscalls_test" >>"$SOCKET_SYSCALL_HOST_LOG" 2>&1; then
+    if ! host_result "socket syscall host test" "$SOCKET_SYSCALL_HOST_LOG" "$ROOT/tests/socket_syscalls.rs"; then
+        FAILED_HOST=1
+    fi
+else
+    echo "  FAIL  socket syscall host test did not build or run, see build/socket-syscall-host.log"
+    FAILED_HOST=1
+fi
+
 # Independent host-side proof that the guest's NVMe Write/Flush reached the
 # backing image, not just a RAM buffer. LBA 1 carries the documented pattern.
 echo "[test] NVMe host readback"
@@ -1165,6 +1214,26 @@ expect "angel-id: uid=1001 gid=1001 ring=3"
 expect "[users] switch    bob -> root"
 expect "[users] userdel   bob uid=1001 removed"
 expect "[users] whoami    root"
+expect "socket-probe: PASS tcp_nonblocking_connect_names"
+expect "socket-probe: PASS tcp_blocking_connect_echo"
+expect "socket-probe: PASS tcp_sendmsg_recvmsg"
+expect "socket-probe: PASS tcp_poll_select_timeout"
+expect "socket-probe: PASS udp_sendto_recvfrom"
+expect "socket-probe: PASS udp_connected_echo"
+expect "socket-probe: PASS udp_errors_nonblocking"
+expect "socket-probe: PASS nonblocking_accept_eagain"
+expect "socket-probe: PASS tcp_server_two_connections"
+expect "socket-probe: PASS socketpair_exchange"
+expect "socket-probe: PASS options_and_error_codes"
+expect "socket-probe: 11 passed, 0 failed"
+expect "socket-probe: exit 0"
+expect "[linux] /system/bin/socket-probe PASS"
+if grep -qF "guest server two connections ok" "$SOCKET_HELPER_LOG"; then
+    echo "  ok    socket helper two guest connections"
+else
+    echo "  FAIL  socket helper two guest connections missing in $SOCKET_HELPER_LOG"
+    FAILED=$((FAILED + 1))
+fi
 # The login gate in front of the shell: the one-time root password screen, the
 # login itself, and the parameters it runs with.
 expect "[login] gate       password prompt before the shell"

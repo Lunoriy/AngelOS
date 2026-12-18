@@ -13,11 +13,11 @@ mod tcp_core;
 use linux_syscall::{
     ExecImage, FdKind, FdTable, Outcome, Services, SockAddrIn, Stat, Termios, UserBounds,
     AF_INET, AF_INET6, AF_UNIX, E2BIG, EACCES, EAFNOSUPPORT, EAGAIN, EBADF, EFAULT,
-    EINVAL, EMFILE, ENOENT, ENOEXEC, ENOSYS, ENOTTY, ENOTSOCK, EPROTONOSUPPORT, IPPROTO_TCP,
-    MAX_EXEC_ARGS, MAX_EXEC_ARG_BYTES, O_CLOEXEC, O_NONBLOCK, OPOST, ONLCR, SOCK_CLOEXEC,
-    SOCK_DGRAM, SOCK_NONBLOCK, SOCK_STREAM, SYS_ACCEPT, SYS_BIND, SYS_CONNECT, SYS_EXECVE,
-    SYS_FSTAT, SYS_IOCTL, SYS_LISTEN, SYS_RECVFROM, SYS_SENDTO, SYS_SOCKET, TCGETS, TCSETS,
-    TCSETSW, TERMIOS_SIZE,
+    EINVAL, EMFILE, ENOENT, ENOEXEC, ENOSYS, ENOTTY, ENOTSOCK, EPROTONOSUPPORT,
+    ESOCKTNOSUPPORT, EINPROGRESS, IPPROTO_TCP, MAX_EXEC_ARGS, MAX_EXEC_ARG_BYTES, O_CLOEXEC,
+    O_NONBLOCK, OPOST, ONLCR, SOCK_CLOEXEC, SOCK_DGRAM, SOCK_NONBLOCK, SOCK_STREAM, SYS_ACCEPT,
+    SYS_BIND, SYS_CONNECT, SYS_EXECVE, SYS_FSTAT, SYS_IOCTL, SYS_LISTEN, SYS_RECVFROM,
+    SYS_SENDTO, SYS_SOCKET, TCGETS, TCSETS, TCSETSW, TERMIOS_SIZE,
 };
 use tcp_core::{
     State, FLAG_ACK, FLAG_FIN, FLAG_PSH, FLAG_RST, FLAG_SYN, MAX_PAYLOAD,
@@ -39,6 +39,7 @@ const ADDR_TWO: usize = 0xc40;
 
 #[derive(Clone)]
 struct FakeSocket {
+    datagram: bool,
     nonblocking: bool,
     cloexec: bool,
     listening: bool,
@@ -318,9 +319,15 @@ impl Services for Fake {
         Ok(self.exec_image)
     }
 
-    fn socket(&mut self, nonblocking: bool, cloexec: bool) -> Result<u64, i64> {
+    fn socket(
+        &mut self,
+        datagram: bool,
+        nonblocking: bool,
+        cloexec: bool,
+    ) -> Result<u64, i64> {
         let id = self.sockets.len();
         self.sockets.push(FakeSocket {
+            datagram,
             nonblocking,
             cloexec,
             listening: false,
@@ -358,7 +365,7 @@ impl Services for Fake {
         let id = self.fds.socket_id(fd).ok_or(EBADF)?;
         let socket = self.sockets.get_mut(id).ok_or(EBADF)?;
         if socket.nonblocking && socket.connected.is_none() {
-            return Err(EAGAIN);
+            return Err(EINPROGRESS);
         }
         socket.connected = Some((address, port));
         Ok(())
@@ -376,6 +383,7 @@ impl Services for Fake {
         };
         let child_id = self.sockets.len();
         self.sockets.push(FakeSocket {
+            datagram: false,
             nonblocking: false,
             cloexec: false,
             listening: false,
@@ -390,35 +398,27 @@ impl Services for Fake {
         Ok((new_fd, Some(peer)))
     }
 
-    fn socket_sendto(
+    fn socket_send(
         &mut self,
         fd: u64,
-        address: u64,
-        count: u64,
-        _flags: u32,
+        data: &[u8],
         _destination: Option<SockAddrIn>,
-    ) -> Result<u64, i64> {
+    ) -> Result<usize, i64> {
         let id = self.fds.socket_id(fd).ok_or(EBADF)?;
-        let mut data = vec![0u8; count as usize];
-        if !self.read_user_bytes(address, &mut data) {
-            return Err(EFAULT);
-        }
         let socket = self.sockets.get_mut(id).ok_or(EBADF)?;
-        socket.sent.extend_from_slice(&data);
-        Ok(count)
+        socket.sent.extend_from_slice(data);
+        Ok(data.len())
     }
 
-    fn socket_recvfrom(
+    fn socket_recv(
         &mut self,
         fd: u64,
-        address: u64,
-        count: u64,
-        _flags: u32,
-    ) -> Result<(u64, Option<SockAddrIn>), i64> {
+        out: &mut [u8],
+    ) -> Result<(usize, Option<SockAddrIn>), i64> {
         let id = self.fds.socket_id(fd).ok_or(EBADF)?;
         let (chunk, peer, nonblocking) = {
             let socket = self.sockets.get_mut(id).ok_or(EBADF)?;
-            let amount = (count as usize).min(socket.incoming.len());
+            let amount = out.len().min(socket.incoming.len());
             let chunk: Vec<u8> = socket.incoming.drain(..amount).collect();
             (chunk, socket.peer, socket.nonblocking)
         };
@@ -428,10 +428,8 @@ impl Services for Fake {
             }
             return Ok((0, peer));
         }
-        if !self.write_user_bytes(address, &chunk) {
-            return Err(EFAULT);
-        }
-        Ok((chunk.len() as u64, peer))
+        out[..chunk.len()].copy_from_slice(&chunk);
+        Ok((chunk.len(), peer))
     }
 }
 
@@ -746,9 +744,18 @@ fn socket_domain_type_and_protocol_validation() {
         ),
         Outcome::Return(-EAFNOSUPPORT)
     );
+    let dgram_fd = match fake.call(
+        SYS_SOCKET,
+        [AF_INET as u64, SOCK_DGRAM as u64, 0, 0, 0, 0],
+    ) {
+        Outcome::Return(fd) => fd as u64,
+        other => panic!("dgram socket failed: {other:?}"),
+    };
+    let dgram_id = fake.fds.socket_id(dgram_fd).unwrap();
+    assert!(fake.sockets[dgram_id].datagram);
     assert_eq!(
-        fake.call(SYS_SOCKET, [AF_INET as u64, SOCK_DGRAM as u64, 0, 0, 0, 0]),
-        Outcome::Return(-EAFNOSUPPORT)
+        fake.call(SYS_SOCKET, [AF_INET as u64, 4, 0, 0, 0, 0]),
+        Outcome::Return(-ESOCKTNOSUPPORT)
     );
     assert_eq!(
         fake.call(SYS_SOCKET, [AF_INET as u64, SOCK_STREAM as u64, 99, 0, 0, 0]),
@@ -759,7 +766,7 @@ fn socket_domain_type_and_protocol_validation() {
             SYS_SOCKET,
             [AF_INET as u64, (1u64 << 32) + 1, 0, 0, 0, 0]
         ),
-        Outcome::Return(-EAFNOSUPPORT)
+        Outcome::Return(-EINVAL)
     );
     let fd = match fake.call(
         SYS_SOCKET,
@@ -775,11 +782,13 @@ fn socket_domain_type_and_protocol_validation() {
         Outcome::Return(fd) => fd as u64,
         other => panic!("socket failed: {other:?}"),
     };
-    assert_eq!(fake.fds.kind(fd), FdKind::Socket);
-    assert_eq!(fake.fds.flags(fd) & O_NONBLOCK, O_NONBLOCK);
-    assert_eq!(fake.fds.flags(fd) & O_CLOEXEC, O_CLOEXEC);
-    assert!(fake.sockets[0].nonblocking);
-    assert!(fake.sockets[0].cloexec);
+    let stream_id = fake.fds.socket_id(fd as u64).unwrap();
+    assert_eq!(fake.fds.kind(fd as u64), FdKind::Socket);
+    assert_eq!(fake.fds.flags(fd as u64) & O_NONBLOCK, O_NONBLOCK);
+    assert_eq!(fake.fds.flags(fd as u64) & O_CLOEXEC, O_CLOEXEC);
+    assert!(fake.sockets[stream_id].nonblocking);
+    assert!(fake.sockets[stream_id].cloexec);
+    assert!(!fake.sockets[stream_id].datagram);
 
     let target = fake.put_sockaddr(ADDR_ONE, AF_INET, 80, [127, 0, 0, 1]);
     assert_eq!(
@@ -809,7 +818,7 @@ fn nonblocking_connect_accept_and_recvfrom_return_eagain() {
     let target = fake.put_sockaddr(ADDR_ONE, AF_INET, 8080, [127, 0, 0, 1]);
     assert_eq!(
         fake.call(SYS_CONNECT, [fd, target, 16, 0, 0, 0]),
-        Outcome::Return(-EAGAIN)
+        Outcome::Return(-EINPROGRESS)
     );
     assert_eq!(fake.sockets[0].connected, None);
     let buffer = fake.address(DATA_OFFSET);
@@ -826,7 +835,7 @@ fn nonblocking_connect_accept_and_recvfrom_return_eagain() {
         fake.call(SYS_SENDTO, [fd, buffer, 4, 0, 0, 0]),
         Outcome::Return(4)
     );
-    assert_eq!(fake.sockets[0].sent, b"ping");
+    assert_eq!(fake.sockets[fake.fds.socket_id(fd).unwrap()].sent, b"ping");
 }
 
 #[test]
@@ -839,12 +848,13 @@ fn socket_bind_listen_connect_accept_and_data_paths() {
         Outcome::Return(fd) => fd as u64,
         other => panic!("socket failed: {other:?}"),
     };
+    let socket_id = fake.fds.socket_id(fd).unwrap();
     let target = fake.put_sockaddr(ADDR_ONE, AF_INET, 1234, [127, 0, 0, 1]);
     assert_eq!(
         fake.call(SYS_BIND, [fd, target, 16, 0, 0, 0]),
         Outcome::Return(0)
     );
-    assert_eq!(fake.sockets[0].bound, Some(([127, 0, 0, 1], 1234)));
+    assert_eq!(fake.sockets[socket_id].bound, Some(([127, 0, 0, 1], 1234)));
     assert_eq!(
         fake.call(SYS_BIND, [fd, target, 16, 0, 0, 0]),
         Outcome::Return(-EINVAL)
@@ -853,8 +863,8 @@ fn socket_bind_listen_connect_accept_and_data_paths() {
         fake.call(SYS_LISTEN, [fd, 4, 0, 0, 0, 0]),
         Outcome::Return(0)
     );
-    assert!(fake.sockets[0].listening);
-    assert_eq!(fake.sockets[0].backlog, 4);
+    assert!(fake.sockets[socket_id].listening);
+    assert_eq!(fake.sockets[socket_id].backlog, 4);
 
     // Address family and length checks happen before the service is called.
     let bad_family = fake.put_sockaddr(ADDR_TWO, 5, 80, [127, 0, 0, 1]);
@@ -876,10 +886,11 @@ fn socket_bind_listen_connect_accept_and_data_paths() {
         fake.call(SYS_CONNECT, [fd, remote, 16, 0, 0, 0]),
         Outcome::Return(0)
     );
-    assert_eq!(fake.sockets[0].connected, Some(([10, 0, 0, 2], 80)));
+    assert_eq!(fake.sockets[socket_id].connected, Some(([10, 0, 0, 2], 80)));
 
     let peer_address = fake.address(ADDR_TWO);
     let peer_length = fake.address(ADDR_TWO + 16);
+    fake.put_u32(ADDR_TWO + 16, 16);
     let accepted = fake.call(
         SYS_ACCEPT,
         [fd, peer_address, peer_length, 0, 0, 0],
@@ -912,6 +923,7 @@ fn socket_bind_listen_connect_accept_and_data_paths() {
     let buffer = fake.address(DATA_OFFSET + 0x20);
     let source_address = fake.address(ADDR_ONE + 32);
     let source_length = fake.address(ADDR_ONE + 48);
+    fake.put_u32(ADDR_ONE + 48, 16);
     assert_eq!(
         fake.call(
             SYS_RECVFROM,

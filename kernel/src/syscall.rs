@@ -920,8 +920,13 @@ impl linux_syscall::Services for LinuxServices {
         crate::user::exec_linux_path(self.index, path, argv, envp)
     }
 
-    fn socket(&mut self, nonblocking: bool, cloexec: bool) -> Result<u64, i64> {
-        let id = crate::net::socket::create(self.index, nonblocking)?;
+    fn socket(
+        &mut self,
+        datagram: bool,
+        nonblocking: bool,
+        cloexec: bool,
+    ) -> Result<u64, i64> {
+        let id = crate::net::socket::create(self.index, datagram, nonblocking)?;
         let flags = (if nonblocking { linux_syscall::O_NONBLOCK } else { 0 })
             | (if cloexec { linux_syscall::O_CLOEXEC } else { 0 });
         match process::linux_fd_alloc_socket(self.index, flags, id) {
@@ -960,48 +965,96 @@ impl linux_syscall::Services for LinuxServices {
         }
     }
 
-    fn socket_sendto(
+    fn socket_send(
         &mut self,
         fd: u64,
-        address: u64,
-        count: u64,
-        _flags: u32,
-        _destination: Option<linux_syscall::SockAddrIn>,
-    ) -> Result<u64, i64> {
+        data: &[u8],
+        destination: Option<linux_syscall::SockAddrIn>,
+    ) -> Result<usize, i64> {
         let id = self.socket_id(fd)?;
-        if count == 0 {
-            return Ok(0);
-        }
-        let Some(source) = copy_user_bytes(self.root, address, count, false) else {
-            return Err(linux_syscall::EFAULT);
+        crate::net::socket::send(id, data, destination)
+    }
+
+    fn socket_recv(
+        &mut self,
+        fd: u64,
+        out: &mut [u8],
+    ) -> Result<(usize, Option<linux_syscall::SockAddrIn>), i64> {
+        let id = self.socket_id(fd)?;
+        crate::net::socket::recv(id, out)
+    }
+
+    fn socket_shutdown(&mut self, fd: u64, how: i32) -> Result<(), i64> {
+        let id = self.socket_id(fd)?;
+        crate::net::socket::shutdown(id, how)
+    }
+
+    fn socket_getsockname(&mut self, fd: u64) -> Result<linux_syscall::SockAddrIn, i64> {
+        let id = self.socket_id(fd)?;
+        crate::net::socket::getsockname(id)
+    }
+
+    fn socket_getpeername(&mut self, fd: u64) -> Result<linux_syscall::SockAddrIn, i64> {
+        let id = self.socket_id(fd)?;
+        crate::net::socket::getpeername(id)
+    }
+
+    fn socketpair(
+        &mut self,
+        _datagram: bool,
+        nonblocking: bool,
+        cloexec: bool,
+    ) -> Result<(u64, u64), i64> {
+        let (first, second) = crate::net::socket::create_pair(self.index, nonblocking)?;
+        let flags = (if nonblocking { linux_syscall::O_NONBLOCK } else { 0 })
+            | (if cloexec { linux_syscall::O_CLOEXEC } else { 0 });
+        let Some(first_fd) = process::linux_fd_alloc_socket(self.index, flags, first) else {
+            crate::net::socket::release(first);
+            crate::net::socket::release(second);
+            return Err(linux_syscall::EMFILE);
         };
-        let mut data = alloc::vec![0u8; count as usize];
-        paging::user_access_begin();
-        data.copy_from_slice(source);
-        paging::user_access_end();
-        match crate::net::socket::send(id, &data) {
-            Ok(bytes) => Ok(bytes as u64),
-            Err(errno) => Err(errno),
+        let Some(second_fd) = process::linux_fd_alloc_socket(self.index, flags, second) else {
+            process::linux_fd_close(self.index, first_fd);
+            crate::net::socket::release(second);
+            return Err(linux_syscall::EMFILE);
+        };
+        Ok((first_fd, second_fd))
+    }
+
+    fn socket_setsockopt(
+        &mut self,
+        fd: u64,
+        level: i32,
+        name: i32,
+        value: i32,
+    ) -> Result<(), i64> {
+        let id = self.socket_id(fd)?;
+        crate::net::socket::setsockopt(id, level, name, value)
+    }
+
+    fn socket_getsockopt(&mut self, fd: u64, level: i32, name: i32) -> Result<i32, i64> {
+        let id = self.socket_id(fd)?;
+        crate::net::socket::getsockopt(id, level, name)
+    }
+
+    fn socket_poll(&mut self, fd: u64, _events: i16) -> i16 {
+        match self.socket_id(fd) {
+            Ok(id) => crate::net::socket::poll_events(id, _events),
+            Err(_) => linux_syscall::POLLNVAL,
         }
     }
 
-    fn socket_recvfrom(
-        &mut self,
-        fd: u64,
-        address: u64,
-        count: u64,
-        _flags: u32,
-    ) -> Result<(u64, Option<linux_syscall::SockAddrIn>), i64> {
-        let id = self.socket_id(fd)?;
-        if count == 0 {
-            return Ok((0, crate::net::socket::peer(id)));
-        }
-        let mut buffer = alloc::vec![0u8; count as usize];
-        let amount = crate::net::socket::recv(id, &mut buffer)?;
-        if amount > 0 && !self.write_user_bytes(address, &buffer[..amount]) {
-            return Err(linux_syscall::EFAULT);
-        }
-        Ok((amount as u64, crate::net::socket::peer(id)))
+    fn poll_once(&mut self) {
+        let _ = crate::net::poll();
+    }
+
+    fn wait_tick(&mut self) -> Result<(), i64> {
+        crate::sched::sleep_ms(1);
+        Ok(())
+    }
+
+    fn monotonic_ms(&mut self) -> u64 {
+        crate::net::now_ms()
     }
 }
 

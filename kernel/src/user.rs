@@ -17,6 +17,8 @@ pub const LINUX_STACK_TOP: u64 = paging::USER_BASE + 0x3F00_0000;
 /// Built-in Linux probe path, served from the kernel image.
 pub const LINUX_PROBE_PATH: &str = "/system/bin/linux-probe";
 pub const LINUX_PROBE_CHILD_PATH: &str = "/system/bin/linux-probe-child";
+/// Built-in socket probe path, served from the kernel image.
+pub const SOCKET_PROBE_PATH: &str = "/system/bin/socket-probe";
 const STACK_PAGES: u64 = 15;
 
 #[derive(Clone, Copy, Debug)]
@@ -743,6 +745,9 @@ pub fn spawn_linux_job(
         Err(_) if path == LINUX_PROBE_CHILD_PATH => {
             alloc::vec::Vec::from(elf::LINUX_PROBE_CHILD)
         }
+        Err(_) if path == SOCKET_PROBE_PATH => {
+            alloc::vec::Vec::from(elf::SOCKET_PROBE)
+        }
         Err(error) => {
             return Err(alloc::format!("[linux] cannot load '{}': {}", path, error));
         }
@@ -910,6 +915,10 @@ pub fn exec_linux_path(
         Err(_) if path == LINUX_PROBE_CHILD_PATH => {
             builtin = true;
             alloc::vec::Vec::from(elf::LINUX_PROBE_CHILD)
+        }
+        Err(_) if path == SOCKET_PROBE_PATH => {
+            builtin = true;
+            alloc::vec::Vec::from(elf::SOCKET_PROBE)
         }
         Err(error) => {
             return Err(match error {

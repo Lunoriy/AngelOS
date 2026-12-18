@@ -52,6 +52,10 @@ gcc "${LDFLAGS[@]}" "$OUT/runtime.o" "$OUT/initlib.o" "$OUT/init.o" -o "$OUT/ini
 gcc "${CFLAGS[@]}" -c "$ROOT/user/linux-probe/child.c" -o "$OUT/linux-probe-child.o"
 gcc "${LDFLAGS[@]}" "$OUT/linux-probe-start.o" "$OUT/linux-probe-child.o" -o "$OUT/linux-probe-child.elf"
 printf '\003' | dd of="$OUT/linux-probe-child.elf" bs=1 seek=7 conv=notrunc status=none
+# Socket probe: also a freestanding OSABI-3 Linux image with the same entry.
+gcc "${CFLAGS[@]}" -c "$ROOT/user/socket-probe.c" -o "$OUT/socket-probe.o"
+gcc "${LDFLAGS[@]}" "$OUT/linux-probe-start.o" "$OUT/socket-probe.o" -o "$OUT/socket-probe.elf"
+printf '\003' | dd of="$OUT/socket-probe.elf" bs=1 seek=7 conv=notrunc status=none
 
 # C++17 without libstdc++: same ELF64 loader, same C runtime, no exceptions/RTTI.
 # The supervised test service reads its attempt number from argv. Only this

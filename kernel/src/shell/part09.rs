@@ -34,7 +34,7 @@ fn print_manager() {
         pci_report.devices, pci_report.functions
     );
     crate::kprintln!(
-        "[pm] network    {} controller | e1000 driver: {} | TCP/IPv6/sockets: no",
+        "[pm] network    {} controller | e1000 driver: {} | TCP/UDP sockets: yes | IPv6: no",
         manager_count(0x02, None),
         if net::ready() { "up" } else { "not ready" }
     );
@@ -94,7 +94,7 @@ fn manager_network() {
     crate::kprintln!("\x1b[1mANGEL PORT MANAGER\x1b[0m — NETWORK");
     manager_list(0x02, None, "network");
     crate::kprintln!(
-        "[pm] boundary   e1000 driver: RX/TX, ARP, IPv4, ICMP, UDP, DNS, DHCP | missing: TCP, IPv6, sockets"
+        "[pm] boundary   e1000 driver: RX/TX, ARP, IPv4, ICMP, UDP, DNS, DHCP, TCP, sockets | missing: IPv6"
     );
 }
 

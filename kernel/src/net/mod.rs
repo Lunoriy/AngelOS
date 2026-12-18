@@ -1,9 +1,11 @@
 //! ANGEL NET — Ethernet, ARP, IPv4 and ICMP echo over one PCI Ethernet NIC.
 //!
 //! Scope of this slice: find a NIC during PCI enumeration, bring it up, and
-//! speak Ethernet/ARP/IPv4/ICMP echo, UDP and DNS. UDP also carries the DHCP
-//! client in [`dhcp`], which boot starts in the background. There is no TCP,
-//! IPv6 or general routing layer yet; off-subnet traffic goes to the gateway.
+//! speak Ethernet/ARP/IPv4/ICMP echo, UDP, TCP and DNS. UDP also carries the
+//! DHCP client in [`dhcp`], which boot starts in the background. The socket
+//! layer in [`socket`] exposes TCP, UDP and local socket pairs to Linux-ABI
+//! processes. There is no IPv6 or general routing layer yet; off-subnet
+//! traffic goes to the gateway.
 //!
 //! Receive is polled. Interrupts stay masked in the controller (`IMS = 0`) and
 //! [`poll`] drains the ring on demand: the boot path is single-threaded, there is
@@ -28,6 +30,7 @@ pub mod r8169;
 pub mod r8169_core;
 pub mod regs;
 pub mod socket;
+pub mod socket_core;
 pub mod tcp;
 pub mod tcp_core;
 pub mod udp;
@@ -440,6 +443,7 @@ pub fn poll() -> usize {
     let now = now_ms();
     dns::tick(now);
     dhcp::tick(now);
+    socket::tick();
     handled
 }
 
@@ -608,9 +612,21 @@ fn handle_udp(source: Ipv4, payload: &[u8]) {
     match udp::parse(payload, source, config.address) {
         Ok((datagram, body)) => {
             UDP_RECEIVED.fetch_add(1, Ordering::Relaxed);
+            let mut delivered = false;
             if datagram.source_port == dns::SERVER_PORT
                 && dns::receive(source, datagram.destination_port, body)
             {
+                delivered = true;
+            }
+            if socket::handle_udp(
+                source,
+                datagram.source_port,
+                datagram.destination_port,
+                body,
+            ) {
+                delivered = true;
+            }
+            if delivered {
                 UDP_DELIVERED.fetch_add(1, Ordering::Relaxed);
             }
         }
