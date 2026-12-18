@@ -16,13 +16,13 @@ pub static MONO_DATA: &[u8] = include_bytes!("../../../assets/font/angel-mono.fn
 pub static DISPLAY_DATA: &[u8] = include_bytes!("../../../assets/font/angel-display.fnt");
 
 /// Cell width of the mono atlas, in pixels.
-pub const MONO_WIDTH: i32 = 13;
+pub const MONO_WIDTH: i32 = 15;
 /// Cell height of the mono atlas, in pixels.
-pub const MONO_HEIGHT: i32 = 20;
+pub const MONO_HEIGHT: i32 = 22;
 /// Line height of the UI atlas, in pixels.
-pub const UI_LINE: i32 = 21;
+pub const UI_LINE: i32 = 24;
 /// Height of the display atlas, in pixels.
-pub const DISPLAY_HEIGHT: i32 = 72;
+pub const DISPLAY_HEIGHT: i32 = 92;
 
 const MAGIC: &[u8; 8] = b"ANGLADV1";
 const HEADER: usize = 12;
