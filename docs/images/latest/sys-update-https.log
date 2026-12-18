@@ -1,0 +1,431 @@
+== AngelOS system update HTTPS proof ==
+url: https://10.0.2.2:18443/kernel.elf
+tls: local test chain (root -> intermediate -> leaf for 10.0.2.2), TLS 1.3
+trust: proof-only local-fixture-root feature; release anchors unchanged
+key: throwaway proof key (local-update-key feature); release key unchanged
+
+== host TLS server log ==
+GET /kernel.elf | TLS TLSv1.3 TLS_CHACHA20_POLY1305_SHA256
+GET /kernel.elf.minisig | TLS TLSv1.3 TLS_CHACHA20_POLY1305_SHA256
+
+== boot 1: update check / update apply https://... / check / shutdown ==
+[=3h[=3h[=3hBdsDxe: failed to load Boot0001 "UEFI QEMU DVD-ROM QM00005 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x2,0xFFFF,0x0): Not Found
+BdsDxe: loading Boot0002 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
+BdsDxe: starting Boot0002 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
+
+AngelOS! UEFI loader
+[loader] image      0x1e139a98
+[loader] framebuffer 1280x800 stride 1280 base 0xc0000000
+[loader] medium     disk
+[loader] bootmenu   preset  normal (no saved choice)
+[loader] bootmenu   entries 1="AngelOS" 2="AngelOS, no splash" 3="Serial console"
+[loader] bootmenu   keys    arrows+Enter or 1-3 | 5 s countdown
+[loader] bootmenu   shown   countdown 5 s
+[loader] bootmenu   choice  normal "AngelOS!" | countdown expired | 5000 ms
+[loader] boot mode  normal (5000 ms in menu)
+[loader] rsdp       0x1fb7e000
+[loader] update     no update marker
+[loader] file       KERNEL.ELF (5275792 bytes)
+[loader] kernel     19790 KiB at 0x4000000, entry 0x4000000
+[loader] bootinfo   v3 168 bytes, 127 regions, 127 descriptors, 447 MiB usable
+[loader] handoff    ExitBootServices
+[loader] jump       bootinfo 0x1df50000, magic 0x414e47454c424f4f, size 168
+
+AngelOS!
+Built for Performance. Engineered for Control.
+Version 0.1.0 :: UEFI-native bring-up
+
+[ core ] loader       UEFI loader released firmware; kernel entry reached
+[ core ] ownership    firmware released; AngelOS! owns CPU, memory and devices
+[ mem  ] bootinfo     memory map re-parsed from handoff | 127 regions / 127 descriptors
+[ core ] bootinfo     validated | medium disk | framebuffer yes | rsdp 0x1fb7e000 | map 6096 bytes | kernel 19790 KiB
+[ mem  ] allocator    131072 frames (512 MiB) | 114458 free | bitmap 16 KiB at 0x5354000
+[ gop  ] runtime      framebuffer mapped for live console: yes
+[ mem ] paging       4-level, own CR3 0x1feca000, 512 MiB identity-mapped, NX/W^X active
+[ mem ] hardening    CR4.SMEP=yes | CR4.SMAP=yes | AC cleared outside user copies
+[ mem ] w^x          text RX 3060 KiB | rodata 1684 KiB + data 15048 KiB NX | image 19792 KiB at 0x4000000 | CR0.WP on
+[ mem ] heap         slab 8..1024 B | 8 classes | 4 KiB in 1 slab pages | GlobalAlloc: Box, Vec
+[ acpi ] tables       RSDT | MADT cpus=2 | MCFG ecam=0xb0000000 | IOAPIC 0xfec00000
+[ pm   ] power      FADT PM1a 0x604 PM1b none | PM timer 0x608 len 4 (24 bit)
+[ pm   ] power      reset 0xcf9 space 1 width 8 value 0xf
+[ pm   ] power      S5 PM1a SLP_TYP 0 PM1b none | identity map (2 MiB leaf)
+[ acpi ] fadt       pm_timer=0x608 len=4 | 24 bit
+[ acpi ] hpet       base=0xfed00000 | 100 MHz | 3 timers | rev 0x1 | MMIO probed=yes
+[ pci ] ecam       segment 0 buses 0-255 | 6 devices, 11 functions | 8199 config pages
+[ gpu ] PCI 00:01.0 1234:1111 QEMU (class 03:00)
+[ gpu ] scanout: firmware framebuffer
+[ gfx ] compositor  back buffer 1280x800 | 4000 KiB | 1 surfaces | cursor 634,391 | first compose 0 us | damage tracking on | present: damaged rectangles only
+[ ahci ] controller  BAR5=0xc1060000 | version 0x10000 | PI=0x3f | port 0
+[ ahci ] sector 0    read 512 bytes | signature 0xaa55 | first 00 00 00 00
+[ ahci ] dma        sector 0 DMA wrote 0 bytes | verified | VA=0x44dd000 PA=0x44dd000
+[ nvme ] storage    unavailable: no NVMe controller in PCI scan
+[ ehci ] storage    unavailable: no EHCI controller in PCI scan
+[ gpt ] header     revision 0x10000 | header CRC yes | entries CRC yes | 2 partitions
+[ gpt ] table      LBA 2 | entries 0x80 x 128 bytes | usable 34-262110
+[ gpt ] partition 0  2048-131071 | EFI system | name 'ESP'
+[ gpt ] partition 1  131072-247807 | Linux filesystem | name 'AngelData'
+[ gfx ] wallpaper    static monochrome 320x200 | one surface behind every window
+[ arch ] gdt/tss      cs=0x08 ss=0x10 tr=0x18 | gdt 0x4a77080/0x37 | ist1 0x493b080
+[ core ] interrupts   own IDT, PIC remapped to 0x20, PIT bootstrap 250 Hz, idle path sti;hlt
+[ irq  ] router       device vectors 0x60-0xfe | IOAPIC INTx + PIRQ | dispatcher lock-free
+[ bench] tsc          3583 MHz | measured against the PIT
+[ xhci ] error      no xHCI function (class 0x0C/0x03/0x30) in the PCI device list
+[ core ] clock        LAPIC timer 250 Hz (measured 243 Hz) | LAPIC 0xfee00000 | IOAPIC 0xfec00000, 24 redirections masked
+[clock] rtc         2026-12-18 10:30:49 UTC | 250 Hz tick layer | local time from /etc/settings.conf
+[ smp ] cpus       2 discovered | BSP apic 0 | APs online 1/1
+[ smp ] online     2 CPUs online | boot CPU apic 0 | 1 AP(s) scheduling
+[ smp ] parallel   1 AP(s), 119747 worker increments: PASS
+[vm ] high frame    no free frame above 1 GiB (machine has 512 MiB)
+[vm ] ist stacks  cpu 0 df 0x493b080 pf 0x483b080 | cpu 1 df 0x493f080 pf 0x483f080
+[vm ] self test   RAM 512 MiB | identity-mapped 512 MiB
+[vm ] user space   root 0x1e004000 | page 0x8000000000 mapped in the user window
+[vm ] high memory test 6 checks: PASS
+[ boot ] phases       gdt 0 ms | irq 13 ms | tsc-cal 66 ms | apic 376 ms
+[ boot ] ready        2703 ms to shell prompt | profile ANGEL MAX PERFORMANCE
+[ vfs ] tree       13 directories, 0 files | root/owner/mode checks: PASS
+[ vfs ] angelfs    no AngelFS volume (run 'angelfs format')
+[ vfs ] store      AngelData LBA 131072 | generation 1 | persistent directories: PASS
+[ vfs ] files      0 files | ANGELFILE generation 1 | persistent file table: PASS
+[users] accounts   root uid=0 home=/root | angel uid=1000 home=/home/angel (persistent store when AngelData is available, real VFS directories)
+[login] gate       password prompt before the shell | PBKDF2-HMAC-SHA256, 50000 iterations, 3 wrong tries then 30 s | first boot asks for the root password
+[net6] dad        fe80::5054:ff:fe12:3456/64 | passed
+[net6] global     fec0::5054:ff:fe12:3456/64 | router advertisement
+[net6] router     fe80::2 | router advertisement
+[net6] ndp        fec0::2 -> 52:56:00:00:00:02 | resolved | ns 1 na 1
+[net6] ping6      fec0::2 | 3/3 replies | rtt 17 us | 0 timeouts | 1101 ms
+[ net ] adapter    Intel 8086:100e (e1000) at 00:02.0 | BAR0 0xc1040000 | rx 32 tx 8 descriptors
+[ net ] link       mac 52:54:00:12:34:56 | link yes | interrupts masked, receive polled
+[ net ] config     0.0.0.0/0 gw 0.0.0.0 (default)
+[ net ] stack      ethernet + arp + ipv4 + icmp echo | ready
+[dhcp] start      DISCOVER xid 0xdf80adf2 | retry 1/2/4 s | timeout 7000 ms | background
+[net] self-test  93 checks, 0 failures: PASS
+[audio] controller  none | no Intel HDA controller (PCI class 04/03)
+[web ] self-test  18 checks, 0 failures: PASS
+[init] spawn      pid 1 | user-space service supervisor
+Kernel initialization successful.
+
+
+  AngelOS! first boot. No password is set for root.
+  Set one now; the shell starts after the next login.
+New password: [dhcp] lease      10.0.2.15/24 gw 10.0.2.2 dns 10.0.2.3 | server 10.0.2.2 | lease 86400 s | mask option 1 | 95 ms
+*******
+Retype new password: *******
+  Password set for root.
+
+angelos login: root
+Password: *******
+Welcome, root.
+
+  ANGEL OS  /  FIRST START
+  ------------------------------------------------------
+  Your root login is ready. Set up a daily account and
+  the essentials. Ctrl-C returns to login at any prompt.
+
+  1 / 5  LANGUAGE AND KEYBOARD
+  English / US = en; Deutsch / DE = de.
+  Choice [en]: 
+
+  2 / 5  YOUR ACCOUNT
+  Username (a-z, 0-9, _ or -): angel
+  Choose a password for this account. Input is masked.
+  Password: *********
+  Repeat password: *********
+
+  3 / 5  LOCAL TIME
+  RTC is kept in UTC. Choose UTC, Europe/Berlin, or
+  a fixed offset such as +05:30 or -04:00.
+  Time zone [Europe/Berlin]: 
+
+  4 / 5  NETWORK
+  DHCP is automatic when a network adapter is available.
+
+  5 / 5  DEVICE NAME
+  Hostname [angelos]: 
+
+  Saving your choices...
+
+  Setup complete. Welcome to AngelOS!
+
+[mouse] wheel      IntelliMouse 4-byte packets | z-axis enabled
+[ gfx ] output     1 output(s) online | canvas 1280x800
+[init] pid=1
+[init] angel-init service supervisor
+[init] config     /etc/init.conf missing; using built-in default service
+[init] start attempt=1
+[svc] start attempt=1
+[svc] simulated failure
+[init] child pid=2
+[init] child exit=1
+[init] restart policy: starting next attempt
+[init] start attempt=2
+[init] child pid=2
+[svc] start attempt=2
+[svc] heartbeat
+
+
+
+                +#.                            #    .###+     +##+
+                #++                            #   .#.  .#   #.  ++
+               .# #    #.###    +##+#   +##.   #   #.    ++  #    .
+               +. #.   #+  +#  ++  ##  ++  #.  #   #     .#  ##.
+               #  ++   #    #  #   .#  #   .+  #   #      #   +##+
+              .#####   #    #  #    #  #####+  #   #     .#      #+[svc] heartbeat
+
+              +.   #.  #    #  #   .#  #       #   #.    ++ ..   .#
+              #    ++  #    #  ++  ##  ++  #.  #   .#.  .#   #.  ++[svc] heartbeat
+
+             .+     #  #    #   +##.#   +##.   #+   .###+    .###+
+                               #   .#[svc] clean stop
+
+                               ++  ++
+                                +##+[init] child exit=0
+[init] restart policy: starting next attempt
+[init] start attempt=3
+[init] child pid=2
+[init] long-lived service started
+[svc] start attempt=3
+[svc] long-lived
+[init] status     source=builtin | service=running(pid=2,restarts=2)
+
+AngelOS 0.1.0  |  x86-64  |  release  |  angel
+Type help for commands or banner off to hide the welcome.
+  layout   US (Ctrl+Alt+L switches; layout [us|de])
+[?]
+[US] angel@angelos:~$ 
+[?]
+[US] angel@angelos:~$ su root
+Password: *******
+[users] switch    angel -> root uid=0 gid=0 home=/root
+[vfs] cwd       /root
+[?]
+[US] root@angelos:~# update check
+[update] key        Ed25519 minisign release key 3721534F4C474E41
+[update] media      ATA disk[init] supervisor alive
+
+[update] writable   yes
+[update] current    EFI/BOOT/KERNEL.ELF | 5275792 bytes | sha256 f13f0f07957a8f31
+[update] staged     none (EFI/BOOT/KERNEL.NEW absent)
+[update] marker     none | active image is EFI/BOOT/KERNEL.ELF
+[?]
+[US] root@angelos:~# update apply https://10.0.2.2:18443/kernel.elf
+[update] download   https://10.0.2.2:18443/kernel.elf
+[init] supervisor alive
+[init] supervisor alive
+[init] supervisor alive
+[update] verified   https://10.0.2.2:18443/kernel.elf | 5275792 bytes | sha256 f13f0f07957a8f31d6b672bbd67bd00a6abb67c95268756fe4ff7bb961474e8d | signature 3721534F4C474E41 verified | entry 0x4000000 | load 0x4000000+20265264
+[update] stage      writing EFI/BOOT/KERNEL.NEW (5275792 bytes)
+[init] supervisor alive
+[update] staged     EFI/BOOT/KERNEL.NEW | readback sha256 matches | 5275792 bytes
+[update] marker     pending | attempts 0/2 | sha256 f13f0f07957a8f31d6b672bbd67bd00a6abb67c95268756fe4ff7bb961474e8d | key 3721534F4C474E41
+[update] state      reboot to start the new image; the loader rolls back to EFI/BOOT/KERNEL.ELF if it fails
+[?]
+[US] root@angelos:~# [init] supervisor alive
+[init] supervisor alive
+[init] supervisor alive
+[init] supervisor alive
+[init] supervisor alive
+[init] supervisor alive
+[init] supervisor alive
+[init] supervisor alive
+update check
+[update] key        Ed25519 minisign release key 3721534F4C474E41
+[update] media      ATA disk
+[update] writable   yes
+[init] supervisor alive
+[update] current    EFI/BOOT/KERNEL.ELF | 5275792 bytes | sha256 f13f0f07957a8f31
+[init] supervisor alive
+[update] staged     EFI/BOOT/KERNEL.NEW | 5275792 bytes | sha256 f13f0f07957a8f31
+[update] marker     pending | attempts 0/2 | size 5275792 | sha256 f13f0f07957a8f31
+[update] state      update staged for the next start; reboot to apply
+[?]
+[US] root@angelos:~# shutdown -y
+[angel] shutting down through ACPI S5
+[init] shutdown   stopping 1 service(s) in reverse order
+[init] stop       service pid=2 (shutdown)
+[init] stopped    service pid=2 status=143
+[init] status     source=builtin | service=stopped(restarts=2)
+[init] shutdown   services stopped
+[angel] shutdown   init stopped all services
+[ pm   ] power      FADT PM1a 0x604 PM1b none | PM timer 0x608 len 4 (24 bit)
+[ pm   ] power      reset 0xcf9 space 1 width 8 value 0xf
+[ pm   ] power      S5 PM1a SLP_TYP 0 PM1b none | identity map (2 MiB leaf)
+[ pm   ] power      shutdown requested
+[ pm   ] power      CPUs stopped: 1 AP(s) in INIT state
+[ pm   ] power      filesystem flush skipped: no AngelFS volume mounted
+[ pm   ] power      interrupts disabled
+[ pm   ] power      S5 -> PM1a 0x604 (SLP_TYP 0, SLP_EN)
+[
+== boot 2: restart from the same disk after the staged update ==
+[=3h[=3h[=3hBdsDxe: failed to load Boot0001 "UEFI QEMU DVD-ROM QM00005 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x2,0xFFFF,0x0): Not Found
+BdsDxe: loading Boot0002 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
+BdsDxe: starting Boot0002 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
+
+AngelOS! UEFI loader
+[loader] image      0x1ea1f198
+[loader] framebuffer 1280x800 stride 1280 base 0xc0000000
+[loader] medium     disk
+[loader] bootmenu   preset  normal (no saved choice)
+[loader] bootmenu   entries 1="AngelOS" 2="AngelOS, no splash" 3="Serial console"
+[loader] bootmenu   keys    arrows+Enter or 1-3 | 5 s countdown
+[loader] bootmenu   shown   countdown 5 s
+[loader] bootmenu   choice  normal "AngelOS!" | countdown expired | 5000 ms
+[loader] boot mode  normal (5000 ms in menu)
+[loader] rsdp       0x1fb7e000
+[loader] update     pending update; trying KERNEL.NEW
+[loader] update     marker pending | attempts 1/2
+[loader] file       KERNEL.NEW (5275792 bytes)
+[loader] kernel     19790 KiB at 0x4000000, entry 0x4000000
+[loader] bootinfo   v3 168 bytes, 129 regions, 129 descriptors, 447 MiB usable
+[loader] handoff    ExitBootServices
+[loader] jump       bootinfo 0x1df52000, magic 0x414e47454c424f4f, size 168
+
+AngelOS!
+Built for Performance. Engineered for Control.
+Version 0.1.0 :: UEFI-native bring-up
+
+[ core ] loader       UEFI loader released firmware; kernel entry reached
+[ core ] ownership    firmware released; AngelOS! owns CPU, memory and devices
+[ mem  ] bootinfo     memory map re-parsed from handoff | 129 regions / 129 descriptors
+[ core ] bootinfo     validated | medium disk | framebuffer yes | rsdp 0x1fb7e000 | map 6192 bytes | kernel 19790 KiB
+[ mem  ] allocator    131072 frames (512 MiB) | 114460 free | bitmap 16 KiB at 0x5354000
+[ gop  ] runtime      framebuffer mapped for live console: yes
+[ mem ] paging       4-level, own CR3 0x1feca000, 512 MiB identity-mapped, NX/W^X active
+[ mem ] hardening    CR4.SMEP=yes | CR4.SMAP=yes | AC cleared outside user copies
+[ mem ] w^x          text RX 3060 KiB | rodata 1684 KiB + data 15048 KiB NX | image 19792 KiB at 0x4000000 | CR0.WP on
+[ mem ] heap         slab 8..1024 B | 8 classes | 4 KiB in 1 slab pages | GlobalAlloc: Box, Vec
+[ acpi ] tables       RSDT | MADT cpus=2 | MCFG ecam=0xb0000000 | IOAPIC 0xfec00000
+[ pm   ] power      FADT PM1a 0x604 PM1b none | PM timer 0x608 len 4 (24 bit)
+[ pm   ] power      reset 0xcf9 space 1 width 8 value 0xf
+[ pm   ] power      S5 PM1a SLP_TYP 0 PM1b none | identity map (2 MiB leaf)
+[ acpi ] fadt       pm_timer=0x608 len=4 | 24 bit
+[ acpi ] hpet       base=0xfed00000 | 100 MHz | 3 timers | rev 0x1 | MMIO probed=yes
+[ pci ] ecam       segment 0 buses 0-255 | 6 devices, 11 functions | 8199 config pages
+[ gpu ] PCI 00:01.0 1234:1111 QEMU (class 03:00)
+[ gpu ] scanout: firmware framebuffer
+[ gfx ] compositor  back buffer 1280x800 | 4000 KiB | 1 surfaces | cursor 634,391 | first compose 0 us | damage tracking on | present: damaged rectangles only
+[ ahci ] controller  BAR5=0xc1060000 | version 0x10000 | PI=0x3f | port 0
+[ ahci ] sector 0    read 512 bytes | signature 0xaa55 | first 00 00 00 00
+[ ahci ] dma        sector 0 DMA wrote 0 bytes | verified | VA=0x44dd000 PA=0x44dd000
+[ nvme ] storage    unavailable: no NVMe controller in PCI scan
+[ ehci ] storage    unavailable: no EHCI controller in PCI scan
+[ gpt ] header     revision 0x10000 | header CRC yes | entries CRC yes | 2 partitions
+[ gpt ] table      LBA 2 | entries 0x80 x 128 bytes | usable 34-262110
+[ gpt ] partition 0  2048-131071 | EFI system | name 'ESP'
+[ gpt ] partition 1  131072-247807 | Linux filesystem | name 'AngelData'
+[ gfx ] wallpaper    static monochrome 320x200 | one surface behind every window
+[ arch ] gdt/tss      cs=0x08 ss=0x10 tr=0x18 | gdt 0x4a77080/0x37 | ist1 0x493b080
+[ core ] interrupts   own IDT, PIC remapped to 0x20, PIT bootstrap 250 Hz, idle path sti;hlt
+[ irq  ] router       device vectors 0x60-0xfe | IOAPIC INTx + PIRQ | dispatcher lock-free
+[ bench] tsc          3644 MHz | measured against the PIT
+[ xhci ] error      no xHCI function (class 0x0C/0x03/0x30) in the PCI device list
+[ core ] clock        LAPIC timer 250 Hz (measured 250 Hz) | LAPIC 0xfee00000 | IOAPIC 0xfec00000, 24 redirections masked
+[clock] rtc         2026-12-18 10:32:55 UTC | 250 Hz tick layer | local time from /etc/settings.conf
+[ smp ] cpus       2 discovered | BSP apic 0 | APs online 1/1
+[ smp ] online     2 CPUs online | boot CPU apic 0 | 1 AP(s) scheduling
+[ smp ] parallel   1 AP(s), 95496 worker increments: PASS
+[vm ] high frame    no free frame above 1 GiB (machine has 512 MiB)
+[vm ] ist stacks  cpu 0 df 0x493b080 pf 0x483b080 | cpu 1 df 0x493f080 pf 0x483f080
+[vm ] self test   RAM 512 MiB | identity-mapped 512 MiB
+[vm ] user space   root 0x9e000 | page 0x8000000000 mapped in the user window
+[vm ] high memory test 6 checks: PASS
+[ boot ] phases       gdt 0 ms | irq 14 ms | tsc-cal 63 ms | apic 341 ms
+[ boot ] ready        2494 ms to shell prompt | profile ANGEL MAX PERFORMANCE
+[ vfs ] tree       14 directories, 4 files | root/owner/mode checks: PASS
+[ vfs ] angelfs    no AngelFS volume (run 'angelfs format')
+[ vfs ] store      AngelData LBA 131072 | generation 4 | persistent directories: PASS
+[ vfs ] files      4 files | ANGELFILE generation 11 | persistent file table: PASS
+[update] boot confirmed  KERNEL.NEW started and confirmed | key 3721534F4C474E41 | sha256 f13f0f07957a8f31... | attempts 1
+[users] accounts   root uid=0 home=/root | angel uid=1000 home=/home/angel (persistent store when AngelData is available, real VFS directories)
+[login] gate       password prompt before the shell | PBKDF2-HMAC-SHA256, 50000 iterations, 3 wrong tries then 30 s | first boot asks for the root password
+[net6] dad        fe80::5054:ff:fe12:3456/64 | passed
+[net6] global     fec0::5054:ff:fe12:3456/64 | router advertisement
+[net6] router     fe80::2 | router advertisement
+[net6] ndp        fec0::2 -> 52:56:00:00:00:02 | resolved | ns 1 na 1
+[net6] ping6      fec0::2 | 3/3 replies | rtt 5 us | 0 timeouts | 1076 ms
+[ net ] adapter    Intel 8086:100e (e1000) at 00:02.0 | BAR0 0xc1040000 | rx 32 tx 8 descriptors
+[ net ] link       mac 52:54:00:12:34:56 | link yes | interrupts masked, receive polled
+[ net ] config     0.0.0.0/0 gw 0.0.0.0 (default)
+[ net ] stack      ethernet + arp + ipv4 + icmp echo | ready
+[dhcp] start      DISCOVER xid 0xdfa3b90d | retry 1/2/4 s | timeout 7000 ms | background
+[net] self-test  93 checks, 0 failures: PASS
+[audio] controller  none | no Intel HDA controller (PCI class 04/03)
+[web ] self-test  18 checks, 0 failures: PASS
+[init] spawn      pid 1 | user-space service supervisor
+Kernel initialization successful.
+
+
+angelos login: [dhcp] lease      10.0.2.15/24 gw 10.0.2.2 dns 10.0.2.3 | server 10.0.2.2 | lease 86400 s | mask option 1 | 96 ms
+root
+Password: *******
+Welcome, root.
+[mouse] wheel      IntelliMouse 4-byte packets | z-axis enabled
+[ gfx ] output     1 output(s) online | canvas 1280x800
+[init] pid=1
+[init] angel-init service supervisor
+[init] config     /etc/init.conf missing; using built-in default service
+[init] start attempt=1
+[init] child pid=2
+[svc] start attempt=1
+[svc] simulated failure
+[init] child exit=1
+[init] restart policy: starting next attempt
+[init] start attempt=2
+[init] child pid=2
+[svc] start attempt=2
+[svc] heartbeat
+
+
+
+                +#.                            #    .###+     +##+
+                #++                            #   .#.  .#   #.  ++
+               .# #    #.###    +##+#   +##.   #   #.    ++  #    .
+               +. #.   #+  +#  ++  ##  ++  #.  #   #     .#  ##.[svc] heartbeat
+
+               #  ++   #    #  #   .#  #   .+  #   #      #   +##+
+              .#####   #    #  #    #  #####+  #   #     .#      #+
+              +.   #.  #    #  #   .#  #       #   #.    ++ ..   .#
+              #    ++  #    #  ++  ##  ++  #.  #   .#.  .#   #.  ++[svc] heartbeat
+
+             .+     #  #    #   +##.#   +##.   #+   .###+    .###+
+                               #   .#[svc] clean stop
+
+                               ++  ++
+                                +##+
+AngelOS 0.1.0  |  x86-64  |  release  |  angel[init] child exit=0
+[init] restart policy: starting next attempt
+[init] start attempt=3
+[init] child pid=2
+[init] long-lived service started
+[init] status     source=builtin | service=running(pid=2,restarts=2)
+[svc] start attempt=3
+[svc] long-lived
+
+Type help for commands or banner off to hide the welcome.
+  layout   US (Ctrl+Alt+L switches; layout [us|de])
+[?]
+[US] root@angelos:~# update check
+[update] key        Ed25519 minisign release key 3721534F4C474E41
+[update] media      ATA disk
+[update] writable   yes
+[update] current    EFI/BOOT/KERNEL.ELF | 5275792 bytes | sha256 f13f0f07957a8f31
+[update] staged     EFI/BOOT/KERNEL.NEW | 5275792 bytes | sha256 f13f0f07957a8f31
+[update] marker     confirmed | attempts 1/2 | size 5275792 | sha256 f13f0f07957a8f31
+[update] state      updated image confirmed and active[init] supervisor alive
+
+[?]
+[US] root@angelos:~# shutdown -y
+[angel] shutting down through ACPI S5
+[init] shutdown   stopping 1 service(s) in reverse order
+[init] stop       service pid=2 (shutdown)
+[init] stopped    service pid=2 status=143
+[init] status     source=builtin | service=stopped(restarts=2)
+[init] shutdown   services stopped
+[angel] shutdown   init stopped all services
+[ pm   ] power      FADT PM1a 0x604 PM1b none | PM timer 0x608 len 4 (24 bit)
+[ pm   ] power      reset 0xcf9 space 1 width 8 value 0xf
+[ pm   ] power      S5 PM1a SLP_TYP 0 PM1b none | identity map (2 MiB leaf)
+[ pm   ] power      shutdown requested
+[ pm   ] power      CPUs stopped: 1 AP(s) in INIT state
+[ pm   ] power      filesystem flush skipped: no AngelFS volume mounted
+[ pm   ] power      interrupts disabled
+[ pm   ] power      S5 -> PM1a 0x604 (SLP_TYP 0, SLP_EN)

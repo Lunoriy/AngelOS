@@ -456,6 +456,60 @@ mod tests {
     }
 
     #[test]
+    fn broken_new_image_marks_failed_before_rollback() {
+        // The loader counted one attempt on the staged image and then could
+        // not start it (for example a truncated or garbage ELF).
+        let marker = Marker::new_pending(4096, sha());
+        let mut buffer = [0u8; 256];
+        let text = marker.encode_text(&mut buffer).unwrap();
+        let first = decide_boot(Some(text.as_bytes()));
+        assert_eq!(first.choice, BootChoice::New);
+        let attempt = first.marker_write.expect("attempt marker");
+        assert_eq!(attempt.state, State::Pending);
+        assert_eq!(attempt.attempts, 1);
+
+        let mut attempt_buf = [0u8; 256];
+        let attempt_text = attempt.encode_text(&mut attempt_buf).unwrap();
+        let failed = mark_load_failed(Some(attempt_text.as_bytes())).expect("mark failed");
+        assert_eq!(failed.state, State::Failed);
+        assert_eq!(failed.attempts, 1);
+        assert_eq!(failed.size, 4096);
+        assert_eq!(failed.sha256, sha());
+
+        let mut failed_buf = [0u8; 256];
+        let failed_text = failed.encode_text(&mut failed_buf).unwrap();
+        let next = decide_boot(Some(failed_text.as_bytes()));
+        assert_eq!(next.choice, BootChoice::Old);
+        assert_eq!(next.event, BootEvent::FailedOld);
+        assert_eq!(next.marker_write, None);
+    }
+
+    #[test]
+    fn successful_start_confirms_the_counted_attempt() {
+        let marker = Marker::new_pending(777, sha());
+        let mut buffer = [0u8; 256];
+        let text = marker.encode_text(&mut buffer).unwrap();
+        let first = decide_boot(Some(text.as_bytes()));
+        assert_eq!(first.choice, BootChoice::New);
+        let attempt = first.marker_write.expect("attempt marker");
+        assert_eq!(attempt.attempts, 1);
+
+        let mut attempt_buf = [0u8; 256];
+        let attempt_text = attempt.encode_text(&mut attempt_buf).unwrap();
+        let confirmed = confirm_boot(Some(attempt_text.as_bytes())).expect("confirm");
+        assert_eq!(confirmed.state, State::Confirmed);
+        assert_eq!(confirmed.attempts, 1);
+        assert_eq!(confirmed.sha256, sha());
+
+        let mut confirmed_buf = [0u8; 256];
+        let confirmed_text = confirmed.encode_text(&mut confirmed_buf).unwrap();
+        let next = decide_boot(Some(confirmed_text.as_bytes()));
+        assert_eq!(next.choice, BootChoice::New);
+        assert_eq!(next.event, BootEvent::Confirmed);
+        assert_eq!(next.marker_write, None);
+    }
+
+    #[test]
     fn small_encode_buffer_is_refused() {
         let marker = Marker::new_pending(u64::MAX, sha());
         let mut small = [0u8; 16];
