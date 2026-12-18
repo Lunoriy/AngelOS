@@ -4,7 +4,7 @@ use super::config::Theme;
 use super::ui::Ink;
 use crate::terminal::palette::{ACCENT, DIM};
 
-fn hostname() -> alloc::string::String {
+pub fn hostname() -> alloc::string::String {
     #[cfg(any(target_os = "none", target_os = "uefi"))]
     {
         let mut buffer = [0u8; 64];
@@ -38,6 +38,7 @@ pub struct Prompt<'a> {
     pub time: &'a str,
     pub exit: Option<i64>,
     pub git: Option<(&'a str, Option<bool>)>,
+    pub env: &'a [(alloc::string::String, alloc::string::String)],
 }
 
 struct Printable<'a>(&'a str);
@@ -141,7 +142,7 @@ impl Prompt<'_> {
         let needs_space = !template.ends_with(' ');
         let host = hostname();
         while !template.is_empty() {
-            let Some(at) = template.find(['{', '}']) else {
+            let Some(at) = template.find(['{', '}', '%', '$']) else {
                 write!(out, "{}", Printable(template))?;
                 break;
             };
@@ -150,6 +151,71 @@ impl Prompt<'_> {
             if template.starts_with("{{") || template.starts_with("}}") {
                 out.write_str(&template[..1])?;
                 template = &template[2..];
+                continue;
+            }
+            if let Some(rest) = template.strip_prefix('%') {
+                let mut chars = rest.chars();
+                let Some(token) = chars.next() else { return Err(fmt::Error); };
+                let after = chars.as_str();
+                let limit = self.limit();
+                match token {
+                    '%' => out.write_char('%')?,
+                    'n' => emit(out, ink, ACCENT, self.user)?,
+                    'm' => emit(out, ink, ACCENT, host.as_str())?,
+                    'd' => {
+                        let short = ShortPath(self.path, self.home, limit / 2);
+                        if ink { write!(out, "{}", Ink(DIM, short))?; } else { write!(out, "{short}")?; }
+                    }
+                    '~' => {
+                        let short = ShortPath(self.path, self.home, limit);
+                        if ink { write!(out, "{}", Ink(DIM, short))?; } else { write!(out, "{short}")?; }
+                    }
+                    '#' => emit(out, ink, ACCENT, marker)?,
+                    't' | 'T' => emit(out, ink, DIM, self.time)?,
+                    _ => return Err(fmt::Error),
+                }
+                template = after;
+                continue;
+            }
+            if let Some(rest) = template.strip_prefix('$') {
+                if let Some(after) = rest.strip_prefix('$') {
+                    out.write_char('$')?;
+                    template = after;
+                    continue;
+                }
+                let (name, after) = if let Some(braced) = rest.strip_prefix('{') {
+                    let Some(end) = braced.find('}') else { return Err(fmt::Error); };
+                    (&braced[..end], &braced[end + 1..])
+                } else if let Some(first) = rest.strip_prefix('?') {
+                    ("?", first)
+                } else {
+                    let end = rest.bytes().take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_').count();
+                    if end == 0 { return Err(fmt::Error); }
+                    (&rest[..end], &rest[end..])
+                };
+                let limit = self.limit();
+                match name {
+                    "USER" => emit(out, ink, ACCENT, self.user)?,
+                    "HOST" => emit(out, ink, ACCENT, host.as_str())?,
+                    "HOME" => {
+                        let short = ShortPath(self.home, self.home, limit);
+                        if ink { write!(out, "{}", Ink(DIM, short))?; } else { write!(out, "{short}")?; }
+                    }
+                    "PWD" => {
+                        let short = ShortPath(self.path, self.home, limit / 2);
+                        if ink { write!(out, "{}", Ink(DIM, short))?; } else { write!(out, "{short}")?; }
+                    }
+                    "TIME" => emit(out, ink, DIM, self.time)?,
+                    "?" => match self.exit {
+                        Some(code) => write!(out, "{code}")?,
+                        None => out.write_char('?')?,
+                    },
+                    other => match self.env.iter().find(|entry| entry.0 == other) {
+                        Some(entry) => write!(out, "{}", Printable(entry.1.as_str()))?,
+                        None => {}
+                    },
+                }
+                template = after;
                 continue;
             }
             let end = template.find('}').ok_or(fmt::Error)?;

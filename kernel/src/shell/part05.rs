@@ -329,12 +329,42 @@ fn command_write(args: &[&str]) {
             }
             content.push(b' ');
         }
-        let bytes = word.as_bytes();
-        if content.len() + bytes.len() > limit {
-            crate::kprintln!("[vfs] error     write {}: text exceeds {} bytes", path, limit);
-            return;
+        let mut chars = word.chars();
+        while let Some(character) = chars.next() {
+            let bytes = match character {
+                '\\' => match chars.next() {
+                    Some('n') => b'\n',
+                    Some('t') => b'\t',
+                    Some('\\') => b'\\',
+                    Some(other) => {
+                        if content.len() + 1 + other.len_utf8() > limit {
+                            crate::kprintln!("[vfs] error     write {}: text exceeds {} bytes", path, limit);
+                            return;
+                        }
+                        content.push(b'\\');
+                        let mut buffer = [0u8; 4];
+                        content.extend_from_slice(other.encode_utf8(&mut buffer).as_bytes());
+                        continue;
+                    }
+                    None => b'\\',
+                },
+                other => {
+                    let mut buffer = [0u8; 4];
+                    let encoded = other.encode_utf8(&mut buffer);
+                    if content.len() + encoded.len() > limit {
+                        crate::kprintln!("[vfs] error     write {}: text exceeds {} bytes", path, limit);
+                        return;
+                    }
+                    content.extend_from_slice(encoded.as_bytes());
+                    continue;
+                }
+            };
+            if content.len() + 1 > limit {
+                crate::kprintln!("[vfs] error     write {}: text exceeds {} bytes", path, limit);
+                return;
+            }
+            content.push(bytes);
         }
-        content.extend_from_slice(bytes);
     }
     let creds = users::shell_credentials();
     let result = if vfs::stat(path).is_some() {

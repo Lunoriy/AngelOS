@@ -4,7 +4,7 @@ AngelOS has two shells. The kernel shell `angel` runs inside the kernel and owns
 
 The default prompt is `[US] user@angelos:path#` for root and `[US] user@angelos:path$` for other accounts; the path is shortened with `~` inside the home directory. The line editor handles Backspace, Ctrl+C (abort), Ctrl+L (clear and redraw), Ctrl+U (clear line), Tab completion and escape sequences for history. History is in memory only and is lost on reset; `history` prints it. A line is split on whitespace into a command plus at most 8 arguments.
 
-Prompt themes are `studio` (default), `classic`, `compact` and `diagnostic`. `/etc/shell.conf` and `~/.angelrc` hold the theme, banner, greeting, prompt template, aliases, environment and startup commands. `reload` and `source ~/.angelrc` re-read them.
+Prompt themes are `studio` (default), `classic`, `compact` and `diagnostic`; `theme [name|next]` selects or cycles them. `/etc/shell.conf` (installed by default with `ll`, `la`, `cls` aliases and a zsh-style prompt) is read first, then `~/.angelrc`. Both use `key = "value"` lines with `#` comments: `theme`, `banner`, `greeting`, `prompt`, `alias NAME = "command"`, `fn NAME = "command $1"`, `var NAME = "value"`, `env NAME = "value"` and `startup = "command"`. Prompts take `{layout}`, `{user}`, `{host}`, `{path}`, `{time}`, `{exit}`, `{priv}`, or zsh-style `%n`, `%m`, `%d`, `%~`, `%#`, `%t`, `$USER`, `$PWD`, `$HOME`, `$TIME` and `$VAR`. `reload` and `source ~/.angelrc` re-read the configuration; `source <file>` runs a script line by line. `alias`/`unalias` and `set`/`unset` (also `export`) change aliases and shell variables for the session. A syntax error prints a message and the shell keeps running. Tab completes commands, aliases, functions, theme names and file or directory paths (for `cd`, `ls`, `cat`, `write`, `source` and other path commands).
 
 ## Commands
 
@@ -57,6 +57,6 @@ See [Keyboard](../KEYBOARD.md) for the key tables.
 
 ## Limits
 
-- One kernel shell session at a time; no job control or shell scripting.
+- One kernel shell session at a time; scripts run line by line with at most 8 arguments per command, no pipes or redirection in the kernel shell.
 - No `logout`; the shell runs until the machine resets.
 - The kernel shell shares the serial and framebuffer console with the login prompt. On a machine with neither a keyboard nor a serial line there is no way to log in.

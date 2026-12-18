@@ -761,6 +761,118 @@ fn command_alias(command: &str, text: &str, args: &[&str]) -> i64 {
     }
 }
 
+fn shell_variables() -> Vec<(String, String)> {
+    let mut vars = shell_ref().config.as_ref().map(|config| config.env.clone()).unwrap_or_default();
+    let account = users::shell_account();
+    let mut cwd = [0; vfs::PATH_MAX];
+    let pwd = String::from(vfs::cwd_into(&mut cwd)
+        .and_then(|len| core::str::from_utf8(&cwd[..len]).ok()).unwrap_or("/"));
+    let clock = clock::format(clock::now());
+    let time = if clock::anchored() {
+        core::str::from_utf8(&clock[11..16]).unwrap_or("--:--")
+    } else { "--:--" };
+    let builtins = [
+        ("USER", String::from(account.name())),
+        ("HOME", String::from(account.home())),
+        ("PWD", pwd),
+        ("HOST", prompt::hostname()),
+        ("TIME", String::from(time)),
+    ];
+    for (name, value) in builtins {
+        if !vars.iter().any(|entry| entry.0 == name) {
+            vars.push((String::from(name), value));
+        }
+    }
+    vars
+}
+
+fn command_vars(command: &str, args: &[&str]) -> i64 {
+    let config = shell().config.get_or_insert_with(config::Config::default);
+    if command == "unset" {
+        let [name] = args else {
+            crate::kprintln!("usage: unset <name>");
+            return 2;
+        };
+        if config.unset_var(name) { return 0; }
+        crate::kprintln!("variable not set: {name}");
+        return 1;
+    }
+    if args.is_empty() {
+        for (name, value) in &config.env {
+            crate::kprintln!("{name}={value}");
+        }
+        return 0;
+    }
+    let (name, value) = if args.len() == 1 {
+        match args[0].split_once('=') {
+            Some((name, value)) => (name, String::from(value)),
+            None => {
+                crate::kprintln!("usage: {command} <name> [value]");
+                return 2;
+            }
+        }
+    } else {
+        (args[0], args[1..].join(" "))
+    };
+    match config.set_var(name, value) {
+        Ok(()) => 0,
+        Err(error) => { crate::kprintln!("{command}: {error}"); 2 }
+    }
+}
+
+fn command_source(args: &[&str]) -> i64 {
+    let [raw] = args else {
+        crate::kprintln!("usage: source <file> | source ~/.angelrc");
+        return 2;
+    };
+    let account = users::shell_account();
+    let home = account.home().trim_end_matches('/');
+    let rc = alloc::format!("{home}/.angelrc");
+    let path = if let Some(rest) = raw.strip_prefix("~/") {
+        alloc::format!("{home}/{rest}")
+    } else {
+        String::from(*raw)
+    };
+    if *raw == "~/.angelrc" || path == rc {
+        if !reload_config(false) { return 1; }
+        crate::kprintln!("[shell] config    reloaded");
+        return 0;
+    }
+    if shell_ref().source_depth >= 8 {
+        crate::kprintln!("source: nested scripts too deep");
+        return 2;
+    }
+    let mut buffer = alloc::vec![0u8; 32768];
+    let count = match vfs::read_at_as(&path, 0, &mut buffer, users::shell_credentials()) {
+        Ok(count) => count,
+        Err(error) => {
+            crate::kprintln!("source: {path}: {}", error.message);
+            return 1;
+        }
+    };
+    if count >= buffer.len() {
+        crate::kprintln!("source: {path}: file too large");
+        return 1;
+    }
+    let Ok(text) = core::str::from_utf8(&buffer[..count]) else {
+        crate::kprintln!("source: {path}: invalid UTF-8");
+        return 1;
+    };
+    shell().source_depth += 1;
+    for (index, raw_line) in text.lines().enumerate() {
+        let line = config::strip_comment(raw_line).trim();
+        if line.is_empty() { continue; }
+        match config::split_words(line) {
+            Err(error) => crate::kprintln!("[shell] source    {}:{}: {error}", path, index + 1),
+            Ok(words) if words.is_empty() => {}
+            Ok(_) => { execute(line, true); }
+        }
+    }
+    shell().source_depth -= 1;
+    crate::kprintln!("[shell] source    {path} ({count} bytes)");
+    0
+}
+
 fn execute(text: &str, aliases: bool) -> Option<i64> {
     let expanded;
     let text = if let Some(config) = shell_ref().config.as_ref().filter(|_| aliases) {
@@ -769,6 +881,32 @@ fn execute(text: &str, aliases: bool) -> Option<i64> {
             Err(error) => { crate::kprintln!("angel: {error}"); return Some(2); }
         }
     } else { text };
+    if aliases {
+        let trimmed = text.trim_start();
+        let name_end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+        let name = &trimmed[..name_end];
+        if let Some(config) = shell_ref().config.as_ref() {
+            if let Some((_, body)) = config.functions.iter().find(|entry| entry.0 == name) {
+                if shell_ref().fn_depth >= 8 {
+                    crate::kprintln!("angel: function recursion too deep");
+                    return Some(2);
+                }
+                let words = match config::split_words(&trimmed[name_end..]) {
+                    Ok(words) => words,
+                    Err(error) => { crate::kprintln!("angel: {error}"); return Some(2); }
+                };
+                let refs: Vec<&str> = words.iter().map(String::as_str).collect();
+                let call = config::expand_function(body, name, &refs);
+                shell().fn_depth += 1;
+                let result = execute(&call, true);
+                shell().fn_depth -= 1;
+                return result;
+            }
+        }
+    }
+    let variables = shell_variables();
+    let expanded_vars = config::expand_vars(text, &variables);
+    let text = expanded_vars.as_str();
     let (line, background) = jobctl::split_background(text);
     if line.is_empty() {
         if background {
@@ -776,17 +914,13 @@ fn execute(text: &str, aliases: bool) -> Option<i64> {
         }
         return None;
     }
-    let mut args = [""; 8];
-    let mut count = 0usize;
-    let mut words = line.split_whitespace();
-    let command = words.next().unwrap_or("");
-    for word in words {
-        if count < args.len() {
-            args[count] = word;
-            count += 1;
-        }
-    }
-    let args = &args[..count];
+    let words = match config::split_words(line) {
+        Ok(words) => words,
+        Err(error) => { crate::kprintln!("angel: {error}"); return Some(2); }
+    };
+    let command = words.first().map(String::as_str).unwrap_or("");
+    let arg_refs: Vec<&str> = words.iter().skip(1).take(8).map(String::as_str).collect();
+    let args = arg_refs.as_slice();
 
     // The shell is a kernel service, but its login identity still gates the
     // administrative commands. `fly` (with `sudo` as compatibility alias) is
@@ -825,32 +959,34 @@ fn execute(text: &str, aliases: bool) -> Option<i64> {
             }
             _ => crate::kprintln!("{}", Ink(ERROR, "usage: banner [on|off]")),
         },
-        "reload" | "config" | "source" => {
-            let home = users::shell_account();
-            let mut path = FixedText::<{ vfs::PATH_MAX }>::new();
-            let home_path = write!(path, "{}/.angelrc", home.home().trim_end_matches('/')).is_ok();
-            let allowed = match (command, args) {
-                ("reload", []) | ("config", ["reload"]) | ("source", ["~/.angelrc"]) => true,
-                ("source", [name]) => home_path && *name == path.as_str(),
-                _ => false,
-            };
+        "reload" | "config" => {
+            let allowed = matches!((command, args), ("reload", []) | ("config", ["reload"]));
             if !allowed {
-                crate::kprintln!("usage: config reload | source ~/.angelrc");
+                crate::kprintln!("usage: reload | config reload | source <file>");
                 return Some(2);
             }
             if !reload_config(false) { return Some(1); }
             crate::kprintln!("[shell] config    reloaded");
             return Some(0);
         }
+        "source" => return Some(command_source(args)),
         "theme" => {
             let config = shell().config.get_or_insert_with(config::Config::default);
             match args {
                 [] => crate::kprintln!("{}{} (themes: {})", config.theme.name(),
                     if config.custom_prompt { " with custom prompt" } else { "" },
                     config::Theme::NAMES.join(", ")),
+                ["next"] => {
+                    let index = config::Theme::NAMES.iter()
+                        .position(|name| *name == config.theme.name()).unwrap_or(0);
+                    let next = config::Theme::NAMES[(index + 1) % config::Theme::NAMES.len()];
+                    config.theme = config::Theme::parse(next).unwrap_or(config::Theme::Studio);
+                    config.custom_prompt = false;
+                    crate::kprintln!("[shell] theme     {}", config.theme.name());
+                }
                 [name] => {
                     let Some(theme) = config::Theme::parse(name) else {
-                        crate::kprintln!("usage: theme [studio|classic|compact|diagnostic]");
+                        crate::kprintln!("usage: theme [next|studio|classic|compact|diagnostic]");
                         return Some(2);
                     };
                     config.theme = theme;
@@ -861,6 +997,7 @@ fn execute(text: &str, aliases: bool) -> Option<i64> {
             return Some(0);
         }
         "alias" | "unalias" => return Some(command_alias(command, line, args)),
+        "set" | "export" | "unset" => return Some(command_vars(command, args)),
         "sysinfo" | "info" => print_sysinfo(),
         "hw" | "cpu" => print_hardware(),
         "arch" => print_arch(),
@@ -1063,12 +1200,9 @@ pub fn run() -> ! {
     if let Some(greeting) = shell_ref().config.as_ref().map(|config| config.greeting.clone()) {
         if !greeting.is_empty() { crate::kprintln!("{}", greeting); }
     }
-    if !users::shell_is_root() {
-        let lines = shell_ref().config.as_ref().map(|config| config.startup.clone()).unwrap_or_default();
-        for line in lines {
-            let command = line.split_whitespace().next().unwrap_or("");
-            if matches!(command, "help" | "pwd" | "ls" | "date" | "echo") { execute(&line, false); }
-        }
+    let lines = shell_ref().config.as_ref().map(|config| config.startup.clone()).unwrap_or_default();
+    for line in lines {
+        execute(&line, true);
     }
     refresh_repository();
     loop {

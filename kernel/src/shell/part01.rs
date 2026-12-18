@@ -46,6 +46,8 @@ struct Shell {
     history_len: [usize; HISTORY_MAX],
     history_count: usize,
     history_pos: usize,
+    fn_depth: u8,
+    source_depth: u8,
 }
 
 impl Shell {
@@ -62,6 +64,8 @@ impl Shell {
             history_len: [0; HISTORY_MAX],
             history_count: 0,
             history_pos: 0,
+            fn_depth: 0,
+            source_depth: 0,
         }
     }
 
@@ -109,49 +113,38 @@ impl Shell {
 
     fn complete(&self, len: usize) -> usize {
         let input = line_text(len);
-        let (offset, prefix, themes) = if let Some(prefix) = input.strip_prefix("theme ") {
-            (input.len() - prefix.len(), prefix, true)
-        } else if !input.is_empty() && !input.contains(char::is_whitespace) {
-            (0, input, false)
-        } else {
-            return len;
-        };
-        let names = COMMANDS.iter().map(|command| command.name);
-        let aliases = self.config.iter().flat_map(|config| config.aliases.iter())
-            .map(|(name, _)| name.as_str())
-            .filter(|name| !COMMANDS.iter().any(|command| command.name == *name));
-        let candidates = names.chain(aliases).filter(|_| !themes)
-            .chain(config::Theme::NAMES.iter().copied().filter(|_| themes))
-            .filter(|name| name.starts_with(prefix));
-
-        let mut matches = candidates.clone();
-        let Some(first) = matches.next() else {
-            serial::write_byte(7);
-            return len;
-        };
-        let mut common = first.len();
-        let mut count = 1;
-        for name in matches {
-            common = first.bytes().zip(name.bytes()).take(common)
-                .take_while(|(a, b)| a == b).count();
-            count += 1;
+        let mut offset = 0usize;
+        for (index, character) in input.char_indices() {
+            if character.is_whitespace() { offset = index + character.len_utf8(); }
         }
-        if count == 1 || common > prefix.len() {
-            let end = offset + common;
-            if end + usize::from(count == 1) >= LINE_MAX { return len; }
-            line_slice()[offset..end].copy_from_slice(&first.as_bytes()[..common]);
-            if count == 1 {
-                write_line_byte(end, b' ');
-                return end + 1;
+        let prefix = &input[offset..];
+        if offset == 0 {
+            let names = COMMANDS.iter().map(|command| command.name);
+            let aliases = self.config.iter().flat_map(|config| config.aliases.iter())
+                .map(|(name, _)| name.as_str())
+                .filter(|name| !COMMANDS.iter().any(|command| command.name == *name));
+            let functions = self.config.iter().flat_map(|config| config.functions.iter())
+                .map(|(name, _)| name.as_str())
+                .filter(|name| !COMMANDS.iter().any(|command| command.name == *name)
+                    && !self.config.iter().any(|config| config.aliases.iter().any(|(alias, _)| alias == name)));
+            let candidates: Vec<&str> = names.chain(aliases).chain(functions)
+                .filter(|name| name.starts_with(prefix)).collect();
+            return complete_names(offset, prefix, &candidates, len, " ");
+        }
+        if let Some(rest) = input.strip_prefix("theme ") {
+            if !rest.contains(char::is_whitespace) {
+                let candidates: Vec<&str> = config::Theme::NAMES.iter().copied()
+                    .filter(|name| name.starts_with(prefix)).collect();
+                return complete_names(offset, prefix, &candidates, len, " ");
             }
-            return end;
         }
-        serial::write_str("\n");
-        for name in candidates.take(12) {
-            crate::kprint!("{}  ", Ink(DIM, name));
+        let command = input.split_whitespace().next().unwrap_or("");
+        let path_command = matches!(command, "cd" | "ls" | "cat" | "write" | "rm" | "rmdir"
+            | "mkdir" | "edit" | "source" | "reload" | "run" | "linux-run" | "stat"
+            | "chmod" | "chown" | "wget" | "pkg" | "vfs");
+        if path_command || prefix.contains('/') || prefix.starts_with('~') || prefix.starts_with('.') {
+            return complete_path(offset, prefix, len);
         }
-        if count > 12 { crate::kprint!("(+{} more)", count - 12); }
-        serial::write_str("\n");
         len
     }
 
@@ -411,6 +404,7 @@ fn print_prompt(full: bool) {
         time,
         exit: shell.exit,
         git: shell.repository.as_ref().map(|repo| (repo.label(), repo.dirty)),
+        env: config.map_or(&[][..], |config| config.env.as_slice()),
     };
     if full {
         let mut metadata = FixedText::<80>::new();
@@ -479,10 +473,103 @@ fn reload_config(initial: bool) -> bool {
         crate::settings::load(&mut crate::settings::FileStore).corners));
     crate::gfx::desktop::repaint_files();
     shell().config = Some(next);
-    if shell_ref().config.as_ref().is_some_and(|config| !config.env.is_empty()) {
-        crate::kprintln!("[shell] config    child process environment is not available in the recovery shell");
-    }
     true
+}
+
+fn complete_names(offset: usize, prefix: &str, candidates: &[&str], len: usize, suffix: &str) -> usize {
+    let Some(first) = candidates.first().copied() else {
+        serial::write_byte(7);
+        return len;
+    };
+    let mut common = first.len();
+    for name in candidates.iter().skip(1) {
+        common = first.bytes().zip(name.bytes()).take(common)
+            .take_while(|(a, b)| a == b).count();
+    }
+    if candidates.len() == 1 || common > prefix.len() {
+        let end = offset + common;
+        if end + suffix.len() >= LINE_MAX { return len; }
+        line_slice()[offset..end].copy_from_slice(&first.as_bytes()[..common]);
+        if candidates.len() == 1 {
+            line_slice()[end..end + suffix.len()].copy_from_slice(suffix.as_bytes());
+            return end + suffix.len();
+        }
+        return end;
+    }
+    serial::write_str("\n");
+    for (index, name) in candidates.iter().take(12).enumerate() {
+        if index > 0 { crate::kprint!("  "); }
+        crate::kprint!("{}  ", Ink(DIM, name));
+    }
+    if candidates.len() > 12 { crate::kprint!("(+{} more)", candidates.len() - 12); }
+    serial::write_str("\n");
+    len
+}
+
+fn complete_path(offset: usize, prefix: &str, len: usize) -> usize {
+    let home = alloc::string::String::from(users::shell_account().home());
+    let (dir_part, base) = match prefix.rfind('/') {
+        Some(index) => (&prefix[..=index], &prefix[index + 1..]),
+        None => ("", prefix),
+    };
+    let list_path = if dir_part.is_empty() {
+        alloc::string::String::from(".")
+    } else if dir_part == "~/" {
+        home.clone()
+    } else if let Some(rest) = dir_part.strip_prefix("~/") {
+        let rest = rest.trim_end_matches('/');
+        if rest.is_empty() { home.clone() }
+        else { alloc::format!("{}/{}", home.trim_end_matches('/'), rest) }
+    } else {
+        alloc::string::String::from(dir_part)
+    };
+    let mut entries = match vfs::list_as(&list_path, users::shell_credentials()) {
+        Ok(entries) => entries,
+        Err(_) => { serial::write_byte(7); return len; }
+    };
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    let show_hidden = base.starts_with('.');
+    let matches: Vec<&vfs::Entry> = entries.iter()
+        .filter(|entry| entry.name.starts_with(base))
+        .filter(|entry| show_hidden || !entry.name.starts_with('.'))
+        .collect();
+    let Some(first) = matches.first() else {
+        serial::write_byte(7);
+        return len;
+    };
+    let mut common = first.name.len();
+    for entry in matches.iter().skip(1) {
+        common = first.name.bytes().zip(entry.name.bytes()).take(common)
+            .take_while(|(a, b)| a == b).count();
+    }
+    if matches.len() == 1 || common > base.len() {
+        let start = offset + dir_part.len() + base.len();
+        let end = offset + dir_part.len() + common;
+        let suffix_len = usize::from(matches.len() == 1 && first.is_dir);
+        if end + suffix_len >= LINE_MAX || start > end { return len; }
+        line_slice()[start..end].copy_from_slice(&first.name.as_bytes()[base.len()..common]);
+        if matches.len() == 1 && first.is_dir {
+            write_line_byte(end, b'/');
+            return end + 1;
+        }
+        if matches.len() == 1 {
+            write_line_byte(end, b' ');
+            return end + 1;
+        }
+        return end;
+    }
+    serial::write_str("\n");
+    for (index, entry) in matches.iter().take(12).enumerate() {
+        if index > 0 { crate::kprint!("  "); }
+        if entry.is_dir {
+            crate::kprint!("{}/", Ink(DIM, entry.name.as_str()));
+        } else {
+            crate::kprint!("{}  ", Ink(DIM, entry.name.as_str()));
+        }
+    }
+    if matches.len() > 12 { crate::kprint!("(+{} more)", matches.len() - 12); }
+    serial::write_str("\n");
+    len
 }
 
 fn ask_secret(label: &str) -> Option<usize> {

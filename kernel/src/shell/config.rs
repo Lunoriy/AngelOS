@@ -46,6 +46,7 @@ pub struct Config {
     pub accent: u8,
     pub corners: Option<CornerStyle>,
     pub aliases: Vec<(String, String)>,
+    pub functions: Vec<(String, String)>,
     pub env: Vec<(String, String)>,
     pub startup: Vec<String>,
 }
@@ -56,7 +57,7 @@ impl Default for Config {
             prompt: String::from("{layout} {user}@{host}:{path}{priv} "),
             custom_prompt: false, accent: 255, corners: None,
             aliases: alloc::vec![(String::from("ll"), String::from("ls -l"))],
-            env: Vec::new(), startup: Vec::new() }
+            functions: Vec::new(), env: Vec::new(), startup: Vec::new() }
     }
 }
 
@@ -79,8 +80,15 @@ fn value(source: &str, line: usize) -> Result<String, ParseError> {
     let mut end = None;
     for (index, character) in source[1..].char_indices() {
         if escaped {
-            if character != '"' && character != '\\' { return Err(error(line, "bad escape")); }
-            result.push(character);
+            if character == 'n' {
+                result.push('\n');
+            } else if character == 't' {
+                result.push('\t');
+            } else if character != '"' && character != '\\' {
+                return Err(error(line, "bad escape"));
+            } else {
+                result.push(character);
+            }
             escaped = false;
         } else if character == '\\' {
             escaped = true;
@@ -99,7 +107,7 @@ fn value(source: &str, line: usize) -> Result<String, ParseError> {
     Ok(result)
 }
 
-fn strip_comment(line: &str) -> &str {
+pub fn strip_comment(line: &str) -> &str {
     let mut quoted = false;
     let mut escaped = false;
     for (index, character) in line.char_indices() {
@@ -111,11 +119,147 @@ fn strip_comment(line: &str) -> &str {
     line
 }
 
+/// Split a command line into words. Double and single quotes group text,
+/// `\"` and `\\` escape inside double quotes, and other backslash sequences
+/// stay intact for the command that consumes them (for example `write`).
+pub fn split_words(line: &str) -> Result<Vec<String>, &'static str> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut in_word = false;
+    let mut chars = line.chars().peekable();
+    while let Some(character) = chars.next() {
+        match character {
+            c if c.is_whitespace() => {
+                if in_word {
+                    words.push(core::mem::take(&mut current));
+                    in_word = false;
+                }
+            }
+            '"' => {
+                in_word = true;
+                loop {
+                    let Some(inner) = chars.next() else { return Err("unterminated quote"); };
+                    match inner {
+                        '"' => break,
+                        '\\' => match chars.next() {
+                            Some('"') => current.push('"'),
+                            Some('\\') => current.push('\\'),
+                            Some(other) => { current.push('\\'); current.push(other); }
+                            None => return Err("unterminated quote"),
+                        },
+                        other => current.push(other),
+                    }
+                }
+            }
+            '\'' => {
+                in_word = true;
+                loop {
+                    let Some(inner) = chars.next() else { return Err("unterminated quote"); };
+                    if inner == '\'' { break; }
+                    current.push(inner);
+                }
+            }
+            other => {
+                in_word = true;
+                current.push(other);
+            }
+        }
+    }
+    if in_word { words.push(current); }
+    Ok(words)
+}
+
+fn lookup<'a>(name: &str, vars: &'a [(String, String)]) -> Option<&'a str> {
+    vars.iter().find(|entry| entry.0 == name).map(|entry| entry.1.as_str())
+}
+
+/// Replace `$NAME` and `${NAME}` from the shell variable list. Unknown names
+/// stay as written so ordinary arguments with a dollar sign keep working.
+pub fn expand_vars(input: &str, vars: &[(String, String)]) -> String {
+    let mut result = String::new();
+    let mut chars = input.chars().peekable();
+    while let Some(character) = chars.next() {
+        if character == '\\' && chars.peek() == Some(&'$') {
+            chars.next();
+            result.push('$');
+            continue;
+        }
+        if character != '$' {
+            result.push(character);
+            continue;
+        }
+        let mut name = String::new();
+        let braced = matches!(chars.peek(), Some('{'));
+        if braced { chars.next(); }
+        while let Some(&next) = chars.peek() {
+            let valid = if name.is_empty() {
+                next.is_ascii_alphabetic() || next == '_'
+            } else {
+                next.is_ascii_alphanumeric() || next == '_'
+            };
+            if !valid { break; }
+            name.push(next);
+            chars.next();
+        }
+        if braced {
+            if chars.peek() == Some(&'}') && !name.is_empty() {
+                chars.next();
+                match lookup(&name, vars) {
+                    Some(text) => result.push_str(text),
+                    None => { result.push_str("${"); result.push_str(&name); result.push('}'); }
+                }
+            } else {
+                result.push('$');
+                if !name.is_empty() { result.push('{'); result.push_str(&name); }
+            }
+        } else if name.is_empty() {
+            result.push('$');
+        } else {
+            match lookup(&name, vars) {
+                Some(text) => result.push_str(text),
+                None => { result.push('$'); result.push_str(&name); }
+            }
+        }
+    }
+    result
+}
+
+/// Expand a shell function body with `$0`, `$1`..`$9`, `$@` and `$*`.
+pub fn expand_function(body: &str, name: &str, args: &[&str]) -> String {
+    let mut result = String::new();
+    let mut chars = body.chars().peekable();
+    while let Some(character) = chars.next() {
+        if character != '$' {
+            result.push(character);
+            continue;
+        }
+        match chars.peek().copied() {
+            Some('0') => { chars.next(); result.push_str(name); }
+            Some(digit @ '1'..='9') => {
+                chars.next();
+                let index = (digit as u8 - b'1') as usize;
+                if let Some(arg) = args.get(index) {
+                    result.push_str(arg);
+                }
+            }
+            Some('@' | '*') => {
+                chars.next();
+                result.push_str(&args.join(" "));
+            }
+            _ => result.push('$'),
+        }
+    }
+    result
+}
+
 fn check_prompt(value: &str, line: usize) -> Result<(), ParseError> {
     let bytes = value.as_bytes();
     let mut index = 0;
     let mut layout = 0;
     let mut priv_marker = 0;
+    let mut braces = 0;
+    let mut substitutions = 0;
+    let mut zsh_tokens = 0;
     while index < bytes.len() {
         match bytes[index] {
             b'{' if bytes.get(index + 1) == Some(&b'{') => index += 2,
@@ -128,16 +272,69 @@ fn check_prompt(value: &str, line: usize) -> Result<(), ParseError> {
                 match name {
                     "layout" => layout += 1,
                     "priv" => priv_marker += 1,
-                    "user" | "host" | "path" | "time" | "exit" => {},
+                    "user" | "host" | "path" | "time" | "exit" => {}
                     _ => return Err(error(line, "unknown placeholder")),
                 }
+                braces += 1;
+                substitutions += 1;
                 index += end + 2;
             }
             b'}' => return Err(error(line, "unmatched brace")),
+            b'%' => {
+                let Some(&next) = bytes.get(index + 1) else {
+                    return Err(error(line, "trailing %"));
+                };
+                match next {
+                    b'%' => {}
+                    b'n' | b'm' | b'd' | b'~' | b'#' | b't' | b'T' => zsh_tokens += 1,
+                    _ => return Err(error(line, "unknown % prompt token")),
+                }
+                substitutions += 1;
+                index += 2;
+            }
+            b'$' => {
+                let mut next = index + 1;
+                let braced = bytes.get(next) == Some(&b'{');
+                if braced { next += 1; }
+                let start = next;
+                if matches!(bytes.get(next), Some(b'?')) && !braced {
+                    substitutions += 1;
+                    zsh_tokens += 1;
+                    index = next + 1;
+                    continue;
+                }
+                if matches!(bytes.get(next), Some(b'$')) && !braced {
+                    index = next + 1;
+                    continue;
+                }
+                while let Some(&byte) = bytes.get(next) {
+                    let valid = if next == start {
+                        byte.is_ascii_alphabetic() || byte == b'_'
+                    } else {
+                        byte.is_ascii_alphanumeric() || byte == b'_'
+                    };
+                    if !valid { break; }
+                    next += 1;
+                }
+                if next == start {
+                    return Err(error(line, "bad $ prompt variable"));
+                }
+                if braced {
+                    if bytes.get(next) != Some(&b'}') {
+                        return Err(error(line, "unclosed $ variable"));
+                    }
+                    next += 1;
+                }
+                substitutions += 1;
+                zsh_tokens += 1;
+                index = next;
+            }
             _ => index += 1,
         }
     }
-    if layout != 1 || priv_marker != 1 { return Err(error(line, "prompt needs layout and priv once")); }
+    if substitutions == 0 || (braces > 0 && zsh_tokens == 0) {
+        if layout != 1 || priv_marker != 1 { return Err(error(line, "prompt needs layout and priv once")); }
+    }
     Ok(())
 }
 
@@ -173,7 +370,12 @@ pub fn parse(base: &Config, source: &[u8]) -> Result<Config, ParseError> {
                 .map_err(|reason| error(line, reason))?;
             continue;
         }
-        if let Some(name) = key.strip_prefix("env ") {
+        if let Some(name) = key.strip_prefix("fn ").or_else(|| key.strip_prefix("function ")) {
+            next.set_function(name.trim(), value(raw_value, line)?)
+                .map_err(|reason| error(line, reason))?;
+            continue;
+        }
+        if let Some(name) = key.strip_prefix("env ").or_else(|| key.strip_prefix("var ")) {
             let name = name.trim();
             if !identifier(name) { return Err(error(line, "invalid environment name")); }
             set_pair(&mut next.env, name, value(raw_value, line)?, 64, line)?;
@@ -231,11 +433,17 @@ pub fn parse(base: &Config, source: &[u8]) -> Result<Config, ParseError> {
     Ok(next)
 }
 
+fn reserved(name: &str) -> bool {
+    matches!(name, "exit" | "logout" | "reload" | "source" | "config"
+        | "theme" | "alias" | "unalias" | "fly" | "sudo" | "reboot" | "shutdown" | "halt"
+        | "poweroff" | "install" | "fault" | "passwd" | "su" | "useradd" | "userdel"
+        | "set" | "unset" | "export" | "fn" | "function" | "echo" | "ls" | "cat" | "cd"
+        | "run" | "write" | "rm" | "help")
+}
+
 impl Config {
     pub fn set_alias(&mut self, name: &str, expansion: String) -> Result<(), &'static str> {
-        if !identifier(name) || matches!(name, "exit" | "logout" | "reload" | "source" | "config"
-            | "theme" | "alias" | "unalias" | "fly" | "sudo" | "reboot" | "shutdown" | "halt"
-            | "poweroff" | "install" | "fault" | "passwd" | "su" | "useradd" | "userdel") {
+        if !identifier(name) || reserved(name) {
             return Err("invalid or reserved alias name");
         }
         let target = expansion.split_whitespace().next().ok_or("empty alias")?;
@@ -247,6 +455,37 @@ impl Config {
         }
         set_pair(&mut self.aliases, name, String::from(expansion.trim()), 64, 0)
             .map_err(|error| error.reason)
+    }
+
+    pub fn set_function(&mut self, name: &str, body: String) -> Result<(), &'static str> {
+        if !identifier(name) || reserved(name) {
+            return Err("invalid or reserved function name");
+        }
+        let body = body.trim();
+        if body.is_empty() { return Err("empty function body"); }
+        if body.len() > MAX_VALUE || body.chars().any(|character| character.is_control() && character != '\n') {
+            return Err("invalid function body");
+        }
+        set_pair(&mut self.functions, name, String::from(body), 64, 0)
+            .map_err(|error| error.reason)
+    }
+
+    pub fn set_var(&mut self, name: &str, value: String) -> Result<(), &'static str> {
+        if !identifier(name) { return Err("invalid variable name"); }
+        if value.len() > MAX_VALUE || value.chars().any(char::is_control) {
+            return Err("invalid variable value");
+        }
+        set_pair(&mut self.env, name, value, 64, 0)
+            .map_err(|error| error.reason)
+    }
+
+    pub fn unset_var(&mut self, name: &str) -> bool {
+        if let Some(index) = self.env.iter().position(|entry| entry.0 == name) {
+            self.env.remove(index);
+            true
+        } else {
+            false
+        }
     }
 }
 

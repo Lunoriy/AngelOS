@@ -7,7 +7,7 @@ extern crate alloc;
 #[path = "../kernel/src/gfx/mod.rs"] mod gfx;
 #[path = "../kernel/src/terminal/mod.rs"] mod terminal;
 #[path = "../kernel/src/shell/ui.rs"] mod ui;
-use config::{Config, Theme, expand_alias, parse};
+use config::{Config, Theme, expand_alias, expand_function, expand_vars, parse, split_words, strip_comment};
 
 #[test]
 fn system_and_user_layers_compose_without_mutating_base() {
@@ -67,8 +67,58 @@ fn sample() -> prompt::Prompt<'static> {
     prompt::Prompt {
         theme: Theme::Studio, template: None, layout: "DE", user: "luna",
         path: "/home/luna", home: "/home/luna", root: false, columns: 158,
-        time: "22:05", exit: None, git: None,
+        time: "22:05", exit: None, git: None, env: &[],
     }
+}
+
+#[test]
+fn system_default_aliases_and_prompt_tokens_are_applied() {
+    let source = b"# defaults\n\nversion = 1\ntheme = \"studio\"\nprompt = \"{layout} %n@%d%# \"\nalias ll = \"ls -l\"\n";
+    let cfg = parse(&Config::default(), source).unwrap();
+    assert_eq!(cfg.theme, Theme::Studio);
+    assert_eq!(cfg.aliases.iter().find(|entry| entry.0 == "ll").unwrap().1, "ls -l");
+    let prompt = prompt::Prompt { theme: cfg.theme, template: Some(&cfg.prompt), ..sample() };
+    assert_eq!(prompt.to_string(), "[DE] luna@~$ ");
+    let root = prompt::Prompt { root: true, ..prompt };
+    assert_eq!(root.to_string(), "[DE] luna@~# ");
+}
+
+#[test]
+fn zsh_style_prompt_variables_expand() {
+    let cfg = parse(&Config::default(), br#"prompt = "%n@%m:%d %t %# $USER $PWD $HOME $TIME $TAG"
+var TAG = "dev""#).unwrap();
+    let prompt = prompt::Prompt { template: Some(&cfg.prompt), env: &cfg.env, ..sample() };
+    assert_eq!(prompt.to_string(), "luna@angelos:~ 22:05 $ luna ~ ~ 22:05 dev ");
+    let dollar = parse(&Config::default(), br#"prompt = "${USER}:$PWD:$TIME "
+var X = "1""#).unwrap();
+    let prompt = prompt::Prompt { template: Some(&dollar.prompt), root: true, env: &dollar.env, ..sample() };
+    assert_eq!(prompt.to_string(), "luna:~:22:05 ");
+}
+
+#[test]
+fn functions_variables_and_quotes_work() {
+    let cfg = parse(&Config::default(), b"version = 1\nfn greet = \"echo hello $1 from $0\"\nvar NAME = \"world\"\n").unwrap();
+    assert_eq!(cfg.functions[0].0, "greet");
+    assert_eq!(expand_function(&cfg.functions[0].1, "greet", &["ada"]), "echo hello ada from greet");
+    assert_eq!(expand_vars("echo $NAME ${NAME} $MISSING \\$NAME", &cfg.env), "echo world world $MISSING $NAME");
+    assert_eq!(split_words("write /tmp/x \"a b \\\"c\\\"\\nsecond\"").unwrap(),
+        alloc::vec![String::from("write"), String::from("/tmp/x"), String::from("a b \"c\"\\nsecond")]);
+    assert_eq!(strip_comment("alias a = \"x # y\" # tail").trim(), "alias a = \"x # y\"");
+    assert!(split_words("echo \"open").is_err());
+    assert!(parse(&Config::default(), b"fn set = \"echo no\"").is_err());
+    assert!(parse(&Config::default(), b"prompt = \"plain text\"").is_err());
+    assert!(parse(&Config::default(), b"prompt = \"%n@%d%Q \"").is_err());
+}
+
+#[test]
+fn malformed_rc_lines_report_errors_without_crashing() {
+    let base = Config::default();
+    for line in ["broken line", "theme = \"missing\"", "alias = \"x\"",
+        "fn bad name = \"echo\"", "prompt = \"%d%z\"", "var 1x = \"a\""] {
+        assert!(parse(&base, line.as_bytes()).is_err(), "accepted {line}");
+    }
+    let ok = parse(&base, b"\n# comment\n  \nalias q = \"echo \\\"quoted # text\\\"\"\n").unwrap();
+    assert_eq!(expand_alias(&ok, "q").unwrap(), "echo \"quoted # text\"");
 }
 
 #[test]

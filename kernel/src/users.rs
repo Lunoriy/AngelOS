@@ -145,6 +145,25 @@ pub fn is_full() -> bool {
 
 const SKELETON_WELCOME: &str = "Welcome to AngelOS.\n\nThis file is a copy. The defaults for a new home come from /etc/skel,\nand an account can change or delete this copy freely.\n";
 
+const SYSTEM_SHELL_CONFIG: &str = "# System-wide shell defaults for AngelOS. Read before ~/.angelrc.\nversion = 1\ntheme = \"studio\"\nprompt = \"{layout} %n@%d%# \"\nalias ll = \"ls -l\"\nalias la = \"ls\"\nalias cls = \"clear\"\n";
+
+const SKELETON_ANGELRC: &str = "# ~/.angelrc - personal shell settings, read after /etc/shell.conf.\n# Examples: alias g = \"git status\", theme = \"compact\",\n# prompt = \"{layout} %n@%d%# \", fn greet = \"echo hello $1\", var NAME = \"value\".\n";
+
+/// Install `/etc/shell.conf` when it is missing, so every account starts with
+/// the default aliases and prompt theme. Existing files are left alone.
+fn install_shell_config() {
+    if vfs::stat("/etc/shell.conf").is_some() {
+        return;
+    }
+    let _ = vfs::create_file_mode(
+        "/etc/shell.conf",
+        SYSTEM_SHELL_CONFIG.as_bytes(),
+        0,
+        0,
+        0o644,
+    );
+}
+
 /// Install the default skeleton once, so a fresh system has the default set of
 /// files that `docs/USERS.md` describes. An operator changes it by editing
 /// `/etc/skel`; nothing here overwrites an existing file.
@@ -160,6 +179,13 @@ fn install_skeleton() {
         SKELETON_WELCOME.as_bytes(),
         0,
         0,
+    );
+    let _ = vfs::create_file_mode(
+        "/etc/skel/.angelrc",
+        SKELETON_ANGELRC.as_bytes(),
+        0,
+        0,
+        0o644,
     );
 }
 
@@ -288,6 +314,7 @@ fn persist_accounts() -> bool {
 /// The installed root account has **no password**. The first boot asks for one
 /// through the setup screen in `login::run`; nothing here ships a default.
 pub fn init() {
+    install_shell_config();
     install_skeleton();
     let loaded = store::load_accounts();
     let mut state = ACCOUNTS.lock();
