@@ -9,6 +9,22 @@ pub const PREFIX: &str = "/linux";
 pub const FIREFOX: &str = "/linux/firefox/firefox-esr";
 pub const INTERPRETER: &str = "/linux/lib/ld-linux-x86-64.so.2";
 pub const LIBRARY_PATH: &[u8] = b"LD_LIBRARY_PATH=/linux/lib:/linux/firefox";
+/// Environment passed to Firefox. HOME/TMPDIR point at writable VFS
+/// directories; the MOZ_DISABLE_* switches keep Gecko from requiring kernel
+/// features AngelOS does not provide yet.
+pub const ENVIRONMENT: &[&[u8]] = &[
+    LIBRARY_PATH,
+    b"HOME=/root",
+    b"TMPDIR=/tmp",
+    b"PATH=/bin:/usr/bin",
+    b"MOZ_DISABLE_CONTENT_SANDBOX=1",
+    b"MOZ_DISABLE_GMP_SANDBOX=1",
+    b"MOZ_DISABLE_RDD_SANDBOX=1",
+    b"MOZ_DISABLE_SOCKET_PROCESS_SANDBOX=1",
+    b"MOZ_DISABLE_UTILITY_SANDBOX=1",
+    b"MOZ_DISABLE_GPU_SANDBOX=1",
+    b"MOZ_CRASHREPORTER=0",
+];
 const SECTOR: usize = 512;
 const RECORD_BYTES: usize = 256;
 const MAX_RECORDS: usize = 4096;

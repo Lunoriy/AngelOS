@@ -31,6 +31,7 @@ pub const SYS_WRITE: u64 = 1;
 pub const SYS_OPEN: u64 = 2;
 pub const SYS_CLOSE: u64 = 3;
 pub const SYS_FSTAT: u64 = 5;
+pub const SYS_POLL: u64 = 7;
 pub const SYS_LSEEK: u64 = 8;
 pub const SYS_MMAP: u64 = 9;
 pub const SYS_MPROTECT: u64 = 10;
@@ -43,13 +44,15 @@ pub const SYS_PREAD64: u64 = 17;
 pub const SYS_PWRITE64: u64 = 18;
 pub const SYS_WRITEV: u64 = 20;
 pub const SYS_ACCESS: u64 = 21;
+pub const SYS_PIPE: u64 = 22;
 pub const SYS_SCHED_YIELD: u64 = 24;
+pub const SYS_MREMAP: u64 = 25;
 pub const SYS_MSYNC: u64 = 26;
 pub const SYS_MADVISE: u64 = 28;
+pub const SYS_DUP: u64 = 32;
+pub const SYS_DUP2: u64 = 33;
 pub const SYS_NANOSLEEP: u64 = 35;
 pub const SYS_GETPID: u64 = 39;
-pub const SYS_CLONE: u64 = 56;
-pub const SYS_CLONE3: u64 = 435;
 pub const SYS_SOCKET: u64 = 41;
 pub const SYS_CONNECT: u64 = 42;
 pub const SYS_ACCEPT: u64 = 43;
@@ -57,28 +60,91 @@ pub const SYS_SENDTO: u64 = 44;
 pub const SYS_RECVFROM: u64 = 45;
 pub const SYS_BIND: u64 = 49;
 pub const SYS_LISTEN: u64 = 50;
+pub const SYS_SOCKETPAIR: u64 = 53;
+pub const SYS_SETSOCKOPT: u64 = 54;
+pub const SYS_GETSOCKOPT: u64 = 55;
+pub const SYS_CLONE: u64 = 56;
 pub const SYS_EXECVE: u64 = 59;
 pub const SYS_EXIT: u64 = 60;
+pub const SYS_KILL: u64 = 62;
+pub const SYS_UNAME: u64 = 63;
+pub const SYS_FCNTL: u64 = 72;
+pub const SYS_FSYNC: u64 = 74;
+pub const SYS_FDATASYNC: u64 = 75;
+pub const SYS_TRUNCATE: u64 = 76;
+pub const SYS_FTRUNCATE: u64 = 77;
+pub const SYS_GETCWD: u64 = 79;
+pub const SYS_CHDIR: u64 = 80;
+pub const SYS_RENAME: u64 = 82;
 pub const SYS_MKDIR: u64 = 83;
+pub const SYS_RMDIR: u64 = 84;
 pub const SYS_UNLINK: u64 = 87;
+pub const SYS_SYMLINK: u64 = 88;
 pub const SYS_READLINK: u64 = 89;
+pub const SYS_UMASK: u64 = 95;
+pub const SYS_TIME: u64 = 201;
+pub const SYS_GETTIMEOFDAY: u64 = 96;
+pub const SYS_GETRLIMIT: u64 = 97;
+pub const SYS_GETRUSAGE: u64 = 98;
+pub const SYS_SYSINFO: u64 = 99;
+pub const SYS_SETRESUID: u64 = 117;
+pub const SYS_GETRESUID: u64 = 118;
+pub const SYS_SETRESGID: u64 = 119;
+pub const SYS_GETRESGID: u64 = 120;
+pub const SYS_GETUID: u64 = 102;
+pub const SYS_GETGID: u64 = 104;
+pub const SYS_SETUID: u64 = 105;
+pub const SYS_SETGID: u64 = 106;
+pub const SYS_GETEUID: u64 = 107;
+pub const SYS_GETEGID: u64 = 108;
+pub const SYS_GETPPID: u64 = 110;
+pub const SYS_GETPGRP: u64 = 111;
+pub const SYS_SETSID: u64 = 112;
+pub const SYS_GETPGID: u64 = 121;
+pub const SYS_GETSID: u64 = 124;
+pub const SYS_CAPGET: u64 = 125;
+pub const SYS_CAPSET: u64 = 126;
+pub const SYS_RT_SIGPENDING: u64 = 127;
 pub const SYS_SIGALTSTACK: u64 = 131;
-pub const SYS_ARCH_PRCTL: u64 = 158;
+pub const SYS_STATFS: u64 = 137;
+pub const SYS_FSTATFS: u64 = 138;
 pub const SYS_PRCTL: u64 = 157;
-pub const SYS_READAHEAD: u64 = 187;
+pub const SYS_ARCH_PRCTL: u64 = 158;
+pub const SYS_SETRLIMIT: u64 = 160;
 pub const SYS_GETTID: u64 = 186;
-pub const SYS_SET_TID_ADDRESS: u64 = 218;
-pub const SYS_SET_ROBUST_LIST: u64 = 273;
-pub const SYS_PRLIMIT64: u64 = 302;
-pub const SYS_GETRANDOM: u64 = 318;
-pub const SYS_RSEQ: u64 = 334;
+pub const SYS_SCHED_SETATTR: u64 = 314;
+pub const SYS_SCHED_GETATTR: u64 = 315;
+pub const SYS_READAHEAD: u64 = 187;
 pub const SYS_FUTEX: u64 = 202;
+pub const SYS_SCHED_SETAFFINITY: u64 = 203;
+pub const SYS_SCHED_GETAFFINITY: u64 = 204;
 pub const SYS_GETDENTS64: u64 = 217;
+pub const SYS_SET_TID_ADDRESS: u64 = 218;
+pub const SYS_FADVISE64: u64 = 221;
 pub const SYS_CLOCK_GETTIME: u64 = 228;
+pub const SYS_CLOCK_GETRES: u64 = 229;
 pub const SYS_EXIT_GROUP: u64 = 231;
+pub const SYS_EPOLL_WAIT: u64 = 232;
+pub const SYS_EPOLL_CTL: u64 = 233;
 pub const SYS_TGKILL: u64 = 234;
 pub const SYS_OPENAT: u64 = 257;
 pub const SYS_NEWFSTATAT: u64 = 262;
+pub const SYS_RENAMEAT: u64 = 264;
+pub const SYS_PPOLL: u64 = 271;
+pub const SYS_SET_ROBUST_LIST: u64 = 273;
+pub const SYS_EPOLL_PWAIT: u64 = 281;
+pub const SYS_EVENTFD: u64 = 284;
+pub const SYS_EVENTFD2: u64 = 290;
+pub const SYS_EPOLL_CREATE1: u64 = 291;
+pub const SYS_DUP3: u64 = 292;
+pub const SYS_PIPE2: u64 = 293;
+pub const SYS_PRLIMIT64: u64 = 302;
+pub const SYS_RENAMEAT2: u64 = 316;
+pub const SYS_GETRANDOM: u64 = 318;
+pub const SYS_MEMFD_CREATE: u64 = 319;
+pub const SYS_STATX: u64 = 332;
+pub const SYS_RSEQ: u64 = 334;
+pub const SYS_CLONE3: u64 = 435;
 
 /// Linux clone(2) flags supported by the shared-memory thread model.
 pub const CLONE_VM: u64 = 0x0000_0100;
@@ -133,6 +199,8 @@ pub const EFBIG: i64 = 27;
 pub const ENOSPC: i64 = 28;
 pub const ESPIPE: i64 = 29;
 pub const EROFS: i64 = 30;
+pub const EPIPE: i64 = 32;
+pub const ERANGE: i64 = 34;
 pub const ENAMETOOLONG: i64 = 36;
 pub const ENOSYS: i64 = 38;
 pub const ENOTEMPTY: i64 = 39;
@@ -170,18 +238,86 @@ pub const FD_CONSOLE_IN: u8 = 1;
 pub const FD_CONSOLE_OUT: u8 = 2;
 pub const FD_FILE: u8 = 3;
 pub const FD_SOCKET: u8 = 4;
+const FD_PIPE_READ: u8 = 5;
+const FD_PIPE_WRITE: u8 = 6;
+const FD_NULL: u8 = 7;
+const FD_RANDOM: u8 = 8;
+const FD_EVENTFD: u8 = 9;
+const FD_EPOLL: u8 = 10;
+const FD_TIMERFD: u8 = 11;
+const FD_SIGNALFD: u8 = 12;
+const FD_MEMFD: u8 = 13;
+const FD_UNIX_SOCKET: u8 = 14;
 
 /// Linux x86-64 open flags accepted by open(2).
 pub const O_RDONLY: u32 = 0;
 pub const O_WRONLY: u32 = 1;
+pub const O_RDWR: u32 = 2;
 pub const O_CREAT: u32 = 0o100;
+pub const O_EXCL: u32 = 0o200;
 pub const O_TRUNC: u32 = 0o1000;
 pub const O_APPEND: u32 = 0o2000;
 pub const O_NONBLOCK: u32 = 0o4000;
+pub const O_DIRECTORY: u32 = 0o200000;
+pub const O_NOFOLLOW: u32 = 0o400000;
 pub const O_CLOEXEC: u32 = 0o2000000;
-/// Everything open(2) accepts. O_RDWR (2) and every other flag is -EINVAL;
-/// O_NONBLOCK is only accepted by socket(2), not by open(2).
-pub const O_ALLOWED: u32 = O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC;
+pub const O_LARGEFILE: u32 = 0o100000;
+/// Everything open(2) accepts as an access-mode or common flag bit.
+pub const O_ALLOWED: u32 = 0o3
+    | O_CREAT
+    | O_EXCL
+    | O_TRUNC
+    | O_APPEND
+    | O_NONBLOCK
+    | O_DIRECTORY
+    | O_NOFOLLOW
+    | O_CLOEXEC
+    | O_LARGEFILE;
+
+/// fcntl(2) commands and descriptor flag values.
+pub const F_DUPFD: u64 = 0;
+pub const F_GETFD: u64 = 1;
+pub const F_SETFD: u64 = 2;
+pub const F_GETFL: u64 = 3;
+pub const F_SETFL: u64 = 4;
+pub const F_GETLK: u64 = 5;
+pub const F_SETLK: u64 = 6;
+pub const F_SETLKW: u64 = 7;
+pub const F_DUPFD_CLOEXEC: u64 = 1030;
+pub const FD_CLOEXEC: u32 = 1;
+
+/// epoll constants and poll event bits.
+pub const EPOLL_CTL_ADD: u64 = 1;
+pub const EPOLL_CTL_DEL: u64 = 2;
+pub const EPOLL_CTL_MOD: u64 = 3;
+pub const EPOLLIN: u32 = 0x001;
+pub const EPOLLOUT: u32 = 0x004;
+pub const EPOLLERR: u32 = 0x008;
+pub const EPOLLHUP: u32 = 0x010;
+pub const EPOLLNVAL: u32 = 0x020;
+pub const EPOLLRDHUP: u32 = 0x2000;
+pub const EPOLLET: u32 = 0x8000_0000;
+pub const EPOLLONESHOT: u32 = 0x4000_0000;
+pub const EPOLL_CLOEXEC: u32 = O_CLOEXEC;
+pub const EPOLL_EVENT_SIZE: usize = 12;
+pub const POLLIN: i16 = 0x001;
+pub const POLLOUT: i16 = 0x004;
+pub const POLLERR: i16 = 0x008;
+pub const POLLHUP: i16 = 0x010;
+pub const POLLNVAL: i16 = 0x020;
+pub const POLLRDHUP: i16 = 0x2000;
+pub const POLLFD_SIZE: usize = 8;
+
+/// eventfd(2) flags.
+pub const EFD_SEMAPHORE: u32 = 1;
+pub const EFD_NONBLOCK: u32 = O_NONBLOCK;
+pub const EFD_CLOEXEC: u32 = O_CLOEXEC;
+
+/// statx(2) result mask bits.
+pub const STATX_BASIC_STATS: u32 = 0x7ff;
+pub const STATX_SIZE: usize = 256;
+/// struct statfs on x86-64.
+pub const STATFS_SIZE: usize = 120;
 
 /// Linux socket constants for the AF_INET SOCK_STREAM subset.
 pub const AF_UNIX: u16 = 1;
@@ -301,6 +437,16 @@ pub enum FdKind {
     ConsoleOut,
     File,
     Socket,
+    Null,
+    Random,
+    PipeRead,
+    PipeWrite,
+    EventFd,
+    Epoll,
+    TimerFd,
+    SignalFd,
+    MemFd,
+    UnixSocket,
 }
 
 impl FdKind {
@@ -310,7 +456,37 @@ impl FdKind {
             FD_CONSOLE_OUT => FdKind::ConsoleOut,
             FD_FILE => FdKind::File,
             FD_SOCKET => FdKind::Socket,
+            FD_NULL => FdKind::Null,
+            FD_RANDOM => FdKind::Random,
+            FD_PIPE_READ => FdKind::PipeRead,
+            FD_PIPE_WRITE => FdKind::PipeWrite,
+            FD_EVENTFD => FdKind::EventFd,
+            FD_EPOLL => FdKind::Epoll,
+            FD_TIMERFD => FdKind::TimerFd,
+            FD_SIGNALFD => FdKind::SignalFd,
+            FD_MEMFD => FdKind::MemFd,
+            FD_UNIX_SOCKET => FdKind::UnixSocket,
             _ => FdKind::Closed,
+        }
+    }
+
+    pub const fn code(self) -> u8 {
+        match self {
+            FdKind::Closed => FD_CLOSED,
+            FdKind::ConsoleIn => FD_CONSOLE_IN,
+            FdKind::ConsoleOut => FD_CONSOLE_OUT,
+            FdKind::File => FD_FILE,
+            FdKind::Socket => FD_SOCKET,
+            FdKind::Null => FD_NULL,
+            FdKind::Random => FD_RANDOM,
+            FdKind::PipeRead => FD_PIPE_READ,
+            FdKind::PipeWrite => FD_PIPE_WRITE,
+            FdKind::EventFd => FD_EVENTFD,
+            FdKind::Epoll => FD_EPOLL,
+            FdKind::TimerFd => FD_TIMERFD,
+            FdKind::SignalFd => FD_SIGNALFD,
+            FdKind::MemFd => FD_MEMFD,
+            FdKind::UnixSocket => FD_UNIX_SOCKET,
         }
     }
 }
@@ -319,6 +495,7 @@ struct FdSlot {
     kind: AtomicU8,
     flags: AtomicU32,
     offset: AtomicU64,
+    aux: AtomicU64,
 }
 
 impl FdSlot {
@@ -327,6 +504,7 @@ impl FdSlot {
             kind: AtomicU8::new(kind),
             flags: AtomicU32::new(0),
             offset: AtomicU64::new(0),
+            aux: AtomicU64::new(0),
         }
     }
 }
@@ -358,6 +536,7 @@ impl FdTable {
             slot.kind.store(kind, Ordering::Release);
             slot.flags.store(0, Ordering::Release);
             slot.offset.store(0, Ordering::Release);
+            slot.aux.store(0, Ordering::Release);
         }
     }
 
@@ -380,6 +559,75 @@ impl FdTable {
             return 0;
         }
         self.slots[fd as usize].offset.load(Ordering::Acquire)
+    }
+
+    pub fn aux(&self, fd: u64) -> u64 {
+        if fd >= MAX_FDS as u64 {
+            return 0;
+        }
+        self.slots[fd as usize].aux.load(Ordering::Acquire)
+    }
+
+    /// Copy the descriptor state of `old` into the lowest closed slot at or
+    /// above `min`. The caller owns any object reference the new slot shares.
+    pub fn duplicate(&self, old: u64, min: u64) -> Option<u64> {
+        if old >= MAX_FDS as u64 || min >= MAX_FDS as u64 {
+            return None;
+        }
+        let source = &self.slots[old as usize];
+        let kind = source.kind.load(Ordering::Acquire);
+        if kind == FD_CLOSED {
+            return None;
+        }
+        let flags = source.flags.load(Ordering::Acquire);
+        let offset = source.offset.load(Ordering::Acquire);
+        let aux = source.aux.load(Ordering::Acquire);
+        for (index, slot) in self.slots.iter().enumerate().skip(min as usize) {
+            if slot
+                .kind
+                .compare_exchange(FD_CLOSED, kind, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                slot.flags.store(flags, Ordering::Release);
+                slot.offset.store(offset, Ordering::Release);
+                slot.aux.store(aux, Ordering::Release);
+                return Some(index as u64);
+            }
+        }
+        None
+    }
+
+    /// Replace one slot with an explicit kind and object reference.
+    pub fn install(&self, fd: u64, kind: FdKind, flags: u32, offset: u64, aux: u64) -> bool {
+        if fd >= MAX_FDS as u64 || kind == FdKind::Closed {
+            return false;
+        }
+        let slot = &self.slots[fd as usize];
+        slot.kind.store(kind.code(), Ordering::Release);
+        slot.flags.store(flags, Ordering::Release);
+        slot.offset.store(offset, Ordering::Release);
+        slot.aux.store(aux, Ordering::Release);
+        true
+    }
+
+    pub fn set_flags(&self, fd: u64, flags: u32) -> bool {
+        if fd >= MAX_FDS as u64 || self.kind(fd) == FdKind::Closed {
+            return false;
+        }
+        self.slots[fd as usize].flags.store(flags, Ordering::Release);
+        true
+    }
+
+    pub fn set_aux(&self, fd: u64, aux: u64) -> bool {
+        if fd >= MAX_FDS as u64 || self.kind(fd) == FdKind::Closed {
+            return false;
+        }
+        self.slots[fd as usize].aux.store(aux, Ordering::Release);
+        true
+    }
+
+    pub fn offset_slot(&self, fd: u64) -> u64 {
+        self.offset(fd)
     }
 
     /// Move the file offset of an open descriptor. Closed and out-of-range
@@ -407,6 +655,24 @@ impl FdTable {
         self.allocate_kind(FD_SOCKET, flags, socket_id as u64)
     }
 
+    /// Allocate the lowest closed descriptor for a kernel object named by
+    /// `kind` with its object id in the auxiliary field.
+    pub fn allocate_object(&self, kind: FdKind, flags: u32, aux: u64) -> Option<u64> {
+        for (index, slot) in self.slots.iter().enumerate() {
+            if slot
+                .kind
+                .compare_exchange(FD_CLOSED, kind.code(), Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                slot.flags.store(flags, Ordering::Release);
+                slot.offset.store(0, Ordering::Release);
+                slot.aux.store(aux, Ordering::Release);
+                return Some(index as u64);
+            }
+        }
+        None
+    }
+
     fn allocate_kind(&self, kind: u8, flags: u32, offset: u64) -> Option<u64> {
         for (index, slot) in self.slots.iter().enumerate() {
             if slot
@@ -416,6 +682,7 @@ impl FdTable {
             {
                 slot.flags.store(flags, Ordering::Release);
                 slot.offset.store(offset, Ordering::Release);
+                slot.aux.store(0, Ordering::Release);
                 return Some(index as u64);
             }
         }
@@ -444,6 +711,7 @@ impl FdTable {
             slot.kind.store(FD_CLOSED, Ordering::Release);
             slot.flags.store(0, Ordering::Release);
             slot.offset.store(0, Ordering::Release);
+            slot.aux.store(0, Ordering::Release);
             closed |= 1 << index;
         }
         closed
@@ -461,6 +729,7 @@ impl FdTable {
         }
         slot.flags.store(0, Ordering::Release);
         slot.offset.store(0, Ordering::Release);
+        slot.aux.store(0, Ordering::Release);
         true
     }
 }
@@ -691,6 +960,38 @@ impl Stat {
         put_i64(&mut out, 96, self.mtime_nsec);
         put_i64(&mut out, 104, self.ctime_sec);
         put_i64(&mut out, 112, self.ctime_nsec);
+        out
+    }
+}
+
+/// Linux `struct statfs` on x86-64 (120 bytes).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct StatFs {
+    pub kind: u64,
+    pub block_size: i64,
+    pub blocks: u64,
+    pub blocks_free: u64,
+    pub blocks_available: u64,
+    pub files: u64,
+    pub files_free: u64,
+    pub namelen: i64,
+    pub frsize: i64,
+}
+
+impl StatFs {
+    pub fn encode(&self) -> [u8; STATFS_SIZE] {
+        let mut out = [0u8; STATFS_SIZE];
+        put_u64(&mut out, 0, self.kind);
+        put_i64(&mut out, 8, self.block_size);
+        put_u64(&mut out, 16, self.blocks);
+        put_u64(&mut out, 24, self.blocks_free);
+        put_u64(&mut out, 32, self.blocks_available);
+        put_u64(&mut out, 40, self.files);
+        put_u64(&mut out, 48, self.files_free);
+        // f_fsid is two 32-bit words at offset 56, left zero.
+        put_i64(&mut out, 64, self.namelen);
+        put_i64(&mut out, 72, self.frsize);
+        // f_flags at 80 and f_spare at 88..120 stay zero.
         out
     }
 }
@@ -944,6 +1245,172 @@ pub trait Services {
     ) -> Result<(u64, Option<SockAddrIn>), i64> {
         Err(ENOSYS)
     }
+    /// Real/effective user and group ids of the calling process.
+    fn credentials(&mut self) -> (u32, u32) {
+        (0, 0)
+    }
+    fn parent_pid(&mut self) -> u64 {
+        1
+    }
+    /// Object id stored in a descriptor's auxiliary slot.
+    fn fd_aux(&mut self, _fd: u64) -> u64 {
+        0
+    }
+    fn fd_set_flags(&mut self, _fd: u64, _flags: u32) -> bool {
+        false
+    }
+    /// Duplicate a descriptor. `target` selects dup2/dup3 placement; `min`
+    /// selects F_DUPFD/F_DUPFD_CLOEXEC placement. `cloexec` sets FD_CLOEXEC.
+    fn fd_duplicate(
+        &mut self,
+        _old: u64,
+        _target: Option<u64>,
+        _min: u64,
+        _cloexec: bool,
+    ) -> Result<u64, i64> {
+        Err(ENOSYS)
+    }
+    /// Create a symbolic link (or a stand-in file when the VFS has no link
+    /// nodes) at `link` pointing to `target`.
+    fn symlink_path(&mut self, _target: &str, _link: &str) -> Result<(), i64> {
+        Err(ENOSYS)
+    }
+    /// Create an AF_UNIX socketpair and return both fds.
+    fn socketpair(&mut self, _flags: u32) -> Result<(u64, u64), i64> {
+        Err(ENOSYS)
+    }
+    fn unix_read(&mut self, _fd: u64, _address: u64, _count: u64) -> Result<u64, i64> {
+        Err(ENOSYS)
+    }
+    fn unix_write(&mut self, _fd: u64, _address: u64, _count: u64) -> Result<u64, i64> {
+        Err(ENOSYS)
+    }
+    /// Create an anonymous pipe and return (read fd, write fd).
+    fn pipe_create(&mut self, _flags: u32) -> Result<(u64, u64), i64> {
+        Err(ENOSYS)
+    }
+    fn pipe_read(&mut self, _fd: u64, _address: u64, _count: u64) -> Result<u64, i64> {
+        Err(ENOSYS)
+    }
+    fn pipe_write(&mut self, _fd: u64, _address: u64, _count: u64) -> Result<u64, i64> {
+        Err(ENOSYS)
+    }
+    fn eventfd_create(&mut self, _initial: u32, _flags: u32) -> Result<u64, i64> {
+        Err(ENOSYS)
+    }
+    fn eventfd_read(&mut self, _fd: u64, _address: u64, _count: u64) -> Result<u64, i64> {
+        Err(ENOSYS)
+    }
+    fn eventfd_write(&mut self, _fd: u64, _value: u64) -> Result<u64, i64> {
+        Err(ENOSYS)
+    }
+    fn epoll_create(&mut self, _flags: u32) -> Result<u64, i64> {
+        Err(ENOSYS)
+    }
+    fn epoll_ctl(
+        &mut self,
+        _epfd: u64,
+        _op: u64,
+        _fd: u64,
+        _events: u32,
+        _data: u64,
+    ) -> Result<(), i64> {
+        Err(ENOSYS)
+    }
+    fn epoll_wait(
+        &mut self,
+        _epfd: u64,
+        _address: u64,
+        _maxevents: u64,
+        _timeout_ms: i64,
+    ) -> Result<u64, i64> {
+        Err(ENOSYS)
+    }
+    /// Readiness bits for poll/epoll on one descriptor.
+    fn poll_ready(&mut self, _fd: i32, _events: i16) -> i16 {
+        POLLIN | POLLOUT
+    }
+    fn uname_info(&mut self) -> [u8; 390] {
+        let mut out = [0u8; 390];
+        let fields: [&[u8]; 6] = [
+            b"Linux",
+            b"angelos",
+            b"6.6.0-angelos",
+            b"#1 AngelOS",
+            b"x86_64",
+            b"(none)",
+        ];
+        for (index, text) in fields.iter().enumerate() {
+            let start = index * 65;
+            out[start..start + text.len()].copy_from_slice(text);
+        }
+        out
+    }
+    fn clock_getres(&mut self, _clock: u8) -> Result<TimeSpec, i64> {
+        Ok(TimeSpec {
+            seconds: 0,
+            nanoseconds: 1_000_000,
+        })
+    }
+    fn cwd(&mut self, out: &mut [u8; 256]) -> Result<usize, i64> {
+        out[0] = b'/';
+        Ok(1)
+    }
+    fn chdir_path(&mut self, _path: &str) -> Result<(), i64> {
+        Ok(())
+    }
+    fn truncate_path(&mut self, _path: &str, _length: u64) -> Result<(), i64> {
+        Err(ENOSYS)
+    }
+    fn ftruncate_fd(&mut self, _fd: u64, _length: u64) -> Result<(), i64> {
+        Err(ENOSYS)
+    }
+    fn rename_path(&mut self, _from: &str, _to: &str) -> Result<(), i64> {
+        Err(ENOSYS)
+    }
+    fn rmdir_path(&mut self, _path: &str) -> Result<(), i64> {
+        Err(ENOSYS)
+    }
+    fn statfs_path(&mut self, _path: &str, out: &mut [u8; STATFS_SIZE]) -> Result<(), i64> {
+        for byte in out.iter_mut() {
+            *byte = 0;
+        }
+        Ok(())
+    }
+    fn fstatfs_fd(&mut self, _fd: u64, out: &mut [u8; STATFS_SIZE]) -> Result<(), i64> {
+        for byte in out.iter_mut() {
+            *byte = 0;
+        }
+        Ok(())
+    }
+    fn umask_value(&mut self, _mask: Option<u32>) -> u32 {
+        0o022
+    }
+    fn rlimit(&mut self, _resource: u64) -> (u64, u64) {
+        (u64::MAX, u64::MAX)
+    }
+    fn set_rlimit(&mut self, _resource: u64, _soft: u64, _hard: u64) -> Result<(), i64> {
+        Ok(())
+    }
+    fn get_affinity(&mut self, _pid: u64) -> Result<u64, i64> {
+        Ok(1)
+    }
+    fn set_affinity(&mut self, _pid: u64, _mask: u64) -> Result<(), i64> {
+        Ok(())
+    }
+    fn kill_signal(&mut self, _pid: u64, _signal: u64) -> Result<(), i64> {
+        Err(ESRCH)
+    }
+    fn sysinfo(&mut self, out: &mut [u8; 88]) {
+        for byte in out.iter_mut() {
+            *byte = 0;
+        }
+    }
+    fn sigpending(&mut self, out: &mut [u8; 8]) {
+        for byte in out.iter_mut() {
+            *byte = 0;
+        }
+    }
 }
 
 fn buffer_ok(
@@ -1094,12 +1561,21 @@ fn open_flags_allowed(flags: u64) -> Option<u32> {
         return None;
     }
     let flags = flags as u32;
-    // O_RDONLY is zero, O_WRONLY is one. O_RDWR (2) and every flag outside
-    // O_ALLOWED are refused with -EINVAL.
+    // Access mode is two bits; every other bit must be in O_ALLOWED.
     if flags & !O_ALLOWED != 0 {
         return None;
     }
     Some(flags)
+}
+
+/// True when the open flags allow reading.
+pub fn readable_flags(flags: u32) -> bool {
+    flags & 3 != O_WRONLY
+}
+
+/// True when the open flags allow writing.
+pub fn writable_flags(flags: u32) -> bool {
+    flags & 3 != O_RDONLY
 }
 
 include!("linux_syscall/dispatch.rs");

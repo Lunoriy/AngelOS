@@ -657,7 +657,7 @@ fn spawn_firefox(
         let (entry, image) = elf::load_linux_pie(root, bytes, interpreter).map_err(SpawnError::Elf)?;
         let bottom = map_stack(root, LINUX_STACK_TOP, LINUX_STACK_PAGES).ok_or(SpawnError::Stack)?;
         let stack = build_linux_stack(
-            root, LINUX_STACK_TOP, bottom, argv, &[crate::linux_runtime::LIBRARY_PATH],
+            root, LINUX_STACK_TOP, bottom, argv, crate::linux_runtime::ENVIRONMENT,
             Some((&image, creds)),
         )
             .ok_or(SpawnError::Stack)?;

@@ -243,6 +243,7 @@ impl Services for Fake {
                 ..Stat::default()
             }),
             FdKind::File => Err(EBADF),
+            _ => Err(EBADF),
         }
     }
 

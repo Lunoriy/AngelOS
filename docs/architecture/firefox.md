@@ -26,8 +26,19 @@ Kernel support added for this milestone:
 - Per-thread FS base (`arch_prctl(2)` `ARCH_SET_FS`/`ARCH_GET_FS`, saved on every context switch).
 - `clone` threads with `CLONE_SETTLS`, `CLONE_PARENT_SETTID`, `CLONE_CHILD_SETTID` and `CLONE_CHILD_CLEARTID`; futex wait/wake (including bitset forms); `getrandom`, `readlink(/proc/self/exe)`, `access`, `prlimit64`, `prctl`, `madvise`, `set_tid_address`, `set_robust_list` and minimal `rt_sigaction`/`rt_sigprocmask`/`sigaltstack` replies.
 
+### Headless startup progress
+
+`browser firefox --headless --screenshot /tmp/a.png about:blank` now starts past argument parsing and prints `*** You are running in headless mode.`. It creates pipes, socketpairs, eventfd/epoll objects, reads `/dev/urandom`, uses `/root` and `/tmp` as writable home/temp directories and disables Gecko sandboxes with `MOZ_DISABLE_*_SANDBOX=1`. Startup then stops at the first child-process launch: Firefox calls `clone(CLONE_VM|CLONE_VFORK|SIGCHLD)` to spawn `/linux/firefox/glxtest`, the kernel currently rejects process clone with `-EINVAL`, and Firefox aborts in `MOZ_CRASH`. [Serial](../images/latest/firefox-startup-serial.txt) · [QEMU screenshot](../images/latest/firefox-startup.png)
+
+Kernel support added in this milestone:
+
+- `dup`/`dup2`/`dup3`, `fcntl` descriptor commands, `pipe`/`pipe2`, `poll`/`ppoll`, `epoll_create1`/`epoll_ctl`/`epoll_wait`/`epoll_pwait`, `eventfd`/`eventfd2`, and `socketpair(AF_UNIX)` with bidirectional `read`/`write` and `poll` readiness in `kernel/src/linux_ipc.rs`.
+- `statx`, `statfs`/`fstatfs`, `uname`, `getuid`/`geteuid`/`getgid`/`getegid`, `getresuid`/`getresgid`, `getppid`, `gettimeofday`/`time`, `clock_getres`, `getcwd`/`chdir`, `truncate`/`ftruncate`, `rename`/`renameat`/`renameat2`, `rmdir`, `umask`, `getrlimit`/`setrlimit`/`prlimit64`, `getrusage`, `sysinfo`, affinity calls, `sched_getattr`/`sched_setattr`, `kill`, `sigpending`, `fadvise64`, `fsync`/`fdatasync`, `setsockopt`/`getsockopt`, `symlink` (stored as a stand-in file because the VFS has no symlink nodes yet), and `/dev/null`, `/dev/zero`, `/dev/random`, `/dev/urandom`.
+- Firefox's environment now sets `HOME=/root`, `TMPDIR=/tmp`, `PATH=/bin:/usr/bin` and sandbox-disable switches; the writable VFS directories still have the existing 256 KiB file-size limit.
+
 ## Still missing
 
-- **A real headless or windowed session.** `--version` exits during argument parsing. A browser session needs the remaining syscall surface: `dup`, `pipe2`, `poll`/`ppoll`, `epoll`, `eventfd`, `socketpair`, `uname`, `getuid`/`getgid`, `fcntl`, `gettimeofday`, `clock_getres`, `statx`, plus real signal delivery and timed futex waits. Firefox also expects `/dev/null`, a writable profile/home directory, config/clock data and NSS/network setup.
+- **Process creation for child programs.** Firefox's next call is `clone(CLONE_VM|CLONE_VFORK|SIGCHLD)` to launch `glxtest`, followed later by content, GPU and utility processes. Real `fork`/`vfork`/`clone` process creation with address-space sharing or copying, descriptor-table cloning and `wait4` semantics are needed.
+- **Real headless or windowed session.** Firefox also needs real signal frame delivery (including `SIGCHLD`, `SIGTERM`, `SIGUSR1`), timed futex waits, `memfd_create` with seal support, `mremap`, `timerfd`/`signalfd`, `sendmsg`/`recvmsg` with `SCM_RIGHTS`, UNIX socket `connect`/`bind`/`getsockname` and socket options needed by Gecko IPC, plus NSS/network setup and a writable profile with larger files.
 - **Display path.** A window needs a Wayland compositor protocol with shared buffers and input, an X11 server, or a native AngelOS graphics/font port. GTK is currently only loaded as a library; no GTK backend can connect to a display yet.
-- **Sandbox and process features.** Namespaces, `seccomp`, `prctl` state, process creation via `fork`/`execve` beyond the initial PIE and UNIX sockets with descriptor passing remain unimplemented.
+- **Sandbox and process features.** Namespaces, `seccomp`, `prctl` state, `process_vm_readv`, and UNIX sockets with descriptor passing remain unimplemented.

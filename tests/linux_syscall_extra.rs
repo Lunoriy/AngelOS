@@ -68,8 +68,8 @@ fn unused_argument_registers_do_not_change_the_result() {
 // Part 2: open, close, descriptor table, read/write offsets
 // ---------------------------------------------------------------------------
 
-/// open(2) accepts only O_RDONLY, O_WRONLY, O_CREAT, O_TRUNC and O_APPEND.
-/// O_RDWR and every other flag bit are -EINVAL before any file is touched.
+/// open(2) accepts O_RDONLY, O_WRONLY, O_RDWR, O_CREAT, O_TRUNC and O_APPEND.
+/// Unknown flag bits are -EINVAL before any file is touched.
 #[test]
 fn open_flags_accept_only_the_supported_mask() {
     let mut fake = Fake::new();
@@ -80,8 +80,11 @@ fn open_flags_accept_only_the_supported_mask() {
     assert_eq!(close_call(&mut fake, 3), Outcome::Return(0));
     assert_eq!(close_call(&mut fake, 4), Outcome::Return(0));
 
-    // O_RDWR (2), O_EXCL (0x80), O_NONBLOCK (0x800) and high bits are refused.
-    for flags in [2u64, 0x80, 0x800, 1 << 32] {
+    // O_RDWR is accepted as a third access mode.
+    assert_eq!(open_call(&mut fake, "/data", O_RDWR as u64, 0), Outcome::Return(3));
+    assert_eq!(close_call(&mut fake, 3), Outcome::Return(0));
+    // Unknown high bits are refused.
+    for flags in [0x400000u64, 1 << 32] {
         assert_eq!(
             open_call(&mut fake, "/data", flags, 0),
             Outcome::Return(-EINVAL),

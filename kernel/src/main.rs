@@ -62,6 +62,7 @@ mod hid_report;
 mod image;
 mod kimage;
 mod keymap;
+mod linux_ipc;
 mod linux_runtime;
 mod linux_syscall;
 mod input;

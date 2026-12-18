@@ -1,3 +1,134 @@
+/// Serialize a `Stat` into the 256-byte Linux x86-64 `struct statx` layout.
+fn write_statx(
+    bounds: UserBounds,
+    services: &mut impl Services,
+    address: u64,
+    stat: &Stat,
+) -> Outcome {
+    if !buffer_ok(bounds, services, address, STATX_SIZE as u64, true) {
+        return error(EFAULT);
+    }
+    let mut out = [0u8; STATX_SIZE];
+    let put_u16 = |out: &mut [u8; STATX_SIZE], offset: usize, value: u16| {
+        out[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+    };
+    let put_u32 = |out: &mut [u8; STATX_SIZE], offset: usize, value: u32| {
+        out[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    };
+    let put_i64 = |out: &mut [u8; STATX_SIZE], offset: usize, value: i64| {
+        out[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    };
+    put_u32(&mut out, 0, STATX_BASIC_STATS);
+    put_u32(&mut out, 4, stat.blksize as u32);
+    put_u32(&mut out, 16, stat.nlink as u32);
+    put_u32(&mut out, 20, stat.uid);
+    put_u32(&mut out, 24, stat.gid);
+    put_u16(&mut out, 28, stat.mode as u16);
+    put_i64(&mut out, 32, stat.ino as i64);
+    put_i64(&mut out, 40, stat.size);
+    put_i64(&mut out, 48, stat.blocks);
+    put_i64(&mut out, 64, stat.atime_sec);
+    put_u32(&mut out, 72, stat.atime_nsec as u32);
+    put_i64(&mut out, 96, stat.ctime_sec);
+    put_u32(&mut out, 104, stat.ctime_nsec as u32);
+    put_i64(&mut out, 112, stat.mtime_sec);
+    put_u32(&mut out, 120, stat.mtime_nsec as u32);
+    put_u32(&mut out, 128, (stat.rdev >> 8) as u32);
+    put_u32(&mut out, 132, (stat.rdev & 0xff) as u32);
+    put_u32(&mut out, 136, (stat.dev >> 8) as u32);
+    put_u32(&mut out, 140, (stat.dev & 0xff) as u32);
+    put_i64(&mut out, 144, 1);
+    if !services.write_user_bytes(address, &out) {
+        return error(EFAULT);
+    }
+    Outcome::Return(0)
+}
+
+fn write_i32_pair(
+    bounds: UserBounds,
+    services: &mut impl Services,
+    address: u64,
+    first: i32,
+    second: i32,
+) -> bool {
+    if !buffer_ok(bounds, services, address, 8, true) {
+        return false;
+    }
+    let mut raw = [0u8; 8];
+    raw[0..4].copy_from_slice(&first.to_le_bytes());
+    raw[4..8].copy_from_slice(&second.to_le_bytes());
+    services.write_user_bytes(address, &raw)
+}
+
+/// One poll pass over the user pollfd array. Writes revents back for every
+/// entry and returns how many descriptors are ready.
+fn poll_scan(
+    bounds: UserBounds,
+    services: &mut impl Services,
+    fds: u64,
+    nfds: u64,
+) -> Result<u64, i64> {
+    let mut ready = 0u64;
+    for index in 0..nfds {
+        let entry = fds + index * POLLFD_SIZE as u64;
+        let mut raw = [0u8; POLLFD_SIZE];
+        if !services.read_user_bytes(entry, &mut raw) {
+            return Err(EFAULT);
+        }
+        let fd = i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        let events = i16::from_le_bytes([raw[4], raw[5]]);
+        let revents = if fd < 0 {
+            0
+        } else {
+            let available = services.poll_ready(fd, events) as i16;
+            available & (events | POLLERR | POLLHUP | POLLNVAL | POLLRDHUP)
+        };
+        raw[6..8].copy_from_slice(&revents.to_le_bytes());
+        if !services.write_user_bytes(entry, &raw[6..8]) {
+            return Err(EFAULT);
+        }
+        if revents != 0 {
+            ready += 1;
+        }
+    }
+    Ok(ready)
+}
+
+fn poll_wait(
+    bounds: UserBounds,
+    services: &mut impl Services,
+    fds: u64,
+    nfds: u64,
+    timeout_ms: i64,
+) -> Outcome {
+    if nfds > 1024 {
+        return error(EINVAL);
+    }
+    if nfds > 0 && !buffer_ok(bounds, services, fds, nfds * POLLFD_SIZE as u64, true) {
+        return error(EFAULT);
+    }
+    let mut remaining = timeout_ms;
+    loop {
+        match poll_scan(bounds, services, fds, nfds) {
+            Ok(ready) if ready > 0 => return Outcome::Return(ready as i64),
+            Ok(_) => {}
+            Err(errno) => return error(errno),
+        }
+        if timeout_ms == 0 {
+            return Outcome::Return(0);
+        }
+        if remaining > 0 && remaining <= 1 {
+            return Outcome::Return(0);
+        }
+        if let Err(errno) = services.nanosleep(0, 1_000_000) {
+            return error(errno);
+        }
+        if remaining > 0 {
+            remaining -= 1;
+        }
+    }
+}
+
 fn write(
     bounds: UserBounds,
     services: &mut impl Services,
@@ -25,7 +156,7 @@ fn write(
         }
         FdKind::File => {
             let flags = services.fd_flags(fd);
-            if flags & O_WRONLY == 0 {
+            if !writable_flags(flags) {
                 return error(EBADF);
             }
             if count > MAX_IO_BYTES {
@@ -70,6 +201,64 @@ fn write(
                 Err(errno) => error(errno),
             }
         }
+        FdKind::Null => {
+            if count > MAX_IO_BYTES {
+                return error(EINVAL);
+            }
+            if count > 0 && !buffer_ok(bounds, services, address, count, false) {
+                return error(EFAULT);
+            }
+            Outcome::Return(count as i64)
+        }
+        FdKind::UnixSocket => {
+            if count > MAX_IO_BYTES {
+                return error(EINVAL);
+            }
+            if count == 0 {
+                return Outcome::Return(0);
+            }
+            if !buffer_ok(bounds, services, address, count, false) {
+                return error(EFAULT);
+            }
+            match services.unix_write(fd, address, count) {
+                Ok(bytes) => Outcome::Return(bytes as i64),
+                Err(errno) => error(errno),
+            }
+        }
+        FdKind::PipeWrite => {
+            if count > MAX_IO_BYTES {
+                return error(EINVAL);
+            }
+            if count == 0 {
+                return Outcome::Return(0);
+            }
+            if !buffer_ok(bounds, services, address, count, false) {
+                return error(EFAULT);
+            }
+            match services.pipe_write(fd, address, count) {
+                Ok(bytes) => Outcome::Return(bytes as i64),
+                Err(errno) => error(errno),
+            }
+        }
+        FdKind::EventFd => {
+            if count != 8 {
+                return error(EINVAL);
+            }
+            if !buffer_ok(bounds, services, address, 8, false) {
+                return error(EFAULT);
+            }
+            let mut raw = [0u8; 8];
+            if !services.read_user_bytes(address, &mut raw) {
+                return error(EFAULT);
+            }
+            let value = u64::from_le_bytes(raw);
+            match services.eventfd_write(fd, value) {
+                Ok(bytes) => Outcome::Return(bytes as i64),
+                Err(errno) => error(errno),
+            }
+        }
+        FdKind::Random | FdKind::PipeRead | FdKind::Epoll | FdKind::TimerFd
+        | FdKind::SignalFd | FdKind::MemFd | FdKind::UnixSocket => error(EBADF),
     }
 }
 
@@ -89,6 +278,74 @@ pub fn dispatch(
             match services.fd_kind(fd) {
                 FdKind::Closed => return error(EBADF),
                 FdKind::ConsoleOut => return error(EBADF),
+                FdKind::Null => return Outcome::Return(0),
+                FdKind::Random => {
+                    if count > MAX_IO_BYTES {
+                        return error(EINVAL);
+                    }
+                    if count == 0 {
+                        return Outcome::Return(0);
+                    }
+                    if !buffer_ok(bounds, services, address, count, true) {
+                        return error(EFAULT);
+                    }
+                    let mut written = 0u64;
+                    while written < count {
+                        let chunk = (count - written).min(PATH_MAX as u64) as usize;
+                        let mut buffer = [0u8; PATH_MAX];
+                        if services.get_random(&mut buffer[..chunk]).is_err()
+                            || !services.write_user_bytes(address + written, &buffer[..chunk])
+                        {
+                            return error(EFAULT);
+                        }
+                        written += chunk as u64;
+                    }
+                    return Outcome::Return(count as i64);
+                }
+                FdKind::PipeRead => {
+                    if count > MAX_IO_BYTES {
+                        return error(EINVAL);
+                    }
+                    if count == 0 {
+                        return Outcome::Return(0);
+                    }
+                    if !buffer_ok(bounds, services, address, count, true) {
+                        return error(EFAULT);
+                    }
+                    return match services.pipe_read(fd, address, count) {
+                        Ok(bytes) => Outcome::Return(bytes as i64),
+                        Err(errno) => error(errno),
+                    };
+                }
+                FdKind::EventFd => {
+                    if count < 8 {
+                        return error(EINVAL);
+                    }
+                    if !buffer_ok(bounds, services, address, 8, true) {
+                        return error(EFAULT);
+                    }
+                    return match services.eventfd_read(fd, address, count) {
+                        Ok(bytes) => Outcome::Return(bytes as i64),
+                        Err(errno) => error(errno),
+                    };
+                }
+                FdKind::Epoll | FdKind::TimerFd | FdKind::SignalFd | FdKind::MemFd
+                | FdKind::PipeWrite => return error(EINVAL),
+                FdKind::UnixSocket => {
+                    if count > MAX_IO_BYTES {
+                        return error(EINVAL);
+                    }
+                    if count == 0 {
+                        return Outcome::Return(0);
+                    }
+                    if !buffer_ok(bounds, services, address, count, true) {
+                        return error(EFAULT);
+                    }
+                    match services.unix_read(fd, address, count) {
+                        Ok(bytes) => Outcome::Return(bytes as i64),
+                        Err(errno) => error(errno),
+                    }
+                }
                 FdKind::ConsoleIn => {
                     if count > MAX_IO_BYTES {
                         return error(EINVAL);
@@ -105,7 +362,7 @@ pub fn dispatch(
                     };
                 }
                 FdKind::File => {
-                    if services.fd_flags(fd) & O_WRONLY != 0 {
+                    if !readable_flags(services.fd_flags(fd)) {
                         return error(EBADF);
                     }
                     if count > MAX_IO_BYTES {
@@ -252,9 +509,6 @@ pub fn dispatch(
             let whence = args[2];
             let base = match services.fd_kind(fd) {
                 FdKind::Closed => return error(EBADF),
-                FdKind::ConsoleIn | FdKind::ConsoleOut | FdKind::Socket => {
-                    return error(ESPIPE)
-                }
                 FdKind::File => match whence {
                     w if w == SEEK_SET as u64 => 0i128,
                     w if w == SEEK_CUR as u64 => services.fd_offset(fd) as i128,
@@ -264,6 +518,7 @@ pub fn dispatch(
                     },
                     _ => return error(EINVAL),
                 },
+                _ => return error(ESPIPE),
             };
             let target = base + offset as i128;
             if target < 0 || target > i64::MAX as i128 {
@@ -286,10 +541,10 @@ pub fn dispatch(
             let writing = number == SYS_PWRITE64;
             let flags = services.fd_flags(fd);
             if writing {
-                if flags & O_WRONLY == 0 {
+                if !writable_flags(flags) {
                     return error(EBADF);
                 }
-            } else if flags & O_WRONLY != 0 {
+            } else if !readable_flags(flags) {
                 return error(EBADF);
             }
             if offset < 0 {
@@ -349,10 +604,8 @@ pub fn dispatch(
             let count = args[2];
             match services.fd_kind(fd) {
                 FdKind::Closed => return error(EBADF),
-                FdKind::ConsoleIn | FdKind::ConsoleOut | FdKind::Socket => {
-                    return error(ENOTDIR)
-                }
                 FdKind::File => {}
+                _ => return error(ENOTDIR),
             }
             if count == 0 {
                 return error(EINVAL);
@@ -570,9 +823,8 @@ pub fn dispatch(
             let argument = args[2];
             match services.fd_kind(fd) {
                 FdKind::Closed => return error(EBADF),
-                FdKind::Socket => return error(ENOTTY),
-                FdKind::File => return error(ENOTTY),
                 FdKind::ConsoleIn | FdKind::ConsoleOut => {}
+                _ => return error(ENOTTY),
             }
             match request {
                 TCGETS => {
@@ -1005,6 +1257,762 @@ pub fn dispatch(
                     return error(EFAULT);
                 }
             }
+            Outcome::Return(0)
+        }
+        SYS_DUP => match services.fd_duplicate(args[0], None, 0, false) {
+            Ok(fd) => Outcome::Return(fd as i64),
+            Err(errno) => error(errno),
+        },
+        SYS_DUP2 | SYS_DUP3 => {
+            let old = args[0];
+            let new = args[1];
+            if number == SYS_DUP3 {
+                if old == new || args[2] & !(O_CLOEXEC as u64) != 0 {
+                    return error(EINVAL);
+                }
+            }
+            if services.fd_kind(old) == FdKind::Closed {
+                return error(EBADF);
+            }
+            if old == new {
+                return Outcome::Return(new as i64);
+            }
+            let cloexec = number == SYS_DUP3 && args[2] & O_CLOEXEC as u64 != 0;
+            match services.fd_duplicate(old, Some(new), 0, cloexec) {
+                Ok(fd) => Outcome::Return(fd as i64),
+                Err(errno) => error(errno),
+            }
+        }
+        SYS_PIPE | SYS_PIPE2 => {
+            let (pair_address, flags) = if number == SYS_PIPE {
+                (args[0], 0u32)
+            } else {
+                if args[1] > u32::MAX as u64
+                    || args[1] as u32 & !(O_CLOEXEC | O_NONBLOCK) != 0
+                {
+                    return error(EINVAL);
+                }
+                (args[0], args[1] as u32)
+            };
+            if !buffer_ok(bounds, services, pair_address, 8, true) {
+                return error(EFAULT);
+            }
+            match services.pipe_create(flags) {
+                Ok((read_fd, write_fd)) => {
+                    if !write_i32_pair(bounds, services, pair_address, read_fd as i32, write_fd as i32) {
+                        services.close_fd(read_fd);
+                        services.close_fd(write_fd);
+                        return error(EFAULT);
+                    }
+                    Outcome::Return(0)
+                }
+                Err(errno) => error(errno),
+            }
+        }
+        SYS_FCNTL => {
+            let fd = args[0];
+            let command = args[1];
+            let argument = args[2];
+            if services.fd_kind(fd) == FdKind::Closed {
+                return error(EBADF);
+            }
+            match command {
+                F_DUPFD | F_DUPFD_CLOEXEC => {
+                    if argument >= MAX_FDS as u64 {
+                        return error(EINVAL);
+                    }
+                    match services.fd_duplicate(fd, None, argument, command == F_DUPFD_CLOEXEC) {
+                        Ok(new_fd) => Outcome::Return(new_fd as i64),
+                        Err(errno) => error(errno),
+                    }
+                }
+                F_GETFD => {
+                    let cloexec = services.fd_flags(fd) & O_CLOEXEC != 0;
+                    Outcome::Return(if cloexec { FD_CLOEXEC as i64 } else { 0 })
+                }
+                F_SETFD => {
+                    let mut flags = services.fd_flags(fd) & !O_CLOEXEC;
+                    if argument & FD_CLOEXEC as u64 != 0 {
+                        flags |= O_CLOEXEC;
+                    }
+                    if services.fd_set_flags(fd, flags) {
+                        Outcome::Return(0)
+                    } else {
+                        error(EBADF)
+                    }
+                }
+                F_GETFL => {
+                    let flags = services.fd_flags(fd);
+                    let status = flags & !(O_CLOEXEC | O_CREAT | O_EXCL | O_TRUNC);
+                    Outcome::Return(status as i64)
+                }
+                F_SETFL => {
+                    let keep = services.fd_flags(fd) & !(O_NONBLOCK | O_APPEND);
+                    let update = (argument as u32) & (O_NONBLOCK | O_APPEND);
+                    if services.fd_set_flags(fd, keep | update) {
+                        Outcome::Return(0)
+                    } else {
+                        error(EBADF)
+                    }
+                }
+                F_GETLK => {
+                    if !buffer_ok(bounds, services, argument, 32, true) {
+                        return error(EFAULT);
+                    }
+                    let mut lock = [0u8; 32];
+                    lock[0..2].copy_from_slice(&2i16.to_le_bytes()); // F_UNLCK
+                    if !services.write_user_bytes(argument, &lock) {
+                        return error(EFAULT);
+                    }
+                    Outcome::Return(0)
+                }
+                F_SETLK | F_SETLKW => Outcome::Return(0),
+                _ => error(EINVAL),
+            }
+        }
+        SYS_SYMLINK => {
+            let mut target_buffer = [0u8; PATH_MAX + 1];
+            let target_len = match copy_user_path(bounds, services, args[0], &mut target_buffer) {
+                Ok(length) => length,
+                Err(errno) => return error(errno),
+            };
+            let Ok(target) = core::str::from_utf8(&target_buffer[..target_len]) else {
+                return error(EINVAL);
+            };
+            let mut link_buffer = [0u8; PATH_MAX + 1];
+            let link_len = match copy_user_path(bounds, services, args[1], &mut link_buffer) {
+                Ok(length) => length,
+                Err(errno) => return error(errno),
+            };
+            let Ok(link) = core::str::from_utf8(&link_buffer[..link_len]) else {
+                return error(EINVAL);
+            };
+            match services.symlink_path(target, link) {
+                Ok(()) => Outcome::Return(0),
+                Err(errno) => error(errno),
+            }
+        }
+        SYS_GETRESUID | SYS_GETRESGID => {
+            let (uid, gid) = services.credentials();
+            let value = if number == SYS_GETRESUID { uid } else { gid };
+            for index in 0..3 {
+                let address = args[index];
+                if address == 0 {
+                    continue;
+                }
+                if !buffer_ok(bounds, services, address, 4, true) {
+                    return error(EFAULT);
+                }
+                if !services.write_user_bytes(address, &value.to_le_bytes()) {
+                    return error(EFAULT);
+                }
+            }
+            Outcome::Return(0)
+        }
+        SYS_SETRESUID | SYS_SETRESGID => Outcome::Return(0),
+        SYS_SCHED_SETATTR => {
+            let pid = args[0] as i32 as i64;
+            let attr = args[1];
+            let size = args[2];
+            if size < 48 || !buffer_ok(bounds, services, attr, size.min(56), false) {
+                return error(EINVAL);
+            }
+            if pid != 0 && pid != services.getpid() as i64 {
+                return error(ESRCH);
+            }
+            Outcome::Return(0)
+        }
+        SYS_SCHED_GETATTR => {
+            let pid = args[0] as i32 as i64;
+            let attr = args[1];
+            let size = args[2];
+            let flags = args[3];
+            if flags != 0 || size < 48 {
+                return error(EINVAL);
+            }
+            if pid != 0 && pid != services.getpid() as i64 {
+                return error(EFAULT);
+            }
+            let length = size.min(56);
+            if !buffer_ok(bounds, services, attr, length, true) {
+                return error(EFAULT);
+            }
+            let mut raw = [0u8; 56];
+            raw[0..4].copy_from_slice(&(length as u32).to_le_bytes());
+            if !services.write_user_bytes(attr, &raw[..length as usize]) {
+                return error(EFAULT);
+            }
+            Outcome::Return(0)
+        }
+        SYS_GETUID | SYS_GETEUID => Outcome::Return(services.credentials().0 as i64),
+        SYS_GETGID | SYS_GETEGID => Outcome::Return(services.credentials().1 as i64),
+        SYS_SETUID | SYS_SETGID => Outcome::Return(0),
+        SYS_GETPPID => Outcome::Return(services.parent_pid() as i64),
+        SYS_GETPGRP | SYS_GETPGID | SYS_GETSID | SYS_SETSID => Outcome::Return(services.getpid() as i64),
+        SYS_UNAME => {
+            if !buffer_ok(bounds, services, args[0], 390, true) {
+                return error(EFAULT);
+            }
+            let info = services.uname_info();
+            if !services.write_user_bytes(args[0], &info) {
+                return error(EFAULT);
+            }
+            Outcome::Return(0)
+        }
+        SYS_TIME => {
+            let time = match services.clock_gettime(0) {
+                Ok(time) => time,
+                Err(errno) => return error(errno),
+            };
+            if args[0] != 0 {
+                if !buffer_ok(bounds, services, args[0], 8, true) {
+                    return error(EFAULT);
+                }
+                let _ = services.write_user_bytes(args[0], &time.seconds.to_le_bytes());
+            }
+            Outcome::Return(time.seconds as i64)
+        }
+        SYS_GETTIMEOFDAY => {
+            if !buffer_ok(bounds, services, args[0], TIMESPEC_SIZE as u64, true) {
+                return error(EFAULT);
+            }
+            let time = match services.clock_gettime(0) {
+                Ok(time) => time,
+                Err(errno) => return error(errno),
+            };
+            let bytes = time.to_bytes();
+            if !services.write_user_bytes(args[0], &bytes) {
+                return error(EFAULT);
+            }
+            if args[1] != 0 {
+                if !buffer_ok(bounds, services, args[1], 8, true) {
+                    return error(EFAULT);
+                }
+                let _ = services.write_user_bytes(args[1], &[0u8; 8]);
+            }
+            Outcome::Return(0)
+        }
+        SYS_CLOCK_GETRES => {
+            let clock = args[0];
+            if !matches!(clock, 0 | 1 | 4 | 5 | 6 | 7) {
+                return error(EINVAL);
+            }
+            if !buffer_ok(bounds, services, args[1], TIMESPEC_SIZE as u64, true) {
+                return error(EFAULT);
+            }
+            match services.clock_getres(clock as u8) {
+                Ok(time) => {
+                    let bytes = time.to_bytes();
+                    if !services.write_user_bytes(args[1], &bytes) {
+                        return error(EFAULT);
+                    }
+                    Outcome::Return(0)
+                }
+                Err(errno) => error(errno),
+            }
+        }
+        SYS_STATFS | SYS_FSTATFS => {
+            if !buffer_ok(bounds, services, args[1], STATFS_SIZE as u64, true) {
+                return error(EFAULT);
+            }
+            let mut out = [0u8; STATFS_SIZE];
+            let result = if number == SYS_STATFS {
+                let mut path_buffer = [0u8; PATH_MAX + 1];
+                let length = match copy_user_path(bounds, services, args[0], &mut path_buffer) {
+                    Ok(length) => length,
+                    Err(errno) => return error(errno),
+                };
+                let Ok(path) = core::str::from_utf8(&path_buffer[..length]) else {
+                    return error(EINVAL);
+                };
+                services.statfs_path(path, &mut out)
+            } else {
+                if services.fd_kind(args[0]) == FdKind::Closed {
+                    return error(EBADF);
+                }
+                services.fstatfs_fd(args[0], &mut out)
+            };
+            match result {
+                Ok(()) => {
+                    if !services.write_user_bytes(args[1], &out) {
+                        return error(EFAULT);
+                    }
+                    Outcome::Return(0)
+                }
+                Err(errno) => error(errno),
+            }
+        }
+        SYS_STATX => {
+            let dirfd = args[0] as i32 as i64 as u64;
+            let flags = args[2];
+            if flags > u32::MAX as u64
+                || (flags as u32) & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH | 0x4000) != 0
+            {
+                return error(EINVAL);
+            }
+            let mut path_buffer = [0u8; PATH_MAX + 1];
+            let length = match copy_user_path(bounds, services, args[1], &mut path_buffer) {
+                Ok(length) => length,
+                Err(errno) => return error(errno),
+            };
+            let Ok(path) = core::str::from_utf8(&path_buffer[..length]) else {
+                return error(EINVAL);
+            };
+            let stat_flags = (flags as u32) & (AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH);
+            match services.stat_at(dirfd, path, stat_flags) {
+                Ok(stat) => write_statx(bounds, services, args[4], &stat),
+                Err(errno) => error(errno),
+            }
+        }
+        SYS_TRUNCATE => {
+            let mut path_buffer = [0u8; PATH_MAX + 1];
+            let length = match copy_user_path(bounds, services, args[0], &mut path_buffer) {
+                Ok(length) => length,
+                Err(errno) => return error(errno),
+            };
+            let Ok(path) = core::str::from_utf8(&path_buffer[..length]) else {
+                return error(EINVAL);
+            };
+            if (args[1] as i64) < 0 {
+                return error(EINVAL);
+            }
+            match services.truncate_path(path, args[1]) {
+                Ok(()) => Outcome::Return(0),
+                Err(errno) => error(errno),
+            }
+        }
+        SYS_FTRUNCATE => {
+            if (args[1] as i64) < 0 {
+                return error(EINVAL);
+            }
+            match services.ftruncate_fd(args[0], args[1]) {
+                Ok(()) => Outcome::Return(0),
+                Err(errno) => error(errno),
+            }
+        }
+        SYS_FSYNC | SYS_FDATASYNC | SYS_FADVISE64 => {
+            if services.fd_kind(args[0]) == FdKind::Closed {
+                return error(EBADF);
+            }
+            Outcome::Return(0)
+        }
+        SYS_GETCWD => {
+            if args[1] == 0 {
+                return error(EINVAL);
+            }
+            if !buffer_ok(bounds, services, args[0], args[1], true) {
+                return error(EFAULT);
+            }
+            let mut cwd = [0u8; 256];
+            let length = match services.cwd(&mut cwd) {
+                Ok(length) => length,
+                Err(errno) => return error(errno),
+            };
+            if args[1] < length as u64 + 1 {
+                return error(ERANGE);
+            }
+            if !services.write_user_bytes(args[0], &cwd[..length]) {
+                return error(EFAULT);
+            }
+            if !services.write_user_bytes(args[0] + length as u64, &[0]) {
+                return error(EFAULT);
+            }
+            Outcome::Return(args[0] as i64)
+        }
+        SYS_CHDIR => {
+            let mut path_buffer = [0u8; PATH_MAX + 1];
+            let length = match copy_user_path(bounds, services, args[0], &mut path_buffer) {
+                Ok(length) => length,
+                Err(errno) => return error(errno),
+            };
+            let Ok(path) = core::str::from_utf8(&path_buffer[..length]) else {
+                return error(EINVAL);
+            };
+            match services.chdir_path(path) {
+                Ok(()) => Outcome::Return(0),
+                Err(errno) => error(errno),
+            }
+        }
+        SYS_RENAME | SYS_RENAMEAT | SYS_RENAMEAT2 => {
+            let (from_ptr, to_ptr) = if number == SYS_RENAME {
+                (args[0], args[1])
+            } else {
+                (args[1], args[3])
+            };
+            let mut from_buffer = [0u8; PATH_MAX + 1];
+            let from_len = match copy_user_path(bounds, services, from_ptr, &mut from_buffer) {
+                Ok(length) => length,
+                Err(errno) => return error(errno),
+            };
+            let Ok(from) = core::str::from_utf8(&from_buffer[..from_len]) else {
+                return error(EINVAL);
+            };
+            let mut to_buffer = [0u8; PATH_MAX + 1];
+            let to_len = match copy_user_path(bounds, services, to_ptr, &mut to_buffer) {
+                Ok(length) => length,
+                Err(errno) => return error(errno),
+            };
+            let Ok(to) = core::str::from_utf8(&to_buffer[..to_len]) else {
+                return error(EINVAL);
+            };
+            match services.rename_path(from, to) {
+                Ok(()) => Outcome::Return(0),
+                Err(errno) => error(errno),
+            }
+        }
+        SYS_RMDIR => {
+            let mut path_buffer = [0u8; PATH_MAX + 1];
+            let length = match copy_user_path(bounds, services, args[0], &mut path_buffer) {
+                Ok(length) => length,
+                Err(errno) => return error(errno),
+            };
+            let Ok(path) = core::str::from_utf8(&path_buffer[..length]) else {
+                return error(EINVAL);
+            };
+            match services.rmdir_path(path) {
+                Ok(()) => Outcome::Return(0),
+                Err(errno) => error(errno),
+            }
+        }
+        SYS_UMASK => {
+            let old = services.umask_value(Some((args[0] as u32) & 0o777));
+            Outcome::Return(old as i64)
+        }
+        SYS_GETRLIMIT | SYS_SETRLIMIT => {
+            if args[0] >= 16 {
+                return error(EINVAL);
+            }
+            if number == SYS_GETRLIMIT {
+                if !buffer_ok(bounds, services, args[1], 16, true) {
+                    return error(EFAULT);
+                }
+                let (soft, hard) = services.rlimit(args[0]);
+                let mut raw = [0u8; 16];
+                raw[0..8].copy_from_slice(&soft.to_le_bytes());
+                raw[8..16].copy_from_slice(&hard.to_le_bytes());
+                if !services.write_user_bytes(args[1], &raw) {
+                    return error(EFAULT);
+                }
+                Outcome::Return(0)
+            } else {
+                if !buffer_ok(bounds, services, args[1], 16, false) {
+                    return error(EFAULT);
+                }
+                let mut raw = [0u8; 16];
+                if !services.read_user_bytes(args[1], &mut raw) {
+                    return error(EFAULT);
+                }
+                let soft = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+                let hard = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+                match services.set_rlimit(args[0], soft, hard) {
+                    Ok(()) => Outcome::Return(0),
+                    Err(errno) => error(errno),
+                }
+            }
+        }
+        SYS_GETRUSAGE => {
+            if args[0] > 2 {
+                return error(EINVAL);
+            }
+            if !buffer_ok(bounds, services, args[1], 144, true) {
+                return error(EFAULT);
+            }
+            if !services.write_user_bytes(args[1], &[0u8; 144]) {
+                return error(EFAULT);
+            }
+            Outcome::Return(0)
+        }
+        SYS_SYSINFO => {
+            if !buffer_ok(bounds, services, args[0], 88, true) {
+                return error(EFAULT);
+            }
+            let mut out = [0u8; 88];
+            services.sysinfo(&mut out);
+            if !services.write_user_bytes(args[0], &out) {
+                return error(EFAULT);
+            }
+            Outcome::Return(0)
+        }
+        SYS_SCHED_GETAFFINITY => {
+            if args[1] == 0 || args[1] > 1024 {
+                return error(EINVAL);
+            }
+            if !buffer_ok(bounds, services, args[2], args[1], true) {
+                return error(EFAULT);
+            }
+            match services.get_affinity(args[0]) {
+                Ok(mask) => {
+                    let mut raw = [0u8; 8];
+                    raw.copy_from_slice(&mask.to_le_bytes());
+                    let size = args[1] as usize;
+                    let mut out = [0u8; 1024];
+                    let copy = size.min(8);
+                    out[..copy].copy_from_slice(&raw[..copy]);
+                    if !services.write_user_bytes(args[2], &out[..size]) {
+                        return error(EFAULT);
+                    }
+                    Outcome::Return(0)
+                }
+                Err(errno) => error(errno),
+            }
+        }
+        SYS_SCHED_SETAFFINITY => {
+            if args[1] == 0 {
+                return error(EINVAL);
+            }
+            if !buffer_ok(bounds, services, args[2], 8.min(args[1]), false) {
+                return error(EFAULT);
+            }
+            let mut raw = [0u8; 8];
+            if !services.read_user_bytes(args[2], &mut raw[..8.min(args[1]) as usize]) {
+                return error(EFAULT);
+            }
+            match services.set_affinity(args[0], u64::from_le_bytes(raw)) {
+                Ok(()) => Outcome::Return(0),
+                Err(errno) => error(errno),
+            }
+        }
+        SYS_CAPGET => {
+            if !buffer_ok(bounds, services, args[1], 24, true) {
+                return error(EFAULT);
+            }
+            let mut header = [0u8; 8];
+            if !services.read_user_bytes(args[1], &mut header) {
+                return error(EFAULT);
+            }
+            let version = u32::from_le_bytes(header[0..4].try_into().unwrap());
+            if !matches!(version, 0x1998_0330 | 0x2007_1026 | 0x2008_0522) {
+                return error(EINVAL);
+            }
+            if args[0] != 0 {
+                if !buffer_ok(bounds, services, args[0], 24, true) {
+                    return error(EFAULT);
+                }
+                let mut data = [0u8; 24];
+                data[0..4].copy_from_slice(&0x2008_0522u32.to_le_bytes());
+                if !services.write_user_bytes(args[0], &data) {
+                    return error(EFAULT);
+                }
+            }
+            Outcome::Return(0)
+        }
+        SYS_CAPSET => Outcome::Return(0),
+        SYS_RT_SIGPENDING => {
+            if !buffer_ok(bounds, services, args[0], 8, true) {
+                return error(EFAULT);
+            }
+            let mut out = [0u8; 8];
+            services.sigpending(&mut out);
+            if !services.write_user_bytes(args[0], &out) {
+                return error(EFAULT);
+            }
+            Outcome::Return(0)
+        }
+        SYS_POLL => {
+            let timeout = args[2] as i32 as i64;
+            poll_wait(bounds, services, args[0], args[1], timeout)
+        }
+        SYS_PPOLL => {
+            let timeout = if args[2] == 0 {
+                -1
+            } else {
+                match copy_user_timespec(bounds, services, args[2]) {
+                    Ok(time) => {
+                        if time.seconds < 0 || time.nanoseconds < 0 || time.nanoseconds >= 1_000_000_000 {
+                            return error(EINVAL);
+                        }
+                        time.seconds.saturating_mul(1000).saturating_add((time.nanoseconds + 999_999) / 1_000_000)
+                    }
+                    Err(errno) => return error(errno),
+                }
+            };
+            poll_wait(bounds, services, args[0], args[1], timeout)
+        }
+        SYS_EVENTFD | SYS_EVENTFD2 => {
+            let flags = args[1];
+            if flags > u32::MAX as u64 {
+                return error(EINVAL);
+            }
+            let flags = flags as u32;
+            if flags & !(EFD_SEMAPHORE | EFD_NONBLOCK | EFD_CLOEXEC) != 0 {
+                return error(EINVAL);
+            }
+            match services.eventfd_create(args[0] as u32, flags) {
+                Ok(fd) => Outcome::Return(fd as i64),
+                Err(errno) => error(errno),
+            }
+        }
+        SYS_EPOLL_CREATE1 => {
+            let flags = args[0];
+            if flags > u32::MAX as u64 || flags as u32 & !EPOLL_CLOEXEC != 0 {
+                return error(EINVAL);
+            }
+            match services.epoll_create(flags as u32) {
+                Ok(fd) => Outcome::Return(fd as i64),
+                Err(errno) => error(errno),
+            }
+        }
+        SYS_EPOLL_CTL => {
+            let epfd = args[0];
+            let op = args[1];
+            let fd = args[2];
+            if services.fd_kind(epfd) != FdKind::Epoll {
+                return error(EBADF);
+            }
+            if services.fd_kind(fd) == FdKind::Closed {
+                return error(EBADF);
+            }
+            let (events, data) = if op == EPOLL_CTL_DEL {
+                (0u32, 0u64)
+            } else {
+                if !buffer_ok(bounds, services, args[3], EPOLL_EVENT_SIZE as u64, false) {
+                    return error(EFAULT);
+                }
+                let mut raw = [0u8; EPOLL_EVENT_SIZE];
+                if !services.read_user_bytes(args[3], &mut raw) {
+                    return error(EFAULT);
+                }
+                let events = u32::from_le_bytes(raw[0..4].try_into().unwrap());
+                let data = u64::from_le_bytes(raw[4..12].try_into().unwrap());
+                (events, data)
+            };
+            match services.epoll_ctl(epfd, op, fd, events, data) {
+                Ok(()) => Outcome::Return(0),
+                Err(errno) => error(errno),
+            }
+        }
+        SYS_EPOLL_WAIT | SYS_EPOLL_PWAIT => {
+            let epfd = args[0];
+            let address = args[1];
+            let maxevents = args[2];
+            if services.fd_kind(epfd) != FdKind::Epoll {
+                return error(EBADF);
+            }
+            if maxevents == 0 || maxevents > 1024 {
+                return error(EINVAL);
+            }
+            if !buffer_ok(bounds, services, address, maxevents * EPOLL_EVENT_SIZE as u64, true) {
+                return error(EFAULT);
+            }
+            let timeout = args[3] as i32 as i64;
+            match services.epoll_wait(epfd, address, maxevents, timeout) {
+                Ok(count) => Outcome::Return(count as i64),
+                Err(errno) => error(errno),
+            }
+        }
+        SYS_KILL => {
+            let pid = args[0] as i32 as i64;
+            let signal = args[1];
+            if signal > 64 {
+                return error(EINVAL);
+            }
+            match services.kill_signal(pid as u64, signal) {
+                Ok(()) => Outcome::Return(0),
+                Err(errno) => error(errno),
+            }
+        }
+        SYS_MREMAP => error(ENOSYS),
+        SYS_MEMFD_CREATE => error(ENOSYS),
+        SYS_SOCKETPAIR => {
+            let domain = args[0];
+            let kind = args[1];
+            let protocol = args[2];
+            let pair_address = args[3];
+            if domain != AF_UNIX as u64 {
+                return error(EAFNOSUPPORT);
+            }
+            if protocol != 0 {
+                return error(EPROTONOSUPPORT);
+            }
+            let base_kind = (kind & 0xFF) as u32;
+            if !matches!(base_kind, SOCK_STREAM | SOCK_DGRAM | 5) {
+                return error(EINVAL);
+            }
+            let allowed = (SOCK_NONBLOCK | SOCK_CLOEXEC) as u64 | 0xFF;
+            if kind & !allowed != 0 {
+                return error(EINVAL);
+            }
+            if !buffer_ok(bounds, services, pair_address, 8, true) {
+                return error(EFAULT);
+            }
+            let mut flags = 0u32;
+            if kind & SOCK_NONBLOCK as u64 != 0 {
+                flags |= O_NONBLOCK;
+            }
+            if kind & SOCK_CLOEXEC as u64 != 0 {
+                flags |= O_CLOEXEC;
+            }
+            match services.socketpair(flags) {
+                Ok((first, second)) => {
+                    let mut raw = [0u8; 8];
+                    raw[0..4].copy_from_slice(&(first as i32).to_le_bytes());
+                    raw[4..8].copy_from_slice(&(second as i32).to_le_bytes());
+                    if !services.write_user_bytes(pair_address, &raw) {
+                        return error(EFAULT);
+                    }
+                    Outcome::Return(0)
+                }
+                Err(errno) => error(errno),
+            }
+        }
+        SYS_SETSOCKOPT => {
+            let fd = args[0];
+            match services.fd_kind(fd) {
+                FdKind::Closed => return error(EBADF),
+                FdKind::Socket | FdKind::UnixSocket => {}
+                _ => return error(ENOTSOCK),
+            }
+            if args[4] > 0 && !buffer_ok(bounds, services, args[3], args[4], false) {
+                return error(EFAULT);
+            }
+            Outcome::Return(0)
+        }
+        SYS_GETSOCKOPT => {
+            let fd = args[0];
+            let kind = services.fd_kind(fd);
+            match kind {
+                FdKind::Closed => return error(EBADF),
+                FdKind::Socket | FdKind::UnixSocket => {}
+                _ => return error(ENOTSOCK),
+            }
+            if !buffer_ok(bounds, services, args[4], 4, true) {
+                return error(EFAULT);
+            }
+            let mut length_raw = [0u8; 4];
+            if !services.read_user_bytes(args[4], &mut length_raw) {
+                return error(EFAULT);
+            }
+            let length = u32::from_le_bytes(length_raw) as usize;
+            let mut value = [0u8; 16];
+            let full: usize = match args[1] {
+                3 => {
+                    // SO_TYPE
+                    value[..4].copy_from_slice(&(SOCK_STREAM as i32).to_le_bytes());
+                    4
+                }
+                4 => 4, // SO_ERROR
+                7 | 8 => {
+                    // SO_SNDBUF / SO_RCVBUF
+                    value[..4].copy_from_slice(&(212992i32).to_le_bytes());
+                    4
+                }
+                17 => {
+                    // SO_PEERCRED: pid, uid, gid
+                    value[..4].copy_from_slice(&(services.getpid() as i32).to_le_bytes());
+                    12
+                }
+                _ => 4,
+            };
+            let amount = length.min(full);
+            if amount > 0 {
+                if !buffer_ok(bounds, services, args[2], amount as u64, true) {
+                    return error(EFAULT);
+                }
+                if !services.write_user_bytes(args[2], &value[..amount]) {
+                    return error(EFAULT);
+                }
+            }
+            let _ = services.write_user_bytes(args[4], &(amount as u32).to_le_bytes());
             Outcome::Return(0)
         }
         SYS_EXIT | SYS_EXIT_GROUP => Outcome::Exit(args[0] as i32),

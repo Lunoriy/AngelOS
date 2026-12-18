@@ -31,7 +31,7 @@ use linux_syscall::{
     AT_SYMLINK_NOFOLLOW, CLOCK_MONOTONIC, CLOCK_REALTIME, DIRENT64_HEADER, DT_DIR, DT_REG,
     EAGAIN, EBADF, EEXIST, EFAULT, EFBIG, EINVAL, EISDIR, EMFILE, ENAMETOOLONG, ENOMEM,
     ENOENT, ENOSYS, ENOTDIR, ESPIPE, MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED,
-    MAX_FDS, MAX_IO_BYTES, O_APPEND, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, PATH_MAX,
+    MAX_FDS, MAX_IO_BYTES, O_APPEND, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, PATH_MAX,
     PROT_EXEC, PROT_READ, PROT_WRITE, SEEK_CUR, SEEK_END, SEEK_SET, S_IFCHR, S_IFDIR, S_IFMT,
     S_IFREG, STAT_SIZE, SYS_ARCH_PRCTL, SYS_BRK, SYS_CLOCK_GETTIME, SYS_CLOSE, SYS_EXIT,
     SYS_EXIT_GROUP, SYS_FSTAT, SYS_GETDENTS64, SYS_GETPID, SYS_LSEEK, SYS_MKDIR, SYS_MMAP,
@@ -494,6 +494,7 @@ impl Services for Fake {
                 self.stat_key(&path)
             }
             FdKind::Socket => Err(EBADF),
+            _ => Err(EBADF),
         }
     }
 
@@ -1066,9 +1067,8 @@ fn unsupported_syscalls_and_arch_prctl_return_enosys() {
     let mut fake = Fake::new();
     let address = fake.buffer_address();
     let unsupported = [
-        63,   // uname
-        102,  // getuid
-        202,  // futex
+        319,  // memfd_create
+        435,  // clone3
         SYS_ARCH_PRCTL,
         0x1002, // ARCH_SET_FS passed as a call number would still be unknown
         0x7FFF_FFFF,

@@ -379,6 +379,127 @@ pub fn linux_fd_set_offset(index: usize, fd: u64, offset: u64) -> bool {
     index < MAX_PROCESSES && PROCESSES[index].linux_fds.set_offset(fd, offset)
 }
 
+/// Auxiliary object id behind a Linux descriptor (pipe, eventfd, epoll).
+pub fn linux_fd_aux(index: usize, fd: u64) -> u64 {
+    if index >= MAX_PROCESSES {
+        0
+    } else {
+        PROCESSES[index].linux_fds.aux(fd)
+    }
+}
+
+/// Replace a Linux descriptor slot with an explicit kind and object id.
+pub fn linux_fd_install(index: usize, fd: u64, kind: FdKind, flags: u32, aux: u64) -> bool {
+    index < MAX_PROCESSES && PROCESSES[index].linux_fds.install(fd, kind, flags, 0, aux)
+}
+
+pub fn linux_fd_set_flags(index: usize, fd: u64, flags: u32) -> bool {
+    index < MAX_PROCESSES && PROCESSES[index].linux_fds.set_flags(fd, flags)
+}
+
+/// Allocate the lowest closed descriptor for a kernel object.
+pub fn linux_fd_alloc_object(
+    index: usize,
+    kind: FdKind,
+    flags: u32,
+    aux: u64,
+) -> Option<u64> {
+    if index >= MAX_PROCESSES {
+        None
+    } else {
+        PROCESSES[index].linux_fds.allocate_object(kind, flags, aux)
+    }
+}
+
+/// Duplicate a Linux descriptor, sharing its file position or object refs.
+/// `target` is the exact dup2/dup3 slot, or `min` the lowest slot for dup.
+pub fn linux_fd_duplicate(
+    index: usize,
+    old: u64,
+    target: Option<u64>,
+    min: u64,
+    cloexec: bool,
+) -> Result<u64, i64> {
+    if index >= MAX_PROCESSES {
+        return Err(linux_syscall::EBADF);
+    }
+    let kind = PROCESSES[index].linux_fds.kind(old);
+    if kind == FdKind::Closed {
+        return Err(linux_syscall::EBADF);
+    }
+    if kind == FdKind::Socket {
+        return Err(linux_syscall::EINVAL);
+    }
+    let open_entry = if kind == FdKind::File {
+        linux_open_get(index, old)
+    } else {
+        None
+    };
+    let existing_flags = PROCESSES[index].linux_fds.flags(old);
+    let new_flags = if cloexec {
+        existing_flags | linux_syscall::O_CLOEXEC
+    } else {
+        existing_flags & !linux_syscall::O_CLOEXEC
+    };
+    let aux = PROCESSES[index].linux_fds.aux(old);
+    // Hold one more reference on the shared object before publishing the slot.
+    match kind {
+        FdKind::PipeRead => {
+            if !crate::linux_ipc::pipe_retain(aux, true) {
+                return Err(linux_syscall::EBADF);
+            }
+        }
+        FdKind::PipeWrite => {
+            if !crate::linux_ipc::pipe_retain(aux, false) {
+                return Err(linux_syscall::EBADF);
+            }
+        }
+        FdKind::EventFd => {
+            if !crate::linux_ipc::eventfd_retain(aux) {
+                return Err(linux_syscall::EBADF);
+            }
+        }
+        FdKind::Epoll => {
+            if !crate::linux_ipc::epoll_retain(aux) {
+                return Err(linux_syscall::EBADF);
+            }
+        }
+        FdKind::UnixSocket => {
+            if !crate::linux_ipc::socketpair_retain(aux) {
+                return Err(linux_syscall::EBADF);
+            }
+        }
+        _ => {}
+    }
+    let new_fd = if let Some(target) = target {
+        if target >= linux_syscall::MAX_FDS as u64 {
+            return Err(linux_syscall::EBADF);
+        }
+        if PROCESSES[index].linux_fds.kind(target) != FdKind::Closed {
+            linux_fd_close(index, target);
+        }
+        if !PROCESSES[index]
+            .linux_fds
+            .install(target, kind, new_flags, PROCESSES[index].linux_fds.offset(old), aux)
+        {
+            return Err(linux_syscall::EBADF);
+        }
+        target
+    } else {
+        match PROCESSES[index].linux_fds.duplicate(old, min) {
+            Some(fd) => {
+                PROCESSES[index].linux_fds.set_flags(fd, new_flags);
+                fd
+            }
+            None => return Err(linux_syscall::EMFILE),
+        }
+    };
+    if let Some((path, is_dir)) = open_entry {
+        linux_open_store(index, new_fd, &path, is_dir);
+    }
+    Ok(new_fd)
+}
+
 /// Allocate the lowest closed Linux descriptor to a file.
 pub fn linux_fd_alloc(index: usize, flags: u32) -> Option<u64> {
     if index >= MAX_PROCESSES {
@@ -413,17 +534,26 @@ pub fn linux_fd_close(index: usize, fd: u64) -> bool {
     if index >= MAX_PROCESSES {
         return false;
     }
-    let was_socket = PROCESSES[index].linux_fds.kind(fd) == FdKind::Socket;
+    let kind = PROCESSES[index].linux_fds.kind(fd);
+    let aux = PROCESSES[index].linux_fds.aux(fd);
     let socket_id = PROCESSES[index].linux_fds.socket_id(fd);
     let closed = PROCESSES[index].linux_fds.close(fd);
     if closed {
         if let Some(slot) = linux_slot(index, fd) {
             LINUX_OPEN.lock()[slot] = None;
         }
-        if was_socket {
-            if let Some(id) = socket_id {
-                crate::net::socket::release(id);
+        match kind {
+            FdKind::Socket => {
+                if let Some(id) = socket_id {
+                    crate::net::socket::release(id);
+                }
             }
+            FdKind::PipeRead => crate::linux_ipc::pipe_release(aux, true),
+            FdKind::PipeWrite => crate::linux_ipc::pipe_release(aux, false),
+            FdKind::EventFd => crate::linux_ipc::eventfd_release(aux),
+            FdKind::Epoll => crate::linux_ipc::epoll_release(aux),
+            FdKind::UnixSocket => crate::linux_ipc::socketpair_release(aux),
+            _ => {}
         }
     }
     closed
