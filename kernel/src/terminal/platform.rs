@@ -22,7 +22,6 @@
 
 use core::fmt;
 
-use super::font8x16;
 use super::*;
 use crate::gfx;
 use crate::gfx::{Rect, Surface};
@@ -340,28 +339,13 @@ fn paint_chrome(surface: &mut Surface) {
     draw_title(surface);
 }
 
-/// Draw the window title centred in the title bar with the terminal font.
+/// Draw the window title centred in the title bar with the anti-aliased UI face.
 fn draw_title(surface: &mut Surface) {
-    let text_width = TITLE.len() as i32 * font8x16::WIDTH;
-    let mut x = BORDER + ((surface.width - 2 * BORDER) - text_width) / 2;
-    let y = BORDER + (TITLE_HEIGHT - font8x16::HEIGHT) / 2;
-    for byte in TITLE.bytes() {
-        if font8x16::has_glyph(byte) {
-            let glyph = font8x16::glyph(byte);
-            for (row, bits) in glyph.iter().enumerate() {
-                if *bits == 0 {
-                    continue;
-                }
-                for column in 0..font8x16::WIDTH {
-                    let mask = 1 << (font8x16::WIDTH - 1 - column);
-                    if *bits as i32 & mask != 0 {
-                        surface.put(x + column, y + row as i32, TITLE_TEXT_COLOR);
-                    }
-                }
-            }
-        }
-        x += font8x16::WIDTH;
-    }
+    let ui = gfx::font::ui();
+    let text_width = ui.text_width(TITLE);
+    let x = BORDER + ((surface.width - 2 * BORDER) - text_width) / 2;
+    let y = BORDER + (TITLE_HEIGHT - gfx::font::UI_LINE) / 2;
+    gfx::font::draw(surface, ui, x, y, TITLE, TITLE_TEXT_COLOR);
 }
 
 /// Feed one console byte into the terminal window.
