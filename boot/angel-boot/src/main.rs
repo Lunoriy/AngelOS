@@ -1111,8 +1111,9 @@ pub extern "efiapi" fn efi_main(image: Handle, system_table: *mut SystemTable) -
         usable / (1024 * 1024)
     );
 
-    // Mark the loader milestone before firmware is released. Best effort only.
-    let _ = angel_splash::mark(&screen, angel_splash::SplashStep::LoaderDone);
+    // Repaint the full splash frame after the menu closes so no menu pixels
+    // stay behind the artwork, and light the loader milestone. Best effort only.
+    let _ = angel_splash::paint(&screen, angel_splash::SplashStep::LoaderDone);
     bootln!("[loader] handoff    ExitBootServices");
     if let Err(status) = exit_boot_services(boot, image, map_key) {
         bootln!("[loader] fatal      ExitBootServices {:#x}", status);
