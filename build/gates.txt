@@ -1,21 +1,19 @@
-branch=gpu-foundation
-base=b024b63d30651ae4669fb0466d64983da9dc451b
+branch=gpu-compose
+base=fce13c46f9c6d1e94d99c42d5d65329236f09d01
 reapply=false
-Switched to a new branch 'integrate/gpu-foundation'
+Switched to a new branch 'integrate/gpu-compose'
 M	build/gates.txt
-branch 'integrate/gpu-foundation' set up to track 'origin/main'.
+branch 'integrate/gpu-compose' set up to track 'origin/main'.
 checkout code=0
+Auto-merging kernel/src/gfx/desktop.rs
 Auto-merging kernel/src/gfx/mod.rs
-Auto-merging kernel/src/shell/part02.rs
-Auto-merging kernel/src/shell/part12.rs
-Auto-merging scripts/test.sh
 Automatic merge went well; stopped before committing as requested
 merge code=0
 unmerged: 
 main.rs: no conflict
 commit code=0
-head is now 54e258f
-54e258f Merge branch 'gpu-foundation' into main
+head is now 66884a6
+66884a6 Merge branch 'gpu-compose' into main
 stage gates
 gate check=0 build=0 docs=0 smoke=0
 stage record
