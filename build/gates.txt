@@ -12,3 +12,6 @@ main.rs: no conflict
 commit code=0
 head is now f754d80
 f754d80 Refresh the 1080p VirGL proof and wrap the boot log at words
+stage gates
+gate check=0 build=0 docs=0 smoke=0
+stage record
