@@ -861,7 +861,7 @@ fn enumerate_storage(
 /// layer uses. The transport moves at most one page per command, so a longer
 /// request becomes several commands, each bounded by its own deadline. A stick
 /// that left its port is marked gone here and every later read fails with the
-/// reason. Reading only: there is no write path.
+/// reason.
 pub fn storage_read(lba: u64, blocks: u32, out: &mut [u8]) -> Result<(), &'static str> {
     let Some(info) = storage() else {
         return Err("no USB mass storage device");
@@ -876,6 +876,49 @@ pub fn storage_read(lba: u64, blocks: u32, out: &mut [u8]) -> Result<(), &'stati
     let geometry = controller_geometry(&info);
     let mut stick = Stick { device };
     match usb_block::read(&mut stick, &geometry, lba, blocks, out) {
+        Ok(()) => Ok(()),
+        Err(usb_msc::Error::Removed) => {
+            controller().msc_ready[device.min(MAX_DEVICES - 1)] = false;
+            mark_storage_gone(device);
+            Err("the stick was removed")
+        }
+        Err(error) => Err(error.as_str()),
+    }
+}
+
+/// Write through the same device-specific bulk rings used for reads.
+pub fn storage_write(lba: u64, blocks: u32, data: &mut [u8]) -> Result<(), &'static str> {
+    let Some(info) = storage() else {
+        return Err("no USB mass storage device");
+    };
+    if !info.ready {
+        return Err("the USB stick is not ready");
+    }
+    let device = info.device as usize;
+    let geometry = controller_geometry(&info);
+    let mut stick = Stick { device };
+    match usb_block::write(&mut stick, &geometry, lba, blocks, data) {
+        Ok(()) => Ok(()),
+        Err(usb_msc::Error::Removed) => {
+            controller().msc_ready[device.min(MAX_DEVICES - 1)] = false;
+            mark_storage_gone(device);
+            Err("the stick was removed")
+        }
+        Err(error) => Err(error.as_str()),
+    }
+}
+
+/// Commit prior WRITE(10) commands on the selected stick.
+pub fn storage_flush() -> Result<(), &'static str> {
+    let Some(info) = storage() else {
+        return Err("no USB mass storage device");
+    };
+    if !info.ready {
+        return Err("the USB stick is not ready");
+    }
+    let device = info.device as usize;
+    let mut stick = Stick { device };
+    match usb_block::flush(&mut stick) {
         Ok(()) => Ok(()),
         Err(usb_msc::Error::Removed) => {
             controller().msc_ready[device.min(MAX_DEVICES - 1)] = false;
