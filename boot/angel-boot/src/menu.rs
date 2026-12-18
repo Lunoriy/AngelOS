@@ -197,6 +197,18 @@ struct Layout {
     bar_gap: i64,
     bar_height: i64,
     bottom: i64,
+    show_hint: bool,
+}
+
+fn display_for(screen: &Screen) -> Font {
+    let compact = screen.height < 600 || screen.width < 900;
+    if compact {
+        let font = angel_splash::compact_display_font();
+        if font.width > 0 {
+            return font;
+        }
+    }
+    angel_splash::display_font()
 }
 
 fn layout(screen: &Screen, display: Font, ui: Font) -> Layout {
@@ -206,22 +218,32 @@ fn layout(screen: &Screen, display: Font, ui: Font) -> Layout {
     let right = w;
     let centre_x = left + (w - left) / 2;
     let compact = h < 600 || w < 900;
-    let title_height = display.height;
-    let subtitle_height = ui.height;
-    let title_top = if compact { (h * 5 / 100).max(10) } else { (h * 8 / 100).max(20) };
-    let subtitle_top = title_top + title_height + 2;
-    let rows_top = subtitle_top + subtitle_height + if compact { 18 } else { 30 };
-    let row_width = ((right - left) * 76 / 100).clamp(300, 520);
+    let header_gap = if compact { 12 } else { 30 };
+    let row_width = ((right - left) * 76 / 100).clamp(300, 560);
     let row_left = centre_x - row_width / 2;
-    let row_height = if compact { 42 } else { 54 };
-    let row_gap = if compact { 8 } else { 12 };
-    let rows_bottom = rows_top + MODE_COUNT as i64 * row_height + (MODE_COUNT as i64 - 1) * row_gap;
-    let hint_top = rows_bottom + if compact { 14 } else { 24 };
-    let count_top = hint_top + ui.height + if compact { 8 } else { 16 };
+    let row_height = if compact { 48 } else { 64 };
+    let row_gap = if compact { 8 } else { 14 };
+    let rows_height = MODE_COUNT as i64 * row_height + (MODE_COUNT as i64 - 1) * row_gap;
+    let hint_gap = if compact { 8 } else { 24 };
+    let count_gap = if compact { 6 } else { 16 };
+    let bar_gap_below = if compact { 6 } else { 10 };
     let bar_height = if compact { 3 } else { 4 };
-    let bar_top = count_top + ui.height + 10;
     let bar_segment = if compact { 30 } else { 44 };
     let bar_gap = if compact { 5 } else { 8 };
+
+    let base = display.height + 2 + ui.height + header_gap + rows_height;
+    let with_hint = base + hint_gap + ui.height + count_gap + ui.height + bar_gap_below + bar_height;
+    let without_hint = base + count_gap + ui.height + bar_gap_below + bar_height;
+    let margin = if compact { 4 } else { (h * 4 / 100).max(16) };
+    let show_hint = with_hint + 2 * margin <= h;
+    let total = if show_hint { with_hint } else { without_hint };
+    let title_top = ((h - total) / 2).max(if compact { 4 } else { 12 });
+    let subtitle_top = title_top + display.height + 2;
+    let rows_top = subtitle_top + ui.height + header_gap;
+    let rows_bottom = rows_top + rows_height;
+    let hint_top = if show_hint { rows_bottom + hint_gap } else { 0 };
+    let count_top = if show_hint { hint_top + ui.height + count_gap } else { rows_bottom + count_gap };
+    let bar_top = count_top + ui.height + bar_gap_below;
     let bar_width = COUNTDOWN_SECONDS as i64 * bar_segment + (COUNTDOWN_SECONDS as i64 - 1) * bar_gap;
     Layout {
         right,
@@ -241,6 +263,7 @@ fn layout(screen: &Screen, display: Font, ui: Font) -> Layout {
         bar_gap,
         bar_height,
         bottom: h,
+        show_hint,
     }
 }
 
@@ -250,7 +273,7 @@ pub fn draw(screen: &Screen, selected: usize, remaining_secs: u32, stopped: bool
     if !available(screen) {
         return false;
     }
-    let display = angel_splash::display_font();
+    let display = display_for(screen);
     let ui = angel_splash::ui_font();
     let mono = angel_splash::mono_font();
     if display.width == 0 || ui.width == 0 || mono.width == 0 {
@@ -300,8 +323,9 @@ pub fn draw(screen: &Screen, selected: usize, remaining_secs: u32, stopped: bool
         let mode = BootMode::from_index(index);
         if let Some(mode) = mode {
             let text_color = if is_selected { ACCENT } else { ROW_TEXT };
-            let text_left = layout.row_left + 22;
-            let title_top = top + 4;
+            let text_left = layout.row_left + 24;
+            let title_top = top + (layout.row_height - (ui.height + ui.height - 2)) / 2;
+            let clip_right = layout.row_left + layout.row_width - 50;
             angel_splash::draw_text(
                 screen,
                 ui,
@@ -310,18 +334,18 @@ pub fn draw(screen: &Screen, selected: usize, remaining_secs: u32, stopped: bool
                 title_top,
                 text_color,
                 fill,
-                layout.row_left + layout.row_width - 48,
+                clip_right,
                 top + layout.row_height,
             );
             angel_splash::draw_text(
                 screen,
-                mono,
+                ui,
                 mode.description().as_bytes(),
                 text_left,
                 title_top + ui.height - 2,
                 if is_selected { ROW_TEXT } else { MUTED },
                 fill,
-                layout.row_left + layout.row_width - 48,
+                clip_right,
                 top + layout.row_height,
             );
             let number = [b'1' + index as u8];
@@ -331,7 +355,7 @@ pub fn draw(screen: &Screen, selected: usize, remaining_secs: u32, stopped: bool
                 ui,
                 &number,
                 layout.row_left + layout.row_width - 20 - number_width,
-                title_top + (layout.row_height - 4 - ui.height) / 2,
+                top + (layout.row_height - ui.height) / 2,
                 text_color,
                 fill,
                 layout.row_left + layout.row_width - 8,
@@ -341,19 +365,21 @@ pub fn draw(screen: &Screen, selected: usize, remaining_secs: u32, stopped: bool
         index += 1;
     }
 
-    let hint_width = angel_splash::text_width(mono, HINT);
-    angel_splash::draw_text(
-        screen,
-        mono,
-        HINT,
-        layout.centre_x - hint_width / 2,
-        layout.hint_top,
-        MUTED,
-        BACKGROUND,
-        layout.right - 8,
-        layout.bottom,
-    );
-    paint_countdown(screen, &layout, ui, mono, remaining_secs, stopped);
+    if layout.show_hint {
+        let hint_width = angel_splash::text_width(ui, HINT);
+        angel_splash::draw_text(
+            screen,
+            ui,
+            HINT,
+            layout.centre_x - hint_width / 2,
+            layout.hint_top,
+            MUTED,
+            BACKGROUND,
+            layout.right - 8,
+            layout.bottom,
+        );
+    }
+    paint_countdown(screen, &layout, ui, remaining_secs, stopped);
     true
 }
 
@@ -362,14 +388,13 @@ pub fn draw_countdown(screen: &Screen, remaining_secs: u32, stopped: bool) -> bo
     if !available(screen) {
         return false;
     }
-    let display = angel_splash::display_font();
+    let display = display_for(screen);
     let ui = angel_splash::ui_font();
-    let mono = angel_splash::mono_font();
-    if display.width == 0 || ui.width == 0 || mono.width == 0 {
+    if display.width == 0 || ui.width == 0 {
         return false;
     }
     let layout = layout(screen, display, ui);
-    paint_countdown(screen, &layout, ui, mono, remaining_secs, stopped);
+    paint_countdown(screen, &layout, ui, remaining_secs, stopped);
     true
 }
 
@@ -377,7 +402,6 @@ fn paint_countdown(
     screen: &Screen,
     layout: &Layout,
     ui: Font,
-    mono: Font,
     remaining_secs: u32,
     stopped: bool,
 ) {
@@ -409,7 +433,6 @@ fn paint_countdown(
         right - 8,
         layout.bottom,
     );
-    let _ = mono;
     let mut index = 0u32;
     while index < COUNTDOWN_SECONDS {
         let left = layout.bar_left + index as i64 * (layout.bar_segment + layout.bar_gap);
