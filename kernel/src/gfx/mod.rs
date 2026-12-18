@@ -1,4 +1,4 @@
-//! ANGEL GFX — a compositor on top of the GOP framebuffer.
+//! ANGEL GFX — a compositor with framebuffer scanout.
 //!
 //! Nothing in the frame path paints the display directly any more. A frame is
 //! composed into a back buffer in the kernel heap and presented once, and only
@@ -101,6 +101,8 @@ pub mod font;
 pub mod output;
 #[cfg(any(target_os = "none", target_os = "uefi"))]
 pub mod bochs;
+#[cfg(any(target_os = "none", target_os = "uefi"))]
+pub mod virtio_gpu;
 
 // ---------------------------------------------------------------------------
 // Surfaces
@@ -441,6 +443,7 @@ pub struct Compositor {
     next_id: u32,
     force_full: bool,
     outputs: Vec<Scanout>,
+    scanout_flush: Option<(u64, fn(Rect))>,
     stats: FrameStats,
 }
 
@@ -586,6 +589,7 @@ impl Compositor {
             next_id: 1,
             force_full: true,
             outputs: Vec::new(),
+            scanout_flush: None,
             stats: FrameStats::default(),
         })
     }
@@ -627,6 +631,12 @@ impl Compositor {
         self.outputs.clear();
         self.outputs.push(Scanout { rect: self.bounds(), target });
         self.force_full = true;
+    }
+
+    /// Complete the frame on a scanout that needs an explicit update after
+    /// the CPU writes its backing memory.
+    pub fn set_scanout_flush(&mut self, target: Framebuffer, flush: fn(Rect)) {
+        self.scanout_flush = Some((target.base, flush));
     }
 
     /// Primary scanout target, kept for callers that only read one pixel or
@@ -1021,16 +1031,21 @@ impl Compositor {
         let bounds = self.bounds();
         for output in self.outputs.iter().copied() {
             let target = output.target;
+            let flush = self.scanout_flush.filter(|(base, _)| *base == target.base);
             let visible = output.rect.intersect(&bounds);
             if visible.is_empty() {
                 continue;
             }
+            let mut updated = Rect::EMPTY;
             for rect in self.repaint.iter().copied() {
                 let clipped = rect.intersect(&visible);
                 if clipped.is_empty() {
                     continue;
                 }
                 rects += 1;
+                if flush.is_some() {
+                    updated = updated.union(&clipped);
+                }
                 for y in clipped.y..clipped.bottom() {
                     let source_row = y as usize * stride as usize;
                     let local_y = (y - output.rect.y) as u64;
@@ -1049,6 +1064,16 @@ impl Compositor {
                         }
                     }
                     written += clipped.width as i64;
+                }
+            }
+            if let Some((_, flush)) = flush {
+                if !updated.is_empty() {
+                    flush(Rect::new(
+                        updated.x - output.rect.x,
+                        updated.y - output.rect.y,
+                        updated.width,
+                        updated.height,
+                    ));
                 }
             }
         }

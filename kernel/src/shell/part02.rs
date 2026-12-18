@@ -24,6 +24,7 @@ const COMMANDS: &[CommandHelp] = &[
     CommandHelp { name: "manager", argument: Some("[info|network|bluetooth|disk|nvme|usb|display|hdmi|displayport]"), description: "port/device inventory and driver boundaries" },
     CommandHelp { name: "block", argument: Some("[info|stats|queue|test]"), description: "synchronous AHCI/NVMe sector layer, DMA cache and diagnostics" },
     CommandHelp { name: "nvme", argument: Some("[info|test|write]"), description: "NVMe controller, namespace, LBA-0 read and explicit write/readback" },
+    CommandHelp { name: "gpu", argument: None, description: "PCI display devices and active GPU scanout" },
     CommandHelp { name: "pci", argument: Some("[info|list]"), description: "PCIe ECAM devices, BARs, MSI/MSI-X capabilities" },
     CommandHelp { name: "ahci", argument: Some("[info|read]"), description: "AHCI disk port, read sector and persistent write/flush path" },
     CommandHelp { name: "gpt", argument: Some("[info|list]"), description: "read-only GPT header, CRC and partitions" },

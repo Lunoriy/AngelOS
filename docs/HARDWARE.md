@@ -1,6 +1,6 @@
 # Hardware bring-up: what runs, and what is unproven
 
-This page is the honest status of the PC bring-up work: CPU, bus and storage.
+This page covers PC bring-up for the CPU, bus, graphics and storage.
 It does not repeat the feature table in `docs/HARDWARE_SUPPORT.md`; it says what
 was implemented, where it was observed to run, and what has never run on a real
 machine.
@@ -129,3 +129,31 @@ board was available, so none of it has been observed:
 - The two-line shell wiring for S5: `shell.rs` still halts on `poweroff`. The
   function is implemented, tested and documented, but the command that would use
   it was left alone to keep this change out of a 2600-line file.
+
+## 7. GPU scanout
+
+The `gpu` command lists PCI display controllers by vendor and device ID. In
+QEMU, PCI device `1af4:1050` uses the modern virtio PCI transport with either
+ECAM or the legacy PCI configuration ports. The driver reads the display
+mode, attaches guest memory to a 2D resource, and transfers and flushes
+changed regions to the host scanout. Systems without a usable virtio GPU keep
+the UEFI framebuffer path.
+
+The baseline virtio-gpu 2D commands handle scanout and framebuffer transfers.
+The compositor still draws and blends on the CPU. Intel, AMD and NVIDIA
+controllers are listed by PCI ID and keep the firmware display path.
+
+To reproduce the [1280×800 desktop capture](images/latest/gpu-virtio-desktop.png)
+with QEMU and OVMF, build the system and run the probe.
+
+```sh
+bash scripts/build.sh
+source scripts/emulator-env.sh
+python3 scripts/test-virtio-gpu.py
+```
+
+The probe writes a screenshot and serial log under `build/`. The checked-in
+[serial capture](images/gpu-virtio-serial.log) shows resource setup at boot and
+an active scanout after login. Pass
+`--fallback` to run the same probe with standard VGA and firmware scanout,
+or `--machine pc` to exercise the legacy PCI configuration ports.

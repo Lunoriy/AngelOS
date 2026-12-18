@@ -13,13 +13,14 @@
 
 use core::ptr;
 
-use crate::{acpi, paging};
+use crate::{acpi, interrupts, paging, sync::SpinLock};
 
 pub const MAX_DEVICES: usize = 128;
 const CONFIG_BYTES: u64 = 4096;
 const INVALID_VENDOR: u16 = 0xFFFF;
 const CONFIG_ADDRESS: u16 = 0xCF8;
 const CONFIG_DATA: u16 = 0xCFC;
+static CONFIG_PORTS: SpinLock<()> = SpinLock::new(());
 
 #[derive(Clone, Copy)]
 pub struct Device {
@@ -177,33 +178,24 @@ pub fn config_read_u8(device: &Device, offset: u16) -> Option<u8> {
     if offset >= CONFIG_BYTES as u16 {
         return None;
     }
-    let acpi = acpi::info();
-    if acpi.valid && acpi.ecam_base != 0 {
-        let address = config_address(acpi.ecam_base, device.bus, device.device, device.function);
-        return Some(unsafe { read_u8(address, offset) });
-    }
-    Some(Access::legacy(device.bus, device.device, device.function).read_u8(offset))
+    Some(config_access(device, offset)?.read_u8(offset))
 }
 
 /// Read one 16-bit word from a function's standard header. `offset` must be
-/// 2-byte aligned and inside the 4 KiB configuration space.
+/// 2-byte aligned and inside the configuration space (256 bytes on legacy PCI).
 pub fn config_read_u16(device: &Device, offset: u16) -> Option<u16> {
-    let acpi = acpi::info();
-    if !acpi.valid || acpi.ecam_base == 0 || offset % 2 != 0 || offset >= CONFIG_BYTES as u16 - 1 {
+    if offset % 2 != 0 || offset >= CONFIG_BYTES as u16 {
         return None;
     }
-    let address = config_address(acpi.ecam_base, device.bus, device.device, device.function);
-    Some(unsafe { read_u16(address, offset) })
+    Some(config_access(device, offset)?.read_u16(offset))
 }
 
 /// Read one 32-bit dword from a function's standard header.
 pub fn config_read_u32(device: &Device, offset: u16) -> Option<u32> {
-    let acpi = acpi::info();
-    if !acpi.valid || acpi.ecam_base == 0 || offset % 4 != 0 || offset >= CONFIG_BYTES as u16 - 3 {
+    if offset % 4 != 0 || offset >= CONFIG_BYTES as u16 {
         return None;
     }
-    let address = config_address(acpi.ecam_base, device.bus, device.device, device.function);
-    Some(unsafe { read_u32(address, offset) })
+    Some(config_access(device, offset)?.read_u32(offset))
 }
 
 /// Write one 32-bit dword to a function's standard header. Used by the native
@@ -220,23 +212,58 @@ pub fn config_write_u32(device: &Device, offset: u16, value: u32) -> bool {
     true
 }
 
-/// Write one 16-bit word to a function's standard header.
-///
-/// Enumeration stays read-only. The only writer is the e1000 driver, which sets
-/// the command register (memory space + bus master) after `init` mapped the
-/// function's ECAM page. Returns `false` when ECAM is unavailable or the offset
-/// is not 2-byte aligned.
+/// Write one 16-bit word without touching adjacent registers such as PCI
+/// status, whose bits may be cleared by a write.
 pub fn config_write_u16(device: &Device, offset: u16, value: u16) -> bool {
-    let acpi = acpi::info();
-    if !acpi.valid || acpi.ecam_base == 0 || offset % 2 != 0 || offset >= CONFIG_BYTES as u16 - 1 {
+    if offset % 2 != 0 || offset >= CONFIG_BYTES as u16 {
         return false;
     }
-    let address = config_address(acpi.ecam_base, device.bus, device.device, device.function);
-    // SAFETY: `init` mapped this function's 4 KiB ECAM page writable and
-    // uncached, so the write lands in that device's configuration space; the
-    // offset check keeps the two bytes inside the page.
-    unsafe { ptr::write_volatile((address + offset as u64) as *mut u16, value) };
+    if info().legacy {
+        return false;
+    }
+    write_config_word(device, offset, value)
+}
+
+/// Enable MMIO and DMA on a polled device before drivers start using PCI.
+pub fn enable_polled_mmio(device: &Device) -> Option<u16> {
+    let command = config_read_u16(device, 4)?;
+    write_config_word(device, 4, command | 0x406).then_some(command)
+}
+
+pub fn restore_command(device: &Device, command: u16) {
+    write_config_word(device, 4, command);
+}
+
+fn write_config_word(device: &Device, offset: u16, value: u16) -> bool {
+    let Some(access) = config_access(device, offset) else {
+        return false;
+    };
+    // SAFETY: the function was mapped by enumeration or a direct probe.
+    unsafe {
+        if access.ecam != 0 {
+            ptr::write_volatile((access.address() + offset as u64) as *mut u16, value);
+        } else {
+            let flags = interrupts::irq_save();
+            let ports = CONFIG_PORTS.lock();
+            let address = legacy_address(device.bus, device.device, device.function, offset);
+            crate::serial::outl(CONFIG_ADDRESS, address);
+            crate::serial::outw(CONFIG_DATA + (offset & 2), value);
+            drop(ports);
+            interrupts::irq_restore(flags);
+        }
+    }
     true
+}
+
+fn config_access(device: &Device, offset: u16) -> Option<Access> {
+    let acpi = acpi::info();
+    if acpi.valid && acpi.ecam_base != 0 {
+        Some(Access::ecam(acpi.ecam_base, device.bus, device.device, device.function))
+    } else if offset < 256 {
+        Some(Access::legacy(device.bus, device.device, device.function))
+    } else {
+        None
+    }
 }
 
 fn config_address(ecam: u64, bus: u8, device: u8, function: u8) -> u64 {
@@ -253,17 +280,26 @@ fn map_function(ecam: u64, bus: u8, device: u8, function: u8) -> bool {
 
 /// Legacy configuration cycle: bit 31 enables the cycle, bits 16-23 select the
 /// bus, 11-15 the device, 8-10 the function and 2-7 the dword offset.
-fn legacy_read_u32(bus: u8, device: u8, function: u8, offset: u16) -> u32 {
-    let address = 0x8000_0000u32
+fn legacy_address(bus: u8, device: u8, function: u8, offset: u16) -> u32 {
+    0x8000_0000u32
         | ((bus as u32) << 16)
         | ((device as u32) << 11)
         | ((function as u32) << 8)
-        | (offset as u32 & 0xFC);
+        | (offset as u32 & 0xFC)
+}
+
+fn legacy_read_u32(bus: u8, device: u8, function: u8, offset: u16) -> u32 {
+    let address = legacy_address(bus, device, function, offset);
     // SAFETY: CPL0 port I/O to the architectural PCI configuration ports.
-    unsafe {
+    let flags = interrupts::irq_save();
+    let ports = CONFIG_PORTS.lock();
+    let value = unsafe {
         crate::serial::outl(CONFIG_ADDRESS, address);
         crate::serial::inl(CONFIG_DATA)
-    }
+    };
+    drop(ports);
+    interrupts::irq_restore(flags);
+    value
 }
 
 unsafe fn read_u8(address: u64, offset: u16) -> u8 {
