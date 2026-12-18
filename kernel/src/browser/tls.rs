@@ -97,6 +97,8 @@ pub enum TlsError {
     BadHandshake,
     /// The server picked a cipher suite or a group that was not offered.
     Unsupported,
+    /// The server selected an application protocol other than HTTP/1.1.
+    UnsupportedAlpn,
     /// The ServerHello had no usable X25519 key share (including an HRR).
     MissingKeyShare,
     /// The server sent an alert. The byte is the alert description.
@@ -132,6 +134,7 @@ impl TlsError {
             TlsError::BadVersion => "TLS: the peer does not speak TLS 1.3",
             TlsError::BadHandshake => "TLS: a handshake message arrived out of order",
             TlsError::Unsupported => "TLS: the peer chose a cipher suite or group that was not offered",
+            TlsError::UnsupportedAlpn => "TLS: the peer selected an unsupported application protocol",
             TlsError::MissingKeyShare => "TLS: no supported key share (a retry request is not supported)",
             TlsError::Alert(2) => "TLS: the peer sent a handshake failure alert",
             TlsError::Alert(40) => "TLS: the peer sent a handshake failure alert",
@@ -185,275 +188,7 @@ pub fn verify_certificate(
     x509::verify_server_chain(chain, roots, host, now).map_err(TlsError::Certificate)
 }
 
-// ---------------------------------------------------------------------------
-// The key schedule (RFC 8446, section 7.1).
-// ---------------------------------------------------------------------------
-
-/// Derive-Secret: HKDF-Expand-Label with the transcript hash as context.
-pub fn derive_secret(secret: &[u8; 32], label: &str, transcript_hash: &[u8; 32]) -> [u8; 32] {
-    let mut out = [0u8; 32];
-    let _ = hkdf_expand_label(secret, label, transcript_hash, &mut out);
-    out
-}
-
-/// Traffic keys for one direction and one epoch (AES-128-GCM helper kept for
-/// the existing record-layer tests and RFC 8448 vectors).
-#[derive(Clone, Copy)]
-pub struct Keys {
-    pub key: [u8; 16],
-    pub iv: [u8; 12],
-}
-
-impl Keys {
-    pub fn new(secret: &[u8; 32]) -> Keys {
-        let mut key = [0u8; 16];
-        let mut iv = [0u8; 12];
-        let _ = hkdf_expand_label(secret, "key", &[], &mut key);
-        let _ = hkdf_expand_label(secret, "iv", &[], &mut iv);
-        Keys { key, iv }
-    }
-}
-
-/// The two TLS 1.3 cipher suites this client implements. Both use SHA-256 for
-/// the transcript and HKDF, so the key schedule is shared.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum CipherSuite {
-    Aes128GcmSha256,
-    ChaCha20Poly1305Sha256,
-}
-
-impl CipherSuite {
-    pub fn from_id(id: u16) -> Option<Self> {
-        match id {
-            TLS_AES_128_GCM_SHA256 => Some(CipherSuite::Aes128GcmSha256),
-            TLS_CHACHA20_POLY1305_SHA256 => Some(CipherSuite::ChaCha20Poly1305Sha256),
-            _ => None,
-        }
-    }
-
-    pub fn id(self) -> u16 {
-        match self {
-            CipherSuite::Aes128GcmSha256 => TLS_AES_128_GCM_SHA256,
-            CipherSuite::ChaCha20Poly1305Sha256 => TLS_CHACHA20_POLY1305_SHA256,
-        }
-    }
-
-    fn key_len(self) -> usize {
-        match self {
-            CipherSuite::Aes128GcmSha256 => 16,
-            CipherSuite::ChaCha20Poly1305Sha256 => 32,
-        }
-    }
-}
-
-/// Traffic keys with the suite needed to choose the AEAD. `key[..key_len]` is
-/// used; the rest is zero.
-#[derive(Clone, Copy)]
-pub struct CipherKeys {
-    pub suite: CipherSuite,
-    pub key: [u8; 32],
-    pub iv: [u8; 12],
-}
-
-impl CipherKeys {
-    pub fn new(suite: CipherSuite, secret: &[u8; 32]) -> CipherKeys {
-        let mut key = [0u8; 32];
-        let mut iv = [0u8; 12];
-        let _ = hkdf_expand_label(secret, "key", &[], &mut key[..suite.key_len()]);
-        let _ = hkdf_expand_label(secret, "iv", &[], &mut iv);
-        CipherKeys { suite, key, iv }
-    }
-}
-
-/// The handshake epoch of one connection.
-pub struct HandshakeKeys {
-    pub handshake_secret: [u8; 32],
-    pub client_secret: [u8; 32],
-    pub server_secret: [u8; 32],
-    pub client: Keys,
-    pub server: Keys,
-}
-
-/// Run the key schedule from the ECDHE shared secret to the handshake traffic
-/// keys. `transcript_hash` is the hash of ClientHello..ServerHello. Both
-/// offered cipher suites use SHA-256, so the suite only selects the AEAD in
-/// `Client`; this compatibility wrapper returns AES-128-GCM `Keys`.
-pub fn handshake_keys(shared: &[u8; 32], transcript_hash: &[u8; 32]) -> HandshakeKeys {
-    handshake_keys_for(CipherSuite::Aes128GcmSha256, shared, transcript_hash)
-}
-
-/// Key schedule for a specific cipher suite (the secrets are suite-independent
-/// for both SHA-256 suites).
-pub fn handshake_keys_for(
-    _suite: CipherSuite,
-    shared: &[u8; 32],
-    transcript_hash: &[u8; 32],
-) -> HandshakeKeys {
-    let zeros = [0u8; 32];
-    let early_secret = hkdf_extract(&[], &zeros);
-    let derived = derive_secret(&early_secret, "derived", &sha256(&[]));
-    let handshake_secret = hkdf_extract(&derived, shared);
-    let client_secret = derive_secret(&handshake_secret, "c hs traffic", transcript_hash);
-    let server_secret = derive_secret(&handshake_secret, "s hs traffic", transcript_hash);
-    HandshakeKeys {
-        handshake_secret,
-        client_secret,
-        server_secret,
-        client: Keys::new(&client_secret),
-        server: Keys::new(&server_secret),
-    }
-}
-
-/// The master secret, derived from the handshake secret.
-pub fn master_secret(handshake_secret: &[u8; 32]) -> [u8; 32] {
-    let zeros = [0u8; 32];
-    let derived = derive_secret(handshake_secret, "derived", &sha256(&[]));
-    hkdf_extract(&derived, &zeros)
-}
-
-/// The application traffic secrets. `transcript_hash` is the hash through the
-/// client's Finished.
-pub fn application_secrets(master: &[u8; 32], transcript_hash: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
-    (
-        derive_secret(master, "c ap traffic", transcript_hash),
-        derive_secret(master, "s ap traffic", transcript_hash),
-    )
-}
-
-/// The Finished verify_data for a traffic secret and transcript hash.
-pub fn finished_verify_data(secret: &[u8; 32], transcript_hash: &[u8; 32]) -> [u8; 32] {
-    let mut finished_key = [0u8; 32];
-    let _ = hkdf_expand_label(secret, "finished", &[], &mut finished_key);
-    super::crypto::hmac_sha256(&finished_key, transcript_hash)
-}
-
-// ---------------------------------------------------------------------------
-// Record layer.
-// ---------------------------------------------------------------------------
-
-fn nonce(iv: &[u8; 12], sequence: u64) -> [u8; 12] {
-    let mut value = *iv;
-    let counter = sequence.to_be_bytes();
-    for index in 0..8 {
-        value[4 + index] ^= counter[index];
-    }
-    value
-}
-
-/// Seal one record. The header carries the TLS 1.3 legacy record version.
-pub fn seal_record(keys: &Keys, sequence: u64, content_type: u8, plaintext: &[u8]) -> Vec<u8> {
-    let mut key = [0u8; 32];
-    key[..16].copy_from_slice(&keys.key);
-    seal_record_for(
-        &CipherKeys {
-            suite: CipherSuite::Aes128GcmSha256,
-            key,
-            iv: keys.iv,
-        },
-        sequence,
-        content_type,
-        plaintext,
-    )
-}
-
-/// Seal one record with either offered AEAD. The header carries the TLS 1.3
-/// legacy record version.
-pub fn seal_record_for(
-    keys: &CipherKeys,
-    sequence: u64,
-    content_type: u8,
-    plaintext: &[u8],
-) -> Vec<u8> {
-    let mut inner = Vec::with_capacity(plaintext.len() + 1);
-    inner.extend_from_slice(plaintext);
-    inner.push(content_type);
-    let length = inner.len() + 16;
-    let mut header = [0u8; 5];
-    header[0] = CONTENT_APPLICATION_DATA;
-    header[1] = 0x03;
-    header[2] = 0x03;
-    header[3] = (length >> 8) as u8;
-    header[4] = (length & 0xff) as u8;
-    let counter = nonce(&keys.iv, sequence);
-    let sealed = match keys.suite {
-        CipherSuite::Aes128GcmSha256 => {
-            let mut key = [0u8; 16];
-            key.copy_from_slice(&keys.key[..16]);
-            Aes128Gcm::new(&key).seal(&counter, &header, &inner)
-        }
-        CipherSuite::ChaCha20Poly1305Sha256 => {
-            ChaCha20Poly1305::new(&keys.key).seal(&counter, &header, &inner)
-        }
-    };
-    let mut record = Vec::with_capacity(5 + sealed.len());
-    record.extend_from_slice(&header);
-    record.extend_from_slice(&sealed);
-    record
-}
-
-/// Open one record and return `(content_type, plaintext)`.
-///
-/// The caller passes the complete record, header included, because the header is
-/// the additional data of the AEAD.
-pub fn open_record(keys: &Keys, sequence: u64, record: &[u8]) -> Result<(u8, Vec<u8>), TlsError> {
-    let mut key = [0u8; 32];
-    key[..16].copy_from_slice(&keys.key);
-    open_record_for(
-        &CipherKeys {
-            suite: CipherSuite::Aes128GcmSha256,
-            key,
-            iv: keys.iv,
-        },
-        sequence,
-        record,
-    )
-}
-
-/// Open one record with either offered AEAD and return `(content_type,
-/// plaintext)`.
-pub fn open_record_for(
-    keys: &CipherKeys,
-    sequence: u64,
-    record: &[u8],
-) -> Result<(u8, Vec<u8>), TlsError> {
-    if record.len() < 5 + 16 || record.len() > 5 + MAX_CIPHERTEXT {
-        return Err(TlsError::BadRecord);
-    }
-    if record[0] != CONTENT_APPLICATION_DATA || record[1] != 0x03 || record[2] != 0x03 {
-        return Err(TlsError::BadRecord);
-    }
-    let declared = u16::from_be_bytes([record[3], record[4]]) as usize;
-    if declared + 5 != record.len() {
-        return Err(TlsError::BadRecord);
-    }
-    let counter = nonce(&keys.iv, sequence);
-    let plaintext = match keys.suite {
-        CipherSuite::Aes128GcmSha256 => {
-            let mut key = [0u8; 16];
-            key.copy_from_slice(&keys.key[..16]);
-            Aes128Gcm::new(&key).open(&counter, &record[..5], &record[5..])
-        }
-        CipherSuite::ChaCha20Poly1305Sha256 => {
-            ChaCha20Poly1305::new(&keys.key).open(&counter, &record[..5], &record[5..])
-        }
-    };
-    let Some(plaintext) = plaintext else {
-        return Err(TlsError::BadRecord);
-    };
-    // Strip the zero padding and read the real content type.
-    let mut end = plaintext.len();
-    while end > 0 && plaintext[end - 1] == 0 {
-        end -= 1;
-    }
-    if end == 0 {
-        return Err(TlsError::BadRecord);
-    }
-    let content_type = plaintext[end - 1];
-    if content_type == 0 {
-        return Err(TlsError::BadRecord);
-    }
-    Ok((content_type, plaintext[..end - 1].to_vec()))
-}
+include!("tls_record.rs");
 
 // ---------------------------------------------------------------------------
 // Byte readers for the handshake messages.
@@ -542,17 +277,30 @@ fn push_u24(out: &mut Vec<u8>, value: usize) {
 // ClientHello, ServerHello.
 // ---------------------------------------------------------------------------
 
-/// Build the ClientHello handshake message (type and length included).
+/// Build the legacy ClientHello used by the recorded handshake fixture.
 ///
 /// Offers both SHA-256 cipher suites, both groups with one key share each, the
-/// five signature schemes, and `status_request` (OCSP, no responder IDs, no
+/// six signature schemes, and `status_request` (OCSP, no responder IDs, no
 /// request extensions). The P-256 share comes before X25519; the X25519 share
 /// stays last so the extension ends with its 32 public bytes.
+#[cfg(test)]
 pub fn client_hello(
     host: &str,
     random: &[u8; 32],
     public: &[u8; 32],
     p256_public: &[u8; 65],
+) -> Vec<u8> {
+    client_hello_with_alpn(host, random, public, p256_public, false)
+}
+
+/// ClientHello used for live HTTP/1.1 connections. The optional legacy form
+/// keeps the recorded handshake fixture's signed transcript unchanged.
+pub fn client_hello_with_alpn(
+    host: &str,
+    random: &[u8; 32],
+    public: &[u8; 32],
+    p256_public: &[u8; 65],
+    offer_alpn: bool,
 ) -> Vec<u8> {
     let mut extensions = Vec::new();
 
@@ -571,6 +319,15 @@ pub fn client_hello(
     push_u16(&mut extensions, 5);
     push_u16(&mut extensions, 5);
     extensions.extend_from_slice(&[0x01, 0x00, 0x00, 0x00, 0x00]);
+
+    if offer_alpn {
+        // ALPN (16): this client sends HTTP/1.1 requests after the handshake.
+        push_u16(&mut extensions, 16);
+        push_u16(&mut extensions, 11);
+        push_u16(&mut extensions, 9);
+        extensions.push(8);
+        extensions.extend_from_slice(b"http/1.1");
+    }
 
     // supported_groups (10): x25519, secp256r1
     push_u16(&mut extensions, 10);
@@ -743,6 +500,7 @@ pub enum RevocationOutcome {
 
 pub struct Client {
     host: String,
+    offer_alpn: bool,
     random: [u8; 32],
     private_key: [u8; 32],
     transcript: Sha256,
@@ -772,6 +530,7 @@ impl Client {
         }
         let mut client = Client {
             host: host.to_string(),
+            offer_alpn: true,
             random,
             private_key,
             transcript: Sha256::new(),
@@ -792,6 +551,15 @@ impl Client {
             // An all-zero scalar is not a key. Mark it by failing at connect.
             client.private_key = [0u8; 32];
         }
+        client
+    }
+
+    #[cfg(test)]
+    pub(crate) fn without_alpn_for_recorded_fixture(
+        host: &str, random: [u8; 32], private_key: [u8; 32],
+    ) -> Client {
+        let mut client = Client::new(host, random, private_key);
+        client.offer_alpn = false;
         client
     }
 
@@ -842,7 +610,7 @@ impl Client {
         let public = super::crypto::x25519(&self.private_key, &X25519_BASE);
         let (p256_scalar, p256_public) =
             pk::p256_keypair_from_seed(&self.private_key).map_err(|_| TlsError::BadKeyShare)?;
-        let hello = client_hello(&self.host.clone(), &self.random, &public, &p256_public);
+        let hello = client_hello_with_alpn(&self.host, &self.random, &public, &p256_public, self.offer_alpn);
         self.transcript.update(&hello);
         self.send_plain(transport, CONTENT_HANDSHAKE, &hello)?;
 
@@ -1184,15 +952,35 @@ impl Client {
         Ok(())
     }
 
-    fn parse_encrypted_extensions(&self, body: &[u8]) -> Result<(), TlsError> {
+    pub(crate) fn parse_encrypted_extensions(&self, body: &[u8]) -> Result<(), TlsError> {
         let mut reader = Reader::new(body);
-        let extensions = reader.vec16()?;
+        let mut extensions = Reader::new(reader.vec16()?);
         if reader.remaining() != 0 {
             return Err(TlsError::BadHandshake);
         }
-        if find_extension(extensions, 42).is_some() {
-            // early_data: not offered, so it must not be accepted.
-            return Err(TlsError::BadHandshake);
+        let mut saw_alpn = false;
+        while extensions.remaining() > 0 {
+            let kind = extensions.u16()?;
+            let length = extensions.u16()? as usize;
+            let value = extensions.bytes(length)?;
+            match kind {
+                // early_data was not offered.
+                42 => return Err(TlsError::BadHandshake),
+                16 => {
+                    if !self.offer_alpn || saw_alpn { return Err(TlsError::BadHandshake); }
+                    saw_alpn = true;
+                    let mut protocols = Reader::new(value);
+                    let selected = protocols.vec16()?;
+                    if protocols.remaining() != 0 { return Err(TlsError::BadHandshake); }
+                    let mut selected = Reader::new(selected);
+                    let protocol = selected.vec8()?;
+                    if selected.remaining() != 0 || protocol.is_empty() {
+                        return Err(TlsError::BadHandshake);
+                    }
+                    if protocol != b"http/1.1" { return Err(TlsError::UnsupportedAlpn); }
+                }
+                _ => {}
+            }
         }
         Ok(())
     }

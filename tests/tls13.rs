@@ -338,12 +338,13 @@ fn client_hello_offers_both_suites_groups_stapling_and_shares() {
     let private = [7u8; 32];
     let public = crypto::x25519(&private, &crypto::X25519_BASE);
     let (_, p256_public) = pk::p256_keypair_from_seed(&private).expect("P-256 key pair");
-    let hello = tls::client_hello("example.com", &[3u8; 32], &public, &p256_public);
+    let hello = tls::client_hello_with_alpn("example.com", &[3u8; 32], &public, &p256_public, true);
     assert_eq!(hello[0], tls::HANDSHAKE_CLIENT_HELLO);
     let length = ((hello[1] as usize) << 16) | ((hello[2] as usize) << 8) | hello[3] as usize;
     assert_eq!(length + 4, hello.len());
     let text = String::from_utf8_lossy(&hello);
     assert!(text.contains("example.com"));
+    assert!(hello.windows(8).any(|window| window == b"http/1.1"));
     assert_eq!(&hello[hello.len() - 32..], &public[..]);
     assert!(hello.windows(65).any(|window| window == &p256_public[..]));
     assert!(hello.windows(2).any(|window| window == [0x13, 0x01]));
@@ -359,6 +360,21 @@ fn client_hello_offers_both_suites_groups_stapling_and_shares() {
     assert!(hello
         .windows(9)
         .any(|window| window == [0x00, 0x05, 0x00, 0x05, 0x01, 0x00, 0x00, 0x00, 0x00]));
+}
+
+#[test]
+fn alpn_accepts_http11_and_refuses_other_protocols() {
+    let client = tls::Client::new("example.com", [3; 32], [7; 32]);
+    assert_eq!(client.parse_encrypted_extensions(&[0, 0]), Ok(()));
+    let http11 = [0, 15, 0, 16, 0, 11, 0, 9, 8, b'h', b't', b't', b'p', b'/', b'1', b'.', b'1'];
+    assert_eq!(client.parse_encrypted_extensions(&http11), Ok(()));
+    let h2 = [0, 9, 0, 16, 0, 5, 0, 3, 2, b'h', b'2'];
+    assert_eq!(client.parse_encrypted_extensions(&h2), Err(tls::TlsError::UnsupportedAlpn));
+    assert_eq!(client.parse_encrypted_extensions(&[0, 5, 0, 16, 0, 1, 0]), Err(tls::TlsError::BadHandshake));
+    let mut duplicate = http11.to_vec();
+    duplicate[1] = 30;
+    duplicate.extend_from_slice(&http11[2..]);
+    assert_eq!(client.parse_encrypted_extensions(&duplicate), Err(tls::TlsError::BadHandshake));
 }
 
 #[test]
@@ -648,7 +664,7 @@ fn script(fault: Fault) -> Script {
                 incoming,
                 sent: Vec::new(),
             },
-            client: tls::Client::new(host, random, client_private),
+            client: tls::Client::without_alpn_for_recorded_fixture(host, random, client_private),
             roots,
         };
     }
@@ -690,7 +706,7 @@ fn script(fault: Fault) -> Script {
                 incoming,
                 sent: Vec::new(),
             },
-            client: tls::Client::new(host, random, client_private),
+            client: tls::Client::without_alpn_for_recorded_fixture(host, random, client_private),
             roots,
         };
     }
@@ -701,7 +717,7 @@ fn script(fault: Fault) -> Script {
                 incoming,
                 sent: Vec::new(),
             },
-            client: tls::Client::new(host, random, client_private),
+            client: tls::Client::without_alpn_for_recorded_fixture(host, random, client_private),
             roots,
         };
     }
@@ -723,7 +739,7 @@ fn script(fault: Fault) -> Script {
             incoming,
             sent: Vec::new(),
         },
-        client: tls::Client::new(host, random, client_private),
+        client: tls::Client::without_alpn_for_recorded_fixture(host, random, client_private),
         roots,
     }
 }
