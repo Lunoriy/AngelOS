@@ -1373,6 +1373,29 @@ pub fn dispatch(
                 error(ENOSYS)
             }
         }
+        SYS_ANGEL_HTTPS_GET => {
+            let url_address = args[0];
+            let address = args[1];
+            let count = args[2];
+            if count > MAX_IO_BYTES {
+                return error(EINVAL);
+            }
+            if count > 0 && !buffer_ok(bounds, services, address, count, true) {
+                return error(EFAULT);
+            }
+            let mut url_buffer = [0u8; PATH_MAX + 1];
+            let length = match copy_user_path(bounds, services, url_address, &mut url_buffer) {
+                Ok(length) => length,
+                Err(errno) => return error(errno),
+            };
+            let Ok(url) = core::str::from_utf8(&url_buffer[..length]) else {
+                return error(EINVAL);
+            };
+            match services.https_get(url, address, count) {
+                Ok(bytes) => Outcome::Return(bytes as i64),
+                Err(errno) => error(errno),
+            }
+        }
         SYS_EXIT | SYS_EXIT_GROUP => Outcome::Exit(args[0] as i32),
         _ => error(ENOSYS),
     }

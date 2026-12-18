@@ -61,6 +61,7 @@ mod gpt;
 mod heap;
 mod hid_report;
 mod https;
+mod https_stream;
 mod https_url;
 mod image;
 mod kimage;

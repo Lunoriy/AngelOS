@@ -381,7 +381,8 @@ fn vfs_errno(message: &'static str) -> i64 {
         "directory table full" | "file table full" | "VFS node table full" => {
             linux_syscall::ENOSPC
         }
-        "file content exceeds 262144 bytes" => linux_syscall::EFBIG,
+        "file content exceeds 262144 bytes"
+        | "file content exceeds 16777216 bytes" => linux_syscall::EFBIG,
         "directory contains the current working directory" => linux_syscall::EBUSY,
         _ => linux_syscall::EIO,
     }
@@ -918,6 +919,36 @@ impl linux_syscall::Services for LinuxServices {
 
     fn close_cloexec_fds(&mut self) -> usize {
         process::linux_close_cloexec(self.index)
+    }
+
+    fn https_get(&mut self, url: &str, address: u64, count: u64) -> Result<u64, i64> {
+        let capacity = count as usize;
+        let mut data: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+        let mut overflow = false;
+        let report = crate::https::download(
+            url,
+            30_000,
+            &mut |_total| {},
+            &mut |chunk: &[u8]| -> Result<(), &'static str> {
+                if data.len() + chunk.len() > capacity {
+                    overflow = true;
+                    return Err("buffer too small");
+                }
+                data.extend_from_slice(chunk);
+                Ok(())
+            },
+        )
+        .map_err(|_| linux_syscall::EIO)?;
+        if overflow {
+            return Err(linux_syscall::EFBIG);
+        }
+        if report.status != 200 {
+            return Err(linux_syscall::EIO);
+        }
+        if !data.is_empty() && !self.write_user_bytes(address, &data) {
+            return Err(linux_syscall::EFAULT);
+        }
+        Ok(data.len() as u64)
     }
 
     fn execve(

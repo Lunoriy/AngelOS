@@ -1,21 +1,14 @@
-branch=final-ui-proof
-base=1e62cde8f16c207f602779e183be3458a366d118
+branch=https-prep
+base=10169e9e41c432ae9be483be7f48cb04aa089174
 reapply=false
-Switched to a new branch 'integrate/final-ui-proof'
+Switched to a new branch 'integrate/https-prep'
 M	build/gates.txt
-branch 'integrate/final-ui-proof' set up to track 'origin/main'.
+branch 'integrate/https-prep' set up to track 'origin/main'.
 checkout code=0
 Automatic merge went well; stopped before committing as requested
 merge code=0
 unmerged: 
 main.rs: no conflict
 commit code=0
-head is now f754d80
-f754d80 Refresh the 1080p VirGL proof and wrap the boot log at words
-stage gates
-gate check=0 build=0 docs=0 smoke=0
-stage record
-stage gates
-gate check=0 build=0 docs=0 smoke=0
-stage gates
-gate check=0 build=0 docs=0 smoke=0
+head is now 23430f8
+23430f8 Stream HTTPS downloads to VFS files and add Linux angel_https_get

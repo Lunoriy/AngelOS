@@ -767,6 +767,40 @@ impl Client {
         Ok(response)
     }
 
+    /// Send raw HTTP request bytes and hand decrypted response bytes to `sink`
+    /// as they arrive. `sink` returns false to stop reading. Returns Ok(true)
+    /// when the sink stopped the read, Ok(false) when the peer closed the
+    /// connection. No response bytes are buffered between calls.
+    pub fn stream<T: Transport>(
+        &mut self,
+        transport: &mut T,
+        raw: &[u8],
+        sink: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<bool, TlsError> {
+        if self.certificate_sha256.is_none() || self.closed {
+            return Err(TlsError::BadHandshake);
+        }
+        self.send_encrypted(transport, CONTENT_APPLICATION_DATA, raw)?;
+        loop {
+            if !self.plaintext.is_empty() {
+                let accepted = sink(&self.plaintext);
+                self.plaintext.clear();
+                if !accepted {
+                    return Ok(true);
+                }
+                continue;
+            }
+            if self.closed {
+                return Ok(false);
+            }
+            match self.receive_once(transport) {
+                Ok(()) => {}
+                Err(TlsError::Io) => return Ok(false),
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
     /// Send the request and read the response until `stop` accepts it, the peer
     /// closes, or `max` bytes arrived.
     pub fn get<T: Transport>(

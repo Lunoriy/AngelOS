@@ -83,6 +83,9 @@ pub const SYS_CLOCK_GETTIME: u64 = 228;
 pub const SYS_EXIT_GROUP: u64 = 231;
 pub const SYS_TGKILL: u64 = 234;
 pub const SYS_NEWFSTATAT: u64 = 262;
+/// AngelOS extension: fetch an HTTPS URL into a user buffer.
+/// `angel_https_get(const char *url, void *buf, size_t cap)` -> bytes or -errno.
+pub const SYS_ANGEL_HTTPS_GET: u64 = 1000;
 
 /// Linux clone(2) flags supported by the shared-memory thread model.
 pub const CLONE_VM: u64 = 0x0000_0100;
@@ -869,6 +872,11 @@ pub trait Services {
     /// Close every close-on-exec descriptor after a successful execve.
     fn close_cloexec_fds(&mut self) -> usize {
         0
+    }
+    /// Fetch an HTTPS URL into a validated writable user buffer. Returns the
+    /// body length; body larger than `count` is -EFBIG.
+    fn https_get(&mut self, _url: &str, _address: u64, _count: u64) -> Result<u64, i64> {
+        Err(ENOSYS)
     }
     /// Validate and load a Linux ELF, replace the address space and build the
     /// Linux argc/argv/envp stack. On error the old program stays in place.

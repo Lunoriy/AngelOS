@@ -38,8 +38,10 @@ pub const PATH_MAX: usize = 160;
 pub const MAX_NODES: usize = 1024;
 /// Live files the VFS accepts, matching the AngelFS inode count.
 pub const MAX_FILES: usize = angelfs::INODE_COUNT;
-/// Per-file limit, matching the AngelFS version 2 file limit.
+/// Per-file limit on a mounted AngelFS volume (version 2 format).
 pub const FILE_CONTENT_MAX: usize = angelfs::MAX_FILE_BYTES;
+/// Per-file limit for RAM-backed VFS files, used by streamed downloads.
+pub const RAM_FILE_MAX: usize = 16 * 1024 * 1024;
 
 const MODE_DIR: u16 = permissions::MODE_DIR_DEFAULT;
 const MODE_PRIVATE: u16 = permissions::MODE_PRIVATE;
@@ -381,8 +383,8 @@ fn push_file_node(
     if live_file_count(state) >= MAX_FILES {
         return Err("file table full");
     }
-    if size > FILE_CONTENT_MAX || content.len() > FILE_CONTENT_MAX {
-        return Err("file content exceeds 262144 bytes");
+    if size > RAM_FILE_MAX || content.len() > RAM_FILE_MAX {
+        return Err("file content exceeds 16777216 bytes");
     }
     let index = state.nodes.len();
     let now = now_seconds();
@@ -1134,8 +1136,8 @@ pub fn create_file_mode_as(
     creds: Credentials,
     requested_mode: u16,
 ) -> Result<Entry, VfsError> {
-    if content.len() > FILE_CONTENT_MAX {
-        return Err(storage_error("file content exceeds 262144 bytes"));
+    if content.len() > RAM_FILE_MAX {
+        return Err(storage_error("file content exceeds 16777216 bytes"));
     }
     let mode = permissions::apply_umask(requested_mode, creds.umask);
     let mut mirrored = false;
@@ -1174,6 +1176,9 @@ pub fn create_file_mode_as(
             return Err(storage_error("file table full"));
         }
         if let Some(relative) = mount_relative(&state, path) {
+            if content.len() > FILE_CONTENT_MAX {
+                return Err(storage_error("file content exceeds 262144 bytes"));
+            }
             fs_mount::create_file(&relative, creds.uid, creds.gid, mode).map_err(storage_error)?;
             if !content.is_empty() {
                 fs_mount::write_file(&relative, content).map_err(storage_error)?;
@@ -1262,8 +1267,8 @@ pub fn write_file_as(
     content: &[u8],
     creds: Credentials,
 ) -> Result<Entry, VfsError> {
-    if content.len() > FILE_CONTENT_MAX {
-        return Err(storage_error("file content exceeds 262144 bytes"));
+    if content.len() > RAM_FILE_MAX {
+        return Err(storage_error("file content exceeds 16777216 bytes"));
     }
     let mut mirrored = false;
     let stamp = now_seconds();
@@ -1290,6 +1295,9 @@ pub fn write_file_as(
         )
         .map_err(|_| VfsError::permission_denied())?;
         if let Some(relative) = mount_relative(&state, path) {
+            if content.len() > FILE_CONTENT_MAX {
+                return Err(storage_error("file content exceeds 262144 bytes"));
+            }
             fs_mount::write_file(&relative, content).map_err(storage_error)?;
             state.nodes[index].content.clear();
             state.nodes[index].size = content.len();
@@ -1352,11 +1360,21 @@ pub fn write_at_as(
     data: &[u8],
     creds: Credentials,
 ) -> Result<usize, VfsError> {
+    write_at_impl(path, offset, data, creds, true)
+}
+
+fn write_at_impl(
+    path: &str,
+    offset: usize,
+    data: &[u8],
+    creds: Credentials,
+    persist: bool,
+) -> Result<usize, VfsError> {
     let end = offset
         .checked_add(data.len())
-        .ok_or_else(|| storage_error("file content exceeds 262144 bytes"))?;
-    if end > FILE_CONTENT_MAX {
-        return Err(storage_error("file content exceeds 262144 bytes"));
+        .ok_or_else(|| storage_error("file content exceeds 16777216 bytes"))?;
+    if end > RAM_FILE_MAX {
+        return Err(storage_error("file content exceeds 16777216 bytes"));
     }
     let mut mirrored = false;
     let stamp = now_seconds();
@@ -1383,6 +1401,9 @@ pub fn write_at_as(
         )
         .map_err(|_| VfsError::permission_denied())?;
         if let Some(relative) = mount_relative(&state, path) {
+            if end > FILE_CONTENT_MAX {
+                return Err(storage_error("file content exceeds 262144 bytes"));
+            }
             fs_mount::write_at(&relative, offset, data).map_err(storage_error)?;
             let node = &mut state.nodes[index];
             node.size = node.size.max(end);
@@ -1404,7 +1425,7 @@ pub fn write_at_as(
         }
         Ok(data.len())
     };
-    if result.is_ok() && !mirrored {
+    if result.is_ok() && persist && !mirrored {
         let _ = persist_files();
     }
     result
@@ -1418,8 +1439,8 @@ pub fn truncate(path: &str, length: usize, uid: u32, gid: u32) -> Result<(), &'s
 }
 
 pub fn truncate_as(path: &str, length: usize, creds: Credentials) -> Result<(), VfsError> {
-    if length > FILE_CONTENT_MAX {
-        return Err(storage_error("file content exceeds 262144 bytes"));
+    if length > RAM_FILE_MAX {
+        return Err(storage_error("file content exceeds 16777216 bytes"));
     }
     let mut mirrored = false;
     let stamp = now_seconds();
@@ -1446,6 +1467,9 @@ pub fn truncate_as(path: &str, length: usize, creds: Credentials) -> Result<(), 
         )
         .map_err(|_| VfsError::permission_denied())?;
         if let Some(relative) = mount_relative(&state, path) {
+            if length > FILE_CONTENT_MAX {
+                return Err(storage_error("file content exceeds 262144 bytes"));
+            }
             let mut content = fs_mount::read_file(&relative).map_err(storage_error)?;
             content.resize(length, 0);
             fs_mount::write_file(&relative, &content).map_err(storage_error)?;
@@ -1467,6 +1491,61 @@ pub fn truncate_as(path: &str, length: usize, creds: Credentials) -> Result<(), 
         let _ = persist_files();
     }
     result
+}
+
+/// Streaming file writer: appends chunks at the growing end of one file.
+/// RAM-backed files grow in place; the legacy store is flushed once at finish.
+pub struct FileWriter {
+    path: String,
+    creds: Credentials,
+    offset: usize,
+    mirrored: bool,
+}
+
+impl FileWriter {
+    /// Bytes written so far.
+    pub fn len(&self) -> usize {
+        self.offset
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.offset == 0
+    }
+
+    /// Append one chunk at the current end.
+    pub fn write(&mut self, data: &[u8]) -> Result<usize, VfsError> {
+        if data.is_empty() {
+            return Ok(0);
+        }
+        write_at_impl(&self.path, self.offset, data, self.creds, false)?;
+        self.offset += data.len();
+        Ok(data.len())
+    }
+
+    /// Flush RAM-backed metadata and return the final size.
+    pub fn finish(self) -> Result<usize, VfsError> {
+        if !self.mirrored {
+            let _ = persist_files();
+        }
+        Ok(self.offset)
+    }
+}
+
+/// Create or truncate `path` and open it for streamed writes as `creds`.
+pub fn open_writer_as(path: &str, creds: Credentials) -> Result<FileWriter, VfsError> {
+    if let Some(entry) = stat(path) {
+        if entry.is_dir {
+            return Err(VfsError::new(EINVAL, "not a regular file"));
+        }
+        truncate_as(path, 0, creds)?;
+    } else {
+        create_file_mode_as(path, b"", creds, 0o666)?;
+    }
+    let mirrored = {
+        let state = TREE.lock();
+        mount_relative(&state, path).is_some()
+    };
+    Ok(FileWriter { path: String::from(path), creds, offset: 0, mirrored })
 }
 
 /// True when `creds` may overwrite `path` through [`write_file`].

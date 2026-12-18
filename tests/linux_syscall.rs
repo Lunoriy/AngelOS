@@ -35,8 +35,8 @@ use linux_syscall::{
     PROT_EXEC, PROT_READ, PROT_WRITE, SEEK_CUR, SEEK_END, SEEK_SET, S_IFCHR, S_IFDIR, S_IFMT,
     S_IFREG, STAT_SIZE, SYS_ARCH_PRCTL, SYS_BRK, SYS_CLOCK_GETTIME, SYS_CLOSE, SYS_EXIT,
     SYS_EXIT_GROUP, SYS_FSTAT, SYS_GETDENTS64, SYS_GETPID, SYS_LSEEK, SYS_MKDIR, SYS_MMAP,
-    SYS_MPROTECT, SYS_MUNMAP, SYS_NANOSLEEP, SYS_NEWFSTATAT, SYS_OPEN, SYS_PREAD64, SYS_PWRITE64,
-    SYS_READ, SYS_UNLINK, SYS_WRITE,
+    SYS_ANGEL_HTTPS_GET, SYS_MPROTECT, SYS_MUNMAP, SYS_NANOSLEEP, SYS_NEWFSTATAT, SYS_OPEN,
+    SYS_PREAD64, SYS_PWRITE64, SYS_READ, SYS_UNLINK, SYS_WRITE,
 };
 
 /// The user window constants from `kernel/src/paging.rs`; the kernel passes its
@@ -88,6 +88,8 @@ struct Fake {
     mmap_next: u64,
     mmap_limit: u64,
     mappings: Vec<(u64, u64)>,
+    https_body: Vec<u8>,
+    https_url: Option<String>,
 }
 
 fn normalized(path: &str) -> String {
@@ -156,6 +158,8 @@ impl Fake {
             mmap_next: MMAP_BASE,
             mmap_limit: MMAP_BASE + 0x1_0000,
             mappings: Vec::new(),
+            https_body: Vec::new(),
+            https_url: None,
         }
     }
 
@@ -704,6 +708,18 @@ impl Services for Fake {
         self.pid
     }
 
+    fn https_get(&mut self, url: &str, address: u64, count: u64) -> Result<u64, i64> {
+        self.https_url = Some(url.to_string());
+        if self.https_body.len() as u64 > count {
+            return Err(EFBIG);
+        }
+        let body = self.https_body.clone();
+        if !body.is_empty() && !self.write_user_bytes(address, &body) {
+            return Err(EFAULT);
+        }
+        Ok(body.len() as u64)
+    }
+
     fn brk(&mut self, requested: u64) -> u64 {
         let old = self.brk;
         if requested == 0 || requested == old {
@@ -1081,6 +1097,55 @@ fn fd_table_maps_the_three_standard_descriptors_to_the_console() {
     fds.reset_console();
     assert_eq!(fds.kind(2), FdKind::ConsoleOut);
     assert_eq!(fds.kind(3), FdKind::Closed);
+}
+
+/// `angel_https_get(url, buf, cap)` copies the URL, fetches through the
+/// service with the same checks as shell wget, writes the body and returns its
+/// length. Bad pointers, oversize bodies and short URLs map to Linux errors.
+#[test]
+fn angel_https_get_copies_url_writes_body_and_validates_buffers() {
+    let mut fake = Fake::new();
+    fake.https_body = (0..2000u32).map(|index| (index % 251) as u8).collect();
+    let url = "https://example.com/page?q=1";
+    put_cstr(&mut fake, PATH_OFFSET, url);
+    let url_address = fake.address(PATH_OFFSET);
+    let buffer = fake.address(DATA_OFFSET);
+    assert_eq!(
+        fake.call(SYS_ANGEL_HTTPS_GET, [url_address, buffer, 2048, 0, 0, 0]),
+        Outcome::Return(2000)
+    );
+    assert_eq!(fake.https_url.as_deref(), Some(url));
+    assert_eq!(fake.memory(DATA_OFFSET, 2000), &fake.https_body[..]);
+
+    // A buffer smaller than the body fails with -EFBIG and writes nothing.
+    fake.write_memory(DATA_OFFSET, &[0xAA; 2048]);
+    assert_eq!(
+        fake.call(SYS_ANGEL_HTTPS_GET, [url_address, buffer, 100, 0, 0, 0]),
+        Outcome::Return(-EFBIG)
+    );
+    assert_eq!(fake.memory(DATA_OFFSET, 4), &[0xAA; 4]);
+
+    // Unwritable or unmapped buffers fail before the service is called.
+    fake.https_url = None;
+    assert_eq!(
+        fake.call(SYS_ANGEL_HTTPS_GET, [url_address, 0x1000, 2048, 0, 0, 0]),
+        Outcome::Return(-EFAULT)
+    );
+    assert_eq!(fake.https_url, None);
+    assert_eq!(
+        fake.call(SYS_ANGEL_HTTPS_GET, [0x1000, buffer, 2048, 0, 0, 0]),
+        Outcome::Return(-EFAULT)
+    );
+    // Zero capacity still validates the URL and asks the service.
+    assert_eq!(
+        fake.call(SYS_ANGEL_HTTPS_GET, [url_address, 0, 0, 0, 0, 0]),
+        Outcome::Return(-EFBIG)
+    );
+    // A neighbouring number stays unsupported.
+    assert_eq!(
+        fake.call(SYS_ANGEL_HTTPS_GET + 1, [url_address, buffer, 2048, 0, 0, 0]),
+        Outcome::Return(-ENOSYS)
+    );
 }
 
 include!("linux_syscall_extra.rs");

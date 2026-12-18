@@ -1,0 +1,86 @@
+angelos login: root
+Password: *******
+Welcome, root.
+
+  AngelData is unavailable. Setup cannot be saved and will be offered next boot.
+[ gfx ] output     1 output(s) online | canvas 1280x800
+
+
+
+                +#.                            #    .###+     +##+
+                #++                            #   .#.  .#   #.  ++
+               .# #    #.###    +##+#   +##.   #   #.    ++  #    .
+               +. #.   #+  +#  ++  ##  ++  #.  #   #     .#  ##.
+               #  ++   #    #  #   .#  #   .+  #   #      #   +##+
+              .#####   #    #  #    #  #####+  #   #     .#      #+
+              +.   #.  #    #  #   .#  #       #   #.    ++ ..   .#
+              #    ++  #    #  ++  ##  ++  #.  #   .#.  .#   #.  ++
+             .+     #  #    #   +##.#   +##.   #+   .###+    .###+
+                               #   .#
+                               ++  ++
+                                +##+
+AngelOS 0.1.0  |  x86-64  |  release  |  angel
+[init] pid=1
+[init] angel-init service supervisor
+[init] config     /etc/init.conf missing; using built-in default service
+[init] start attempt=1
+[init] child pid=2
+[svc] start attempt=1
+[svc] simulated failure
+
+Type help for commands or banner off to hide the welcome.
+[init] child exit=1
+[init] restart policy: starting next attempt
+[init] start attempt=2
+[init] child pid=2
+[svc] start attempt=2
+[svc] heartbeat
+
+  layout   US (Ctrl+Alt+L switches; layout [us|de])
+[svc] heartbeat
+
+[?]
+[svc] heartbeat
+
+[US] root@angelos:~# [dhcp] lease      10.0.2.15/24 gw 10.0.2.2 dns 10.0.2.3 | server 10.0.2.2 | lease 86400 s | mask option 1 | 7229 ms[svc] clean stop
+
+[init] child exit=0
+[init] restart policy: starting next attempt
+[init] start attempt=3
+[init] child pid=2
+[init] long-lived service started
+[svc] start attempt=3
+[svc] long-lived
+[init] status     source=builtin | service=running(pid=2,restarts=2)
+
+
+[US] root@angelos:~# wget https://example.com
+[wget] saved 577 bytes to index.html
+[0]
+[US] root@angelos:~# cat index.html
+[vfs] cat       index.html (577 bytes)
+<!doctype html><html lang=en><head><meta charset=utf-8><link rel=icon href=data:,><meta name=viewport content="width=device-width,initial-scale=1"><title>Example Domain</title><style>html{color-scheme:light dark;background:light-dark(#eee,#222)}body{font:16px/1.6 system-ui,sans-serif;max-width:26em;margin:auto;padding:25vh 2em 2em;text-align:center}</style></head><body><p>This domain is for use in documentation examples without needing permission. This is not a service; avoid relying on it for testing and monitoring purposes.</p><script src=/s.js></script></body></html>
+[?]
+[US] root@angelos:~# 
+[?]
+[US] root@angelos:~# wget https://example.com -O -
+<!doctype html><html lang=en><head><meta charset=utf-8><link rel=icon href=data:,><meta name=viewport content="width=device-width,initial-scale=1"><title>Example Domain</title><style>html{color-scheme:light dark;background:light-dark(#eee,#222)}body{font:16px/1.6 system-ui,sans-serif;max-width:26em;margin:auto;padding:25vh 2em 2em;text-align:center}</style></head><body><p>This domain is for use in documentation examples without needing permission. This is not a service; avoid relying on it for testing and monitoring purposes.</p><script src=/s.js></script></body></html>
+
+[wget] saved 577 bytes to stdout
+[0]
+[US] root@angelos:~# 
+[0]
+[US] root@angelos:~# wget https://raw.githubusercontent.com/rust-lang/rust/1.30.0/RELEASES.md -O big.txt
+[wget] 65536 bytes received
+[init] supervisor alive
+[wget] 131072 bytes received
+[wget] 196608 bytes received
+[wget] 262144 bytes received
+[wget] 327680 bytes received
+[wget] saved 360775 bytes to big.txt
+[0]
+[US] root@angelos:~# stat big.txt
+[vfs] stat      big.txt
+[vfs] name      big.txt
+[vfs] type      file
+[vfs] size      360775
