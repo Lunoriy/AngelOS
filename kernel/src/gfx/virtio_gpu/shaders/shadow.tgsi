@@ -1,0 +1,33 @@
+FRAG
+PROPERTY FS_COORD_ORIGIN LOWER_LEFT
+DCL IN[0], POSITION, LINEAR
+DCL OUT[0], COLOR
+DCL CONST[0..1]
+DCL TEMP[0..4]
+IMM[0] FLT32 {0.0, 0.5, 1.0, 255.0}
+IMM[1] FLT32 {0.00392156862745, 0.0009765625, 0.0, 0.0}
+FLR TEMP[0].xy, IN[0]
+MOV TEMP[0].zw, IMM[0].xxxx
+SGE TEMP[1].xy, TEMP[0], CONST[0]
+SLT TEMP[2].xy, TEMP[0], CONST[0].zwzw
+MUL TEMP[1].xy, TEMP[1], TEMP[2]
+MUL TEMP[1].x, TEMP[1].xxxx, TEMP[1].yyyy
+IF TEMP[1].xxxx
+  KILL
+ENDIF
+ADD TEMP[1].x, CONST[0].xxxx, -TEMP[0].xxxx
+ADD TEMP[1].y, CONST[1].xxxx, -TEMP[0].yyyy
+ADD TEMP[2].x, TEMP[0].xxxx, -CONST[0].zzzz
+ADD TEMP[2].y, TEMP[0].yyyy, -CONST[1].yyyy
+ADD TEMP[2].xy, TEMP[2], IMM[0].zzzz
+MAX TEMP[1].xy, TEMP[1], TEMP[2]
+MAX TEMP[1].x, TEMP[1].xxxx, TEMP[1].yyyy
+MAX TEMP[1].x, TEMP[1].xxxx, IMM[0].xxxx
+ADD TEMP[1].x, CONST[1].zzzz, -TEMP[1].xxxx
+MAX TEMP[1].x, TEMP[1].xxxx, IMM[0].xxxx
+MAD TEMP[1].x, TEMP[1].xxxx, CONST[1].wwww, IMM[1].yyyy
+FLR TEMP[1].x, TEMP[1].xxxx
+MOV TEMP[4], IMM[0].xxxx
+MUL OUT[0].xyz, TEMP[4], IMM[0].zzzz
+MUL OUT[0].w, TEMP[1].xxxx, IMM[1].xxxx
+END

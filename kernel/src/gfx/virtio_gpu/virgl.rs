@@ -10,8 +10,8 @@ use crate::gfx::{OpaqueRegion, Rect};
 const CONTEXT: u32 = 1;
 const CTX_CREATE: u32 = 0x0200;
 const CTX_ATTACH_RESOURCE: u32 = 0x0202;
-const TRANSFER_FROM_HOST_3D: u32 = 0x0206;
-const SUBMIT_3D: u32 = 0x0207;
+pub(super) const TRANSFER_FROM_HOST_3D: u32 = 0x0206;
+pub(super) const SUBMIT_3D: u32 = 0x0207;
 
 pub(super) struct Context {
     backing: Vec<u32>,
@@ -60,13 +60,17 @@ impl Context {
         })
     }
 
-    fn control(transport: &mut Transport, kind: u32, payload: &[u32]) -> Result<(), &'static str> {
+    pub(super) fn control(
+        transport: &mut Transport,
+        kind: u32,
+        payload: &[u32],
+    ) -> Result<(), &'static str> {
         transport
             .command(kind, CONTEXT, payload, protocol::HEADER_WORDS, protocol::OK)
             .map(|_| ())
     }
 
-    fn attach(transport: &mut Transport, id: u32) -> Result<(), &'static str> {
+    pub(super) fn attach(transport: &mut Transport, id: u32) -> Result<(), &'static str> {
         Self::control(transport, CTX_ATTACH_RESOURCE, &[id, 0])
     }
 
