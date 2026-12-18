@@ -94,6 +94,7 @@ struct State {
     tx_bytes: u64,
     tx_errors: u64,
     tx_timeouts: u64,
+    tx_pending: [bool; TX_COUNT],
 }
 
 static STATE: SpinLock<State> = SpinLock::new(State {
@@ -112,6 +113,7 @@ static STATE: SpinLock<State> = SpinLock::new(State {
     tx_bytes: 0,
     tx_errors: 0,
     tx_timeouts: 0,
+    tx_pending: [false; TX_COUNT],
 });
 
 #[derive(Clone, Copy)]
@@ -257,16 +259,10 @@ fn init_kind(device: &pci::Device, generation: Generation) -> Report {
         return report;
     }
     let bar = device.bars[0];
-    let command = match pci::config_read_u16(device, 0x04) {
-        Some(value) => value,
-        None => {
-            report.error = "PCI command register is not readable";
-            return report;
-        }
-    };
-    let wanted = command | 0x0002 | 0x0004; // memory space + bus master
-    if !pci::config_write_u16(device, 0x04, wanted) {
-        report.error = "PCI command register is not writable";
+    // Also supports the legacy 0xCF8/0xCFC PCI configuration path. Disable
+    // INTx while this driver owns the function in polling mode.
+    if pci::enable_polled_mmio(device).is_none() {
+        report.error = "PCI memory space or bus mastering could not be enabled";
         return report;
     }
     let bus = MmioBus::new(bar);
@@ -320,6 +316,7 @@ fn init_kind(device: &pci::Device, generation: Generation) -> Report {
         state.tx_bytes = 0;
         state.tx_errors = 0;
         state.tx_timeouts = 0;
+        state.tx_pending = [false; TX_COUNT];
     }
     report.ready = true;
     report.mac = mac;
@@ -370,6 +367,14 @@ pub fn transmit(frame: &[u8]) -> bool {
     let bar = state.bar;
     let index = state.tx_next;
     let next = (index + 1) % TX_COUNT;
+    if state.tx_pending[index] {
+        let status = unsafe { descriptor_u8(&tx_ring()[index], 12) };
+        if !ring::tx_complete(status) {
+            state.tx_errors += 1;
+            return false;
+        }
+        state.tx_pending[index] = false;
+    }
     {
         let buffer = &mut tx_pool()[index];
         buffer[..frame.len()].copy_from_slice(frame);
@@ -392,6 +397,7 @@ pub fn transmit(frame: &[u8]) -> bool {
     // descriptor that was just filled.
     MmioBus::new(bar).write32(ring::TDT, next as u32);
     state.tx_next = next;
+    state.tx_pending[index] = true;
 
     let deadline = super::now_ms().saturating_add(20);
     let mut spins = 0u32;
@@ -403,6 +409,7 @@ pub fn transmit(frame: &[u8]) -> bool {
             unsafe { descriptor_u8(&ring[index], 12) }
         };
         if ring::tx_complete(status) {
+            state.tx_pending[index] = false;
             state.tx_frames += 1;
             state.tx_bytes += frame.len() as u64;
             return true;
@@ -428,20 +435,17 @@ pub fn receive(out: &mut Packet) -> Option<usize> {
     let (status, length, errors) = {
         let ring = rx_ring();
         let descriptor = &ring[index];
-        // SAFETY: the device writes the status and length words by DMA; volatile
-        // reads take the live values, and the descriptor stays owned by the
-        // hardware until the status is cleared below.
-        unsafe {
-            (
-                descriptor_u8(descriptor, 12),
-                descriptor_u16(descriptor, 8),
-                descriptor_u8(descriptor, 13),
-            )
+        // The DD status is the ownership hand-off. Read length and errors
+        // only after observing it, so the CPU cannot use a stale DMA result.
+        let status = unsafe { descriptor_u8(descriptor, 12) };
+        if status & ring::RX_STATUS_DD == 0 {
+            return None;
         }
+        fence(Ordering::Acquire);
+        (status, unsafe { descriptor_u16(descriptor, 8) }, unsafe {
+            descriptor_u8(descriptor, 13)
+        })
     };
-    if status & ring::RX_STATUS_DD == 0 {
-        return None;
-    }
     let usable = ring::rx_usable(status, errors);
     // The device-supplied length is clamped to the buffer that was posted; it is
     // never trusted to index the arena.

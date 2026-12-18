@@ -13,7 +13,7 @@
 //!   (`EERD`), then to the fixed fallback address.
 //! - `RCTL.DTYP` stays zero (legacy descriptor type); the e1000e controller
 //!   would otherwise use 32-byte extended or packet-split descriptors.
-//! - Interrupts stay masked (`IMS = 0`) and `ICR` is acknowledged by a read.
+//! - Interrupts stay masked through `IMC` and `ICR` is acknowledged by a read.
 //! - The link wait is longer than for the e1000 path because a real PHY needs
 //!   more than the emulated one to finish auto-negotiation.
 
@@ -38,6 +38,7 @@ pub const EERD: u32 = 0x0014;
 pub const CTRL_EXT: u32 = 0x0018;
 pub const ICR: u32 = 0x00C0;
 pub const IMS: u32 = 0x00D0;
+pub const IMC: u32 = 0x00D8;
 pub const RCTL: u32 = 0x0100;
 pub const TCTL: u32 = 0x0400;
 pub const TIPG: u32 = 0x0410;
@@ -179,8 +180,13 @@ pub fn reset_controller(bus: &dyn RegisterBus, spins: u32) -> bool {
 /// Mask every interrupt source and acknowledge any pending cause. The stack is
 /// polled; nothing here installs a handler or uses MSI/MSI-X.
 pub fn mask_interrupts(bus: &dyn RegisterBus) {
-    let _ = bus.read32(ICR);
+    // IMS is a write-one-to-set register. Writing zero leaves firmware-enabled
+    // sources active, so clear all sources through IMC before reading ICR.
+    bus.write32(IMC, u32::MAX);
+    // Keep a zero IMS write for controllers that mirror the mask register in
+    // memory; IMC above is the operation that actually disables sources.
     bus.write32(IMS, 0);
+    let _ = bus.read32(ICR);
 }
 
 pub fn status_link_up(status: u32) -> bool {
