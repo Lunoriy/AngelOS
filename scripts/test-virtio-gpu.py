@@ -75,7 +75,7 @@ def run(args):
             drive = f"fat:rw:{esp}"
         monitor = work / "qmp"
         if args.virgl:
-            display = ["-display", "sdl,gl=on", "-full-screen", "-vga", "none",
+            display = ["-display", "sdl,gl=on", "-vga", "none",
                        "-device", "virtio-gpu-gl-pci"]
         elif args.fallback:
             display = ["-display", "none", "-vga", "std"]
@@ -138,19 +138,19 @@ def run(args):
                 send("clear")
                 mode, report = gpu_info()
                 if args.virgl:
-                    copies = r"VirGL context active \| clear readback OK \| (\d+) host copies"
-                    before = re.search(copies, report)
-                    if not before:
-                        raise RuntimeError("VirGL clear readback did not pass")
+                    scene = r"VirGL compositing active \| ([1-9]\d*) frames"
+                    before = re.search(scene, report)
+                    if not before or "RGB reference match" not in report:
+                        raise RuntimeError("VirGL compositing or its CPU reference check did not pass")
                     hmp("sendkey meta_l-pgdn")
                     time.sleep(0.6)
                     hmp("sendkey meta_l-pgup")
                     time.sleep(0.6)
                     send("clear")
                     mode, report = gpu_info()
-                    after = re.search(copies, report)
+                    after = re.search(scene, report)
                     if not after or int(after[1]) <= int(before[1]):
-                        raise RuntimeError("workspace switching did not blit the exposed wallpaper")
+                        raise RuntimeError("VirGL did not present another desktop frame")
                 if not args.fallback:
                     cursor = r"cursor plane active \| (\d+) updates"
                     before = re.search(cursor, report)

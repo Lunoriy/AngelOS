@@ -213,12 +213,12 @@ pub fn move_cursor(dx: i32, dy: i32) -> Option<(Rect, i64, i64)> {
         return None;
     }
     let damage = compositor.cursor_damage();
-    let composed = compositor.compose();
-    let on_screen = compositor.stats().presented_pixels > 0;
-    let presented = if composed > 0 && on_screen {
-        compositor.present()
+    let before = compositor.stats();
+    let (composed, presented) = if before.presented_pixels > 0 {
+        let presented = compositor.frame();
+        ((compositor.stats().composed_pixels - before.composed_pixels) as i64, presented)
     } else {
-        0
+        (compositor.compose(), 0)
     };
     Some((damage, composed, presented))
 }
@@ -389,6 +389,9 @@ pub fn pixel(x: i32, y: i32) -> Option<u32> {
     let target = compositor.target()?;
     if x < 0 || y < 0 || x >= compositor.width() || y >= compositor.height() {
         return None;
+    }
+    if let Some(rgb) = virtio_gpu::scene_pixel(target, x, y) {
+        return Some(rgb);
     }
     let address = target.base + (y as u64 * target.stride as u64 + x as u64) * 4;
     // SAFETY: the coordinates are inside the validated GOP surface.

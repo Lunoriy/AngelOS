@@ -51,6 +51,9 @@ pub fn start() -> bool {
     let mut desktop = Desktop { host, terminal: terminal_id, files,
         files_rect: None, files_dirty: true, power_armed: None };
     compositor.show_cursor(true);
+    if crate::gfx::virtio_gpu::has_virgl() {
+        compositor.set_scene_renderer(Some(crate::gfx::virtio_gpu::render_scene));
+    }
     desktop.refresh(compositor);
     *state() = Some(desktop);
     true
@@ -284,6 +287,7 @@ pub fn stop() {
     for app in desktop.host.apps() { compositor.remove_surface(app.surface); }
     desktop.host.ui.remove(compositor);
     compositor.show_cursor(false);
+    compositor.set_scene_renderer(None);
     compositor.invalidate_all();
     compositor.frame();
 }

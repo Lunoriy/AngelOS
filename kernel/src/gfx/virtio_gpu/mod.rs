@@ -1,5 +1,6 @@
 //! Polled virtio-gpu queues for the desktop scanout and pointer.
 
+mod draw;
 mod protocol;
 mod virgl;
 
@@ -10,7 +11,7 @@ use core::{fmt, ptr};
 use crate::{cpu, interrupts, paging, pci, sync::SpinLock};
 
 use self::protocol::{Display, DISPLAY_WORDS, HEADER_WORDS, OK, OK_DISPLAY_INFO};
-use super::{Framebuffer, OpaqueRegion, Rect};
+use super::{Framebuffer, GpuScene, OpaqueRegion, Rect};
 
 const GET_DISPLAY_INFO: u32 = 0x0100;
 const RESOURCE_CREATE_2D: u32 = 0x0101;
@@ -32,6 +33,7 @@ const FEATURES_OK: u8 = 8;
 const DEVICE_NEEDS_RESET: u8 = 64;
 
 const QUEUE_SIZE: u16 = 2;
+const REQUEST_WORDS: usize = 32768;
 const DESC_NEXT: u16 = 1;
 const DESC_WRITE: u16 = 2;
 const NO_INTERRUPT: u16 = 1;
@@ -70,7 +72,7 @@ struct QueueMemory {
     descriptors: [Descriptor; QUEUE_SIZE as usize],
     available: Available,
     used: Used,
-    request: [u32; HEADER_WORDS + 32],
+    request: [u32; HEADER_WORDS + REQUEST_WORDS],
     response: [u32; DISPLAY_WORDS],
 }
 
@@ -250,6 +252,9 @@ impl Queue {
         payload: &[u32],
         reply_words: usize,
     ) -> Result<[u32; DISPLAY_WORDS], &'static str> {
+        if payload.len() > REQUEST_WORDS || reply_words > DISPLAY_WORDS {
+            return Err("virtio command exceeds queue buffer");
+        }
         if self.broken {
             return Err("virtio queue stopped after timeout");
         }
@@ -393,6 +398,9 @@ struct Gpu {
     uploaded_pixels: u64,
     virgl: Option<virgl::Context>,
     virgl_error: Option<&'static str>,
+    renderer: Option<draw::Renderer>,
+    scene_error: Option<&'static str>,
+    scene_on_scanout: bool,
     error: Option<&'static str>,
 }
 
@@ -499,6 +507,34 @@ impl Gpu {
         } else {
             self.transfer(rect)?;
         }
+        self.scene_on_scanout = false;
+        self.flush_scanout(rect)
+    }
+
+    fn render_scene(&mut self, scene: GpuScene<'_>) -> Result<(), &'static str> {
+        if self.virgl.is_none()
+            || self.scene_error.is_some()
+            || self.error.is_some()
+            || scene.target_base != self.pixels.as_ptr() as u64
+            || scene.bounds
+                != Rect::new(0, 0, self.display.width as i32, self.display.height as i32)
+        {
+            return Err("VirGL scanout unavailable for this scene");
+        }
+        if self.renderer.is_none() {
+            self.renderer = Some(draw::Renderer::start(&mut self.transport, self.display)?);
+        }
+        let renderer = self
+            .renderer
+            .as_mut()
+            .ok_or("VirGL scene not initialized")?;
+        let damage = renderer.frame(&mut self.transport, scene, &mut self.pixels)?;
+        self.flush_scanout(damage)?;
+        self.scene_on_scanout = true;
+        Ok(())
+    }
+
+    fn flush_scanout(&mut self, rect: Rect) -> Result<(), &'static str> {
         if !self.scanout_set {
             self.transport
                 .control(SET_SCANOUT, &self.display.set_scanout())?;
@@ -634,6 +670,9 @@ fn open(device: &pci::Device) -> Result<Gpu, &'static str> {
             uploaded_pixels: 0,
             virgl,
             virgl_error,
+            renderer: None,
+            scene_error: None,
+            scene_on_scanout: false,
             error: None,
         }),
         Err(error) => {
@@ -699,6 +738,44 @@ pub fn set_cursor(position: Option<(u32, u32)>) -> bool {
     with_gpu(|slot| slot.as_mut().is_some_and(|gpu| gpu.set_cursor(position)))
 }
 
+pub fn render_scene(scene: GpuScene<'_>) -> bool {
+    with_gpu(|slot| {
+        let Some(gpu) = slot.as_mut() else {
+            return false;
+        };
+        if let Err(error) = gpu.render_scene(scene) {
+            if gpu.scene_error.is_none() {
+                gpu.scene_error = Some(error);
+            }
+            return false;
+        }
+        true
+    })
+}
+
+/// Diagnostic readback. Normal frame presents leave their pixels on the host.
+pub fn scene_pixel(target: Framebuffer, x: i32, y: i32) -> Option<u32> {
+    with_gpu(|slot| {
+        let gpu = slot.as_mut()?;
+        if !gpu.scene_on_scanout || target.base != gpu.pixels.as_ptr() as u64 {
+            return None;
+        }
+        let index = y as usize * gpu.display.width as usize + x as usize;
+        virgl::Context::control(
+            &mut gpu.transport,
+            virgl::TRANSFER_FROM_HOST_3D,
+            &draw::transfer(
+                protocol::SCANOUT_RESOURCE,
+                Rect::new(x, y, 1, 1),
+                index as u64 * 4,
+                gpu.display.width * 4,
+            ),
+        )
+        .ok()?;
+        Some(unsafe { ptr::read_volatile(gpu.pixels.as_ptr().add(index)) } & 0x00ff_ffff)
+    })
+}
+
 pub fn flush(rect: Rect, opaque: Option<OpaqueRegion<'_>>) {
     with_gpu(|slot| {
         let Some(gpu) = slot.as_mut() else {
@@ -739,6 +816,15 @@ pub fn info(sink: &mut dyn fmt::Write) -> fmt::Result {
     if !found {
         writeln!(sink, "[ gpu ] no PCI display controller found")?;
     }
+    let scene = with_gpu(|slot| {
+        slot.as_ref().map(|gpu| {
+            (
+                gpu.renderer.as_ref().map(|renderer| renderer.stats),
+                gpu.scene_error,
+                gpu.scene_on_scanout,
+            )
+        })
+    });
     let cpu_frame = super::platform::compositor().map(|compositor| compositor.stats());
     let report = with_gpu(|slot| {
         slot.as_ref().map(|gpu| {
@@ -824,6 +910,46 @@ pub fn info(sink: &mut dyn fmt::Write) -> fmt::Result {
             }
         } else if let Some(reason) = virgl_error {
             writeln!(sink, "[ gpu ] VirGL clear probe failed | {}", reason)?;
+        }
+        if let Some((stats, error, active)) = scene {
+            if let Some(error) = error {
+                writeln!(sink, "[ gpu ] VirGL scene fallback | {}", error)?;
+            }
+            if let Some(stats) = stats {
+                if stats.frames != 0 {
+                    let hz = cpu::info().tsc_hz.max(1);
+                    let us = |cycles: u64| (u128::from(cycles) * 1_000_000 / u128::from(hz)) as u64;
+                    let state = if active { "active" } else { "ready" };
+                    writeln!(sink, "[ gpu ] VirGL compositing {} | {} frames | {} layers | {} texture uploads | {} uploaded px | {} blurred px",
+                        state, stats.frames, stats.layers, stats.uploads, stats.uploaded_pixels, stats.blurred_pixels)?;
+                    if stats.mismatches == 0 {
+                        writeln!(
+                            sink,
+                            "[ gpu ] RGB reference match | max channel delta {}/255 | same frame CPU {} us | VirGL {} us",
+                            stats.max_delta,
+                            us(stats.cpu_reference),
+                            us(stats.gpu_reference)
+                        )?;
+                    } else if let Some((index, gpu, cpu, count)) = stats.mismatch {
+                        writeln!(
+                            sink,
+                            "[ gpu ] scene mismatch at {},{} | GPU {:08x} CPU {:08x} | {} px over 1/255 | max delta {}/255",
+                            index % display.width as usize,
+                            index / display.width as usize,
+                            gpu,
+                            cpu,
+                            count,
+                            stats.max_delta
+                        )?;
+                    }
+                    writeln!(
+                        sink,
+                        "[ gpu ] last VirGL frame {} us | command submit and wait {} us",
+                        us(stats.gpu_last),
+                        us(stats.submit_last)
+                    )?;
+                }
+            }
         }
         Ok(())
     } else {

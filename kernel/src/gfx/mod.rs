@@ -97,6 +97,9 @@ pub fn cycles_to_us(cycles: u64) -> u64 {
 
 mod geometry;
 mod scanout;
+mod scene;
+pub use scene::GpuScene;
+use scene::RenderScene;
 use scanout::{CursorPlane, ScanoutFlush};
 pub use scanout::OpaqueRegion;
 pub use geometry::*;
@@ -134,6 +137,8 @@ pub struct Surface {
     last_rect: Rect,
     /// Rectangle changed since the last frame, in surface space.
     pending: Rect,
+    texture_revision: u64,
+    texture_damage: Rect,
 }
 
 impl Surface {
@@ -162,6 +167,8 @@ impl Surface {
             shadow: false,
             last_rect: Rect::EMPTY,
             pending: Rect::EMPTY,
+            texture_revision: 0,
+            texture_damage: Rect::EMPTY,
         })
     }
 
@@ -450,6 +457,8 @@ pub struct Compositor {
     cursor_plane: Option<CursorPlane>,
     cursor_on_plane: bool,
     opaque_backdrop: Option<(u32, u64)>,
+    render_scene: Option<RenderScene>,
+    gpu_frame: bool,
     stats: FrameStats,
 }
 
@@ -599,6 +608,8 @@ impl Compositor {
             cursor_plane: None,
             cursor_on_plane: false,
             opaque_backdrop: None,
+            render_scene: None,
+            gpu_frame: false,
             stats: FrameStats::default(),
         })
     }
@@ -862,6 +873,10 @@ impl Compositor {
         for index in 0..self.surfaces.len() {
             let surface = &mut self.surfaces[index];
             let current = surface.visible_rect();
+            if !surface.pending.is_empty() {
+                surface.texture_revision = surface.texture_revision.wrapping_add(1);
+                surface.texture_damage = surface.pending;
+            }
             if self.opaque_backdrop.is_some_and(|(id, _)| id == surface.id)
                 && (!surface.pending.is_empty() || current != surface.last_rect)
             {
@@ -897,7 +912,23 @@ impl Compositor {
     /// Returns the number of pixels composed, zero when nothing changed. The
     /// damage list is left in place for [`Compositor::present`].
     pub fn compose(&mut self) -> i64 {
-        let start = now_cycles();
+        let returning_from_gpu = core::mem::take(&mut self.gpu_frame);
+        if returning_from_gpu {
+            self.invalidate_all();
+        }
+        if !self.prepare_frame() {
+            return 0;
+        }
+        let composed = self.render_cpu();
+        if returning_from_gpu {
+            self.repaint.clear();
+            self.repaint.push(self.bounds());
+            return self.bounds().area();
+        }
+        composed
+    }
+
+    fn prepare_frame(&mut self) -> bool {
         self.damage.clear();
         self.repaint.clear();
         self.sync_cursor_plane();
@@ -906,7 +937,7 @@ impl Compositor {
             self.stats.idle_frames += 1;
             self.stats.compose_us_last = 0;
             self.stats.blur_us_last = 0;
-            return 0;
+            return false;
         }
         self.sort_surfaces();
 
@@ -924,6 +955,11 @@ impl Compositor {
             }
         }
 
+        true
+    }
+
+    fn render_cpu(&mut self) -> i64 {
+        let start = now_cycles();
         let mut rects = [Rect::EMPTY; MAX_DAMAGE];
         let count = self.damage.len();
         for index in 0..count {
@@ -934,8 +970,8 @@ impl Compositor {
         let mut blur_cycles = 0u64;
         let mut blur_pixels = 0i64;
         let stride = self.stride;
-        let halo: i32 = self.surfaces.iter().filter(|surface| surface.visible)
-            .map(|surface| surface.blur_radius + if surface.shadow { tokens::SHADOW_RADIUS + tokens::SHADOW_OFFSET_Y } else { 0 }).sum();
+        let halo = self.damage_halo();
+        let bounds = self.bounds();
         for rect in rects.iter().take(count) {
             if rect.is_empty() {
                 continue;
@@ -1033,6 +1069,9 @@ impl Compositor {
 
     /// Compose and present one frame. This is the only path to the display.
     pub fn frame(&mut self) -> i64 {
+        if let Some(pixels) = self.frame_on_gpu() {
+            return pixels;
+        }
         let composed = self.compose();
         if composed == 0 {
             return 0;
