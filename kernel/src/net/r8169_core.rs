@@ -216,18 +216,27 @@ pub struct RxOutcome {
 /// descriptor is still owned by the hardware. The status length includes the
 /// 4-byte FCS; it is removed from the returned length.
 pub fn parse_rx_descriptor(descriptor: &[u8; DESC_BYTES]) -> Option<RxOutcome> {
-    if descriptor_owned(descriptor) {
-        return None;
-    }
     let opts1 = u32::from_le_bytes([
         descriptor[0],
         descriptor[1],
         descriptor[2],
         descriptor[3],
     ]);
+    parse_rx_status(opts1)
+}
+
+/// Decode the single descriptor status word observed by the DMA reader.
+pub fn parse_rx_status(opts1: u32) -> Option<RxOutcome> {
+    if opts1 & DESC_OWN != 0 {
+        return None;
+    }
     let raw = (opts1 & RX_LENGTH_MASK) as usize;
     let errors = opts1 & RX_ERROR_MASK;
-    if errors != 0 || raw <= FCS_BYTES || raw - FCS_BYTES > FRAME_MAX {
+    if errors != 0
+        || opts1 & (DESC_FIRST_FRAG | DESC_LAST_FRAG) != (DESC_FIRST_FRAG | DESC_LAST_FRAG)
+        || raw <= FCS_BYTES
+        || raw - FCS_BYTES > FRAME_MAX
+    {
         return Some(RxOutcome {
             usable: false,
             length: 0,
@@ -284,16 +293,23 @@ pub fn init_sequence(
     reset_spins: u32,
 ) -> Result<[u8; 6], &'static str> {
     let chip_8125 = is_8125(device);
-    unlock_config(bus);
-    mask_interrupts(bus, chip_8125);
     if !reset_controller(bus, reset_spins) {
         return Err("controller reset did not complete");
     }
+    mask_interrupts(bus, chip_8125);
+    unlock_config(bus);
     if !program_rings(bus, rx_base, tx_base) {
+        lock_config(bus);
         return Err("descriptor ring is not 256-byte aligned");
     }
     let mac = read_mac(bus);
     lock_config(bus);
+    if mac == nic::FALLBACK_MAC {
+        // Realtek filters incoming unicast through the MAC registers. A
+        // synthetic fallback address that was never installed there cannot
+        // receive replies, so do not report this controller as ready.
+        return Err("controller MAC address is unavailable");
+    }
     start(bus);
     Ok(mac)
 }

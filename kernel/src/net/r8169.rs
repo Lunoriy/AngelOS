@@ -5,6 +5,8 @@
 //! MAC read, ChipCmd reset, TxPoll doorbell, RxConfig/TxConfig setup and the
 //! 16-byte descriptors with options first and buffer address last. This file
 //! owns the fixed BSS descriptor/buffer arena, the MMIO map and the state lock.
+//! RTL8168/8111 PCIe functions commonly expose legacy port I/O in BAR0 and
+//! their register window in BAR2, so the MMIO BAR is selected explicitly.
 //!
 //! The driver was written from the r8169 register definitions in the Linux
 //! kernel and tested on the host with a fake register bus. QEMU 7.2 has no
@@ -31,6 +33,16 @@ pub const FRAME_MAX: usize = rtl::FRAME_MAX;
 pub const FALLBACK_MAC: Mac = nic::FALLBACK_MAC;
 /// Bounded reset loop; the fake device in host tests clears the bit at once.
 const RESET_SPINS: u32 = 4_000_000;
+
+fn memory_bar(device: &pci::Device) -> Option<u64> {
+    // RTL8168/8111 usually places its register window in BAR2. Older r8169
+    // variants may instead expose it in BAR1 or BAR0.
+    [2, 1, 0]
+        .into_iter()
+        .find_map(|index| {
+            (device.bars[index] != 0 && !device.bar_io[index]).then_some(device.bars[index])
+        })
+}
 
 #[repr(align(4096))]
 struct RxRing([[u8; rtl::DESC_BYTES]; RX_COUNT]);
@@ -182,32 +194,27 @@ pub fn init(device: &pci::Device) -> Report {
         function: device.function,
         vendor: device.vendor,
         device_id: device.device_id,
-        bar: device.bars[0],
+        bar: memory_bar(device).unwrap_or(0),
         mac: [0; 6],
         link: false,
         rx_ring: RX_COUNT,
         tx_ring: TX_COUNT,
         error: "",
     };
-    if device.bars[0] == 0 || device.bar_io[0] {
-        report.error = "BAR0 is not a memory BAR";
+    if rtl::is_8125(device.device_id) {
+        report.error = "RTL8125-family controller needs a separate driver";
         return report;
     }
-    if !paging::map_mmio(device.bars[0], MMIO_BYTES) {
-        report.error = "BAR0 could not be mapped uncached";
+    let Some(bar) = memory_bar(device) else {
+        report.error = "no usable MMIO BAR";
         return report;
-    }
-    let bar = device.bars[0];
-    let command = match pci::config_read_u16(device, 0x04) {
-        Some(value) => value,
-        None => {
-            report.error = "PCI command register is not readable";
-            return report;
-        }
     };
-    let wanted = command | 0x0002 | 0x0004; // memory space + bus master
-    if !pci::config_write_u16(device, 0x04, wanted) {
-        report.error = "PCI command register is not writable";
+    if !paging::map_mmio(bar, MMIO_BYTES) {
+        report.error = "MMIO BAR could not be mapped uncached";
+        return report;
+    }
+    if pci::enable_polled_mmio(device).is_none() {
+        report.error = "PCI memory space or bus mastering could not be enabled";
         return report;
     }
     let bus = MmioBus::new(bar);
@@ -292,20 +299,33 @@ pub fn transmit(frame: &[u8]) -> bool {
     let bar = state.bar;
     let index = state.tx_next;
     let next = (index + 1) % TX_COUNT;
+    // A previous timed-out send may still be in flight. Never overwrite its
+    // buffer until the device has released this descriptor.
+    if unsafe { descriptor_u32(&tx_ring()[index], 0) } & rtl::DESC_OWN != 0 {
+        state.tx_errors += 1;
+        return false;
+    }
     {
         let buffer = &mut tx_pool()[index];
         buffer[..frame.len()].copy_from_slice(frame);
         let ring = tx_ring();
         let descriptor = &mut ring[index];
         let address = buffer.as_ptr() as u64;
+        let mut built = [0u8; rtl::DESC_BYTES];
         if !rtl::prepare_tx_descriptor(
-            descriptor,
+            &mut built,
             address,
             frame.len(),
             index == TX_COUNT - 1,
         ) {
             return false;
         }
+        // Publish the address and opts2 before transferring ownership. The
+        // NIC can prefetch a ring slot even before the TxPoll doorbell.
+        descriptor[4..16].copy_from_slice(&built[4..16]);
+        fence(Ordering::Release);
+        let opts1 = u32::from_le_bytes([built[0], built[1], built[2], built[3]]);
+        unsafe { set_descriptor_u32(descriptor, 0, opts1) };
     }
     fence(Ordering::SeqCst);
     let bus = MmioBus::new(bar);
@@ -343,17 +363,17 @@ pub fn receive(out: &mut Packet) -> Option<usize> {
         return None;
     }
     let index = state.rx_next;
-    let (owned, outcome) = {
+    let outcome = {
         let ring = rx_ring();
         let descriptor = &ring[index];
         // SAFETY: the NIC writes the descriptor by DMA; the volatile read sees
         // the cleared ownership bit.
         let opts1 = unsafe { descriptor_u32(descriptor, 0) };
-        (opts1 & rtl::DESC_OWN != 0, rtl::parse_rx_descriptor(descriptor))
+        if opts1 & rtl::DESC_OWN == 0 {
+            fence(Ordering::Acquire);
+        }
+        rtl::parse_rx_status(opts1)
     };
-    if owned {
-        return None;
-    }
     let Some(outcome) = outcome else {
         return None;
     };

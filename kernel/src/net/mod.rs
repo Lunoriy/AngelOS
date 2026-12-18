@@ -1,4 +1,4 @@
-//! ANGEL NET — Ethernet, ARP, IPv4 and ICMP echo over one Intel e1000.
+//! ANGEL NET — Ethernet, ARP, IPv4 and ICMP echo over one PCI Ethernet NIC.
 //!
 //! Scope of this slice: find a NIC during PCI enumeration, bring it up, and
 //! speak Ethernet/ARP/IPv4/ICMP echo, UDP and DNS. UDP also carries the DHCP
@@ -214,65 +214,67 @@ pub fn init() -> Report {
         config,
         error: "",
     };
-    let mut selected = None;
     for index in 0..crate::pci::MAX_DEVICES {
         let Some(device) = crate::pci::device(index) else {
             break;
         };
-        if let Some(entry) = nic::select(
+        let Some(entry) = nic::select(
             device.vendor,
             device.device_id,
             device.class,
             device.subclass,
-        ) {
-            selected = Some((device, entry));
-            break;
+        ) else {
+            continue;
+        };
+        // A machine can have several supported adapters. Keep trying when
+        // firmware left one without a usable MMIO BAR or reset capability.
+        report.found = true;
+        report.bus = device.bus;
+        report.device = device.device;
+        report.function = device.function;
+        report.vendor = device.vendor;
+        report.device_id = device.device_id;
+        report.driver = entry.driver.name();
+        report.model = entry.name;
+        match entry.driver {
+            nic::DriverKind::E1000 => {
+                let found = e1000::init(&device);
+                report.ready = found.ready;
+                report.bar = found.bar;
+                report.mac = found.mac;
+                report.link = found.link;
+                report.rx_count = found.rx_ring;
+                report.tx_count = found.tx_ring;
+                report.error = found.error;
+            }
+            nic::DriverKind::E1000E => {
+                let found = e1000::init_e1000e(&device);
+                report.ready = found.ready;
+                report.bar = found.bar;
+                report.mac = found.mac;
+                report.link = found.link;
+                report.rx_count = found.rx_ring;
+                report.tx_count = found.tx_ring;
+                report.error = found.error;
+            }
+            nic::DriverKind::R8169 => {
+                let found = r8169::init(&device);
+                report.ready = found.ready;
+                report.bar = found.bar;
+                report.mac = found.mac;
+                report.link = found.link;
+                report.rx_count = found.rx_ring;
+                report.tx_count = found.tx_ring;
+                report.error = found.error;
+            }
+        }
+        if report.ready {
+            *ACTIVE.lock() = Some(entry.driver);
+            return report;
         }
     }
-    let Some((device, entry)) = selected else {
+    if !report.found {
         report.error = "no supported NIC (Intel e1000/e1000e, Realtek r8169) in the PCI table";
-        return report;
-    };
-    report.found = true;
-    report.bus = device.bus;
-    report.device = device.device;
-    report.function = device.function;
-    report.vendor = device.vendor;
-    report.device_id = device.device_id;
-    report.driver = entry.driver.name();
-    report.model = entry.name;
-    report.bar = device.bars[0];
-    match entry.driver {
-        nic::DriverKind::E1000 => {
-            let found = e1000::init(&device);
-            report.ready = found.ready;
-            report.mac = found.mac;
-            report.link = found.link;
-            report.rx_count = found.rx_ring;
-            report.tx_count = found.tx_ring;
-            report.error = found.error;
-        }
-        nic::DriverKind::E1000E => {
-            let found = e1000::init_e1000e(&device);
-            report.ready = found.ready;
-            report.mac = found.mac;
-            report.link = found.link;
-            report.rx_count = found.rx_ring;
-            report.tx_count = found.tx_ring;
-            report.error = found.error;
-        }
-        nic::DriverKind::R8169 => {
-            let found = r8169::init(&device);
-            report.ready = found.ready;
-            report.mac = found.mac;
-            report.link = found.link;
-            report.rx_count = found.rx_ring;
-            report.tx_count = found.tx_ring;
-            report.error = found.error;
-        }
-    }
-    if report.ready {
-        *ACTIVE.lock() = Some(entry.driver);
     }
     report
 }
