@@ -90,6 +90,35 @@ fn version_2_image_mounts_with_owner_root_and_default_modes() {
 }
 
 #[test]
+fn large_file_keeps_mode_owner_and_chmod_chown() {
+    let mut disk = angelfs::ramdisk::RamDisk::new(4096u64 * 8);
+    Volume::format(&mut disk, 4096).expect("format large volume");
+    let mut volume = Volume::mount(disk).expect("mount");
+    volume.mkdir("/data", 1000, 100, 0o750).expect("mkdir");
+    volume
+        .create_file("/data/big", 1000, 100, 0o640)
+        .expect("create large file");
+    let payload: Vec<u8> = (0..1024 * 1024 + 321)
+        .map(|index| (index % 233) as u8)
+        .collect();
+    volume.write_file("/data/big", &payload).expect("write 1 MiB");
+    let info = volume.stat("/data/big").expect("stat large file");
+    assert_eq!(info.size as usize, payload.len());
+    assert_eq!((info.uid, info.gid, info.mode), (1000, 100, 0o640));
+
+    volume.chmod("/data/big", 0o600).expect("chmod large file");
+    volume
+        .chown("/data/big", Some(2000), Some(200))
+        .expect("chown large file");
+    volume.sync().expect("sync");
+    let mut reopened = Volume::mount(volume.into_device()).expect("remount");
+    let info = reopened.stat("/data/big").expect("stat after remount");
+    assert_eq!((info.uid, info.gid, info.mode), (2000, 200, 0o600));
+    assert_eq!(reopened.read_file("/data/big").unwrap(), payload);
+    assert!(reopened.check().clean());
+}
+
+#[test]
 fn version_1_image_mounts_with_owner_root_and_default_modes() {
     let disk = fresh_ram_disk_v1();
     let mut volume = Volume::mount(disk).expect("mount v1");

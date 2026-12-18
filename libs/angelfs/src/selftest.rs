@@ -115,7 +115,9 @@ pub fn run_files(tally: &mut Tally) {
             .unwrap_or(false),
     );
 
-    let large = vec![0xA5u8; 12 * BLOCK_SIZE + 37];
+    // Larger than the old 256 KiB format limit; this needs the version 4
+    // single-indirect block map (66 data blocks plus the indirect block).
+    let large = vec![0xA5u8; 65 * BLOCK_SIZE + 37];
     tally.check(volume.create_file("/large", 0, 0, 0o644).is_ok());
     tally.check(volume.write_file("/large", &large).is_ok());
     tally.check(
@@ -124,10 +126,13 @@ pub fn run_files(tally: &mut Tally) {
             .map(|data| data == large)
             .unwrap_or(false),
     );
+    tally.check(volume.truncate("/large", MAX_FILE_BYTES + 1).is_err());
+    tally.check(volume.write_at("/large", MAX_FILE_BYTES, b"x").is_err());
     tally.check(
         volume
-            .write_file("/large", &vec![0u8; MAX_FILE_BYTES + 1])
-            .is_err(),
+            .read_file("/large")
+            .map(|data| data == large)
+            .unwrap_or(false),
     );
     tally.check(volume.check().clean());
 

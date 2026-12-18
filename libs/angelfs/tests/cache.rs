@@ -4,7 +4,7 @@
 mod common;
 
 use angelfs::ramdisk::RamDisk;
-use angelfs::{BlockDevice, Error, Volume, BLOCK_SIZE, MAX_FILE_BYTES, PAGE_CACHE_PAGES};
+use angelfs::{BlockDevice, Error, Volume, BLOCK_SIZE, PAGE_CACHE_PAGES};
 use common::{fresh_ram_disk, TEST_BLOCKS};
 
 struct CountingDisk {
@@ -83,7 +83,7 @@ fn cache_evicts_least_recently_used_pages() {
     let disk = fresh_ram_disk();
     let mut volume = Volume::mount(disk).expect("mount");
     volume.create_file("/big", 0, 0, 0o644).expect("create big");
-    let big = payload(MAX_FILE_BYTES / BLOCK_SIZE);
+    let big = payload(PAGE_CACHE_PAGES);
     volume.write_file("/big", &big).expect("write big");
     volume.sync().expect("sync big");
     assert_eq!(volume.cache_stats().pages_used, PAGE_CACHE_PAGES);
@@ -125,7 +125,7 @@ fn dirty_eviction_writes_back_pages() {
     let disk = fresh_ram_disk();
     let mut volume = Volume::mount(disk).expect("mount");
     volume.create_file("/a", 0, 0, 0o644).expect("create a");
-    let a = payload(MAX_FILE_BYTES / BLOCK_SIZE);
+    let a = payload(PAGE_CACHE_PAGES);
     volume.write_file("/a", &a).expect("write a");
     assert_eq!(volume.cache_stats().dirty_pages, PAGE_CACHE_PAGES);
     assert_eq!(volume.cache_stats().writebacks, 0);

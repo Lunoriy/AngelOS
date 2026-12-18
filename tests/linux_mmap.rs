@@ -910,3 +910,42 @@ fn syscall_dispatch_mprotect_munmap_and_msync() {
     assert_eq!(fake.mprotect_calls.len(), 1);
     assert_eq!(fake.munmap_calls.len(), 1);
 }
+
+#[test]
+fn large_file_mapping_faults_pages_past_256_kib() {
+    let mut memory = FakeMemory::new();
+    let size = 1024 * 1024 + 123usize;
+    let data: Vec<u8> = (0..size).map(|index| (index % 251) as u8).collect();
+    memory.add_file("/large", &data);
+    let mut table = MmapTable::new();
+    let start = 0x9000_0000u64;
+    let mapped = ((size as u64 + PAGE_SIZE - 1) / PAGE_SIZE) * PAGE_SIZE;
+    let end = start + mapped;
+    table
+        .add_file(
+            start,
+            end,
+            PROT_READ,
+            backing("/large", size as u64, false, true, false, 0),
+        )
+        .unwrap();
+    assert_eq!(memory.allocs, 0, "a large mapping is still lazy");
+
+    let offset = 300 * 1024u64;
+    assert!(table.fault(&mut memory, start + offset + 5, false, false));
+    let page = memory.read_user(start + offset, 64);
+    assert_eq!(
+        &page[..],
+        &data[offset as usize..offset as usize + 64],
+        "page beyond the old 256 KiB limit comes from the file"
+    );
+
+    let last = end - PAGE_SIZE;
+    assert!(table.fault(&mut memory, last, false, false));
+    let page = memory.read_user(last, PAGE_SIZE as usize);
+    let remaining = size - (last - start) as usize;
+    assert_eq!(&page[..remaining], &data[last as usize - start as usize..]);
+    assert!(page[remaining..].iter().all(|byte| *byte == 0));
+    assert_eq!(table.munmap(&mut memory, start, end), Ok(()));
+    assert!(memory.frames.is_empty());
+}

@@ -7,6 +7,7 @@ use angelfs::ramdisk::RamDisk;
 use angelfs::{
     snapshot_base, Volume, BLOCK_SIZE, DATA_FIRST_BLOCK, DIR_BLOCKS, DIR_ENTRIES, Error,
     INODE_COUNT, MAX_FILE_BLOCKS, MAX_FILE_BYTES, NONE, V1_MAX_FILE_BYTES, VERSION_1,
+    VERSION_3, V3_MAX_FILE_BYTES,
 };
 use common::{read_block_bytes, read_inode, TEST_BLOCKS};
 
@@ -109,35 +110,161 @@ fn large_file_read_back_in_pieces() {
 }
 
 #[test]
-fn exact_limit_and_one_byte_over() {
+fn format_limit_is_large_and_oversize_requests_are_rejected() {
     let disk = disk_with_blocks(TEST_BLOCKS);
     let mut volume = Volume::mount(disk).expect("mount");
     assert_eq!(volume.max_file_bytes(), MAX_FILE_BYTES);
     assert_eq!(MAX_FILE_BYTES, MAX_FILE_BLOCKS * BLOCK_SIZE);
+    assert!(MAX_FILE_BYTES >= 128 * 1024 * 1024);
     volume.create_file("/limit", 0, 0, 0o644).expect("create");
 
-    let exact: Vec<u8> = (0..MAX_FILE_BYTES).map(|index| (index % 239) as u8).collect();
-    volume.write_file("/limit", &exact).expect("exact limit fits");
+    // A file past the old 256 KiB limit (65 blocks + 7 bytes) fits on the
+    // 1 MiB test volume.
+    let over_old: Vec<u8> = (0..65 * BLOCK_SIZE + 7)
+        .map(|index| (index % 239) as u8)
+        .collect();
+    volume.write_file("/limit", &over_old).expect("large file fits");
     assert_eq!(
         volume.stat("/limit").unwrap().size as usize,
-        MAX_FILE_BYTES
+        over_old.len()
     );
-    assert_eq!(volume.read_file("/limit").unwrap(), exact);
+    assert_eq!(volume.read_file("/limit").unwrap(), over_old);
     assert!(volume.check().clean());
 
-    let too_large = vec![0x55u8; MAX_FILE_BYTES + 1];
-    assert_eq!(
-        volume.write_file("/limit", &too_large),
-        Err(Error::TooLarge)
-    );
-    assert_eq!(volume.read_file("/limit").unwrap(), exact);
-    assert_eq!(volume.append_file("/limit", b"x"), Err(Error::TooLarge));
+    // The format limit is enforced without allocating a four-gigabyte buffer.
     assert_eq!(
         volume.write_at("/limit", MAX_FILE_BYTES, b"x"),
         Err(Error::TooLarge)
     );
-    assert_eq!(volume.read_file("/limit").unwrap(), exact);
+    assert_eq!(
+        volume.write_at("/limit", MAX_FILE_BYTES - 1, b"xy"),
+        Err(Error::TooLarge)
+    );
+    assert_eq!(
+        volume.truncate("/limit", MAX_FILE_BYTES + 1),
+        Err(Error::TooLarge)
+    );
+    assert_eq!(volume.read_file("/limit").unwrap(), over_old);
     assert!(volume.check().clean());
+}
+
+#[test]
+fn one_mebibyte_and_eight_mebibyte_files_write_read_grow_truncate() {
+    let blocks = 4096u32;
+    let disk = disk_with_blocks(blocks);
+    let mut volume = Volume::mount(disk).expect("mount");
+    let initial_free = volume.info().free_blocks;
+    let one_mib: Vec<u8> = (0..1024 * 1024)
+        .map(|index| ((index / BLOCK_SIZE + index % 251) % 256) as u8)
+        .collect();
+    volume.create_file("/one", 0, 0, 0o644).expect("create 1 MiB file");
+    volume.write_file("/one", &one_mib).expect("write 1 MiB");
+    assert_eq!(volume.read_file("/one").unwrap(), one_mib);
+    assert_eq!(volume.stat("/one").unwrap().size as usize, 1024 * 1024);
+    // 256 data blocks plus one single-indirect block.
+    assert_eq!(volume.info().free_blocks, initial_free - 257);
+    assert!(volume.check().clean());
+
+    let eight_mib: Vec<u8> = (0..8 * 1024 * 1024)
+        .map(|index| ((index / BLOCK_SIZE * 7 + index % 241) % 256) as u8)
+        .collect();
+    volume.create_file("/eight", 0, 0, 0o644).expect("create 8 MiB file");
+    volume.write_file("/eight", &eight_mib).expect("write 8 MiB");
+    assert_eq!(volume.read_file("/eight").unwrap(), eight_mib);
+    assert_eq!(volume.stat("/eight").unwrap().size as usize, 8 * 1024 * 1024);
+    // 2048 data blocks, one single-indirect, one double-indirect root and one
+    // second-level block.
+    assert_eq!(volume.info().free_blocks, initial_free - 257 - 2051);
+    assert!(volume.check().clean());
+
+    // Overwrite inside the double-indirect range and verify only that range.
+    let patch_offset = 4 * 1024 * 1024 + 123;
+    let patch: Vec<u8> = (0..500u32).map(|index| (index % 199) as u8).collect();
+    volume
+        .write_at("/eight", patch_offset, &patch)
+        .expect("write_at in double-indirect range");
+    assert_eq!(
+        &volume.read_file("/eight").unwrap()[patch_offset..patch_offset + patch.len()],
+        &patch[..]
+    );
+    let mut check_patch = vec![0u8; patch.len()];
+    assert_eq!(
+        volume
+            .read_at("/eight", patch_offset, &mut check_patch)
+            .expect("read_at"),
+        patch.len()
+    );
+    assert_eq!(check_patch, patch);
+    assert!(volume.check().clean());
+
+    // Append one byte past the 8 MiB mark (new data block + indirect blocks).
+    volume.append_file("/eight", b"Z").expect("append 1 byte");
+    assert_eq!(
+        volume.stat("/eight").unwrap().size as usize,
+        8 * 1024 * 1024 + 1
+    );
+    let mut tail = [0u8; 1];
+    assert_eq!(
+        volume
+            .read_at("/eight", 8 * 1024 * 1024, &mut tail)
+            .expect("read appended byte"),
+        1
+    );
+    assert_eq!(&tail, b"Z");
+    assert!(volume.check().clean());
+
+    // Shrink into the single-indirect range and grow again with zero fill.
+    let shrunk = 1024 * 1024 + 123;
+    volume.truncate("/eight", shrunk).expect("shrink 8 MiB file");
+    let data = volume.read_file("/eight").expect("read shrunk");
+    assert_eq!(data.len(), shrunk);
+    // The first 1 MiB of /eight matches its original pattern.
+    assert_eq!(&data[..1024 * 1024], &eight_mib[..1024 * 1024]);
+    assert!(volume.check().clean());
+
+    let grown = 2 * 1024 * 1024;
+    volume.truncate("/eight", grown).expect("grow again");
+    let data = volume.read_file("/eight").expect("read grown");
+    assert_eq!(data.len(), grown);
+    assert_eq!(&data[..shrunk], &eight_mib[..shrunk]);
+    assert!(data[shrunk..].iter().all(|byte| *byte == 0));
+    assert!(volume.check().clean());
+
+    volume.sync().expect("sync");
+    let disk = volume.into_device();
+    let mut reopened = Volume::mount(disk).expect("remount large files");
+    assert_eq!(reopened.read_file("/one").unwrap(), one_mib);
+    let data = reopened.read_file("/eight").expect("read after remount");
+    assert_eq!(data.len(), grown);
+    assert_eq!(&data[..shrunk], &eight_mib[..shrunk]);
+    reopened.unlink("/one").expect("unlink 1 MiB");
+    reopened.unlink("/eight").expect("unlink 8 MiB");
+    assert_eq!(reopened.info().free_blocks, initial_free);
+    assert!(reopened.check().clean());
+}
+
+#[test]
+fn version_3_image_mounts_and_upgrades_for_large_files() {
+    let mut disk = RamDisk::new(TEST_BLOCKS as u64 * 8);
+    Volume::format_at_version(&mut disk, TEST_BLOCKS, VERSION_3).expect("format v3");
+    let mut volume = Volume::mount(disk).expect("mount v3");
+    assert_eq!(volume.info().version, VERSION_3);
+    assert_eq!(volume.max_file_bytes(), V3_MAX_FILE_BYTES);
+    volume.mkdir("/old", 0, 0, 0o755).expect("mkdir v3");
+    volume.create_file("/old/data", 0, 0, 0o644).expect("create v3");
+    assert_eq!(volume.version(), angelfs::VERSION);
+    let payload: Vec<u8> = (0..65 * BLOCK_SIZE + 9)
+        .map(|index| (index % 211) as u8)
+        .collect();
+    volume.write_file("/old/data", &payload).expect("write large v3");
+    assert_eq!(volume.read_file("/old/data").unwrap(), payload);
+    assert!(volume.check().clean());
+    volume.sync().expect("sync v3 upgrade");
+    let disk = volume.into_device();
+    let mut reopened = Volume::mount(disk).expect("remount upgraded");
+    assert_eq!(reopened.version(), angelfs::VERSION);
+    assert_eq!(reopened.read_file("/old/data").unwrap(), payload);
+    assert!(reopened.check().clean());
 }
 
 #[test]

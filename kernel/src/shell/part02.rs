@@ -54,7 +54,7 @@ const COMMANDS: &[CommandHelp] = &[
     CommandHelp { name: "umask", argument: Some("[mode]"), description: "show or set the shell creation mask" },
     CommandHelp { name: "mkdir", argument: Some("<path>"), description: "create a directory with the current identity" },
     CommandHelp { name: "rmdir", argument: Some("<path>"), description: "remove an empty directory" },
-    CommandHelp { name: "write", argument: Some("<path> [text...]"), description: "create or overwrite a persistent VFS file (max 256 KiB)" },
+    CommandHelp { name: "write", argument: Some("<path> [text...]"), description: "create or overwrite a persistent VFS file (16 MiB in RAM, larger on AngelFS)" },
     CommandHelp { name: "cat", argument: Some("<path>"), description: "print a persistent VFS file" },
     CommandHelp { name: "browser", argument: None, description: "local browser (Ctrl+W closes a tab)" },
     CommandHelp { name: "wget", argument: Some("<https://url> [-O path|-]"), description: "stream a file over verified TLS 1.3 (-O - prints to stdout)" },

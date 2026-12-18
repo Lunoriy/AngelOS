@@ -23,8 +23,10 @@ fn vfs_error(error: &'static str) -> GitError {
         "not a directory" => GitError::NotADirectory,
         "not a regular file" | "target is a directory" => GitError::IsADirectory,
         "permission denied" => GitError::Io("permission denied"),
-        "file content exceeds 262144 bytes" | "file exceeds the size limit" => {
-            GitError::InvalidArgument("file is too large for AngelFS (256 KiB limit)")
+        "file content exceeds the AngelFS size limit"
+        | "file content exceeds 262144 bytes"
+        | "file exceeds the size limit" => {
+            GitError::InvalidArgument("file is too large for AngelFS")
         }
         other => GitError::Io(other),
     }

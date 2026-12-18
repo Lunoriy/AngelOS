@@ -22,9 +22,10 @@ use crate::sync::SpinLock;
 /// First sector of the AngelFS volume inside the `AngelData` partition. The
 /// legacy store owns the first 166 sectors.
 pub const VOLUME_OFFSET_SECTORS: u64 = 2048;
-/// Volume geometry in 4096-byte blocks (16 MiB). A smaller partition is
-/// truncated to what fits.
-pub const VOLUME_BLOCKS: u32 = 4096;
+/// Volume geometry in 4096-byte blocks: up to the AngelFS version 4 format
+/// limit (32736 blocks, about 127 MiB). A smaller partition is truncated to
+/// what fits.
+pub const VOLUME_BLOCKS: u32 = angelfs::MAX_BLOCKS;
 const SECTOR: usize = 512;
 
 /// Block device for the AngelFS partition, addressed from the volume start.

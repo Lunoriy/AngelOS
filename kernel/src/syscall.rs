@@ -381,7 +381,8 @@ fn vfs_errno(message: &'static str) -> i64 {
         "directory table full" | "file table full" | "VFS node table full" => {
             linux_syscall::ENOSPC
         }
-        "file content exceeds 262144 bytes"
+        "file content exceeds the AngelFS size limit"
+        | "file content exceeds 262144 bytes"
         | "file content exceeds 16777216 bytes" => linux_syscall::EFBIG,
         "directory contains the current working directory" => linux_syscall::EBUSY,
         _ => linux_syscall::EIO,

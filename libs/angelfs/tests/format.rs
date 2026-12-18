@@ -182,13 +182,16 @@ fn limits_are_enforced_and_reported() {
     let mut volume = Volume::mount(disk).expect("mount");
     volume.mkdir("/big", 0, 0, 0o755).expect("mkdir");
     volume.create_file("/big/data", 0, 0, 0o644).expect("create");
-    let too_large = vec![0u8; MAX_FILE_BYTES + 1];
-    assert!(volume.write_file("/big/data", &too_large).is_err());
-    let largest = vec![0x42u8; MAX_FILE_BYTES];
-    volume.write_file("/big/data", &largest).expect("64 blocks fit");
+    // Version 4 allows files past the old 256 KiB limit (64 blocks).
+    let largest = vec![0x42u8; 65 * BLOCK_SIZE + 17];
+    volume.write_file("/big/data", &largest).expect("version 4 large file fits");
     assert_eq!(volume.read_file("/big/data").unwrap(), largest);
-    assert_eq!(volume.stat("/big/data").unwrap().size as usize, MAX_FILE_BYTES);
+    assert_eq!(volume.stat("/big/data").unwrap().size as usize, largest.len());
     assert_eq!(MAX_FILE_BYTES, MAX_FILE_BLOCKS * BLOCK_SIZE);
+    assert!(MAX_FILE_BYTES >= 128 * 1024 * 1024);
+    assert!(volume.truncate("/big/data", MAX_FILE_BYTES + 1).is_err());
+    assert!(volume.write_at("/big/data", MAX_FILE_BYTES, b"x").is_err());
+    assert_eq!(volume.read_file("/big/data").unwrap(), largest);
 
     // The first directory block holds 63 entries; version 2 chains another
     // directory block instead of returning DirectoryFull.

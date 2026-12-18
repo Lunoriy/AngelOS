@@ -9,10 +9,15 @@ pub const SECTORS_PER_BLOCK: u64 = (BLOCK_SIZE / SECTOR_SIZE) as u64;
 pub const MAGIC: [u8; 8] = *b"ANGELFS\0";
 /// Metadata snapshot header magic.
 pub const META_MAGIC: [u8; 8] = *b"ANGELMD\0";
-/// On-disk format version written by [`Volume::format`]. Version 3 adds the
-/// permission fields (mode, owner uid, group gid) for files and directories,
-/// and the inode timestamps (created, modified, accessed).
-pub const VERSION: u32 = 3;
+/// On-disk format version written by [`Volume::format`]. Version 4 adds a
+/// double-indirect block pointer so a file can use far more than the old
+/// 64-block (256 KiB) limit. The geometry is the same as version 3, so a
+/// version 3 image upgrades on its next commit without moving data.
+pub const VERSION: u32 = 4;
+/// Version 3 added the permission fields (mode, owner uid, group gid) for
+/// files and directories and the inode timestamps. Version 3 images still
+/// mount and are upgraded to version 4 on their next write.
+pub const VERSION_3: u32 = 3;
 /// Version 2 kept the same geometry without the version 3 permission defaults
 /// or the inode timestamps.
 pub const VERSION_2: u32 = 2;
@@ -41,15 +46,27 @@ pub const DIR_NAME_MAX: usize = 56;
 /// Longest path component accepted by the API (matches the kernel VFS and the
 /// 56-byte on-disk field; fits a 38-character Git loose object name).
 pub const NAME_MAX: usize = 56;
-/// Direct block pointers per version 2 inode.
+/// Direct block pointers per version 2+ inode.
 pub const DIRECT_BLOCKS: usize = 8;
 /// Block pointers an indirect block can hold (its last four bytes are the CRC).
 pub const INDIRECT_POINTERS: usize = (BLOCK_SIZE - 4) / 4;
-/// Largest file in blocks that version 2 accepts.
-pub const MAX_FILE_BLOCKS: usize = 64;
-/// Largest file the version 2 format can hold: 64 blocks = 256 KiB.
-pub const MAX_FILE_BYTES: usize = MAX_FILE_BLOCKS * BLOCK_SIZE;
-/// Blocks per version 2 metadata snapshot: header, inodes, directories, bitmap.
+/// Largest file in blocks that version 2 and version 3 accept.
+pub const V3_MAX_FILE_BLOCKS: usize = 64;
+/// Largest file version 2 and version 3 can hold: 64 blocks = 256 KiB.
+pub const V3_MAX_FILE_BYTES: usize = V3_MAX_FILE_BLOCKS * BLOCK_SIZE;
+/// Largest file in blocks that version 4 accepts: direct, single-indirect
+/// and double-indirect (1023 x 1023) pointers.
+pub const V4_MAX_FILE_BLOCKS: usize =
+    DIRECT_BLOCKS + INDIRECT_POINTERS + INDIRECT_POINTERS * INDIRECT_POINTERS;
+/// Format limit of a version 4 file: 4,290,805,760 bytes (just under 4 GiB,
+/// bounded by the u32 size field). The practical limit on a volume is its
+/// free data blocks; a maximum 32736-block volume holds about 127 MiB.
+pub const V4_MAX_FILE_BYTES: usize = V4_MAX_FILE_BLOCKS * BLOCK_SIZE;
+/// Largest file the current format (version 4) can hold.
+pub const MAX_FILE_BLOCKS: usize = V4_MAX_FILE_BLOCKS;
+/// Largest file the current format can hold in bytes.
+pub const MAX_FILE_BYTES: usize = V4_MAX_FILE_BYTES;
+/// Blocks per version 2+ metadata snapshot: header, inodes, directories, bitmap.
 pub const META_BLOCKS: u32 = 1 + INODE_BLOCKS + DIR_BLOCKS as u32 + 1;
 /// Two snapshots, one per superblock slot.
 pub const SNAPSHOT_BLOCKS: u32 = META_BLOCKS * 2;
@@ -143,6 +160,7 @@ struct Geometry {
     max_file_blocks: usize,
     max_file_bytes: usize,
     directory_chains: bool,
+    double_indirect: bool,
 }
 
 const GEO_V1: Geometry = Geometry {
@@ -157,9 +175,15 @@ const GEO_V1: Geometry = Geometry {
     max_file_blocks: V1_MAX_FILE_BLOCKS,
     max_file_bytes: V1_MAX_FILE_BYTES,
     directory_chains: false,
+    double_indirect: false,
 };
 
 const fn modern_geometry(version: u32) -> Geometry {
+    let (max_file_blocks, max_file_bytes) = if version >= VERSION {
+        (V4_MAX_FILE_BLOCKS, V4_MAX_FILE_BYTES)
+    } else {
+        (V3_MAX_FILE_BLOCKS, V3_MAX_FILE_BYTES)
+    };
     Geometry {
         version,
         inode_blocks: INODE_BLOCKS,
@@ -169,20 +193,23 @@ const fn modern_geometry(version: u32) -> Geometry {
         data_first_block: DATA_FIRST_BLOCK,
         min_blocks: MIN_BLOCKS,
         direct_blocks: DIRECT_BLOCKS,
-        max_file_blocks: MAX_FILE_BLOCKS,
-        max_file_bytes: MAX_FILE_BYTES,
+        max_file_blocks,
+        max_file_bytes,
         directory_chains: true,
+        double_indirect: version >= VERSION,
     }
 }
 
 const GEO_V2: Geometry = modern_geometry(VERSION_2);
-const GEO_V3: Geometry = modern_geometry(VERSION);
+const GEO_V3: Geometry = modern_geometry(VERSION_3);
+const GEO_V4: Geometry = modern_geometry(VERSION);
 
 fn geometry(version: u32) -> Option<Geometry> {
     match version {
         VERSION_1 => Some(GEO_V1),
         VERSION_2 => Some(GEO_V2),
-        VERSION => Some(GEO_V3),
+        VERSION_3 => Some(GEO_V3),
+        VERSION => Some(GEO_V4),
         _ => None,
     }
 }
@@ -480,6 +507,7 @@ pub struct Inode {
     pub accessed: u64,
     pub pointers: [u32; 16],
     pub indirect: u32,
+    pub double_indirect: u32,
 }
 
 impl Inode {
@@ -497,6 +525,7 @@ impl Inode {
         accessed: 0,
         pointers: [NONE; 16],
         indirect: NONE,
+        double_indirect: NONE,
     };
 
     pub fn is_dir(&self) -> bool {
@@ -540,6 +569,9 @@ fn encode_inode(inode: &Inode, out: &mut [u8], version: u32) {
             put64(out, 80, inode.accessed);
         }
         put32(out, 96, inode.indirect);
+        if version >= VERSION {
+            put32(out, 100, inode.double_indirect);
+        }
     }
     let crc = crc32(&out[..INODE_SIZE - 4]);
     put32(out, INODE_SIZE - 4, crc);
@@ -555,6 +587,7 @@ fn decode_inode(bytes: &[u8], version: u32) -> Result<Inode, Error> {
     }
     let mut pointers = [NONE; 16];
     let indirect;
+    let double_indirect;
     let created;
     let modified;
     let accessed;
@@ -565,6 +598,7 @@ fn decode_inode(bytes: &[u8], version: u32) -> Result<Inode, Error> {
             index += 1;
         }
         indirect = NONE;
+        double_indirect = NONE;
         created = 0;
         modified = 0;
         accessed = 0;
@@ -574,7 +608,7 @@ fn decode_inode(bytes: &[u8], version: u32) -> Result<Inode, Error> {
             pointers[index] = le32(bytes, 32 + index * 4);
             index += 1;
         }
-        if version >= VERSION {
+        if version >= VERSION_3 {
             created = le64(bytes, 64);
             modified = le64(bytes, 72);
             accessed = le64(bytes, 80);
@@ -584,8 +618,13 @@ fn decode_inode(bytes: &[u8], version: u32) -> Result<Inode, Error> {
             accessed = 0;
         }
         indirect = le32(bytes, 96);
+        double_indirect = if version >= VERSION {
+            le32(bytes, 100)
+        } else {
+            NONE
+        };
     }
-    let (mode, uid, gid) = if kind != KIND_FREE && version < VERSION {
+    let (mode, uid, gid) = if kind != KIND_FREE && version < VERSION_3 {
         // Old images predate permission metadata: read them as root-owned
         // with the historical default modes.
         let mode = if kind == KIND_DIR { 0o755 } else { 0o644 };
@@ -607,6 +646,7 @@ fn decode_inode(bytes: &[u8], version: u32) -> Result<Inode, Error> {
         accessed,
         pointers,
         indirect,
+        double_indirect,
     })
 }
 
@@ -1136,7 +1176,9 @@ fn analyze<D: BlockDevice>(
                 index += 1;
             }
             if geo.version >= VERSION_2 {
-                let indirect_expected = expected.saturating_sub(geo.direct_blocks);
+                let single_expected = expected
+                    .saturating_sub(geo.direct_blocks)
+                    .min(INDIRECT_POINTERS);
                 if expected > geo.direct_blocks {
                     let indirect = node.indirect;
                     if indirect == NONE
@@ -1177,8 +1219,7 @@ fn analyze<D: BlockDevice>(
                                     let mut entry = 0usize;
                                     while entry < INDIRECT_POINTERS {
                                         let pointer = le32(&block, entry * 4);
-                                        let logical = geo.direct_blocks + entry;
-                                        if entry < indirect_expected && logical < expected {
+                                        if entry < single_expected {
                                             if pointer >= total_blocks
                                                 || pointer < geo.data_first_block
                                             {
@@ -1241,6 +1282,193 @@ fn analyze<D: BlockDevice>(
                         node.indirect,
                         ino as u32,
                         format!("inode {} has an indirect block beyond the file size", ino),
+                    );
+                }
+            }
+            if geo.double_indirect {
+                let double_expected = expected
+                    .saturating_sub(geo.direct_blocks + INDIRECT_POINTERS);
+                if double_expected > 0 {
+                    let root = node.double_indirect;
+                    if root == NONE
+                        || root >= total_blocks
+                        || root < geo.data_first_block
+                    {
+                        issue(
+                            &mut issues,
+                            "double indirect block pointer out of range",
+                            root,
+                            ino as u32,
+                            format!(
+                                "inode {} double indirect pointer is {} for {} blocks",
+                                ino, root, expected
+                            ),
+                        );
+                    } else if used[root as usize] {
+                        issue(
+                            &mut issues,
+                            "block claimed twice",
+                            root,
+                            ino as u32,
+                            format!("inode {} double indirect block {} is already in use", ino, root),
+                        );
+                    } else {
+                        used[root as usize] = true;
+                        match read_block(dev, root) {
+                            Ok(root_block) => {
+                                if !block_crc_ok(&root_block) {
+                                    issue(
+                                        &mut issues,
+                                        "double indirect block checksum mismatch",
+                                        root,
+                                        ino as u32,
+                                        format!("inode {} double indirect block {} has a bad CRC", ino, root),
+                                    );
+                                } else {
+                                    let mut root_entry = 0usize;
+                                    while root_entry < INDIRECT_POINTERS {
+                                        let second = le32(&root_block, root_entry * 4);
+                                        let remaining = double_expected
+                                            .saturating_sub(root_entry * INDIRECT_POINTERS);
+                                        let second_expected = remaining.min(INDIRECT_POINTERS);
+                                        if second_expected > 0 {
+                                            if second == NONE
+                                                || second >= total_blocks
+                                                || second < geo.data_first_block
+                                            {
+                                                issue(
+                                                    &mut issues,
+                                                    "indirect block pointer out of range",
+                                                    second,
+                                                    ino as u32,
+                                                    format!(
+                                                        "inode {} double indirect entry {} is {}",
+                                                        ino, root_entry, second
+                                                    ),
+                                                );
+                                            } else if used[second as usize] {
+                                                issue(
+                                                    &mut issues,
+                                                    "block claimed twice",
+                                                    second,
+                                                    ino as u32,
+                                                    format!(
+                                                        "inode {} double indirect entry {} reuses block {}",
+                                                        ino, root_entry, second
+                                                    ),
+                                                );
+                                            } else {
+                                                used[second as usize] = true;
+                                                match read_block(dev, second) {
+                                                    Ok(second_block) => {
+                                                        if !block_crc_ok(&second_block) {
+                                                            issue(
+                                                                &mut issues,
+                                                                "indirect block checksum mismatch",
+                                                                second,
+                                                                ino as u32,
+                                                                format!(
+                                                                    "inode {} indirect block {} has a bad CRC",
+                                                                    ino, second
+                                                                ),
+                                                            );
+                                                        } else {
+                                                            let mut entry = 0usize;
+                                                            while entry < INDIRECT_POINTERS {
+                                                                let pointer = le32(&second_block, entry * 4);
+                                                                if entry < second_expected {
+                                                                    if pointer >= total_blocks
+                                                                        || pointer < geo.data_first_block
+                                                                    {
+                                                                        issue(
+                                                                            &mut issues,
+                                                                            "block pointer out of range",
+                                                                            pointer,
+                                                                            ino as u32,
+                                                                            format!(
+                                                                                "inode {} double indirect entry {}/{} is {}",
+                                                                                ino, root_entry, entry, pointer
+                                                                            ),
+                                                                        );
+                                                                    } else if used[pointer as usize] {
+                                                                        issue(
+                                                                            &mut issues,
+                                                                            "block claimed twice",
+                                                                            pointer,
+                                                                            ino as u32,
+                                                                            format!(
+                                                                                "inode {} double indirect entry {}/{} reuses block {}",
+                                                                                ino, root_entry, entry, pointer
+                                                                            ),
+                                                                        );
+                                                                    } else {
+                                                                        used[pointer as usize] = true;
+                                                                        held += 1;
+                                                                    }
+                                                                } else if pointer != NONE {
+                                                                    issue(
+                                                                        &mut issues,
+                                                                        "stray indirect pointer",
+                                                                        pointer,
+                                                                        ino as u32,
+                                                                        format!(
+                                                                            "inode {} double indirect entry {}/{} lies beyond the file size",
+                                                                            ino, root_entry, entry
+                                                                        ),
+                                                                    );
+                                                                }
+                                                                entry += 1;
+                                                            }
+                                                        }
+                                                    }
+                                                    Err(_) => {
+                                                        issue(
+                                                            &mut issues,
+                                                            "indirect block unreadable",
+                                                            second,
+                                                            ino as u32,
+                                                            format!(
+                                                                "inode {} indirect block {} could not be read",
+                                                                ino, second
+                                                            ),
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        } else if second != NONE {
+                                            issue(
+                                                &mut issues,
+                                                "stray indirect pointer",
+                                                second,
+                                                ino as u32,
+                                                format!(
+                                                    "inode {} double indirect entry {} lies beyond the file size",
+                                                    ino, root_entry
+                                                ),
+                                            );
+                                        }
+                                        root_entry += 1;
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                issue(
+                                    &mut issues,
+                                    "indirect block unreadable",
+                                    root,
+                                    ino as u32,
+                                    format!("inode {} double indirect block {} could not be read", ino, root),
+                                );
+                            }
+                        }
+                    }
+                } else if node.double_indirect != NONE {
+                    issue(
+                        &mut issues,
+                        "stray double indirect pointer",
+                        node.double_indirect,
+                        ino as u32,
+                        format!("inode {} has a double indirect block beyond the file size", ino),
                     );
                 }
             }

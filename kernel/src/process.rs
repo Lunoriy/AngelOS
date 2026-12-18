@@ -819,7 +819,8 @@ fn backing_errno(reason: &'static str) -> i64 {
     match reason {
         "file does not exist" | "file is gone" => linux_syscall::ENOENT,
         "permission denied" => linux_syscall::EACCES,
-        "file content exceeds 262144 bytes"
+        "file content exceeds the AngelFS size limit"
+        | "file content exceeds 262144 bytes"
         | "file content exceeds 16777216 bytes" => linux_syscall::EFBIG,
         _ => linux_syscall::EIO,
     }

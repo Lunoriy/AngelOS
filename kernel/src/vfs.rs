@@ -7,7 +7,8 @@
 //! to the `AngelData` partition through `store.rs`; without that partition the
 //! tree remains RAM-only and reports that honestly.
 //!
-//! Files are real VFS nodes with owner/mode and up to 256 KiB of content. The
+//! Files are real VFS nodes with owner/mode; a RAM-backed file holds up to
+//! 16 MiB and a mounted AngelFS file follows the AngelFS format limit. The
 //! persistent file table is independent of the directory table. When an
 //! AngelFS volume is mounted on a directory, that subtree is a mirror of the
 //! volume: the mirror keeps names, owners, modes and sizes, mutations below
@@ -38,7 +39,8 @@ pub const PATH_MAX: usize = 160;
 pub const MAX_NODES: usize = 1024;
 /// Live files the VFS accepts, matching the AngelFS inode count.
 pub const MAX_FILES: usize = angelfs::INODE_COUNT;
-/// Per-file limit on a mounted AngelFS volume (version 2 format).
+/// Per-file limit on a mounted AngelFS volume (version 4 format; the volume
+/// capacity gives the practical maximum of about 127 MiB).
 pub const FILE_CONTENT_MAX: usize = angelfs::MAX_FILE_BYTES;
 /// Per-file limit for RAM-backed VFS files, used by streamed downloads.
 pub const RAM_FILE_MAX: usize = 16 * 1024 * 1024;
@@ -383,7 +385,11 @@ fn push_file_node(
     if live_file_count(state) >= MAX_FILES {
         return Err("file table full");
     }
-    if size > RAM_FILE_MAX || content.len() > RAM_FILE_MAX {
+    if mirrored {
+        if size > FILE_CONTENT_MAX {
+            return Err("file content exceeds the AngelFS size limit");
+        }
+    } else if size > RAM_FILE_MAX || content.len() > RAM_FILE_MAX {
         return Err("file content exceeds 16777216 bytes");
     }
     let index = state.nodes.len();
@@ -1136,9 +1142,6 @@ pub fn create_file_mode_as(
     creds: Credentials,
     requested_mode: u16,
 ) -> Result<Entry, VfsError> {
-    if content.len() > RAM_FILE_MAX {
-        return Err(storage_error("file content exceeds 16777216 bytes"));
-    }
     let mode = permissions::apply_umask(requested_mode, creds.umask);
     let mut mirrored = false;
     let result = {
@@ -1177,7 +1180,7 @@ pub fn create_file_mode_as(
         }
         if let Some(relative) = mount_relative(&state, path) {
             if content.len() > FILE_CONTENT_MAX {
-                return Err(storage_error("file content exceeds 262144 bytes"));
+                return Err(storage_error("file content exceeds the AngelFS size limit"));
             }
             fs_mount::create_file(&relative, creds.uid, creds.gid, mode).map_err(storage_error)?;
             if !content.is_empty() {
@@ -1267,9 +1270,6 @@ pub fn write_file_as(
     content: &[u8],
     creds: Credentials,
 ) -> Result<Entry, VfsError> {
-    if content.len() > RAM_FILE_MAX {
-        return Err(storage_error("file content exceeds 16777216 bytes"));
-    }
     let mut mirrored = false;
     let stamp = now_seconds();
     let result = {
@@ -1296,7 +1296,7 @@ pub fn write_file_as(
         .map_err(|_| VfsError::permission_denied())?;
         if let Some(relative) = mount_relative(&state, path) {
             if content.len() > FILE_CONTENT_MAX {
-                return Err(storage_error("file content exceeds 262144 bytes"));
+                return Err(storage_error("file content exceeds the AngelFS size limit"));
             }
             fs_mount::write_file(&relative, content).map_err(storage_error)?;
             state.nodes[index].content.clear();
@@ -1305,6 +1305,9 @@ pub fn write_file_as(
             state.nodes[index].created = stamp;
             mirrored = true;
         } else {
+            if content.len() > RAM_FILE_MAX {
+                return Err(storage_error("file content exceeds 16777216 bytes"));
+            }
             state.nodes[index].content.clear();
             state.nodes[index].content.extend_from_slice(content);
             state.nodes[index].size = content.len();
@@ -1373,9 +1376,6 @@ fn write_at_impl(
     let end = offset
         .checked_add(data.len())
         .ok_or_else(|| storage_error("file content exceeds 16777216 bytes"))?;
-    if end > RAM_FILE_MAX {
-        return Err(storage_error("file content exceeds 16777216 bytes"));
-    }
     let mut mirrored = false;
     let stamp = now_seconds();
     let result = {
@@ -1402,7 +1402,7 @@ fn write_at_impl(
         .map_err(|_| VfsError::permission_denied())?;
         if let Some(relative) = mount_relative(&state, path) {
             if end > FILE_CONTENT_MAX {
-                return Err(storage_error("file content exceeds 262144 bytes"));
+                return Err(storage_error("file content exceeds the AngelFS size limit"));
             }
             fs_mount::write_at(&relative, offset, data).map_err(storage_error)?;
             let node = &mut state.nodes[index];
@@ -1411,6 +1411,9 @@ fn write_at_impl(
             node.created = stamp;
             mirrored = true;
         } else {
+            if end > RAM_FILE_MAX {
+                return Err(storage_error("file content exceeds 16777216 bytes"));
+            }
             let node = &mut state.nodes[index];
             if node.content.len() < offset {
                 node.content.resize(offset, 0);
@@ -1439,9 +1442,6 @@ pub fn truncate(path: &str, length: usize, uid: u32, gid: u32) -> Result<(), &'s
 }
 
 pub fn truncate_as(path: &str, length: usize, creds: Credentials) -> Result<(), VfsError> {
-    if length > RAM_FILE_MAX {
-        return Err(storage_error("file content exceeds 16777216 bytes"));
-    }
     let mut mirrored = false;
     let stamp = now_seconds();
     let result = {
@@ -1468,17 +1468,18 @@ pub fn truncate_as(path: &str, length: usize, creds: Credentials) -> Result<(), 
         .map_err(|_| VfsError::permission_denied())?;
         if let Some(relative) = mount_relative(&state, path) {
             if length > FILE_CONTENT_MAX {
-                return Err(storage_error("file content exceeds 262144 bytes"));
+                return Err(storage_error("file content exceeds the AngelFS size limit"));
             }
-            let mut content = fs_mount::read_file(&relative).map_err(storage_error)?;
-            content.resize(length, 0);
-            fs_mount::write_file(&relative, &content).map_err(storage_error)?;
+            fs_mount::truncate(&relative, length).map_err(storage_error)?;
             let node = &mut state.nodes[index];
             node.size = length;
             node.modified = stamp;
             node.created = stamp;
             mirrored = true;
         } else {
+            if length > RAM_FILE_MAX {
+                return Err(storage_error("file content exceeds 16777216 bytes"));
+            }
             let node = &mut state.nodes[index];
             node.content.resize(length, 0);
             node.size = length;
@@ -2054,7 +2055,7 @@ pub fn mount_angelfs(point: &str, uid: u32, gid: u32) -> Result<(), &'static str
     }
     if entries.iter().any(|(_, info)| info.size as usize > FILE_CONTENT_MAX) {
         let _ = fs_mount::unmount();
-        return Err("volume holds a file larger than the 256 KiB VFS mirror");
+        return Err("volume holds a file larger than the AngelFS size limit");
     }
 
     let baseline = state.nodes.len();

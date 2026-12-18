@@ -4,10 +4,11 @@ Read from commit `e091c09`. Line numbers refer to that tree.
 
 > **Current status:** this page documents the legacy fixed-table store
 > (`ANGELDIR`, `ANGELUSR`, `ANGELFIL`) on the `AngelData` partition. The
-> current on-disk filesystem is AngelFS format version 2 in `libs/angelfs`,
+> current on-disk filesystem is AngelFS format version 4 in `libs/angelfs`,
 > documented in [`docs/ANGELFS.md`](../ANGELFS.md): 620 inodes, 32 chained
-> directory blocks, 8 direct plus one indirect block pointer per file (256 KiB),
-> checksummed copy-on-write snapshots and an offline checker. The legacy tables
+> directory blocks, 8 direct, one single-indirect and one double-indirect block
+> pointer per file (format limit just under 4 GiB, about 127 MiB per maximum
+> volume), checksummed copy-on-write snapshots and an offline checker. The legacy tables
 > remain the unmounted VFS fallback (16 files of 4096 bytes) and print a warning
 > when a file does not fit them.
 
@@ -225,9 +226,9 @@ there is no upgrade path.
 
 - Legacy store limits: 64 directory records, 16 files, 8 accounts, 4096 bytes
   per file. The VFS now holds 1024 nodes and 620 files, and mounted AngelFS
-  version 2 volumes hold up to 256 KiB per file; these legacy caps only apply
-  to paths outside a mount, where the shell reports a warning when a file does
-  not fit.
+  version 4 volumes follow the AngelFS size limit (about 127 MiB per maximum
+  volume); these legacy caps only apply to paths outside a mount, where the
+  shell reports a warning when a file does not fit.
 - No journal, no copy-on-write, no per-record checksum, no rename, no
   timestamps, no links, no permissions beyond a 16-bit mode.
 - The whole table is rewritten on every change. A directory create rewrites
