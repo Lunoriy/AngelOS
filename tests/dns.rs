@@ -39,6 +39,14 @@ const GOOD_A: &[u8] = &[
     0x5d, 0xb8, 0xd8, 0x22, // 93.184.216.34
 ];
 
+/// A good AAAA answer: one question, one AAAA record, TTL 600 s, for angel.example.
+const GOOD_AAAA: &[u8] = &[
+    0x99, 0x99, 0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x05, b'a', b'n',
+    b'g', b'e', b'l', 0x07, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 0x00, 0x00, 0x1c, 0x00,
+    0x01, 0xc0, 0x0c, 0x00, 0x1c, 0x00, 0x01, 0x00, 0x00, 0x02, 0x58, 0x00, 0x10, 0x20, 0x01,
+    0x0d, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+];
+
 /// A CNAME chain: www.example.test -> edge.cdn.test -> 203.0.113.9.
 const CNAME_CHAIN: &[u8] = &[
     0x22, 0x22, 0x81, 0x80, 0x00, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x03, b'w', b'w', b'w',
@@ -149,19 +157,48 @@ fn cname_chain_is_followed() {
 
 #[test]
 fn aaaa_is_parsed_but_a_query_does_not_accept_it() {
-    const GOOD_AAAA: &[u8] = &[
-        0x99, 0x99, 0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x05, b'a', b'n',
-        b'g', b'e', b'l', 0x07, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 0x00, 0x00, 0x1c, 0x00,
-        0x01, 0xc0, 0x0c, 0x00, 0x1c, 0x00, 0x01, 0x00, 0x00, 0x02, 0x58, 0x00, 0x10, 0x20, 0x01,
-        0x0d, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
-    ];
     let answer = parse_answer(GOOD_AAAA, 0x9999, TYPE_AAAA).expect("AAAA parses");
     assert_eq!(answer.address, None);
+    assert_eq!(
+        answer.address_v6,
+        Some([
+            0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x01,
+        ])
+    );
     assert_eq!(answer.ttl, 600);
     assert_eq!(
         parse_answer(GOOD_AAAA, 0x9999, TYPE_A),
         Err(DnsError::Malformed)
     );
+    // A truncated AAAA payload (15 bytes instead of 16) is refused.
+    let mut short_aaaa = GOOD_AAAA.to_vec();
+    let len = short_aaaa.len();
+    short_aaaa[len - 18] = 0x00;
+    short_aaaa[len - 17] = 0x0f;
+    assert_eq!(
+        parse_answer(&short_aaaa, 0x9999, TYPE_AAAA),
+        Err(DnsError::Malformed)
+    );
+}
+
+#[test]
+fn aaaa_query_sets_its_own_question_type() {
+    let mut out = [0u8; 512];
+    let length = build_query("angel.example", TYPE_AAAA, 0x5555, &mut out).expect("query builds");
+    assert_eq!(&out[length - 4..length - 2], &TYPE_AAAA.to_be_bytes());
+    let mut query = Query::new();
+    query
+        .start("angel.example", TYPE_AAAA, 0x9999, 0)
+        .expect("start");
+    assert_eq!(query.qtype(), TYPE_AAAA);
+    assert_eq!(query.tick(0), QueryTick::Send);
+    query.on_sent(true, 0);
+    assert!(query.on_packet(GOOD_AAAA));
+    match query.tick(10) {
+        QueryTick::Finished(Ok(answer)) => assert!(answer.address_v6.is_some()),
+        other => panic!("expected AAAA answer, got {other:?}"),
+    }
 }
 
 // --- Malformed input and pointer loops -----------------------------------
@@ -426,6 +463,26 @@ fn cache_replaces_oldest_and_lists_remaining_ttl() {
         }
     }
     assert!(found, "the newest entry is listed with its remaining TTL");
+
+    // AAAA entries keep all 16 bytes and expose them next to the A view.
+    let address_v6 = [
+        0xfe, 0xc0, 0, 0, 0, 0, 0, 0, 0x50, 0x54, 0, 0xff, 0xfe, 0x12, 0x34, 0x56,
+    ];
+    assert!(cache.insert_v6("v6.example", address_v6, 60, 0));
+    assert_eq!(cache.lookup_v6("V6.example.", 1_000), Some(address_v6));
+    assert_eq!(cache.lookup("v6.example", TYPE_A, 1_000), None);
+    let mut listed = false;
+    for index in 0..MAX_CACHE_ENTRIES {
+        if let Some(entry) = cache.at(index, 1_000) {
+            if entry.name == Name::parse("v6.example").expect("name") {
+                assert_eq!(entry.qtype, TYPE_AAAA);
+                assert_eq!(entry.address_v6, Some(address_v6));
+                listed = true;
+            }
+        }
+    }
+    assert!(listed, "AAAA cache entry is listed with the full address");
+    assert!(!cache.insert_v6("v6.example", address_v6, 0, 0));
     let mut text = [0u8; 64];
     let len = Name::parse("last.example")
         .expect("name")

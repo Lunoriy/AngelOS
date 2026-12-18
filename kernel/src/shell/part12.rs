@@ -224,12 +224,21 @@ fn print_dns_cache() {
     for slot in entries.iter() {
         if let Some(entry) = slot {
             let seconds = entry.remaining_ms.saturating_add(999) / 1000;
-            crate::kprintln!(
-                "[dns] cache      {}  {}  ttl {} s remaining",
-                net::dns::name_text(&entry.name),
-                net::ip_text(entry.address),
-                seconds
-            );
+            if let Some(address) = entry.address_v6 {
+                crate::kprintln!(
+                    "[dns] cache      {}  AAAA {}  ttl {} s remaining",
+                    net::dns::name_text(&entry.name),
+                    net::ipv6_text(address),
+                    seconds
+                );
+            } else {
+                crate::kprintln!(
+                    "[dns] cache      {}  A {}  ttl {} s remaining",
+                    net::dns::name_text(&entry.name),
+                    net::ip_text(entry.address),
+                    seconds
+                );
+            }
             shown += 1;
         }
     }
@@ -298,31 +307,42 @@ fn command_dns(args: &[&str]) {
         }
         name => {
             let started = net::now_ms();
-            match net::dns::resolve4(name) {
-                Ok(address) => {
-                    let cache = net::dns::cache_status();
-                    crate::kprintln!(
-                        "[dns] {}    {} | {} ms | cache {}/{} | hits {} misses {}",
-                        name,
-                        net::ip_text(address),
-                        net::now_ms().saturating_sub(started),
-                        cache.entries,
-                        cache.capacity,
-                        cache.hits,
-                        cache.misses
-                    );
+            let answers = net::dns::lookup_host(name);
+            let cache = net::dns::cache_status();
+            let elapsed = net::now_ms().saturating_sub(started);
+            if answers.v4.is_some() || answers.v6.is_some() {
+                let mut families = alloc::string::String::new();
+                if let Some(address) = answers.v4 {
+                    families.push_str("A ");
+                    families.push_str(&net::ip_text(address));
                 }
-                Err(error) => {
-                    let cache = net::dns::cache_status();
-                    crate::kprintln!(
-                        "[dns] {}    {} | {} ms | cache {}/{}",
-                        name,
-                        error.as_str(),
-                        net::now_ms().saturating_sub(started),
-                        cache.entries,
-                        cache.capacity
-                    );
+                if let Some(address) = answers.v6 {
+                    if !families.is_empty() {
+                        families.push_str(" | ");
+                    }
+                    families.push_str("AAAA ");
+                    families.push_str(&net::ipv6_text(address));
                 }
+                crate::kprintln!(
+                    "[dns] {}    {} | {} ms | cache {}/{} | hits {} misses {}",
+                    name,
+                    families,
+                    elapsed,
+                    cache.entries,
+                    cache.capacity,
+                    cache.hits,
+                    cache.misses
+                );
+            } else {
+                let error = answers.error.unwrap_or(net::dns::DnsError::Malformed);
+                crate::kprintln!(
+                    "[dns] {}    {} | {} ms | cache {}/{}",
+                    name,
+                    error.as_str(),
+                    elapsed,
+                    cache.entries,
+                    cache.capacity
+                );
             }
         }
     }
@@ -396,6 +416,23 @@ fn print_ip() {
         }
         None => crate::kprintln!("[ip] lease      none | source {}", config.source),
     }
+    print_ipv6_addresses("ip");
+    let mut shown = 0usize;
+    for slot in net::arp_table().iter() {
+        if let Some(row) = slot {
+            let seconds = row.expires_in_ms.saturating_add(999) / 1000;
+            crate::kprintln!(
+                "[ip] arp        {} -> {} | expires in {} s",
+                net::ip_text(row.address),
+                net::mac_text(row.mac),
+                seconds
+            );
+            shown += 1;
+        }
+    }
+    if shown == 0 {
+        crate::kprintln!("[ip] arp        empty");
+    }
 }
 
 fn command_ip_renew() {
@@ -425,6 +462,99 @@ fn command_ip_renew() {
             report.received,
             report.waited_ms
         );
+    }
+}
+
+fn print_ipv6_addresses(prefix: &str) {
+    let dad = net::ipv6_dad_text();
+    match net::ipv6_link_local_configured() {
+        Some(address) => crate::kprintln!(
+            "[{}] ipv6 ll   {}/64 | dad {}",
+            prefix,
+            net::ipv6_text(address),
+            dad
+        ),
+        None => crate::kprintln!("[{}] ipv6 ll   none | dad {}", prefix, dad),
+    }
+    match net::ipv6_global() {
+        Some(address) => crate::kprintln!(
+            "[{}] ipv6 gl   {}/{} | {}",
+            prefix,
+            net::ipv6_text(address),
+            net::ipv6_global_prefix().map(|(_, len)| len).unwrap_or(64),
+            net::ipv6_global_source()
+        ),
+        None => crate::kprintln!(
+            "[{}] ipv6 gl   none | {}",
+            prefix,
+            net::ipv6_global_source()
+        ),
+    }
+}
+
+/// `ip6`: link-local and global addresses, neighbor table, default router.
+fn command_ip6() {
+    print_ipv6_addresses("ip6");
+    let mut shown = 0usize;
+    for slot in net::ipv6_neighbor_table().iter() {
+        if let Some(row) = slot {
+            let seconds = row.expires_in_ms.saturating_add(999) / 1000;
+            crate::kprintln!(
+                "[ip6] neighbor   {} -> {} | expires in {} s",
+                net::ipv6_text(row.address),
+                net::mac_text(row.mac),
+                seconds
+            );
+            shown += 1;
+        }
+    }
+    if shown == 0 {
+        crate::kprintln!("[ip6] neighbor   empty");
+    }
+    match net::ipv6_router() {
+        Some(router) => crate::kprintln!(
+            "[ip6] router     {} ({})",
+            net::ipv6_text(router),
+            net::ipv6_router_source()
+        ),
+        None => crate::kprintln!("[ip6] router     none"),
+    }
+}
+
+/// `ping6 <address>`: resolve the next hop and send three echo requests.
+fn command_ping6(args: &[&str]) {
+    let Some(text) = args.first().copied() else {
+        crate::kprintln!("[ping6] usage    ping6 <address>   (sends three echoes)");
+        return;
+    };
+    let Some(target) = net::parse_ip6(text) else {
+        crate::kprintln!("[ping6] error    '{}' is not an IPv6 address", text);
+        return;
+    };
+    let report = net::ping6(target, 3, 1000);
+    match report.source {
+        Some(source) if report.sent > 0 => crate::kprintln!(
+            "[ping6] {}    {}/{} replies | rtt {} us | {} timeouts | source {}",
+            net::ipv6_text(target),
+            report.replies,
+            report.sent,
+            if report.rtt_us == u64::MAX {
+                0
+            } else {
+                report.rtt_us
+            },
+            report.timeouts,
+            net::ipv6_text(source)
+        ),
+        Some(source) => crate::kprintln!(
+            "[ping6] {}    0/3 replies | 3 timeouts | source {}",
+            net::ipv6_text(target),
+            net::ipv6_text(source)
+        ),
+        None => crate::kprintln!(
+            "[ping6] {}    neighbor or source address not ready | 0/0 replies",
+            net::ipv6_text(target)
+        ),
     }
 }
 
@@ -895,6 +1025,8 @@ fn execute(text: &str, aliases: bool) -> Option<i64> {
         "date" => command_date(args),
         "time" => command_time(),
         "ip" => command_ip(args),
+        "ip6" => command_ip6(),
+        "ping6" => command_ping6(args),
         "ping" => command_ping(args),
         "dns" => command_dns(args),
         "dhcp" => command_dhcp(),

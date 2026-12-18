@@ -73,7 +73,9 @@ pub const TCTL_PSP: u32 = 1 << 3;
 pub const TCTL_CT: u32 = 0x10 << 4;
 pub const TCTL_COLD: u32 = 0x40 << 12;
 
-pub const RCTL_VALUE: u32 = RCTL_EN | RCTL_BAM | RCTL_SECRC;
+/// Accept multicast frames so IPv6 NDP groups pass the hardware filter; the
+/// stack filters multicast addresses in `net::handle_ipv6`.
+pub const RCTL_VALUE: u32 = RCTL_EN | RCTL_BAM | RCTL_MPE | RCTL_SECRC;
 pub const TCTL_VALUE: u32 = TCTL_EN | TCTL_PSP | TCTL_CT | TCTL_COLD;
 pub const TIPG_VALUE: u32 = 10 | (8 << 10) | (6 << 20);
 

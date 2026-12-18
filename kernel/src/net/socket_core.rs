@@ -7,7 +7,7 @@
 use alloc::vec::Vec;
 
 use super::tcp_core::{
-    self, SocketCore, State, FLAG_ACK, FLAG_FIN, FLAG_SYN,
+    self, Family, SocketCore, State, FLAG_ACK, FLAG_FIN, FLAG_SYN,
 };
 use crate::linux_syscall::{
     EADDRINUSE, EADDRNOTAVAIL, EALREADY, EBADF, ECONNRESET, EINVAL, EISCONN, EMFILE,
@@ -123,6 +123,13 @@ impl SocketEntry {
             peer_write_closed: false,
         }
     }
+
+    fn new_v6(owner: usize, nonblocking: bool, local_ip6: [u8; 16]) -> Self {
+        let mut entry = Self::new(owner, SocketKind::Tcp, nonblocking, [0; 4]);
+        entry.core = SocketCore::new_v6();
+        entry.core.local_ip6 = local_ip6;
+        entry
+    }
 }
 
 pub struct SocketTable {
@@ -166,11 +173,12 @@ impl SocketTable {
         port
     }
 
-    fn port_in_use(&self, kind: SocketKind, port: u16) -> bool {
+    fn port_in_use(&self, kind: SocketKind, port: u16, family: Family) -> bool {
         self.slots.iter().any(|slot| {
             slot.as_ref()
                 .map(|entry| {
                     entry.kind == kind
+                        && entry.core.family == family
                         && entry.core.local_port == port
                         && entry.core.state != State::Created
                 })
@@ -178,10 +186,10 @@ impl SocketTable {
         })
     }
 
-    pub fn alloc_ephemeral_port(&mut self, kind: SocketKind) -> Option<u16> {
+    pub fn alloc_ephemeral_port(&mut self, kind: SocketKind, family: Family) -> Option<u16> {
         for _ in 0..4096 {
             let port = self.bump_port();
-            if !self.port_in_use(kind, port) {
+            if !self.port_in_use(kind, port, family) {
                 return Some(port);
             }
         }
@@ -205,6 +213,18 @@ impl SocketTable {
     ) -> Result<usize, i64> {
         let slot = self.free_slot().ok_or(EMFILE)?;
         self.slots[slot] = Some(SocketEntry::new(owner, kind, nonblocking, local_ip));
+        Ok(slot)
+    }
+
+    /// Create an IPv6 TCP socket with the link-local or global address.
+    pub fn create_v6(
+        &mut self,
+        owner: usize,
+        nonblocking: bool,
+        local_ip6: [u8; 16],
+    ) -> Result<usize, i64> {
+        let slot = self.free_slot().ok_or(EMFILE)?;
+        self.slots[slot] = Some(SocketEntry::new_v6(owner, nonblocking, local_ip6));
         Ok(slot)
     }
 
@@ -243,12 +263,15 @@ impl SocketTable {
         port: u16,
         config_ip: [u8; 4],
     ) -> Result<(), i64> {
-        let (kind, state, local_port) = {
+        let (kind, state, local_port, family) = {
             let entry = self.get(id).ok_or(EBADF)?;
             if entry.kind == SocketKind::Pair {
                 return Err(EOPNOTSUPP);
             }
-            (entry.kind, entry.core.state, entry.core.local_port)
+            if entry.core.family != Family::V4 {
+                return Err(EINVAL);
+            }
+            (entry.kind, entry.core.state, entry.core.local_port, entry.core.family)
         };
         let bound_ip = if ip == [0, 0, 0, 0] { config_ip } else { ip };
         if bound_ip != config_ip {
@@ -258,9 +281,9 @@ impl SocketTable {
             return Err(EINVAL);
         }
         let chosen = if port == 0 {
-            self.alloc_ephemeral_port(kind).ok_or(EADDRINUSE)?
+            self.alloc_ephemeral_port(kind, family).ok_or(EADDRINUSE)?
         } else {
-            if self.port_in_use(kind, port) {
+            if self.port_in_use(kind, port, family) {
                 return Err(EADDRINUSE);
             }
             port
@@ -269,20 +292,50 @@ impl SocketTable {
         entry.core.bind(bound_ip, chosen)
     }
 
+    /// Bind an IPv6 TCP socket to one of our addresses.
+    pub fn bind_v6(&mut self, id: usize, ip: [u8; 16], port: u16) -> Result<(), i64> {
+        let (kind, state, local_port) = {
+            let entry = self.get(id).ok_or(EBADF)?;
+            if entry.kind != SocketKind::Tcp || entry.core.family != Family::V6 {
+                return Err(EINVAL);
+            }
+            (entry.kind, entry.core.state, entry.core.local_port)
+        };
+        if state != State::Created || local_port != 0 {
+            return Err(EINVAL);
+        }
+        let chosen = if port == 0 {
+            self.alloc_ephemeral_port(kind, Family::V6).ok_or(EADDRINUSE)?
+        } else {
+            if self.port_in_use(kind, port, Family::V6) {
+                return Err(EADDRINUSE);
+            }
+            port
+        };
+        let entry = self.get_mut(id).ok_or(EBADF)?;
+        entry.core.bind_v6(ip, chosen)
+    }
+
     pub fn listen(&mut self, id: usize, backlog: u32) -> Result<(), i64> {
-        let (kind, state, local_port, local_ip) = {
+        let (kind, state, local_port, local_ip, local_ip6, family) = {
             let entry = self.get(id).ok_or(EBADF)?;
             if entry.kind != SocketKind::Tcp {
                 return Err(EOPNOTSUPP);
             }
-            if entry.listener {
-                (entry.kind, entry.core.state, entry.core.local_port, entry.core.local_ip)
-            } else {
-                if entry.core.state != State::Created && entry.core.state != State::Bound {
-                    return Err(EINVAL);
-                }
-                (entry.kind, entry.core.state, entry.core.local_port, entry.core.local_ip)
+            if !entry.listener
+                && entry.core.state != State::Created
+                && entry.core.state != State::Bound
+            {
+                return Err(EINVAL);
             }
+            (
+                entry.kind,
+                entry.core.state,
+                entry.core.local_port,
+                entry.core.local_ip,
+                entry.core.local_ip6,
+                entry.core.family,
+            )
         };
         if self.get(id).map(|entry| entry.listener).unwrap_or(false) {
             if state != State::Listening {
@@ -293,12 +346,15 @@ impl SocketTable {
             return Ok(());
         }
         let chosen = if local_port == 0 {
-            self.alloc_ephemeral_port(kind).ok_or(EADDRINUSE)?
+            self.alloc_ephemeral_port(kind, family).ok_or(EADDRINUSE)?
         } else {
             local_port
         };
         let entry = self.get_mut(id).ok_or(EBADF)?;
-        entry.core.set_local_port(local_ip, chosen);
+        match family {
+            Family::V4 => entry.core.set_local_port(local_ip, chosen),
+            Family::V6 => entry.core.set_local_port_v6(local_ip6, chosen),
+        }
         entry.core.listen()?;
         entry.listener = true;
         entry.backlog = (backlog as usize).clamp(1, MAX_BACKLOG);
@@ -319,6 +375,9 @@ impl SocketTable {
             if entry.kind != SocketKind::Tcp {
                 return Err(EOPNOTSUPP);
             }
+            if entry.core.family != Family::V4 {
+                return Err(EINVAL);
+            }
             if entry.listener {
                 return Err(EINVAL);
             }
@@ -331,7 +390,7 @@ impl SocketTable {
             _ => return Err(EINVAL),
         }
         let chosen = if local_port == 0 {
-            self.alloc_ephemeral_port(kind).ok_or(EADDRINUSE)?
+            self.alloc_ephemeral_port(kind, Family::V4).ok_or(EADDRINUSE)?
         } else {
             local_port
         };
@@ -342,6 +401,54 @@ impl SocketTable {
         }
         entry.core.set_local_port(entry.core.local_ip, chosen);
         entry.core.connect(remote_ip, remote_port, isn)?;
+        entry.last_syn_ms = now_ms;
+        Ok(isn)
+    }
+
+    /// Start an active IPv6 TCP open. Returns the initial sequence number.
+    pub fn begin_tcp_connect_v6(
+        &mut self,
+        id: usize,
+        remote_ip: [u8; 16],
+        remote_port: u16,
+        now_ms: u64,
+    ) -> Result<u32, i64> {
+        let (kind, state, local_port) = {
+            let entry = self.get(id).ok_or(EBADF)?;
+            if entry.kind != SocketKind::Tcp {
+                return Err(EOPNOTSUPP);
+            }
+            if entry.core.family != Family::V6 {
+                return Err(EINVAL);
+            }
+            if entry.listener {
+                return Err(EINVAL);
+            }
+            (entry.kind, entry.core.state, entry.core.local_port)
+        };
+        match state {
+            State::Created | State::Bound => {}
+            State::SynSent => return Err(EALREADY),
+            State::Established | State::CloseWait => return Err(EISCONN),
+            State::Closed => {
+                let error = self.get(id).ok_or(EBADF)?.core.error;
+                return Err(error.unwrap_or(ECONNRESET));
+            }
+            _ => return Err(EINVAL),
+        }
+        let chosen = if local_port == 0 {
+            self.alloc_ephemeral_port(kind, Family::V6).ok_or(EADDRINUSE)?
+        } else {
+            local_port
+        };
+        let isn = self.next_isn(chosen);
+        let entry = self.get_mut(id).ok_or(EBADF)?;
+        let local = entry.core.local_ip6;
+        if local == [0; 16] {
+            return Err(EADDRNOTAVAIL);
+        }
+        entry.core.set_local_port_v6(local, chosen);
+        entry.core.connect_v6(remote_ip, remote_port, isn)?;
         entry.last_syn_ms = now_ms;
         Ok(isn)
     }
@@ -360,7 +467,8 @@ impl SocketTable {
         if !matches!(state, State::Created | State::Bound) {
             return Err(EINVAL);
         }
-        let chosen = self.alloc_ephemeral_port(kind).ok_or(EADDRINUSE)?;
+        let family = self.get(id).ok_or(EBADF)?.core.family;
+        let chosen = self.alloc_ephemeral_port(kind, family).ok_or(EADDRINUSE)?;
         let entry = self.get_mut(id).ok_or(EBADF)?;
         entry.core.local_ip = if local_ip == [0, 0, 0, 0] {
             config_ip
@@ -465,7 +573,7 @@ impl SocketTable {
         false
     }
 
-    /// Buffer one received TCP segment and queue passive opens for accept.
+    /// Buffer one received IPv4 TCP segment and queue passive opens for accept.
     pub fn handle_segment(
         &mut self,
         source_ip: [u8; 4],
@@ -476,14 +584,49 @@ impl SocketTable {
             return None;
         }
         let segment = tcp_core::parse_segment(payload)?;
+        self.dispatch_segment(Family::V4, source_ip, [0; 16], local_ip, [0; 16], &segment)
+    }
+
+    /// Buffer one received IPv6 TCP segment.
+    pub fn handle_segment_v6(
+        &mut self,
+        source_ip: [u8; 16],
+        local_ip: [u8; 16],
+        payload: &[u8],
+    ) -> Option<TcpReply> {
+        if !tcp_core::verify_checksum_v6(source_ip, local_ip, payload) {
+            return None;
+        }
+        let segment = tcp_core::parse_segment(payload)?;
+        self.dispatch_segment(Family::V6, [0; 4], source_ip, [0; 4], local_ip, &segment)
+    }
+
+    fn dispatch_segment(
+        &mut self,
+        family: Family,
+        source_ip: [u8; 4],
+        source_v6: [u8; 16],
+        local_ip: [u8; 4],
+        local_v6: [u8; 16],
+        segment: &tcp_core::Segment<'_>,
+    ) -> Option<TcpReply> {
         let mut connection = None;
         for (index, slot) in self.slots.iter().enumerate() {
             if let Some(entry) = slot.as_ref() {
+                let address_matches = match family {
+                    Family::V4 => {
+                        entry.core.local_ip == local_ip && entry.core.remote_ip == source_ip
+                    }
+                    Family::V6 => {
+                        entry.core.local_ip6 == local_v6 && entry.core.remote_ip6 == source_v6
+                    }
+                };
                 if entry.kind == SocketKind::Tcp
+                    && entry.core.family == family
                     && !entry.listener
+                    && address_matches
                     && entry.core.local_port == segment.destination_port
                     && entry.core.remote_port == segment.source_port
-                    && entry.core.remote_ip == source_ip
                     && !matches!(
                         entry.core.state,
                         State::Created | State::Bound | State::Listening
@@ -597,28 +740,48 @@ impl SocketTable {
             let listener_index = self.slots.iter().position(|slot| {
                 slot.as_ref()
                     .map(|entry| {
+                        let address_matches = match family {
+                            Family::V4 => entry.core.local_ip == local_ip,
+                            Family::V6 => entry.core.local_ip6 == local_v6,
+                        };
                         entry.kind == SocketKind::Tcp
+                            && entry.core.family == family
                             && entry.listener
                             && entry.core.state == State::Listening
+                            && address_matches
                             && entry.core.local_port == segment.destination_port
                     })
                     .unwrap_or(false)
             })?;
             let slot_index = self.free_slot()?;
-            let (owner, listener_ip, local_port) = {
+            let (owner, listener_ip, listener_ip6, local_port) = {
                 let listener = self.slots[listener_index].as_ref()?;
-                (listener.owner, listener.core.local_ip, listener.core.local_port)
+                (
+                    listener.owner,
+                    listener.core.local_ip,
+                    listener.core.local_ip6,
+                    listener.core.local_port,
+                )
             };
-            let _ = local_ip;
             let isn = self.next_isn(local_port);
-            let child = SocketCore::child_for_syn(
-                listener_ip,
-                local_port,
-                source_ip,
-                segment.source_port,
-                segment.sequence,
-                isn,
-            );
+            let child = match family {
+                Family::V4 => SocketCore::child_for_syn(
+                    listener_ip,
+                    local_port,
+                    source_ip,
+                    segment.source_port,
+                    segment.sequence,
+                    isn,
+                ),
+                Family::V6 => SocketCore::child_for_syn_v6(
+                    listener_ip6,
+                    local_port,
+                    source_v6,
+                    segment.source_port,
+                    segment.sequence,
+                    isn,
+                ),
+            };
             let mut entry = SocketEntry::new(owner, SocketKind::Tcp, false, listener_ip);
             entry.core = child;
             entry.parent_listener = Some(listener_index);

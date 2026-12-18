@@ -9,6 +9,7 @@ use super::packet::{Packet, MAX_FRAME};
 pub const HEADER_LEN: usize = 14;
 pub const ETHERTYPE_IPV4: u16 = 0x0800;
 pub const ETHERTYPE_ARP: u16 = 0x0806;
+pub const ETHERTYPE_IPV6: u16 = 0x86DD;
 /// Largest payload an Ethernet II frame may carry without a VLAN tag.
 pub const PAYLOAD_MAX: usize = MAX_FRAME - HEADER_LEN;
 

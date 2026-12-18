@@ -508,17 +508,19 @@ pub fn parse_answer(bytes: &[u8], expected_id: u16, qtype: u16) -> Result<Answer
 struct Entry {
     name: Name,
     qtype: u16,
-    address: [u8; 4],
+    address: [u8; 16],
     expires_at: u64,
     order: u64,
 }
 
-/// One live cache entry as the shell reports it.
+/// One live cache entry as the shell reports it. IPv4 entries fill `address`;
+/// IPv6 entries fill `address_v6` and keep the first four bytes in `address`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CacheEntry {
     pub name: Name,
     pub qtype: u16,
     pub address: [u8; 4],
+    pub address_v6: Option<[u8; 16]>,
     pub remaining_ms: u64,
 }
 
@@ -569,6 +571,16 @@ impl Cache {
 
     /// Address for `name`, or `None`. An expired entry is dropped on the way.
     pub fn lookup(&mut self, name: &str, qtype: u16, now_ms: u64) -> Option<[u8; 4]> {
+        let bytes = self.lookup_bytes(name, qtype, now_ms)?;
+        Some([bytes[0], bytes[1], bytes[2], bytes[3]])
+    }
+
+    /// IPv6 address for `name`, or `None`. An expired entry is dropped.
+    pub fn lookup_v6(&mut self, name: &str, now_ms: u64) -> Option<[u8; 16]> {
+        self.lookup_bytes(name, TYPE_AAAA, now_ms)
+    }
+
+    fn lookup_bytes(&mut self, name: &str, qtype: u16, now_ms: u64) -> Option<[u8; 16]> {
         let key = match Name::parse(name) {
             Ok(key) => key,
             Err(_) => {
@@ -607,11 +619,35 @@ impl Cache {
         ttl: u32,
         now_ms: u64,
     ) -> bool {
+        let mut full = [0u8; 16];
+        full[..4].copy_from_slice(&address);
+        self.insert_bytes(name, qtype, full, ttl, now_ms)
+    }
+
+    /// Store one IPv6 address with the TTL the record carried.
+    pub fn insert_v6(
+        &mut self,
+        name: &str,
+        address: [u8; 16],
+        ttl: u32,
+        now_ms: u64,
+    ) -> bool {
+        self.insert_bytes(name, TYPE_AAAA, address, ttl, now_ms)
+    }
+
+    fn insert_bytes(
+        &mut self,
+        name: &str,
+        qtype: u16,
+        address: [u8; 16],
+        ttl: u32,
+        now_ms: u64,
+    ) -> bool {
         let key = match Name::parse(name) {
             Ok(key) => key,
             Err(_) => return false,
         };
-        self.insert_name(&key, qtype, address, ttl, now_ms)
+        self.store(&key, qtype, address, ttl, now_ms)
     }
 
     /// Store one address using an already decoded name. The cache keeps at
@@ -622,6 +658,30 @@ impl Cache {
         key: &Name,
         qtype: u16,
         address: [u8; 4],
+        ttl: u32,
+        now_ms: u64,
+    ) -> bool {
+        let mut full = [0u8; 16];
+        full[..4].copy_from_slice(&address);
+        self.store(key, qtype, full, ttl, now_ms)
+    }
+
+    /// Store one IPv6 address using an already decoded name.
+    pub fn insert_name_v6(
+        &mut self,
+        key: &Name,
+        address: [u8; 16],
+        ttl: u32,
+        now_ms: u64,
+    ) -> bool {
+        self.store(key, TYPE_AAAA, address, ttl, now_ms)
+    }
+
+    fn store(
+        &mut self,
+        key: &Name,
+        qtype: u16,
+        address: [u8; 16],
         ttl: u32,
         now_ms: u64,
     ) -> bool {
@@ -680,7 +740,17 @@ impl Cache {
         Some(CacheEntry {
             name: entry.name,
             qtype: entry.qtype,
-            address: entry.address,
+            address: [
+                entry.address[0],
+                entry.address[1],
+                entry.address[2],
+                entry.address[3],
+            ],
+            address_v6: if entry.qtype == TYPE_AAAA {
+                Some(entry.address)
+            } else {
+                None
+            },
             remaining_ms: entry.expires_at - now_ms,
         })
     }

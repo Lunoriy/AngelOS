@@ -13,16 +13,22 @@
 //! address=10.0.2.15/24
 //! gateway=10.0.2.2
 //! dns=10.0.2.3
+//! ipv6=fec0::15/64
+//! ipv6_gateway=fe80::2
 //! ```
 //!
 //! `dns` is optional. A DHCP lease fills the same [`Config`] fields, including
 //! the server list from option 6, so the resolver asks `dns` (the active
-//! server) whichever source supplied it.
+//! server) whichever source supplied it. `ipv6` and `ipv6_gateway` are optional
+//! too: without a static global address the stack takes one from a router
+//! advertisement.
 
 use super::ipv4::{self, Ipv4};
+use super::ipv6::{self, Ipv6};
 
 /// QEMU's user-mode resolver, used when a static file names no `dns=` line.
 pub const DEFAULT_DNS: Ipv4 = [10, 0, 2, 3];
+pub const DEFAULT_IPV6_PREFIX: u8 = 64;
 pub const PATH: &str = "/etc/network.conf";
 /// Most DNS servers kept from a lease or configuration.
 pub const MAX_DNS: usize = angeldhcp::MAX_DNS_SERVERS;
@@ -40,6 +46,13 @@ pub struct Config {
     pub dns_count: u8,
     /// True after `dns set <ipv4>` replaced the active server by hand.
     pub dns_manual: bool,
+    /// Global IPv6 address configured by hand; `None` lets a router
+    /// advertisement supply it.
+    pub ipv6: Option<Ipv6>,
+    pub ipv6_prefix: u8,
+    /// IPv6 default router configured by hand; `None` lets a router
+    /// advertisement supply it.
+    pub ipv6_gateway: Option<Ipv6>,
     /// Where the values came from, printed in the boot log.
     pub source: &'static str,
 }
@@ -52,6 +65,9 @@ pub const DEFAULT: Config = Config {
     dns_servers: [[0, 0, 0, 0]; MAX_DNS],
     dns_count: 0,
     dns_manual: false,
+    ipv6: None,
+    ipv6_prefix: DEFAULT_IPV6_PREFIX,
+    ipv6_gateway: None,
     source: "default",
 };
 
@@ -79,6 +95,9 @@ pub fn parse(text: &str) -> Option<Config> {
     let mut prefix = 24u8;
     let mut gateway = None;
     let mut dns = None;
+    let mut ipv6_address = None;
+    let mut ipv6_prefix = DEFAULT_IPV6_PREFIX;
+    let mut ipv6_gateway = None;
     for line in text.lines() {
         let line = line.split('#').next().unwrap_or("");
         for token in line.split_whitespace() {
@@ -115,6 +134,37 @@ pub fn parse(text: &str) -> Option<Config> {
                         dns = Some(ip);
                     }
                 }
+                "ipv6" => {
+                    let (ip, length) = match value.split_once('/') {
+                        Some((ip, length)) => (ip, Some(length)),
+                        None => (value, None),
+                    };
+                    let Some(ip) = ipv6::parse_text(ip) else {
+                        continue;
+                    };
+                    if !ipv6::is_unicast_global(&ip) {
+                        continue;
+                    }
+                    if let Some(length) = length {
+                        let Ok(bits) = length.parse::<u8>() else {
+                            continue;
+                        };
+                        if bits > 128 {
+                            continue;
+                        }
+                        ipv6_prefix = bits;
+                    } else {
+                        ipv6_prefix = DEFAULT_IPV6_PREFIX;
+                    }
+                    ipv6_address = Some(ip);
+                }
+                "ipv6_gateway" => {
+                    if let Some(ip) = ipv6::parse_text(value) {
+                        if !ipv6::is_multicast(&ip) && !ipv6::is_unspecified(&ip) {
+                            ipv6_gateway = Some(ip);
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -132,6 +182,9 @@ pub fn parse(text: &str) -> Option<Config> {
                 dns_servers,
                 dns_count: 1,
                 dns_manual: false,
+                ipv6: ipv6_address,
+                ipv6_prefix,
+                ipv6_gateway,
                 source: PATH,
             })
         }

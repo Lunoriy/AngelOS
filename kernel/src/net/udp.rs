@@ -1,15 +1,16 @@
-//! ANGEL NET UDP — datagram framing over IPv4.
+//! ANGEL NET UDP — datagram framing over IPv4 and IPv6.
 //!
-//! The DNS client is the first user of this layer, so the surface is small: one
-//! builder that appends a datagram to a packet and one parser that validates a
-//! received one. Ports are matched by the caller; this file has no table of
-//! sockets.
+//! The surface is small: builders that append a datagram to a packet and
+//! parsers that validate a received one. Ports are matched by the caller; this
+//! file has no table of sockets.
 //!
-//! The checksum covers a pseudo header built from the addresses, so parsing
-//! needs both addresses and building needs the same pair. A received checksum of
-//! zero means "not computed" and is accepted, as RFC 768 requires.
+//! The checksum covers a pseudo header built from the addresses. IPv4 carries
+//! 32-bit addresses and a 16-bit length; IPv6 carries 128-bit addresses and a
+//! 32-bit upper-layer length, and a zero checksum is refused there. The two
+//! entry points are separate, so a v4 address list cannot be parsed as v6.
 
 use super::ipv4::{self, Ipv4};
+use super::ipv6::{self, Ipv6};
 use super::packet::Packet;
 
 pub const HEADER_LEN: usize = 8;
@@ -132,4 +133,96 @@ pub fn write(
         }
     };
     out.set_u16_be(start + 6, checksum)
+}
+
+/// Parse an IPv6 datagram. The UDP length field is 16 bits and must not be
+/// zero; the checksum is mandatory and covers the IPv6 pseudo header with its
+/// 32-bit upper-layer length.
+pub fn parse_v6(
+    bytes: &[u8],
+    source: Ipv6,
+    destination: Ipv6,
+) -> Result<(Datagram, &[u8]), &'static str> {
+    if bytes.len() < HEADER_LEN {
+        return Err("udp datagram shorter than the 8-byte header");
+    }
+    let length = be16(bytes, 4);
+    if length == 0 {
+        return Err("udp length field is zero, which IPv6 does not allow");
+    }
+    if (length as usize) < HEADER_LEN {
+        return Err("udp length field is below the header size");
+    }
+    if length as usize > bytes.len() {
+        return Err("udp length field exceeds the received bytes");
+    }
+    let stored = be16(bytes, 6);
+    if stored == 0 {
+        return Err("udp checksum is required over IPv6");
+    }
+    let mut sum = ipv6::pseudo_header_sum(
+        &source,
+        &destination,
+        ipv6::NEXT_HEADER_UDP,
+        length as u32,
+    );
+    sum = add_bytes(sum, &bytes[..6]);
+    sum = add_bytes(sum, &bytes[8..length as usize]);
+    if fold(sum) != stored {
+        return Err("udp checksum mismatch");
+    }
+    Ok((
+        Datagram {
+            source_port: be16(bytes, 0),
+            destination_port: be16(bytes, 2),
+            length,
+            payload_len: length as usize - HEADER_LEN,
+        },
+        &bytes[HEADER_LEN..length as usize],
+    ))
+}
+
+/// Append an IPv6 UDP datagram and its mandatory checksum. The pseudo-header
+/// length is the 16-bit UDP length value, zero-extended to 32 bits.
+pub fn write_v6(
+    out: &mut Packet,
+    source: Ipv6,
+    destination: Ipv6,
+    source_port: u16,
+    destination_port: u16,
+    payload: &[u8],
+) -> bool {
+    let length = HEADER_LEN + payload.len();
+    if length > MAX_LENGTH {
+        return false;
+    }
+    let start = out.len();
+    let ok = out.push_u16_be(source_port)
+        && out.push_u16_be(destination_port)
+        && out.push_u16_be(length as u16)
+        && out.push_u16_be(0)
+        && out.push(payload);
+    if !ok {
+        out.truncate(out.len() - start);
+        return false;
+    }
+    let value = {
+        let datagram = &out.as_slice()[start..];
+        let sum = add_bytes(
+            ipv6::pseudo_header_sum(
+                &source,
+                &destination,
+                ipv6::NEXT_HEADER_UDP,
+                length as u32,
+            ),
+            datagram,
+        );
+        let folded = fold(sum);
+        if folded == 0 {
+            0xFFFF
+        } else {
+            folded
+        }
+    };
+    out.set_u16_be(start + 6, value)
 }

@@ -397,6 +397,9 @@ fn adopt_lease(lease: Lease) -> Config {
         dns_servers,
         dns_count,
         dns_manual,
+        ipv6: current.ipv6,
+        ipv6_prefix: current.ipv6_prefix,
+        ipv6_gateway: current.ipv6_gateway,
         source: "dhcp",
     };
     // Record when the lease was taken before the flag turns it visible, so a
@@ -425,6 +428,7 @@ pub fn link_local_address(mac: [u8; 6]) -> Ipv4 {
 
 fn adopt_link_local(error: angeldhcp::Error, now: u64, started: u64) {
     let address = link_local_address(super::our_mac());
+    let current = super::configuration();
     let config = Config {
         address,
         prefix: 16,
@@ -433,6 +437,9 @@ fn adopt_link_local(error: angeldhcp::Error, now: u64, started: u64) {
         dns_servers: [[0, 0, 0, 0]; MAX_DNS],
         dns_count: 0,
         dns_manual: false,
+        ipv6: current.ipv6,
+        ipv6_prefix: current.ipv6_prefix,
+        ipv6_gateway: current.ipv6_gateway,
         source: "link-local",
     };
     ADOPTED.store(false, Ordering::Relaxed);

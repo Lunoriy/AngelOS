@@ -8,10 +8,11 @@
 
 use alloc::vec::Vec;
 
+use super::ipv6::{self, Ipv6};
 use super::socket_core::{
     ClosedSocket, ReadOutcome, SendOutcome, SocketKind, SocketTable, TcpReply,
 };
-use super::tcp_core::{self, SocketCore, State, FLAG_ACK, FLAG_FIN, FLAG_PSH, FLAG_SYN};
+use super::tcp_core::{self, Family, SocketCore, State, FLAG_ACK, FLAG_FIN, FLAG_PSH, FLAG_SYN};
 use crate::linux_syscall::{
     EADDRNOTAVAIL, EAGAIN, EBADF, ECONNREFUSED, ECONNRESET, EDESTADDRREQ,
     EHOSTUNREACH, EINPROGRESS, EINVAL, EISCONN, EOPNOTSUPP, EPIPE, ETIMEDOUT, SockAddrIn,
@@ -65,6 +66,15 @@ pub fn create(owner: usize, datagram: bool, nonblocking: bool) -> Result<usize, 
     SOCKETS.lock().create(owner, kind, nonblocking, ip)
 }
 
+/// Create an IPv6 TCP socket for kernel-internal users. The syscall layer keeps
+/// its AF_INET sockets; the two families never share an endpoint.
+pub fn create_v6(owner: usize, nonblocking: bool) -> Result<usize, i64> {
+    let local = super::ipv6_global()
+        .or_else(super::ipv6_link_local)
+        .unwrap_or(ipv6::UNSPECIFIED);
+    SOCKETS.lock().create_v6(owner, nonblocking, local)
+}
+
 pub fn create_pair(owner: usize, nonblocking: bool) -> Result<(usize, usize), i64> {
     let ip = config_ip();
     SOCKETS.lock().create_pair(owner, nonblocking, ip)
@@ -73,6 +83,33 @@ pub fn create_pair(owner: usize, nonblocking: bool) -> Result<(usize, usize), i6
 pub fn bind(id: usize, ip: [u8; 4], port: u16) -> Result<(), i64> {
     let config = config_ip();
     SOCKETS.lock().bind(id, ip, port, config)
+}
+
+/// Bind an IPv6 TCP socket; `UNSPECIFIED` selects the current address.
+pub fn bind_v6(id: usize, ip: Ipv6, port: u16) -> Result<(), i64> {
+    let local = {
+        let table = SOCKETS.lock();
+        let entry = table.get(id).ok_or(EBADF)?;
+        if entry.core.family != Family::V6 {
+            return Err(EINVAL);
+        }
+        let ours = super::ipv6_global().or_else(super::ipv6_link_local);
+        if ipv6::is_unspecified(&ip) {
+            if !ipv6::is_unspecified(&entry.core.local_ip6) {
+                entry.core.local_ip6
+            } else {
+                ours.ok_or(EADDRNOTAVAIL)?
+            }
+        } else {
+            let valid = Some(ip) == super::ipv6_global()
+                || Some(ip) == super::ipv6_link_local();
+            if !valid {
+                return Err(EADDRNOTAVAIL);
+            }
+            ip
+        }
+    };
+    SOCKETS.lock().bind_v6(id, local, port)
 }
 
 pub fn listen(id: usize, backlog: u32) -> Result<(), i64> {
@@ -91,6 +128,89 @@ pub fn connect(id: usize, remote_ip: [u8; 4], remote_port: u16) -> Result<(), i6
         SocketKind::Pair => Err(EOPNOTSUPP),
         SocketKind::Tcp => connect_tcp(id, remote_ip, remote_port),
     }
+}
+
+/// Active IPv6 open through the same `SocketCore` state machine.
+pub fn connect_v6(id: usize, remote_ip: Ipv6, remote_port: u16) -> Result<(), i64> {
+    if ipv6::is_unspecified(&remote_ip) || ipv6::is_multicast(&remote_ip) {
+        return Err(EADDRNOTAVAIL);
+    }
+    let start = super::now_ms();
+    let deadline = start.saturating_add(OPERATION_TIMEOUT_MS);
+    let (nonblocking, syn) = {
+        let mut table = SOCKETS.lock();
+        let entry = table.get(id).ok_or(EBADF)?;
+        if entry.kind != SocketKind::Tcp || entry.core.family != Family::V6 {
+            return Err(EINVAL);
+        }
+        if entry.listener {
+            return Err(EINVAL);
+        }
+        let nonblocking = entry.nonblocking;
+        match entry.core.state {
+            State::Established | State::CloseWait => return Err(EISCONN),
+            State::SynSent => return Err(crate::linux_syscall::EALREADY),
+            State::Closed => return Err(entry.core.error.unwrap_or(ECONNRESET)),
+            State::Created | State::Bound => {
+                let now = super::now_ms();
+                table.begin_tcp_connect_v6(id, remote_ip, remote_port, now)?;
+                let core = table.get(id).ok_or(EBADF)?.core;
+                (nonblocking, Some(core))
+            }
+            _ => return Err(EINVAL),
+        }
+    };
+    if let Some(core) = syn {
+        let _ = send_core(&core, core.send_seq, 0, FLAG_SYN, &[]);
+    }
+    if nonblocking {
+        let _ = super::poll();
+        let table = SOCKETS.lock();
+        let entry = table.get(id).ok_or(EBADF)?;
+        return match entry.core.state {
+            State::Established | State::CloseWait => Ok(()),
+            State::Closed => Err(entry.core.error.unwrap_or(ECONNREFUSED)),
+            State::SynSent => Err(EINPROGRESS),
+            _ => Err(EINVAL),
+        };
+    }
+    loop {
+        super::poll();
+        {
+            let table = SOCKETS.lock();
+            let entry = table.get(id).ok_or(EBADF)?;
+            match entry.core.state {
+                State::Established | State::CloseWait => return Ok(()),
+                State::Closed => return Err(entry.core.error.unwrap_or(ECONNREFUSED)),
+                State::SynSent => {}
+                _ => return Err(EINVAL),
+            }
+        }
+        if super::now_ms() >= deadline {
+            let mut table = SOCKETS.lock();
+            if let Some(entry) = table.get_mut(id) {
+                if entry.core.state == State::SynSent {
+                    entry.core.state = State::Closed;
+                    entry.core.error = Some(ETIMEDOUT);
+                    entry.pending_error = Some(ETIMEDOUT as i32);
+                }
+            }
+            return Err(ETIMEDOUT);
+        }
+        crate::sched::sleep_ms(1);
+    }
+}
+
+pub fn peer_v6(id: usize) -> Option<(Ipv6, u16)> {
+    let table = SOCKETS.lock();
+    let entry = table.get(id)?;
+    if entry.core.family != Family::V6 {
+        return None;
+    }
+    if entry.core.remote_port == 0 && ipv6::is_unspecified(&entry.core.remote_ip6) {
+        return None;
+    }
+    Some((entry.core.remote_ip6, entry.core.remote_port))
 }
 
 fn connect_tcp(id: usize, remote_ip: [u8; 4], remote_port: u16) -> Result<(), i64> {
@@ -384,6 +504,24 @@ pub fn handle_segment(source: [u8; 4], payload: &[u8]) {
     let reply: Option<TcpReply> = {
         let mut table = SOCKETS.lock();
         table.handle_segment(source, local, payload)
+    };
+    if let Some(reply) = reply {
+        let _ = send_core(
+            &reply.core,
+            reply.sequence,
+            reply.acknowledgement,
+            reply.flags,
+            &[],
+        );
+    }
+}
+
+/// Dispatch one received IPv6 TCP segment. The checksum covers the IPv6 pseudo
+/// header and only IPv6 sockets are candidates.
+pub fn handle_segment_v6(source: Ipv6, destination: Ipv6, payload: &[u8]) {
+    let reply: Option<TcpReply> = {
+        let mut table = SOCKETS.lock();
+        table.handle_segment_v6(source, destination, payload)
     };
     if let Some(reply) = reply {
         let _ = send_core(

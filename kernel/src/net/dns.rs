@@ -23,6 +23,7 @@ use angeldns::{self, CacheEntry, Name, Query, QueryTick, TYPE_A, TYPE_AAAA};
 pub use angeldns::{DnsError, ResolverState as State, MAX_CACHE_ENTRIES};
 
 use super::ipv4::Ipv4;
+use super::ipv6::{self, Address};
 use super::{configuration, now_ms, ready, udp_try_send, UdpSend};
 use crate::sync::SpinLock;
 
@@ -222,14 +223,26 @@ pub fn take_result() -> Option<Result<angeldns::Answer, DnsError>> {
         *slot = None;
         values
     };
-    if qtype == TYPE_A {
-        if let Ok(answer) = result {
-            if let Some(address) = answer.address {
-                CACHE
-                    .lock()
-                    .insert_name(&question, TYPE_A, address, answer.ttl, now_ms());
+    match qtype {
+        TYPE_A => {
+            if let Ok(answer) = result {
+                if let Some(address) = answer.address {
+                    CACHE
+                        .lock()
+                        .insert_name(&question, TYPE_A, address, answer.ttl, now_ms());
+                }
             }
         }
+        TYPE_AAAA => {
+            if let Ok(answer) = result {
+                if let Some(address) = answer.address_v6 {
+                    CACHE
+                        .lock()
+                        .insert_name_v6(&question, address, answer.ttl, now_ms());
+                }
+            }
+        }
+        _ => {}
     }
     Some(result)
 }
@@ -269,11 +282,54 @@ pub fn resolve4(name: &str) -> Result<[u8; 4], DnsError> {
     answer.address.ok_or(DnsError::Malformed)
 }
 
-/// Optional IPv6 lookup. AAAA answers are parsed but not stored in the IPv4
-/// cache, because the shell and the browser only use IPv4 addresses today.
+/// Resolve `name` to an IPv6 address, using the cache first.
 pub fn resolve6(name: &str) -> Result<[u8; 16], DnsError> {
+    if let Some(address) = CACHE.lock().lookup_v6(name, now_ms()) {
+        return Ok(address);
+    }
     let answer = query(name, TYPE_AAAA)?;
     answer.address_v6.ok_or(DnsError::Malformed)
+}
+
+/// Both address families for one name, and the last error when a query failed.
+#[derive(Clone, Copy)]
+pub struct HostAnswers {
+    pub v4: Option<[u8; 4]>,
+    pub v6: Option<[u8; 16]>,
+    pub error: Option<DnsError>,
+}
+
+/// Ask for A and AAAA next to each other. Each family uses the cache first;
+/// a failing family does not stop the other query.
+pub fn lookup_host(name: &str) -> HostAnswers {
+    let mut error = None;
+    let mut v4 = CACHE.lock().lookup(name, TYPE_A, now_ms());
+    if v4.is_none() {
+        match resolve4(name) {
+            Ok(address) => v4 = Some(address),
+            Err(failure) => error = Some(failure),
+        }
+    }
+    let mut v6 = CACHE.lock().lookup_v6(name, now_ms());
+    if v6.is_none() {
+        match resolve6(name) {
+            Ok(address) => v6 = Some(address),
+            Err(failure) => {
+                if error.is_none() {
+                    error = Some(failure);
+                }
+            }
+        }
+    }
+    HostAnswers { v4, v6, error }
+}
+
+/// Pick the address family to use: IPv6 when this host has a global IPv6
+/// address and the name has an AAAA record, otherwise IPv4.
+pub fn resolve_host(name: &str) -> Result<Address, DnsError> {
+    let answers = lookup_host(name);
+    ipv6::prefer_v6(super::has_global_ipv6(), answers.v4, answers.v6)
+        .ok_or_else(|| answers.error.unwrap_or(DnsError::Malformed))
 }
 
 /// One transaction through the state machine. The caller owns caching.
