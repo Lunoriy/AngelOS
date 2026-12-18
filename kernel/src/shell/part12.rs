@@ -858,6 +858,7 @@ fn execute(text: &str, aliases: bool) -> Option<i64> {
         "init" => command_init(args),
         "kill" => command_kill(args),
         "pkg" => crate::pkg_shell::command(args),
+        "wget" => return Some(command_wget(args)),
         "vfs" => command_vfs(args),
         "angelfs" => command_angelfs(args),
         "git" => {

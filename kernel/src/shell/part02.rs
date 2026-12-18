@@ -53,6 +53,7 @@ const COMMANDS: &[CommandHelp] = &[
     CommandHelp { name: "write", argument: Some("<path> [text...]"), description: "create or overwrite a persistent VFS file (max 256 KiB)" },
     CommandHelp { name: "cat", argument: Some("<path>"), description: "print a persistent VFS file" },
     CommandHelp { name: "browser", argument: None, description: "local browser (Ctrl+W closes a tab)" },
+    CommandHelp { name: "wget", argument: Some("<https://url> [-O path]"), description: "download a file over verified TLS 1.3" },
     CommandHelp { name: "edit", argument: Some("<path>"), description: "full-screen text editor (^S save, ^Q quit)" },
     CommandHelp { name: "rm", argument: Some("<path>"), description: "remove a persistent VFS file" },
     CommandHelp { name: "cd", argument: Some("[path]"), description: "change the shell working directory" },

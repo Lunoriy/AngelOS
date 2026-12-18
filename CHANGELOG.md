@@ -9,6 +9,7 @@ Every change adds one line under `Unreleased`. A release moves those lines into
 a new `## [<version>] - <date>` section.
 
 ## [Unreleased]
+- HTTPS: reuse the verified TLS 1.3 client and public roots through a small kernel fetch API; negotiate HTTP/1.1 with ALPN and add shell `wget https://... [-O path]`.
 - UI refresh: add host-generated anti-aliased Aileron font atlases (`angel-ui`, `angel-mono`, `angel-display`) and use them for the terminal, top bar, Quick Settings, start menu, right-click context menu, login card, settings window, file window, boot splash and boot menu; redraw the menus in monochrome with clearer cards, power buttons and a GNOME-style right-hand status pill, start button and right-click desktop menu; draw the boot log in the left third with the banner on the right and an anti-aliased larger title; add host tests for the font atlases and monochrome menu painting.
 - Browser B4 DOM part 2: add DOM fragment and adjacent insertion, replace/remove/contains/matches/closest/class and tag queries, dataset, layout-backed geometry and scroll requests, event prevent/stop/once handling, frame-driven timers/intervals/animation frames, JSON/storage/date helpers, common array predicates/reduce, navigator languages and basic flex/grid row and column layout; add local DOM/timer/layout fixture tests and public HTTPS QEMU checks for example.com, example.org and IANA. Progressive JPEG decoding remains unsupported and falls back cleanly.
 

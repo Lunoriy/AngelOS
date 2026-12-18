@@ -60,6 +60,8 @@ mod first_boot;
 mod gpt;
 mod heap;
 mod hid_report;
+mod https;
+mod https_url;
 mod image;
 mod kimage;
 mod keymap;
