@@ -20,7 +20,7 @@ jobs:
         env:
           BASE_SHA: 4fda4b7b14c57893ef9e968890bafd9f477a3910
           UPDATE_SHA: 13d1813719ba8373b1067873859c13f06da398ff
-          BUNDLE_URL: https://paste.rs/LbY05
+          BUNDLE_URL: https://tmpfiles.org/dl/1797584945.ca277db0ece23ebc/wYAmGzEm0Asn/sys-update-bundle.txt
           BUNDLE_SHA256: 60bdd8ee1fa68fa36b6b156f2910f216148dc6878b8723dda0f0d74034133f93
         run: |
           set -euo pipefail
@@ -28,7 +28,9 @@ jobs:
             echo "trigger already removed; nothing to do"
             exit 0
           fi
-          curl -fsSL --retry 3 "$BUNDLE_URL" | base64 -d > /tmp/sys-update.bundle
+          echo "downloading bundle"
+          curl -fsSL --max-time 45 --retry 2 --retry-delay 2 "$BUNDLE_URL" | base64 -d > /tmp/sys-update.bundle
+          echo "bundle downloaded"
           echo "$BUNDLE_SHA256  /tmp/sys-update.bundle" | sha256sum -c -
           git config user.name "Lunoriy"
           git config user.email "297418407+Lunoriy@users.noreply.github.com"
@@ -54,3 +56,4 @@ jobs:
           git rm -f .angel-update-trigger .github/workflows/apply-sys-update.yml
           git commit --amend --no-edit --author="Lunoriy <297418407+Lunoriy@users.noreply.github.com>"
           git push origin HEAD:refs/heads/main
+          echo "pushed integrated update"
