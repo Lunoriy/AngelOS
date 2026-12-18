@@ -29,7 +29,7 @@ pub const MAX_WALLPAPER_BYTES: usize = 32 * 1024 * 1024;
 pub const DESKTOP_Z: i32 = i32::MIN;
 static mut DESKTOP_SURFACE: Option<u32> = None;
 
-fn surface_id() -> Option<u32> {
+pub(crate) fn surface_id() -> Option<u32> {
     // The display owner is the sole writer, as for the compositor itself.
     unsafe { *core::ptr::addr_of!(DESKTOP_SURFACE) }
 }

@@ -41,7 +41,7 @@ fn box_average(sum: i32, reciprocal: u64) -> u32 {
 ///
 /// Returns the number of pixels blurred. Zero means the scratch buffer could
 /// not be allocated, and the caller keeps a sharp backdrop instead.
-pub(super) fn blur_region(
+pub(crate) fn blur_region(
     back: &mut [u32],
     stride: i32,
     rect: Rect,

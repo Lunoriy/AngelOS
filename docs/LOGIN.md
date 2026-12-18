@@ -72,13 +72,13 @@ first boot has no root password yet, `login_screen::paint::run` returns
 before. Esc or Ctrl-C on the card leaves it the same way, so a screen that
 cannot be drawn never holds the boot.
 
-The background is one full-screen surface over the desktop: a black veil at 40 %
-that asks the compositor for a backdrop blur. The radius is
-`terminal::platform::BLUR_RADIUS`, the same one the terminal window uses, so the
-login card and the window under it share one box blur and one look. What gets
-blurred is whatever the compositor has already composed there: the wallpaper
-image from the boot volume and the boot log on top of it, which is the picture
-the operator was just looking at.
+The login screen samples the desktop wallpaper at quarter resolution and runs
+the same box filter as desktop glass, with a radius equivalent to 24 screen
+pixels. It scales the result back up and dims it by 40%. This cached background
+shows through the card's translucent tint and is reused while the fields
+redraw. Without a wallpaper surface, login uses a flat monochrome background.
+
+[Login screen with blurred wallpaper](images/latest/login-blur.png)
 
 ## The hash
 

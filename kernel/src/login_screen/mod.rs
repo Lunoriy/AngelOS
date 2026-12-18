@@ -18,6 +18,8 @@ use alloc::string::String;
 use crate::gfx::Rect;
 use crate::login::{self, Auth};
 
+mod backdrop;
+
 /// The drawing half: surfaces, font, input loop. Not part of the host build.
 #[cfg(any(target_os = "none", target_os = "uefi"))]
 pub mod paint;
@@ -30,9 +32,7 @@ pub mod palette {
     pub const ACCENT: u32 = 0x00FF_FFFF;
     /// Card body, drawn at [`CARD_ALPHA`] over the blurred wallpaper.
     pub const CARD_BODY: u32 = 0x0010_1010;
-    /// Alpha of the card body, 224 of 255. A login has to be read, so the body
-    /// is nearly solid: the blurred wallpaper is the picture around the card,
-    /// not a texture under the text.
+    /// Alpha of the card body, 224 of 255, for readable text over the blur.
     pub const CARD_ALPHA: u8 = 224;
     /// Normal text on the card.
     pub const TEXT: u32 = 0x00F2_F2F2;
@@ -44,10 +44,6 @@ pub mod palette {
     pub const FLAT_BACKGROUND: u32 = 0xFF08_0808;
     /// Behind the card the wallpaper is darkened by this many percent.
     pub const DARKEN_PERCENT: u8 = 40;
-    /// Alpha that darkens the wallpaper by [`DARKEN_PERCENT`]: black at this
-    /// alpha over the blur leaves `100 - DARKEN_PERCENT` percent of it. The
-    /// compositor blends the veil, so no pixel is darkened by hand.
-    pub const VEIL_ALPHA: u8 = (255 * (DARKEN_PERCENT as u32) / 100) as u8;
     /// Fade out after a successful login, in milliseconds.
     pub const FADE_MS: u64 = 200;
     /// One pulse of the active underline while the password is checked.
@@ -476,11 +472,6 @@ pub fn underline(layout: &Layout, field: Field) -> Rect {
 pub fn value_x(layout: &Layout, text: &str) -> i32 {
     centre_x(palette::CONTENT_MARGIN, layout.card.width - 2 * palette::CONTENT_MARGIN, text_width(text, 1))
 }
-
-/// The veil the compositor blends over the blurred wallpaper: black at
-/// [`palette::VEIL_ALPHA`], which keeps `100 - DARKEN_PERCENT` percent of the
-/// wallpaper's brightness.
-pub const VEIL_COLOR: u32 = (palette::VEIL_ALPHA as u32) << 24;
 
 /// Opacity of the card while it fades out after a login.
 pub fn fade_opacity(elapsed_ms: u64) -> u8 {
