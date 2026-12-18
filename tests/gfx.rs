@@ -803,7 +803,7 @@ fn two_independent_outputs_receive_only_their_own_region() {
 fn flushes_only_the_damaged_region_in_output_coordinates() {
     use std::sync::Mutex;
     static FLUSHED: Mutex<Vec<Rect>> = Mutex::new(Vec::new());
-    fn record(rect: Rect) {
+    fn record(rect: Rect, _: Option<gfx::OpaqueRegion<'_>>) {
         FLUSHED.lock().unwrap().push(rect);
     }
 
@@ -822,7 +822,7 @@ fn flushes_only_the_damaged_region_in_output_coordinates() {
         gfx::Scanout { rect: Rect::new(0, 0, 16, 16), target: left_target },
         gfx::Scanout { rect: Rect::new(16, 0, 16, 16), target: right_target },
     ]));
-    compositor.set_scanout_flush(right_target, record);
+    compositor.set_scanout_flush(right_target, record, false);
     compositor.frame();
     compositor.frame();
     assert_eq!(*FLUSHED.lock().unwrap(), [Rect::new(0, 0, 16, 16)]);
@@ -836,4 +836,65 @@ fn flushes_only_the_damaged_region_in_output_coordinates() {
     assert_eq!(*FLUSHED.lock().unwrap(), [Rect::new(0, 0, 16, 16), Rect::new(0, 5, 3, 3)]);
     assert_eq!(left[5 * 16 + 14], 0xffab_cdef);
     assert_eq!(right[5 * 16 + 2], 0xffab_cdef);
+}
+
+#[test]
+fn cursor_plane_moves_and_hides_without_repainting_its_pixels() {
+    use std::sync::Mutex;
+    static MOVES: Mutex<Vec<Option<(u32, u32)>>> = Mutex::new(Vec::new());
+    fn plane(position: Option<(u32, u32)>) -> bool {
+        MOVES.lock().unwrap().push(position);
+        position != Some((35, 21))
+    }
+
+    let mut pixels = [0u32; 64 * 64];
+    let target = gfx::Framebuffer { base: pixels.as_mut_ptr() as u64, stride: 64, format: 1, mask: [0; 3] };
+    let mut compositor = Compositor::new(64, 64, 0xff01_0101).unwrap();
+    compositor.attach(target);
+    compositor.add_cursor(12, 21).unwrap();
+    compositor.set_cursor_plane(target, plane);
+    compositor.frame();
+    assert_eq!(pixels[21 * 64 + 12], 0xff01_0101);
+    assert!(compositor.move_cursor(4, 0));
+    assert_eq!(compositor.frame(), 0);
+    compositor.show_cursor(false);
+    assert_eq!(compositor.frame(), 0);
+    compositor.show_cursor(true);
+    assert!(compositor.move_cursor(19, 0));
+    assert!(compositor.frame() > 0);
+    assert_eq!(pixels[21 * 64 + 35], 0xffff_ffff);
+    assert_eq!(*MOVES.lock().unwrap(), [Some((12, 21)), Some((16, 21)), None, Some((35, 21))]);
+}
+
+#[test]
+fn host_copy_hint_excludes_glass_and_tracks_wallpaper_revisions() {
+    use std::sync::Mutex;
+    static HINTS: Mutex<Vec<(Rect, u64)>> = Mutex::new(Vec::new());
+    fn present(_: Rect, opaque: Option<gfx::OpaqueRegion<'_>>) {
+        if let Some(region) = opaque {
+            HINTS.lock().unwrap().push((region.rect, region.revision));
+        }
+    }
+
+    let mut pixels = [0u32; 128 * 128];
+    let target = gfx::Framebuffer { base: pixels.as_mut_ptr() as u64, stride: 128, format: 1, mask: [0; 3] };
+    let mut compositor = Compositor::new(128, 128, 0xff00_0000).unwrap();
+    compositor.attach(target);
+    compositor.set_scanout_flush(target, present, true);
+    let wallpaper = compositor.add_surface(128, 128).unwrap();
+    compositor.set_opaque_backdrop(wallpaper);
+    let glass = compositor.add_surface(128, 128).unwrap();
+    let overlay = compositor.surface_mut(glass).unwrap();
+    overlay.z = 1;
+    overlay.set_glass_material();
+    overlay.fill_rect(Rect::new(0, 0, 128, 30), 0x807f_7f7f);
+    for color in [0xff22_2222, 0xff33_3333] {
+        compositor.surface_mut(wallpaper).unwrap().fill_rect(Rect::new(0, 0, 128, 128), color);
+        compositor.frame();
+    }
+    let hints = HINTS.lock().unwrap();
+    assert_eq!(hints.len(), 2);
+    assert!(hints[0].0.y >= 30);
+    assert_eq!(hints[0].0, hints[1].0);
+    assert!(hints[1].1 > hints[0].1);
 }

@@ -96,6 +96,9 @@ pub fn cycles_to_us(cycles: u64) -> u64 {
 }
 
 mod geometry;
+mod scanout;
+use scanout::{CursorPlane, ScanoutFlush};
+pub use scanout::OpaqueRegion;
 pub use geometry::*;
 pub mod font;
 pub mod output;
@@ -443,7 +446,10 @@ pub struct Compositor {
     next_id: u32,
     force_full: bool,
     outputs: Vec<Scanout>,
-    scanout_flush: Option<(u64, fn(Rect))>,
+    scanout_flush: Option<ScanoutFlush>,
+    cursor_plane: Option<CursorPlane>,
+    cursor_on_plane: bool,
+    opaque_backdrop: Option<(u32, u64)>,
     stats: FrameStats,
 }
 
@@ -590,6 +596,9 @@ impl Compositor {
             force_full: true,
             outputs: Vec::new(),
             scanout_flush: None,
+            cursor_plane: None,
+            cursor_on_plane: false,
+            opaque_backdrop: None,
             stats: FrameStats::default(),
         })
     }
@@ -631,12 +640,6 @@ impl Compositor {
         self.outputs.clear();
         self.outputs.push(Scanout { rect: self.bounds(), target });
         self.force_full = true;
-    }
-
-    /// Complete the frame on a scanout that needs an explicit update after
-    /// the CPU writes its backing memory.
-    pub fn set_scanout_flush(&mut self, target: Framebuffer, flush: fn(Rect)) {
-        self.scanout_flush = Some((target.base, flush));
     }
 
     /// Primary scanout target, kept for callers that only read one pixel or
@@ -859,7 +862,14 @@ impl Compositor {
         for index in 0..self.surfaces.len() {
             let surface = &mut self.surfaces[index];
             let current = surface.visible_rect();
-            if !surface.visible {
+            if self.opaque_backdrop.is_some_and(|(id, _)| id == surface.id)
+                && (!surface.pending.is_empty() || current != surface.last_rect)
+            {
+                if let Some((_, revision)) = &mut self.opaque_backdrop {
+                    *revision = revision.wrapping_add(1);
+                }
+            }
+            if !surface.visible || (self.cursor_on_plane && self.cursor_surface == Some(surface.id)) {
                 if !surface.last_rect.is_empty() {
                     self.damage.add(surface.last_rect.expand(tokens::SHADOW_RADIUS + tokens::SHADOW_OFFSET_Y).intersect(&bounds));
                     surface.last_rect = Rect::EMPTY;
@@ -890,6 +900,7 @@ impl Compositor {
         let start = now_cycles();
         self.damage.clear();
         self.repaint.clear();
+        self.sync_cursor_plane();
         self.collect_damage();
         if self.damage.is_empty() {
             self.stats.idle_frames += 1;
@@ -937,7 +948,7 @@ impl Compositor {
                 }
             }
             for surface in self.surfaces.iter() {
-                if !surface.visible {
+                if !surface.visible || (self.cursor_on_plane && self.cursor_surface == Some(surface.id)) {
                     continue;
                 }
                 if surface.shadow {
@@ -1014,75 +1025,6 @@ impl Compositor {
         self.stats.compose_us_last = cycles_to_us(elapsed);
         self.stats.compose_us_total += self.stats.compose_us_last;
         composed
-    }
-
-    /// Copy the damaged rectangles to the framebuffer and measure the copy.
-    ///
-    /// Returns the number of pixels written. Nothing is written when the frame
-    /// is unchanged, so an idle frame costs no bus traffic at all.
-    pub fn present(&mut self) -> i64 {
-        if self.outputs.is_empty() {
-            return 0;
-        }
-        let start = now_cycles();
-        let mut written = 0i64;
-        let mut rects = 0u64;
-        let stride = self.stride;
-        let bounds = self.bounds();
-        for output in self.outputs.iter().copied() {
-            let target = output.target;
-            let flush = self.scanout_flush.filter(|(base, _)| *base == target.base);
-            let visible = output.rect.intersect(&bounds);
-            if visible.is_empty() {
-                continue;
-            }
-            let mut updated = Rect::EMPTY;
-            for rect in self.repaint.iter().copied() {
-                let clipped = rect.intersect(&visible);
-                if clipped.is_empty() {
-                    continue;
-                }
-                rects += 1;
-                if flush.is_some() {
-                    updated = updated.union(&clipped);
-                }
-                for y in clipped.y..clipped.bottom() {
-                    let source_row = y as usize * stride as usize;
-                    let local_y = (y - output.rect.y) as u64;
-                    let destination_row =
-                        target.base + local_y * target.stride as u64 * 4;
-                    for x in clipped.x..clipped.right() {
-                        let pixel = self.back[source_row + x as usize];
-                        let encoded = encode_scanout(target, pixel);
-                        let local_x = (x - output.rect.x) as u64;
-                        let address = destination_row + local_x * 4;
-                        // SAFETY: the base and stride come from the validated
-                        // output framebuffer; the rectangle is clipped to the
-                        // output geometry above.
-                        unsafe {
-                            core::ptr::write_volatile(address as *mut u32, encoded);
-                        }
-                    }
-                    written += clipped.width as i64;
-                }
-            }
-            if let Some((_, flush)) = flush {
-                if !updated.is_empty() {
-                    flush(Rect::new(
-                        updated.x - output.rect.x,
-                        updated.y - output.rect.y,
-                        updated.width,
-                        updated.height,
-                    ));
-                }
-            }
-        }
-        let elapsed = now_cycles().saturating_sub(start);
-        self.stats.present_us_last = cycles_to_us(elapsed);
-        self.stats.present_us_total += self.stats.present_us_last;
-        self.stats.presented_pixels += written as u64;
-        self.stats.rects_presented += rects;
-        written
     }
 
     pub fn repaint_rects(&self) -> &[Rect] {
