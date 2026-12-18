@@ -44,6 +44,25 @@ default password, was rejected because a default password is a password that
 works on every machine that forgot to change it, and the tests would keep
 working with it long after a real user would not.
 
+**First-boot assistant.** After the first root login, and only while
+`/etc/first-boot.done` is absent or does not contain `v1`, the text console asks
+five questions: language and keyboard layout (`en`/US or `de`/DE), the daily
+account name and masked password, the time zone (UTC, Europe/Berlin or a fixed
+offset), whether to replace a static network file with DHCP, and the hostname.
+Passwords are masked in both the text and graphical login paths. The assistant
+saves the accounts and settings, locks the unchanged factory `angel` account
+when another account is chosen, writes `/etc/hostname`, `/etc/settings.conf`,
+`/etc/network.conf` and only then the completion marker. If a step fails, the
+marker is not written and the assistant returns on the next boot. On the next
+logins only the normal card or text prompt appears. The shell prompt shows the
+saved hostname, the chosen layout and the signed-in account.
+
+A real QEMU/OVMF first start and restart on `AngelData` is recorded in
+[first-boot-assistant.log](images/latest/first-boot-assistant.log): the text
+assistant, AngelData persistence, account and permission checks, DHCP, the
+time zone and DE keyboard layout, the graphical login card, and the next boot
+without the assistant.
+
 ## The login screen
 
 When the machine has a working compositor and a framebuffer of at least
@@ -165,7 +184,7 @@ system falls back to the built-in accounts and asks for a new root password.
 There is one `users::authenticate` path. The boot prompt, the card, `su`,
 `sudo`/`fly` and the current-password question of `passwd` all call it, so they
 share the salt, the iteration count, the constant-time comparison and the
-lockout counter. `passwd` derives a new salt and a new hash and stores them; it
+lockout counter. `passwd` derives a new salt and a new hash and stores it; it
 never stores the previous password, and an empty new password is refused.
 
 The account commands on top of this check are in [the accounts page](USERS.md):
@@ -191,8 +210,6 @@ rustc --edition 2021 --test tests/login.rs  -o build/login_test  && ./build/logi
 rustc --edition 2021 --test tests/login_screen.rs -o build/login_screen_test && ./build/login_screen_test
 ```
 
-`scripts/test.sh` runs the crypto, login and login_screen host tests with the
-rest of the host suite and fails the run when one of them fails or does not run;
 `scripts/test.sh` runs the crypto, login, login_screen and useradmin host tests
 with the rest of the host suite and fails the run when one of them fails or does
 not run; it then boots the kernel and logs in with the test password from
