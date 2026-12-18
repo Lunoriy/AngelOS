@@ -56,6 +56,7 @@ mod gfx;
 mod git_cmd;
 mod elf;
 mod fault;
+mod first_boot;
 mod gpt;
 mod heap;
 mod hid_report;
@@ -983,7 +984,8 @@ fn kernel_main() -> usize {
         if !serial::present() {
             if let login_screen::paint::Outcome::Signed =
                 login_screen::paint::run(VERSION, &mut accounts, users::now_secs) {
-                break;
+                if first_boot::after_login(&mut console) { break; }
+                continue;
             }
         }
         if login::run(
@@ -991,7 +993,10 @@ fn kernel_main() -> usize {
             &mut accounts,
             users::now_secs,
             |seconds| sched::sleep_ms(seconds.saturating_mul(1000)),
-        ) { break; }
+        ) {
+            if first_boot::after_login(&mut console) { break; }
+            continue;
+        }
         kprintln!("[login] cancelled; the shell stays closed");
     }
     // Only a successful login opens user files and desktop surfaces.
