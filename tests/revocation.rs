@@ -17,9 +17,10 @@ mod revocation;
 mod tls;
 
 use revocation::{CertIdHash, RevocationError, RevocationStatus};
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 const ROOT: &[u8] = include_bytes!("certs/root_ocsp.der");
@@ -364,6 +365,12 @@ fn start_server(
     )
 }
 
+/// Start `openssl s_server` on a port chosen by the operating system. With
+/// `-accept 127.0.0.1:0` OpenSSL binds the port itself and prints the actual
+/// address as `ACCEPT 127.0.0.1:<port>` on stdout, so no other process can
+/// claim the port between reserving it and the server binding it. The first
+/// connection is a readiness probe; it is closed immediately and s_server
+/// keeps accepting more connections.
 fn start_server_with(
     cert: &str,
     key: &str,
@@ -372,54 +379,105 @@ fn start_server_with(
     ciphersuite: &str,
     group: &str,
 ) -> Server {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("reserve a port");
-    let port = listener.local_addr().expect("local address").port();
-    drop(listener);
-    let address = format!("127.0.0.1:{}", port);
-    let mut command = Command::new("openssl");
-    command
-        .arg("s_server")
-        .arg("-accept")
-        .arg(&address)
-        .arg("-cert")
-        .arg(cert)
-        .arg("-key")
-        .arg(key)
-        .arg("-cert_chain")
-        .arg(chain)
-        .arg("-www")
-        .arg("-tls1_3")
-        .arg("-ciphersuites")
-        .arg(ciphersuite)
-        .arg("-groups")
-        .arg(group)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    if let Some(file) = status_file {
-        command.arg("-status_file").arg(file);
-    }
-    let child = command.spawn().expect("start openssl s_server");
-    // Wait until s_server accepts TCP connections. The probe connection is
-    // closed immediately; s_server keeps accepting more connections.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        if TcpStream::connect_timeout(
-            &format!("127.0.0.1:{}", port).parse().expect("socket address"),
-            Duration::from_millis(100),
-        )
-        .is_ok()
-        {
-            break;
+    let mut last_error = String::from("no attempt");
+    for _attempt in 0..3 {
+        let mut command = Command::new("openssl");
+        command
+            .arg("s_server")
+            .arg("-accept")
+            .arg("127.0.0.1:0")
+            .arg("-cert")
+            .arg(cert)
+            .arg("-key")
+            .arg(key)
+            .arg("-cert_chain")
+            .arg(chain)
+            .arg("-www")
+            .arg("-tls1_3")
+            .arg("-ciphersuites")
+            .arg(ciphersuite)
+            .arg("-groups")
+            .arg(group)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        if let Some(file) = status_file {
+            command.arg("-status_file").arg(file);
         }
-        if Instant::now() >= deadline {
-            let mut server = Server { child, port };
-            let _ = server.child.kill();
-            panic!("openssl s_server did not start on {}", address);
+        let mut child = command.spawn().expect("start openssl s_server");
+        let stdout = child.stdout.take().expect("s_server stdout");
+        let (port_tx, port_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            let mut sent = false;
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if !sent {
+                            if let Some(address) = line.trim().strip_prefix("ACCEPT ") {
+                                if let Some(port) = address
+                                    .rsplit_once(':')
+                                    .and_then(|(_, port)| port.parse::<u16>().ok())
+                                {
+                                    sent = port_tx.send(Some(port)).is_ok();
+                                }
+                            }
+                        }
+                        // Keep draining stdout so the server never blocks on a
+                        // full pipe after the readiness line.
+                    }
+                }
+            }
+            if !sent {
+                let _ = port_tx.send(None);
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let port = match port_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(Some(port)) => port,
+            other => {
+                last_error = match other {
+                    Ok(None) => "s_server exited before reporting its port".to_string(),
+                    Err(_) => "s_server did not report its port in time".to_string(),
+                    Ok(Some(_)) => unreachable!(),
+                };
+                let _ = child.kill();
+                let _ = child.wait();
+                continue;
+            }
+        };
+        let address: SocketAddr = ([127, 0, 0, 1], port).into();
+        let mut delay = Duration::from_millis(10);
+        let ready = loop {
+            if let Ok(Some(_)) = child.try_wait() {
+                break Err("s_server exited while waiting for readiness".to_string());
+            }
+            match TcpStream::connect_timeout(&address, Duration::from_millis(100)) {
+                Ok(_probe) => break Ok(()),
+                Err(error) => {
+                    if Instant::now() >= deadline {
+                        break Err(format!("s_server did not accept on {}: {}", address, error));
+                    }
+                    std::thread::sleep(delay);
+                    delay = (delay * 2).min(Duration::from_millis(50));
+                }
+            }
+        };
+        if ready.is_ok() {
+            // The probe succeeded; confirm the child is still alive before the
+            // caller connects for real.
+            if let Ok(None) = child.try_wait() {
+                return Server { child, port };
+            }
         }
-        std::thread::sleep(Duration::from_millis(25));
+        last_error = ready.err().unwrap_or_else(|| "s_server exited after readiness".to_string());
+        let _ = child.kill();
+        let _ = child.wait();
     }
-    Server { child, port }
+    panic!("openssl s_server did not start: {}", last_error);
 }
 
 fn client_connect(port: u16) -> (tls::Client, Result<(), tls::TlsError>) {
