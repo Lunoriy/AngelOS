@@ -1,0 +1,255 @@
+AngelOS first-boot assistant: real QEMU/OVMF run on AngelData
+Boot 1: root password setup, root login, assistant, checks
+AngelOS! first boot. No password is set for root.
+  Set one now; the shell starts after the next login.
+New password: *******
+Retype new password: [dhcp] lease      10.0.2.15/24 gw 10.0.2.2 dns 10.0.2.3 | server 10.0.2.2 | lease 86400 s | mask option 1 | 1087 ms
+*******
+  Password set for root.
+
+angelos login: root
+Password: *******
+Welcome, root.
+
+  ANGEL OS  /  FIRST START
+  ------------------------------------------------------
+  Your root login is ready. Set up a daily account and
+  the essentials. Ctrl-C returns to login at any prompt.
+
+  1 / 5  LANGUAGE AND KEYBOARD
+  English / US = en; Deutsch / DE = de.
+  Choice [en]: de
+
+  2 / 5  YOUR ACCOUNT
+  Username (a-z, 0-9, _ or -): lena
+  Choose a password for this account. Input is masked.
+  Password: *******
+  Repeat password: *******
+
+  3 / 5  LOCAL TIME
+  RTC is kept in UTC. Choose UTC, Europe/Berlin, or
+  a fixed offset such as +05:30 or -04:00.
+  Time zone [Europe/Berlin]: +05:30
+
+  4 / 5  NETWORK
+  DHCP is automatic when a network adapter is available.
+
+  5 / 5  DEVICE NAME
+  Hostname [angelos]: angel-host
+
+  Saving your choices...
+
+  Setup complete. Welcome to AngelOS!
+
+[ gfx ] output     1 output(s) online | canvas 1280x800
+
+
+
+                +#.                            #    .###+     +##+
+                #++                            #   .#.  .#   #.  ++
+               .# #    #.###    +##+#   +##.   #   #.    ++  #    .
+               +. #.   #+  +#  ++  ##  ++  #.  #   #     .#  ##.
+               #  ++   #    #  #   .#  #   .+  #   #      #   +##+
+              .#####   #    #  #    #  #####+  #   #     .#      #+
+              +.   #.  #    #  #   .#  #       #   #.    ++ ..   .#
+              #    ++  #    #  ++  ##  ++  #.  #   .#.  .#   #.  ++
+             .+     #  #    #   +##.#   +##.   #+   .###+    .###+
+                               #   .#
+                               ++  ++
+                                +##+
+AngelOS 0.1.0  |  x86-64  |  release  |  angel
+Type help for commands or banner off to hide the welcome.
+  layout   DE (Ctrl+Alt+L switches; layout [us|de])
+[?]
+[DE] lena@angel-host:~$ [init] pid=1
+[init] angel-init service supervisor
+[init] config     /etc/init.conf missing; using built-in default service
+[init] start attempt=1
+[init] child pid=2
+[svc] start attempt=1
+[svc] simulated failure
+[init] child exit=1
+[init] restart policy: starting next attempt
+[init] start attempt=2
+[init] child pid=2
+[svc] start attempt=2
+[svc] heartbeat
+whoami
+[users] whoami    lena
+[?]
+[DE] lena@angel-host:~$ [svc] heartbeat
+id
+[svc] heartbeat
+
+[users] id        uid=1001(lena) gid=1001(lena)
+[?]
+[svc] clean stop
+
+[DE] lena@angel-host:~$ users
+[init] child exit=0
+[init] restart policy: starting next attempt
+[init] start attempt=3
+[init] child pid=2
+[init] long-lived service started
+[svc] start attempt=3
+[svc] long-lived
+[init] status     source=builtin | service=running(pid=2,restarts=2)
+
+ANGEL USER MANAGER  persistent account store; real VFS home directories
+[users] account   root uid=0 gid=0 home=/root shell=/bin/angel state=root password=set
+[users] account   angel uid=1000 gid=1000 home=/home/angel shell=/bin/ush state=locked password=set
+[users] account   lena uid=1001 gid=1001 home=/home/lena shell=/bin/ush state=user password=set
+[?]
+[DE] lena@angel-host:~$ layout
+[keymap] layout    DE (de) | switch: Ctrl+Alt+L or layout us (next: US)
+[?]
+[DE] lena@angel-host:~$ date
+[clock] date       2026-12-18 12:27:51 Manual (+330 min) | 2026-12-18 06:57:51 UTC
+[?]
+[DE] lena@angel-host:~$ cat /etc/hostname
+[vfs] cat       /etc/hostname (10 bytes)
+angel-host
+[?]
+[DE] lena@angel-host:~$ cat /etc/first-boot.done
+[vfs] error     cat /etc/first-boot.done: permission denied
+[?]
+[DE] lena@angel-host:~$ cat /etc/settings.conf
+[vfs] cat       /etc/settings.conf (104 bytes)
+[init] supervisor alive
+
+# AngelOS settings
+# AngelOS settings
+timezone=Manual
+timezone_offset_minutes=330
+layout=de
+language=de
+[?]
+[DE] lena@angel-host:~$ ls -l /etc/settings.conf
+[vfs] error     ls /etc/settings.conf: not a directory
+[!1]
+[DE] lena@angel-host:~$ ip
+[ip] address    10.0.2.15/24
+[ip] netmask    255.255.255.0 (/24)
+[ip] gateway    10.0.2.2
+[ip] dns        10.0.2.3
+[ip] lease      86400 s | remaining 86369 s | renew in 43169 s | server 10.0.2.2 | age 32 s | source dhcp
+[?]
+[DE] lena@angel-host:~$ chown lena /etc/hostname
+[vfs] error     chown /etc/hostname: operation not permitted
+[?]
+[DE] lena@angel-host:~$ write /etc/denied hi
+[vfs] error     write /etc/denied: permission denied
+[?]
+[DE] lena@angel-host:~$ [init] supervisor alive
+ls /home
+[vfs] list      /home (2 entries)
+[vfs] entry     angel            uid=1000 gid=1000 mode=0o755 dir size=0
+[vfs] entry     lena             uid=1001 gid=1001 mode=0o755 dir size=0
+[0]
+[DE] lena@angel-host:~$ shutdown -y
+angel: permission denied: 'shutdown' requires root (try fly shutdown)
+[!126]
+[DE] lena@angel-host:~$ [init] supervisor alive
+
+Boot 2 (same image): factory angel account is locked, lena login, persistence
+angelos login: angel
+Password: [dhcp] lease      10.0.2.15/24 gw 10.0.2.2 dns 10.0.2.3 | server 10.0.2.2 | lease 86400 s | mask option 1 | 1009 ms
+*****
+[login] failure   angel is locked by the administrator
+Login incorrect.
+
+angelos login: lena
+Password: *******
+Welcome, lena.
+[ gfx ] output     1 output(s) online | canvas 1280x800
+
+
+
+                +#.                            #    .###+     +##+
+                #++                            #   .#.  .#   #.  ++
+               .# #    #.###    +##+#   +##.   #   #.    ++  #    .
+               +. #.   #+  +#  ++  ##  ++  #.  #   #     .#  ##.
+               #  ++   #    #  #   .#  #   .+  #   #      #   +##+
+              .#####   #    #  #    #  #####+  #   #     .#      #+
+              +.   #.  #    #  #   .#  #       #   #.    ++ ..   .#
+              #    ++  #    #  ++  ##  ++  #.  #   .#.  .#   #.  ++
+             .+     #  #    #   +##.#   +##.   #+   .###+    .###+
+                               #   .#
+                               ++  ++
+                                +##+
+AngelOS 0.1.0  |  x86-64  |  release  |  angel
+Type help for commands or banner off to hide the welcome.
+  layout   DE (Ctrl+Alt+L switches; layout [us|de])
+[?]
+[DE] lena@angel-host:~$ [init] pid=1
+[init] angel-init service supervisor
+[init] config     /etc/init.conf missing; using built-in default service
+[init] start attempt=1
+[init] child pid=2
+[svc] start attempt=1
+[svc] simulated failure
+[init] child exit=1
+[init] restart policy: starting next attempt
+[init] start attempt=2
+[init] child pid=2
+[svc] start attempt=2
+[svc] heartbeat
+[svc] heartbeat
+layout
+[keymap] layout    DE (de) | switch: Ctrl+Alt+L or layout us (next: US)
+[svc] heartbeat
+
+[?]
+[DE] lena@angel-host:~$ date
+[svc] clean stop
+
+[clock] date       2026-12-18 12:28:26 Manual (+330 min) | 2026-12-18 06:58:26 UTC
+[?]
+[DE] lena@angel-host:~$ [init] child exit=0
+[init] restart policy: starting next attempt
+[init] start attempt=3
+[init] child pid=2
+[init] long-lived service started
+[init] status     source=builtin | service=running(pid=2,restarts=2)
+[svc] start attempt=3
+[svc] long-lived
+cat /etc/hostname
+[vfs] cat       /etc/hostname (10 bytes)
+angel-host
+[?]
+[DE] lena@angel-host:~$ cat /etc/first-boot.done
+[vfs] error     cat /etc/first-boot.done: permission denied
+[?]
+[DE] lena@angel-host:~$ cat /etc/settings.conf
+[vfs] cat       /etc/settings.conf (104 bytes)
+# AngelOS settings
+# AngelOS settings
+timezone=Manual
+timezone_offset_minutes=330
+layout=de
+language=de
+[?]
+[DE] lena@angel-host:~$ whoami
+[users] whoami    lena
+[?]
+[DE] lena@angel-host:~$ id
+[users] id        uid=1001(lena) gid=1001(lena)
+[?]
+[DE] lena@angel-host:~$ users
+ANGEL USER MANAGER  persistent account store; real VFS home directories
+[users] account   root uid=0 gid=0 home=/root shell=/bin/angel state=root password=set[init] supervisor alive
+
+[users] account   angel uid=1000 gid=1000 home=/home/angel shell=/bin/ush state=locked password=set
+[users] account   lena uid=1001 gid=1001 home=/home/lena shell=/bin/ush state=user password=set
+[?]
+[DE] lena@angel-host:~$ ip
+[ip] address    10.0.2.15/24
+[ip] netmask    255.255.255.0 (/24)
+[ip] gateway    10.0.2.2
+[ip] dns        10.0.2.3
+[ip] lease      86400 s | remaining 86382 s | renew in 43182 s | server 10.0.2.2 | age 19 s | source dhcp
+[?]
+[DE] lena@angel-host:~$ shutdown -y
+angel: permission denied: 'shutdown' requires root (try fly shutdown)
+[!126]
+[DE] lena@angel-host:~$ [init] supervisor alive
