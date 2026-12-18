@@ -259,9 +259,27 @@ too.
        [mouse] click      buttons 0x01 at 640,400 | 12 report(s)
 
 Movement and clicks both go through `input.rs`, the queue that also carries key
-bytes to the shell. A click is therefore seen by the reader that owns keyboard
-input — the shell prompt — and not by a second, private path. There is no window
-focus yet: the click is reported at the cursor position and goes no further.
+bytes to the shell. A left click goes to `gfx::desktop::pointer_click` when the
+desktop is active: it checks the top bar, the start menu, the quick-settings
+dropdown and the context menu first, then focuses the window under the pointer
+and passes the click to the Files window when it is the owner. Without a desktop
+it falls back to `gfx::platform::window_pointer_click` for the separate window
+layer. A right click calls `gfx::desktop::context_click`, which follows an open
+menu or opens the context menu at the pointer.
+
+Every panel and window action prints one line so the serial log shows what the
+click did:
+
+    [mouse] action     ToggleStart at 208,16 | panel / menu
+    [mouse] focus      Terminal at 300,300 | window focused
+    [mouse] menu       context at 700,300
+
+The keyboard path is shared with the login screen, the first-boot password
+assistant and the shell: all of them read `input::try_read()` or
+`input::read_byte()`, and both polls the xHCI controller. The HID decoder
+produces the same key bytes as PS/2, including Shift, Ctrl, Alt, AltGr, Caps
+Lock, arrow keys and the Ctrl+Alt+L layout switch. The active keymap (`US` or
+`DE`) is applied in `keymap.rs` for both keyboards.
 
 Nothing is presented before the compositor has put a frame on the screen. Until
 then the boot console owns the display, and a mouse move must not paint the
@@ -329,8 +347,14 @@ Proven under QEMU + OVMF without a disk:
 * `-device qemu-xhci` with no device — the controller runs, reports no device on
   any root port, and the shell prompt is still reached.
 * `-device qemu-xhci -device usb-kbd -device usb-mouse` — both devices are
-  enumerated on separate slots, the keyboard types a shell command and the
-  mouse report and click arrive.
+  enumerated on separate slots. The USB keyboard sets the first-boot password,
+  logs in, focuses the terminal and types commands. The USB mouse moves the
+  cursor, opens the start menu and starts the terminal from its Terminal row,
+  opens the quick-settings dropdown and changes the performance profile, focuses
+  the Files and Terminal windows and opens the context menu with a right click.
+  `scripts/test-usb-hid-desktop.py` runs this proof and saves
+  [usb-hid-desktop.png](../images/latest/usb-hid-desktop.png) and
+  [usb-hid-desktop.log](../images/latest/usb-hid-desktop.log).
 
 Still not proven: real xHCI silicon, firmware handoff quirks, SuperSpeed ports,
 USB 3 hubs, port power timing, physical HID devices and interrupt delivery. The
@@ -352,8 +376,9 @@ route and hardware timing still need a test on real hardware.
 * Boot protocol only: an interface with protocol 0 (report protocol) is skipped.
 * Three buttons and movement. The wheel, extra buttons, double-click timing and
   pointer acceleration are not implemented.
-* No window focus or hit testing: a click is reported at the cursor position and
-  reaches the shell reader, which prints the line above.
+* No dragging or double-click timing. A click focuses the window under the
+  pointer and activates the panel or menu item; tiled windows have no close box
+  in the title area (close them with Alt+F4, Super+W or the Close window item).
 
 ## When the keyboard or the mouse does not work
 

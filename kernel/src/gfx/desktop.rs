@@ -147,12 +147,17 @@ pub fn pointer_click(x: i32, y: i32) -> bool {
     let Some(desktop) = state().as_mut() else { return false; };
     let Some(compositor) = platform::compositor() else { return false; };
     if let Some(action) = desktop.host.ui.action_at(x, y) {
+        crate::kprintln!("[mouse] action     {:?} at {},{} | panel / menu", action, x, y);
         handle_panel_action(desktop, compositor, action);
         desktop.refresh(compositor);
         return true;
     }
     let owner = desktop.host.route(compositor, InputEvent::PointerPress { x, y }).ok().flatten();
     if let Some(app) = owner {
+        crate::kprintln!(
+            "[mouse] focus      {:?} at {},{} | window focused",
+            app.kind, x, y
+        );
         if app.kind == AppKind::Files {
             if let (Some((_, session)), Some(rect)) = (&mut desktop.files, desktop.host.wm.visible_rect(app.id)) {
                 if let Some(surface) = compositor.surface_mut(app.surface) {
@@ -251,6 +256,7 @@ pub fn context_click(x: i32, y: i32) -> bool {
     let Some(compositor) = platform::compositor() else { return false; };
     if desktop.host.ui.panel_open() || desktop.host.ui.start_open() || desktop.host.ui.context_open() {
         if let Some(action) = desktop.host.ui.action_at(x, y) {
+            crate::kprintln!("[mouse] action     {:?} at {},{} | panel / menu", action, x, y);
             handle_panel_action(desktop, compositor, action);
             desktop.refresh(compositor);
             return true;
@@ -263,6 +269,7 @@ pub fn context_click(x: i32, y: i32) -> bool {
         return true;
     }
     desktop.host.ui.open_context(x, y);
+    crate::kprintln!("[mouse] menu       context at {},{}", x, y);
     desktop.refresh(compositor);
     true
 }
