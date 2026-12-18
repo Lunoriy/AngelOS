@@ -1,24 +1,21 @@
-branch=p7-browser-b4-dom2
-base=2df8f89bd374a3ca06cdfa22f89e449b0fce57ca
+branch=gpu-foundation
+base=b024b63d30651ae4669fb0466d64983da9dc451b
 reapply=false
-Switched to a new branch 'integrate/p7-browser-b4-dom2'
+Switched to a new branch 'integrate/gpu-foundation'
 M	build/gates.txt
-branch 'integrate/p7-browser-b4-dom2' set up to track 'origin/main'.
+branch 'integrate/gpu-foundation' set up to track 'origin/main'.
 checkout code=0
-Auto-merging CHANGELOG.md
-Auto-merging docs/architecture/browser.md
-warning: Cannot merge binary files: docs/images/browser-b4-web-real.png (HEAD vs. origin/p7-browser-b4-dom2)
-Auto-merging docs/images/browser-b4-web-real.png
-CONFLICT (content): Merge conflict in docs/images/browser-b4-web-real.png
-Automatic merge failed; fix conflicts and then commit the result.
-merge code=1
-unmerged: docs/images/browser-b4-web-real.png
+Auto-merging kernel/src/gfx/mod.rs
+Auto-merging kernel/src/shell/part02.rs
+Auto-merging kernel/src/shell/part12.rs
+Auto-merging scripts/test.sh
+Automatic merge went well; stopped before committing as requested
+merge code=0
+unmerged: 
 main.rs: no conflict
-Updated 1 path from the index
-theirs docs/images/browser-b4-web-real.png code=0
 commit code=0
-head is now 50c34f5
-50c34f5 Browser B4 DOM2: expand real-page DOM and layout support
+head is now 54e258f
+54e258f Merge branch 'gpu-foundation' into main
 stage gates
 gate check=0 build=0 docs=0 smoke=0
 stage record
