@@ -5,6 +5,8 @@ permissions:
 jobs:
   apply:
     runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -16,7 +18,7 @@ jobs:
 
           OWNER, REPO = "Lunoriy", "AngelOS"
           API = f"https://api.github.com/repos/{OWNER}/{REPO}"
-          TOKEN = os.environ["GITHUB_TOKEN"]
+          TOKEN = os.environ["GH_TOKEN"]
           NEW_CONTENT = gzip.decompress(open("revocation-fix.gz", "rb").read())
           expected = hashlib.sha1(b"blob " + str(len(NEW_CONTENT)).encode() + b"\0" + NEW_CONTENT).hexdigest()
           assert expected == "b01fc2cd97ddc4a291beb144231597bab35f7d4a", expected
