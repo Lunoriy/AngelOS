@@ -34,6 +34,7 @@ const TITLE: &[u8] = b"AngelOS!";
 const STATUS: &[u8] = b"Starting ...";
 
 static DISPLAY_DATA: &[u8] = include_bytes!("../../../assets/font/angel-display.fnt");
+static DISPLAY_COMPACT_DATA: &[u8] = include_bytes!("../../../assets/font/angel-display-compact.fnt");
 static MONO_DATA: &[u8] = include_bytes!("../../../assets/font/angel-mono.fnt");
 static UI_DATA: &[u8] = include_bytes!("../../../assets/font/angel-ui.fnt");
 const FONT_MAGIC: &[u8; 8] = b"ANGLADV1";
@@ -42,10 +43,10 @@ const FONT_HEADER: usize = 12;
 const MIN_WIDTH: u32 = 320;
 const MIN_HEIGHT: u32 = 200;
 
-const LOG_MARGIN: i64 = 12;
-const LOG_LINE_HEIGHT: i64 = 22;
-const LOG_MAX_LINES: usize = 16;
-const LOG_LINE_BYTES: usize = 72;
+const LOG_MARGIN: i64 = 10;
+const LOG_LINE_GAP: i64 = 4;
+const LOG_MAX_LINES: usize = 32;
+const LOG_LINE_BYTES: usize = 192;
 
 /// The four boot milestones, in order. `None` is the first frame before the
 /// loader has finished.
@@ -148,6 +149,11 @@ fn parse_font(data: &'static [u8]) -> Font {
 /// Large proportional face for the banner and the menu title.
 pub fn display_font() -> Font {
     parse_font(DISPLAY_DATA)
+}
+
+/// Smaller display face for low-resolution screens.
+pub fn compact_display_font() -> Font {
+    parse_font(DISPLAY_COMPACT_DATA)
 }
 
 /// Fixed-cell face for the boot log and status lines.
@@ -265,12 +271,18 @@ static mut LOG: Log = empty_log();
 fn log_columns(screen: &Screen) -> usize {
     let boundary = (screen.width / 3) as i64;
     let available = (boundary - 2 * LOG_MARGIN).max(0);
-    ((available / 13) as usize).clamp(8, LOG_LINE_BYTES)
+    let width = mono_font().width.max(1);
+    ((available / width) as usize).clamp(8, LOG_LINE_BYTES)
+}
+
+fn log_line_height() -> i64 {
+    mono_font().height + LOG_LINE_GAP
 }
 
 fn max_log_rows(screen: &Screen) -> usize {
     let height = screen.height as i64;
-    ((height - 2 * LOG_MARGIN).max(0) / LOG_LINE_HEIGHT) as usize
+    let line = log_line_height().max(1);
+    ((height - 2 * LOG_MARGIN).max(0) / line) as usize
 }
 
 fn push_log_chunk(log: &mut Log, chunk: &[u8]) {
@@ -295,6 +307,10 @@ fn commit_log_line(log: &mut Log, columns: usize) {
     }
     let mut start = 0usize;
     let mut chunk = [0u8; LOG_LINE_BYTES];
+    let mut indent = 0usize;
+    while indent < log.current_len && indent < columns / 3 && log.current[indent] == b' ' {
+        indent += 1;
+    }
     while start < log.current_len {
         let limit = (start + columns).min(log.current_len);
         let mut end = limit;
@@ -308,14 +324,18 @@ fn commit_log_line(log: &mut Log, columns: usize) {
                 }
                 index -= 1;
             }
-            if end == start {
+            if end <= start + indent {
                 end = limit;
             }
         }
-        let len = end - start;
-        chunk[..len].copy_from_slice(&log.current[start..end]);
-        push_log_chunk(log, &chunk[..len]);
-        start = end;
+        let padding = if start > 0 { indent } else { 0 };
+        let len = (end - start).min(LOG_LINE_BYTES - padding);
+        for slot in chunk[..padding].iter_mut() {
+            *slot = b' ';
+        }
+        chunk[padding..padding + len].copy_from_slice(&log.current[start..start + len]);
+        push_log_chunk(log, &chunk[..padding + len]);
+        start += len;
         while start < log.current_len && log.current[start] == b' ' {
             start += 1;
         }
@@ -335,7 +355,11 @@ pub fn log_str(text: &str) {
             commit_log_line(log, columns);
             if log.count > LOG_MAX_LINES { log.count = LOG_MAX_LINES; }
             changed = true;
-        } else if byte != b'\r' && log.current_len < LOG_LINE_BYTES {
+        } else if byte != b'\r' {
+            if log.current_len >= LOG_LINE_BYTES {
+                commit_log_line(log, columns);
+                changed = true;
+            }
             log.current[log.current_len] = byte;
             log.current_len += 1;
         }
@@ -355,11 +379,12 @@ fn redraw_log(log: &mut Log) {
     let rows = max_log_rows(&screen);
     let first = log.count.saturating_sub(rows);
     let font = mono_font();
+    let line_height = log_line_height();
     let mut row = 0usize;
     let mut index = first;
     while index < log.count {
         let len = log.lengths[index] as usize;
-        let y = LOG_MARGIN + row as i64 * LOG_LINE_HEIGHT;
+        let y = LOG_MARGIN + row as i64 * line_height;
         draw_text(
             &screen,
             font,
@@ -400,7 +425,7 @@ pub fn paint(screen: &Screen, step: SplashStep) -> bool {
     if !ENABLED || !available(screen) {
         return false;
     }
-    let display = display_font();
+    let display = display_for(screen);
     let mono = mono_font();
     if display.width == 0 || mono.width == 0 {
         return false;
@@ -419,19 +444,31 @@ pub fn paint(screen: &Screen, step: SplashStep) -> bool {
     true
 }
 
+fn display_for(screen: &Screen) -> Font {
+    let h = screen.height as i64;
+    if h < 700 {
+        let compact = compact_display_font();
+        if compact.width > 0 {
+            return compact;
+        }
+    }
+    display_font()
+}
+
 fn paint_artwork(screen: &Screen, display: Font, mono: Font, step: SplashStep) {
     let w = screen.width as i64;
     let h = screen.height as i64;
     let left = (screen.width / 3) as i64;
     let centre_x = left + (w - left) / 2;
+    let compact = h < 700;
 
     let title_width = text_width(display, TITLE);
     let title_height = display.height;
-    let mark_radius: i64 = if h >= 600 { 14 } else { 10 };
-    let gap_mark: i64 = 18;
-    let gap_line: i64 = 22;
-    let line_height: i64 = 4;
-    let gap_status: i64 = 18;
+    let mark_radius: i64 = if compact { 8 } else if h >= 900 { 14 } else { 11 };
+    let gap_mark: i64 = if compact { 10 } else if h >= 900 { 18 } else { 14 };
+    let gap_line: i64 = if compact { 12 } else if h >= 900 { 22 } else { 16 };
+    let line_height: i64 = if compact { 3 } else { 4 };
+    let gap_status: i64 = if compact { 10 } else if h >= 900 { 18 } else { 12 };
     let status_height = mono.height;
     let total = mark_radius * 2 + gap_mark + title_height + gap_line + line_height + gap_status + status_height;
     let top = ((h - total) / 2).max(8);
@@ -458,7 +495,7 @@ fn paint_artwork(screen: &Screen, display: Font, mono: Font, step: SplashStep) {
         line_top,
     );
 
-    let line_width: i64 = if w >= 1152 { 264 } else { 208 };
+    let line_width: i64 = if w >= 1600 { 320 } else if w >= 1152 { 264 } else { 208 };
     let line_left = centre_x - line_width / 2;
     let segment_gap: i64 = 8;
     let segment = (line_width - segment_gap * (SplashStep::COUNT as i64 - 1)) / SplashStep::COUNT as i64;
@@ -492,7 +529,7 @@ pub fn mark(screen: &Screen, step: SplashStep) -> bool {
     if !ENABLED || !available(screen) {
         return false;
     }
-    let display = display_font();
+    let display = display_for(screen);
     let mono = mono_font();
     if display.width == 0 || mono.width == 0 {
         return false;
