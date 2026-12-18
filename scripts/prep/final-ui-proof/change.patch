@@ -1,0 +1,113 @@
+diff --git a/docs/HARDWARE.md b/docs/HARDWARE.md
+index 7eea08e..482196c 100644
+--- a/docs/HARDWARE.md
++++ b/docs/HARDWARE.md
+@@ -157,3 +157,13 @@ The probe writes a screenshot and serial log under `build/`. The checked-in
+ an active scanout after login. Pass
+ `--fallback` to run the same probe with standard VGA and firmware scanout,
+ or `--machine pc` to exercise the legacy PCI configuration ports.
++
++For the 1920×1080 VirGL compositor path, pass the mode and the clear flag:
++
++```sh
++python3 scripts/test-virtio-gpu.py --virgl --width 1920 --height 1080 \
++    --clear-shot --screenshot docs/images/latest/gpu-virgl-1920x1080.png
++```
++
++The [1920×1080 desktop capture](images/latest/gpu-virgl-1920x1080.png) shows
++the tiled shell at that mode.
+diff --git a/libs/angel-splash/src/lib.rs b/libs/angel-splash/src/lib.rs
+index 7731f92..ab80dae 100644
+--- a/libs/angel-splash/src/lib.rs
++++ b/libs/angel-splash/src/lib.rs
+@@ -296,11 +296,29 @@ fn commit_log_line(log: &mut Log, columns: usize) {
+     let mut start = 0usize;
+     let mut chunk = [0u8; LOG_LINE_BYTES];
+     while start < log.current_len {
+-        let end = (start + columns).min(log.current_len);
++        let limit = (start + columns).min(log.current_len);
++        let mut end = limit;
++        if limit < log.current_len {
++            // Break at the last space that fits so words stay whole.
++            let mut index = limit;
++            while index > start {
++                if log.current[index - 1] == b' ' {
++                    end = index - 1;
++                    break;
++                }
++                index -= 1;
++            }
++            if end == start {
++                end = limit;
++            }
++        }
+         let len = end - start;
+         chunk[..len].copy_from_slice(&log.current[start..end]);
+         push_log_chunk(log, &chunk[..len]);
+         start = end;
++        while start < log.current_len && log.current[start] == b' ' {
++            start += 1;
++        }
+     }
+     log.current_len = 0;
+ }
+diff --git a/scripts/test-virtio-gpu.py b/scripts/test-virtio-gpu.py
+index 73941e8..d2e8533 100644
+--- a/scripts/test-virtio-gpu.py
++++ b/scripts/test-virtio-gpu.py
+@@ -17,7 +17,7 @@ from PIL import Image, ImageGrab
+ 
+ ROOT = Path(__file__).resolve().parents[1]
+ BUILD = ROOT / "build"
+-PROMPT = "root@angelos:/root#"
++PROMPT = "root@angelos:~#"
+ 
+ 
+ def wait_for(probe, description, seconds=60):
+@@ -75,8 +75,8 @@ def run(args):
+             drive = f"fat:rw:{esp}"
+         monitor = work / "qmp"
+         if args.virgl:
+-            display = ["-display", "sdl,gl=on", "-vga", "none",
+-                       "-device", "virtio-gpu-gl-pci"]
++            device = f"virtio-gpu-gl-pci,xres={args.width},yres={args.height}"
++            display = ["-display", "sdl,gl=on", "-vga", "none", "-device", device]
+         elif args.fallback:
+             display = ["-display", "none", "-vga", "std"]
+         else:
+@@ -162,6 +162,24 @@ def run(args):
+                     after = re.search(cursor, report)
+                     if not after or int(after[1]) <= int(before[1]):
+                         raise RuntimeError("pointer movement did not update the cursor plane")
++                if args.panel_screenshot:
++                    hmp("mouse_move 10000 -10000")
++                    time.sleep(0.2)
++                    hmp(f"mouse_move -{args.width - 100} 17")
++                    time.sleep(0.3)
++                    hmp("mouse_button 1")
++                    time.sleep(0.1)
++                    hmp("mouse_button 0")
++                    time.sleep(0.6)
++                    with capture(monitor, work, args.virgl) as panel:
++                        panel.save(args.panel_screenshot, optimize=True)
++                    hmp("mouse_button 1")
++                    time.sleep(0.1)
++                    hmp("mouse_button 0")
++                    time.sleep(0.4)
++                if args.clear_shot:
++                    send("clear")
++                    time.sleep(0.4)
+                 with capture(monitor, work, args.virgl) as image:
+                     if mode is not None and image.size != mode:
+                         raise RuntimeError(f"GPU reported {mode} but QEMU captured {image.size}")
+@@ -185,6 +203,10 @@ def main():
+     backends.add_argument("--fallback", action="store_true", help="boot with standard VGA and no virtio-gpu")
+     backends.add_argument("--virgl", action="store_true", help="use virtio-gpu-gl-pci on a dedicated X11 display")
+     parser.add_argument("--disk", type=Path, help="fresh GPT image from scripts/make-image.sh")
++    parser.add_argument("--width", type=int, default=1280, help="VirGL display width")
++    parser.add_argument("--height", type=int, default=800, help="VirGL display height")
++    parser.add_argument("--panel-screenshot", type=Path, help="also save the open quick settings dropdown")
++    parser.add_argument("--clear-shot", action="store_true", help="clear the terminal before the desktop capture")
+     parser.add_argument("--screenshot", type=Path, default=BUILD / "gpu-desktop.png")
+     run(parser.parse_args())
+ 
