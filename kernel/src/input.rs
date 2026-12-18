@@ -76,11 +76,91 @@ fn pop_unread() -> Option<u8> {
 
 /// Movement and button state of the USB mouse between two frames.
 static mut POINTER: Pointer = Pointer::new();
-/// Presses already reported, so a held button is one click and not one per
-/// report.
-static mut CLICKS: u32 = 0;
-/// Last right-button state of the polled pointer, for one context click.
-static mut RIGHT_DOWN: bool = false;
+/// Last button state of the relative polled pointer, for one edge per change.
+static mut POINTER_BUTTONS: u8 = 0;
+/// Double-click window: 500 ms measured with the active tick rate.
+fn double_click_ticks() -> u64 {
+    (crate::interrupts::tick_hz() as u64 / 2).max(1)
+}
+/// Maximum pointer travel between two presses of a double click, in pixels.
+const DOUBLE_CLICK_SLOP: i32 = 6;
+static mut LAST_CLICK_TICKS: u64 = 0;
+static mut LAST_CLICK_POS: (i32, i32) = (0, 0);
+static mut HAS_CLICK: bool = false;
+
+/// True when this press follows the previous one inside the time window and
+/// near the same place. Records the press for the next comparison either way.
+fn press_is_double(x: i32, y: i32) -> bool {
+    let now = crate::interrupts::ticks();
+    // SAFETY: only the shell thread reads and writes these values.
+    unsafe {
+        let double = HAS_CLICK
+            && now.wrapping_sub(LAST_CLICK_TICKS) <= double_click_ticks()
+            && (x - LAST_CLICK_POS.0).abs() <= DOUBLE_CLICK_SLOP
+            && (y - LAST_CLICK_POS.1).abs() <= DOUBLE_CLICK_SLOP;
+        LAST_CLICK_TICKS = now;
+        LAST_CLICK_POS = (x, y);
+        HAS_CLICK = true;
+        double
+    }
+}
+
+fn pointer_pressed(x: i32, y: i32) {
+    let double = press_is_double(x, y);
+    if !crate::gfx::desktop::pointer_press(x, y, double) {
+        crate::gfx::platform::window_pointer_click(x, y);
+    }
+}
+
+fn pointer_released(x: i32, y: i32) {
+    crate::gfx::desktop::pointer_release(x, y);
+}
+
+/// One relative pointer report in arrival order: move, wheel, then button
+/// edges. Every press, held drag step and release reaches the desktop, even
+/// when several reports arrived between two shell polls.
+fn handle_relative_event(event: MouseEvent) {
+    // SAFETY: only the shell thread reads and writes this button state.
+    let previous = unsafe { POINTER_BUTTONS };
+    let buttons = event.buttons & 0x07;
+    unsafe { POINTER_BUTTONS = buttons; }
+    pointer().feed(event);
+    let (old_x, old_y) = crate::gfx::platform::cursor().unwrap_or((0, 0));
+    let left_press = buttons & MOUSE_LEFT != 0 && previous & MOUSE_LEFT == 0;
+    let left_release = buttons & MOUSE_LEFT == 0 && previous & MOUSE_LEFT != 0;
+    // A button press in a report that also carries movement lands where the
+    // pointer was before that movement, so a drag can start on the title strip
+    // even when the device packs press and first delta into one report.
+    if left_press {
+        pointer_pressed(old_x, old_y);
+        crate::kprintln!(
+            "[mouse] click      buttons 0x{:02x} at {},{} | {} report(s)",
+            buttons,
+            old_x,
+            old_y,
+            pointer().events()
+        );
+    }
+    if buttons & MOUSE_RIGHT != 0 && previous & MOUSE_RIGHT == 0 {
+        crate::gfx::desktop::context_click(old_x, old_y);
+        crate::kprintln!(
+            "[mouse] context    buttons 0x{:02x} at {},{} | polled pointer",
+            buttons, old_x, old_y
+        );
+    }
+    if event.dx != 0 || event.dy != 0 {
+        crate::gfx::platform::move_cursor(event.dx, event.dy);
+    }
+    let (x, y) = crate::gfx::platform::cursor().unwrap_or((old_x, old_y));
+    if event.wheel != 0 {
+        crate::gfx::desktop::wheel(event.wheel, x, y);
+    }
+    if left_release {
+        pointer_released(x, y);
+    } else if buttons & MOUSE_LEFT != 0 && (event.dx != 0 || event.dy != 0) {
+        crate::gfx::desktop::pointer_drag(x, y);
+    }
+}
 
 /// The one pointer state. Only the shell thread touches it.
 fn pointer() -> &'static mut Pointer {
@@ -462,6 +542,8 @@ static mut TOUCH_ARMED: bool = false;
 static mut TOUCH_KEY: (i32, i32, i32, i32, i32, i32) = (0, 0, 0, 0, 0, 0);
 /// Last left-button state of an absolute pointer, for one click per press.
 static mut ABS_BUTTONS: u8 = 0;
+/// Last cursor position of the absolute pointer, for drag steps.
+static mut ABS_POS: (i32, i32) = (0, 0);
 
 fn handle_absolute(abs: AbsPointer) {
     let Some((width, height)) = crate::gfx::platform::screen_bounds() else {
@@ -483,14 +565,26 @@ fn handle_absolute(abs: AbsPointer) {
     unsafe { ABS_BUTTONS = buttons; }
     if buttons & MOUSE_LEFT != 0 && previous & MOUSE_LEFT == 0 {
         let (cx, cy) = crate::gfx::platform::cursor().unwrap_or((x, y));
-        if !crate::gfx::desktop::pointer_click(cx, cy) {
-            crate::gfx::platform::window_pointer_click(cx, cy);
-        }
+        pointer_pressed(cx, cy);
         crate::kprintln!(
             "[mouse] click      buttons 0x{:02x} at {},{} | absolute pointer",
             buttons, cx, cy
         );
     }
+    if buttons & MOUSE_LEFT != 0 && previous & MOUSE_LEFT != 0 {
+        let (cx, cy) = crate::gfx::platform::cursor().unwrap_or((x, y));
+        // SAFETY: only the shell thread reads and writes this position.
+        let previous_pos = unsafe { ABS_POS };
+        if previous_pos != (cx, cy) {
+            crate::gfx::desktop::pointer_drag(cx, cy);
+        }
+    }
+    if buttons & MOUSE_LEFT == 0 && previous & MOUSE_LEFT != 0 {
+        let (cx, cy) = crate::gfx::platform::cursor().unwrap_or((x, y));
+        pointer_released(cx, cy);
+    }
+    // SAFETY: only the shell thread reads and writes this position.
+    unsafe { ABS_POS = crate::gfx::platform::cursor().unwrap_or((x, y)); }
     if buttons & MOUSE_RIGHT != 0 && previous & MOUSE_RIGHT == 0 {
         let (cx, cy) = crate::gfx::platform::cursor().unwrap_or((x, y));
         crate::gfx::desktop::context_click(cx, cy);
@@ -545,81 +639,32 @@ fn pump_touch() {
     }
 }
 
-/// Take every mouse report that has arrived, move the cursor by their sum and
-/// report a button press.
+/// Take every mouse report that has arrived and dispatch it in arrival order.
 ///
-/// The sum goes through `Pointer`, so a burst of reports becomes one cursor move
-/// and one damaged rectangle instead of one per report. The compositor clamps
-/// the result to the screen, so a large delta stops at the edge.
+/// Each report moves the cursor first, then carries its wheel steps and button
+/// edges: a press, held drag positions and a release are all delivered even
+/// when a burst of reports arrives between two shell polls. The compositor
+/// clamps the cursor to the screen, so a large delta stops at the edge.
 pub fn pump_pointer() {
-    let mut received = false;
     while let Some(report) = crate::xhci::try_pointer_report() {
         match report {
-            PointerReport::Relative(event) => {
-                pointer().feed(event);
-                received = true;
-            }
-            PointerReport::Absolute(abs) => {
-                handle_absolute(abs);
-            }
+            PointerReport::Relative(event) => handle_relative_event(event),
+            PointerReport::Absolute(abs) => handle_absolute(abs),
         }
     }
     // The PS/2 mouse is polled here too when it exists: the window layer needs
     // clicks and movement even on a machine with no USB mouse.
     if mouse_ready() {
         while let Some(mouse) = poll_mouse() {
-            pointer().feed(MouseEvent {
+            handle_relative_event(MouseEvent {
                 buttons: mouse.buttons,
                 dx: mouse.dx,
                 dy: mouse.dy,
+                wheel: mouse.wheel,
             });
-            received = true;
         }
     }
     pump_touch();
-    if !received {
-        return;
-    }
-    let (dx, dy) = pointer().take_motion();
-    if dx != 0 || dy != 0 {
-        crate::gfx::platform::move_cursor(dx, dy);
-    }
-    let presses = pointer().presses();
-    // SAFETY: only the shell thread reads and writes this counter.
-    let reported = unsafe { CLICKS };
-    if presses == reported {
-        return;
-    }
-    unsafe {
-        CLICKS = presses;
-    }
-    let (x, y) = crate::gfx::platform::cursor().unwrap_or((0, 0));
-    if presses > reported && pointer().buttons() & MOUSE_LEFT != 0 {
-        if !crate::gfx::desktop::pointer_click(x, y) {
-            crate::gfx::platform::window_pointer_click(x, y);
-        }
-    }
-    let right = pointer().buttons() & MOUSE_RIGHT != 0;
-    // SAFETY: only the shell thread reads and writes this edge detector.
-    let right_down = unsafe { RIGHT_DOWN };
-    if right && !right_down {
-        crate::gfx::desktop::context_click(x, y);
-        crate::kprintln!(
-            "[mouse] context    buttons 0x{:02x} at {},{} | polled pointer",
-            pointer().buttons(),
-            x,
-            y
-        );
-    }
-    // SAFETY: only the shell thread reads and writes this edge detector.
-    unsafe { RIGHT_DOWN = right; }
-    crate::kprintln!(
-        "[mouse] click      buttons 0x{:02x} at {},{} | {} report(s)",
-        pointer().buttons(),
-        x,
-        y,
-        pointer().events()
-    );
 }
 /// Bit 5 of the status register marks a byte from the auxiliary device, which
 /// on a PC is the PS/2 mouse.
@@ -631,6 +676,8 @@ pub struct Mouse {
     pub dx: i32,
     /// Positive is down the screen.
     pub dy: i32,
+    /// Wheel notches: positive scrolls up/back.
+    pub wheel: i32,
     /// Bit 0 left, bit 1 right, bit 2 middle.
     pub buttons: u8,
 }
@@ -645,7 +692,10 @@ impl Mouse {
 }
 
 static mut MOUSE_READY: bool = false;
-static mut MOUSE_PACKET: [u8; 3] = [0; 3];
+/// True once the mouse answered the IntelliMouse sample-rate sequence and
+/// sends four-byte packets with a wheel byte.
+static mut MOUSE_WHEEL: bool = false;
+static mut MOUSE_PACKET: [u8; 4] = [0; 4];
 static mut MOUSE_INDEX: usize = 0;
 
 fn wait_write() -> bool {
@@ -713,13 +763,28 @@ pub fn init_mouse() -> bool {
     if !aux_write(0xF6) || !aux_ack() {
         return false;
     }
+    // IntelliMouse detection: sample rates 200, 100, 80 then the device id.
+    // A mouse that does not answer stays a three-byte PS/2 mouse.
+    let mut wheel = false;
+    let sample_rate = |rate: u8| -> bool { aux_write(0xF3) && aux_ack() && aux_write(rate) && aux_ack() };
+    if sample_rate(200) && sample_rate(100) && sample_rate(80) {
+        if aux_write(0xF2) && aux_ack() && wait_read() {
+            // SAFETY: the controller signalled a byte from the mouse.
+            let id = unsafe { serial::inb(DATA) };
+            wheel = id == 3 || id == 4;
+        }
+    }
     if !aux_write(0xF4) || !aux_ack() {
         return false;
     }
     // SAFETY: only the boot/shell thread drives the mouse.
     unsafe {
         MOUSE_READY = true;
+        MOUSE_WHEEL = wheel;
         MOUSE_INDEX = 0;
+    }
+    if wheel {
+        crate::kprintln!("[mouse] wheel      IntelliMouse 4-byte packets | z-axis enabled");
     }
     true
 }
@@ -739,9 +804,12 @@ pub fn poll_mouse() -> Option<Mouse> {
     let mut total = Mouse {
         dx: 0,
         dy: 0,
+        wheel: 0,
         buttons: 0,
     };
     let mut seen = false;
+    // SAFETY: only the boot/shell thread drives the mouse.
+    let packet_len = if unsafe { MOUSE_WHEEL } { 4 } else { 3 };
     for _ in 0..64 {
         let flags = status();
         if flags == 0xFF || flags & 0x01 == 0 || flags & AUX_BYTE == 0 {
@@ -758,7 +826,7 @@ pub fn poll_mouse() -> Option<Mouse> {
             }
             MOUSE_PACKET[MOUSE_INDEX] = byte;
             MOUSE_INDEX += 1;
-            if MOUSE_INDEX < 3 {
+            if MOUSE_INDEX < packet_len {
                 continue;
             }
             MOUSE_INDEX = 0;
@@ -777,6 +845,12 @@ pub fn poll_mouse() -> Option<Mouse> {
             total.dx += dx;
             // The device reports up as positive; the screen counts down.
             total.dy -= dy;
+            if packet_len == 4 {
+                // The wheel sits in the low nibble of the fourth byte as a
+                // signed 4-bit value; positive is a notch up.
+                let raw = MOUSE_PACKET[3] & 0x0F;
+                total.wheel += if raw >= 8 { raw as i32 - 16 } else { raw as i32 };
+            }
             total.buttons = control & 0x07;
             seen = true;
         }

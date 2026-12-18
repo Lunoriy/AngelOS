@@ -376,13 +376,63 @@ fn attach_hid(
         }
     );
 
-    // Boot protocol, then an indefinite idle period: the device reports only
-    // when its state changes, which is what the polled path expects. The mouse
-    // sends one three-byte report per change, the keyboard eight.
-    ctl.class_request(device, 0x0B, 0, interface.interface as u16)?;
-    ctl.class_request(device, 0x0A, 0, interface.interface as u16)?;
+    // A mouse that declares a report descriptor with a wheel field runs in
+    // report protocol, so the wheel byte and every button arrive. A boot-only
+    // mouse keeps the three-byte boot report.
+    let mut report_layout: Option<(ReportLayout, u16)> = None;
+    if role == Role::Mouse {
+        let request = if interface.report_length == 0 {
+            512
+        } else {
+            (interface.report_length as usize).min(512)
+        };
+        if let Ok(length) = ctl.get_report_descriptor(device, interface.interface, request) {
+            if length > 0 && length <= request {
+                let mut descriptor = [0u8; 512];
+                let base = page_address(ptr::addr_of_mut!(DATA));
+                let mut index = 0usize;
+                while index < length {
+                    // SAFETY: the control transfer wrote into the shared DATA
+                    // page and `index` stays inside the moved bytes.
+                    descriptor[index] = unsafe { ptr::read_volatile((base + index as u64) as *const u8) };
+                    index += 1;
+                }
+                if let Some(layout) = hid_report::parse(&descriptor[..length]) {
+                    if matches!(layout.kind, ReportKind::Mouse { .. }) && layout.valid {
+                        let bits = layout.max_input_bits as usize + if layout.uses_ids { 8 } else { 0 };
+                        let report_len = ((bits + 7) / 8).clamp(1, REPORT_STRIDE) as u16;
+                        report_layout = Some((layout, report_len));
+                    }
+                }
+            }
+        }
+    }
 
-    let dci = configure_endpoint(ctl, device, slot, speed, port, address, interface)?;
+    let mut endpoint = *interface;
+    if let Some((layout, report_len)) = report_layout {
+        let index = device.min(MAX_DEVICES - 1);
+        ctl.layouts[index] = layout;
+        ctl.report_bytes[index] = report_len;
+        if endpoint.max_packet < report_len {
+            endpoint.max_packet = report_len;
+        }
+        // Report protocol (1), then an indefinite idle period.
+        ctl.class_request(device, 0x0B, 1, interface.interface as u16)?;
+        ctl.class_request(device, 0x0A, 0, interface.interface as u16)?;
+        kprintln!(
+            "[ xhci ] mouse       report protocol | report {} bytes | {} field(s)",
+            report_len,
+            layout.field_count
+        );
+    } else {
+        // Boot protocol, then an indefinite idle period: the device reports only
+        // when its state changes, which is what the polled path expects. The
+        // mouse sends one three-byte report per change, the keyboard eight.
+        ctl.class_request(device, 0x0B, 0, interface.interface as u16)?;
+        ctl.class_request(device, 0x0A, 0, interface.interface as u16)?;
+    }
+
+    let dci = configure_endpoint(ctl, device, slot, speed, port, address, &endpoint)?;
     ctl.devices.set_interrupt(device, dci);
     kprintln!(
         "[ xhci ] endpoint    0x{:02x} IN | DCI {} | max packet {} | interval {} | ring {:#x}",
@@ -701,11 +751,23 @@ fn drain(ctl: &mut Controller) {
                     boot.copy_from_slice(&report[..REPORT_BYTES]);
                     ctl.decoder.feed(&boot);
                 } else if kind == Kind::Mouse {
-                    if let Some(mouse) = decode_mouse_report(&report[..length]) {
+                    let index = device.min(MAX_DEVICES - 1);
+                    let layout = ctl.layouts[index];
+                    let decoded = if layout.valid {
+                        match hid_report::decode(&layout, &report[..length]) {
+                            Some(Decoded::Mouse { buttons, x, y, wheel, absolute: false }) => {
+                                Some(MouseEvent { buttons, dx: x, dy: y, wheel })
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        decode_mouse_report(&report[..length])
+                    };
+                    if let Some(mouse) = decoded {
                         if !ctl.mouse_live {
                             kprintln!(
-                                "[ xhci ] mouse       report received | dx {} dy {} buttons {:#x}",
-                                mouse.dx, mouse.dy, mouse.buttons
+                                "[ xhci ] mouse       report received | dx {} dy {} wheel {} buttons {:#x}",
+                                mouse.dx, mouse.dy, mouse.wheel, mouse.buttons
                             );
                         }
                         ctl.mouse.push(mouse);
@@ -724,7 +786,7 @@ fn drain(ctl: &mut Controller) {
                     let index = device.min(MAX_DEVICES - 1);
                     let layout = ctl.layouts[index];
                     match hid_report::decode(&layout, &report[..length]) {
-                        Some(Decoded::Mouse { buttons, x, y, absolute }) => {
+                        Some(Decoded::Mouse { buttons, x, y, wheel, absolute }) => {
                             if absolute {
                                 ctl.abs.push(AbsPointer {
                                     buttons,
@@ -736,7 +798,7 @@ fn drain(ctl: &mut Controller) {
                                     y_max: layout.y_max,
                                 });
                             } else {
-                                ctl.mouse.push(MouseEvent { buttons, dx: x, dy: y });
+                                ctl.mouse.push(MouseEvent { buttons, dx: x, dy: y, wheel });
                             }
                             ctl.mouse_live = true;
                             unsafe {

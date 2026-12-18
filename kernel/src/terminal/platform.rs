@@ -292,6 +292,25 @@ pub fn relayout_tile(compositor: &mut gfx::Compositor, id: u32, rect: Rect,
     true
 }
 
+/// Scroll the terminal viewport by `lines` notches and repaint the tile.
+/// Positive scrolls back into the scrollback ring, negative returns to live.
+pub fn scroll_wheel(lines: i32) -> bool {
+    let Some(widget) = terminal() else { return false; };
+    if !widget.scroll_view(lines) {
+        return false;
+    }
+    let Some(id) = *surface_id() else { return false; };
+    let Some(compositor) = gfx::platform::compositor() else { return false; };
+    if let Some(surface) = compositor.surface_mut(id) { widget.redraw(surface); }
+    widget.take_damage();
+    compositor.frame() > 0
+}
+
+/// Repaint the terminal tile after the selection changed.
+pub fn redraw_tile() -> bool {
+    repaint_tile()
+}
+
 pub fn apply_corners(corners: crate::settings::Corners) -> bool {
     let Some(widget) = terminal() else { return false; };
     let mut style = widget.style();

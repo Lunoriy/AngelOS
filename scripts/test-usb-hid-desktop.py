@@ -27,13 +27,14 @@ SERIAL = WORK / "serial.log"
 MON = WORK / "monitor.sock"
 VARS = WORK / "OVMF_VARS.fd"
 SHOT = OUT / "usb-hid-desktop.png"
+SHOT_DRAG = OUT / "usb-hid-drag.png"
 LOG = OUT / "usb-hid-desktop.log"
 
 
 def main() -> int:
     WORK.mkdir(parents=True, exist_ok=True)
     OUT.mkdir(parents=True, exist_ok=True)
-    for path in (SERIAL, MON, SHOT, LOG):
+    for path in (SERIAL, MON, SHOT, SHOT_DRAG, LOG):
         path.unlink(missing_ok=True)
     VARS.write_bytes(Path(os.environ["OVMF_VARS"]).read_bytes())
 
@@ -68,21 +69,36 @@ def main() -> int:
         raise SystemExit(f"usb-hid-desktop: timeout waiting for {marker!r}\n"
                          + text()[-2000:])
 
+    monitor_sock: list[socket.socket | None] = [None]
+
     def monitor(command: str, delay: float = 0.25) -> None:
         for _ in range(100):
             try:
-                sock = socket.socket(socket.AF_UNIX)
-                sock.settimeout(2)
-                sock.connect(str(MON))
-                try:
-                    sock.recv(4096)
-                except OSError:
-                    pass
+                if monitor_sock[0] is None:
+                    sock = socket.socket(socket.AF_UNIX)
+                    sock.settimeout(2)
+                    sock.connect(str(MON))
+                    monitor_sock[0] = sock
+                sock = monitor_sock[0]
                 sock.sendall((command + "\n").encode())
                 time.sleep(delay)
-                sock.close()
+                # Drain the prompt and any command echo without closing the
+                # connection, so rapid commands keep exact timing (double click).
+                sock.setblocking(False)
+                try:
+                    while sock.recv(4096):
+                        pass
+                except OSError:
+                    pass
+                sock.setblocking(True)
                 return
             except OSError:
+                if monitor_sock[0] is not None:
+                    try:
+                        monitor_sock[0].close()
+                    except OSError:
+                        pass
+                monitor_sock[0] = None
                 time.sleep(0.1)
         raise SystemExit("usb-hid-desktop: QEMU monitor did not answer")
 
@@ -109,6 +125,41 @@ def main() -> int:
         monitor(f"mouse_button {button}", 0.15)
         monitor("mouse_button 0", 0.5)
         time.sleep(0.35)
+
+    def double_click(button: int = 1) -> None:
+        """Two short presses inside the kernel double-click window."""
+        monitor(f"mouse_button {button}", 0.07)
+        monitor("mouse_button 0", 0.07)
+        monitor(f"mouse_button {button}", 0.07)
+        monitor("mouse_button 0", 0.35)
+
+    def mouse_down(button: int = 1) -> None:
+        monitor(f"mouse_button {button}", 0.18)
+
+    def mouse_move(dx: int, dy: int, dz: int = 0) -> None:
+        if dz:
+            monitor(f"mouse_move {dx} {dy} {dz}", 0.3)
+        else:
+            monitor(f"mouse_move {dx} {dy}", 0.18)
+
+    def mouse_up() -> None:
+        monitor("mouse_button 0", 0.35)
+
+    def screendump(path: Path) -> None:
+        ppm = WORK / f"{path.stem}.ppm"
+        ppm.unlink(missing_ok=True)
+        monitor(f"screendump {ppm}", 0.6)
+        deadline = time.monotonic() + 5
+        while not (ppm.exists() and ppm.stat().st_size > 0) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        from PIL import Image
+        image = Image.open(ppm).convert("L")
+        if image.size != (1280, 800):
+            raise SystemExit(f"usb-hid-desktop: unexpected frame size {image.size}")
+        palette = image.quantize(colors=4, method=Image.Quantize.MEDIANCUT,
+                                 dither=Image.Dither.NONE).convert("P")
+        palette.save(path, optimize=True)
+        ppm.unlink(missing_ok=True)
 
     try:
         wait("[loader] bootmenu   shown", 60)
@@ -156,28 +207,68 @@ def main() -> int:
         move_to(780, 325); click()
         wait("[mouse] action     OpenTerminal", 10, pos)
 
+        # Double click the terminal title strip: tiled -> floating.
+        pos = len(text())
+        move_to(200, 46); double_click()
+        wait("[mouse] double     Terminal at 200,46 | title bar restore", 10, pos)
+
+        # Drag the floating terminal by its title strip with mouse down,
+        # intermediate moves and mouse up.
+        pos = len(text())
+        move_to(200, 46)
+        mouse_down(1)
+        mouse_move(80, 40)
+        mouse_move(100, 60)
+        cursor[0], cursor[1] = cursor[0] + 180, cursor[1] + 100
+        mouse_up()
+        wait("[mouse] drag       start AngelOS terminal", 10, pos)
+        wait("[mouse] drag       drop AngelOS terminal", 10, pos)
+        wait("| window ", 10, pos)
+        time.sleep(0.4)
+        screendump(SHOT_DRAG)
+
+        # Wheel over the terminal scrolls the scrollback.
+        pos = len(text())
+        move_to(400, 300)
+        mouse_move(0, 0, 1)
+        wait("[mouse] wheel      Terminal", 10, pos)
+
+        # Double click the title strip again: floating -> tiled (maximize).
+        pos = len(text())
+        move_to(400, 46); double_click()
+        wait("[mouse] double     Terminal at 400,46 | title bar maximize", 10, pos)
+
+        # Drag in the terminal body selects text (terminal is the right tile
+        # after maximize restored it beside Files).
+        pos = len(text())
+        move_to(800, 200)
+        mouse_down(1)
+        mouse_move(80, 0)
+        mouse_move(80, 0)
+        cursor[0], cursor[1] = cursor[0] + 160, cursor[1]
+        mouse_up()
+        wait("[mouse] select     Terminal at", 10, pos)
+        wait("cols ", 10, pos)
+
+        # Wheel over the open quick-settings dropdown steps its value.
+        move_to(1180, 16); click()
+        wait("[mouse] action     Toggle", 10)
+        pos = len(text())
+        move_to(1180, 100)
+        mouse_move(0, 0, -1)
+        wait("[mouse] wheel      panel", 10, pos)
+        move_to(700, 300); click()
+
         # Let the last frame present, then capture the desktop.
         time.sleep(2)
-        ppm = WORK / "desktop.ppm"
-        ppm.unlink(missing_ok=True)
-        monitor(f"screendump {ppm}", 0.6)
-        deadline = time.monotonic() + 5
-        while not (ppm.exists() and ppm.stat().st_size > 0) and time.monotonic() < deadline:
-            time.sleep(0.1)
-        from PIL import Image
-        image = Image.open(ppm).convert("L")
-        if image.size != (1280, 800):
-            raise SystemExit(f"usb-hid-desktop: unexpected frame size {image.size}")
-        palette = image.quantize(colors=4, method=Image.Quantize.MEDIANCUT,
-                                 dither=Image.Dither.NONE).convert("P")
-        palette.save(SHOT, optimize=True)
-        ppm.unlink(missing_ok=True)
+        screendump(SHOT)
 
         clean = text().replace("\x1b", "<ESC>")
         checks = [
             "USB HID boot keyboard is live",
             "[ xhci ] mouse       slot",
             "[ xhci ] mouse       report received",
+            "[ xhci ] mouse       report protocol",
             "[mouse] action     ToggleStart",
             "[mouse] action     OpenTerminal",
             "[mouse] action     Toggle",
@@ -185,6 +276,13 @@ def main() -> int:
             "[mouse] focus      Files",
             "[mouse] focus      Terminal",
             "[mouse] menu       context",
+            "[mouse] double     Terminal at 200,46 | title bar restore",
+            "[mouse] drag       start AngelOS terminal",
+            "[mouse] drag       drop AngelOS terminal",
+            "[mouse] wheel      Terminal",
+            "[mouse] double     Terminal at 400,46 | title bar maximize",
+            "[mouse] select     Terminal",
+            "[mouse] wheel      panel",
             "AngelOS! 0.1.0",
         ]
         missing = [marker for marker in checks if marker not in clean]
@@ -192,6 +290,7 @@ def main() -> int:
             raise SystemExit("usb-hid-desktop: missing log markers: " + ", ".join(missing))
         LOG.write_text(clean, encoding="utf-8")
         print(f"[usb-hid] {SHOT.relative_to(ROOT)}  {SHOT.stat().st_size} bytes")
+        print(f"[usb-hid] {SHOT_DRAG.relative_to(ROOT)}  {SHOT_DRAG.stat().st_size} bytes")
         print(f"[usb-hid] {LOG.relative_to(ROOT)}  {LOG.stat().st_size} bytes")
         print("[usb-hid] PASS - USB keyboard and USB mouse drove the desktop")
     finally:

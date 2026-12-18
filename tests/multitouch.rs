@@ -143,7 +143,7 @@ fn qemu_tablet_descriptor_decodes_as_absolute_pointer() {
     // Byte 0 buttons, bytes 1..3 X little endian, bytes 3..5 Y, byte 5 wheel.
     let report = [0x05, 0x34, 0x12, 0x78, 0x56, 0x00];
     match decode(&layout, &report) {
-        Some(Decoded::Mouse { buttons, x, y, absolute }) => {
+        Some(Decoded::Mouse { buttons, x, y, wheel: _, absolute }) => {
             assert_eq!(buttons, 0x05);
             assert_eq!(x, 0x1234);
             assert_eq!(y, 0x5678);

@@ -281,6 +281,8 @@ pub struct Terminal {
     row: u16,
     cursor_visible: bool,
     selection: Option<Selection>,
+    /// Lines scrolled back into the scrollback ring; 0 is the live grid.
+    view: u16,
     /// Changed area since the last paint, in surface space.
     pending: Rect,
     /// The last character was written into the last column, so the next one
@@ -320,6 +322,7 @@ impl Terminal {
             row: 0,
             cursor_visible: true,
             selection: None,
+            view: 0,
             pending: Rect::new(
                 0,
                 0,
@@ -371,6 +374,7 @@ impl Terminal {
         next.cursor_visible = self.cursor_visible;
         next.wraps = self.wraps;
         next.scrolls = self.scrolls;
+        next.view = self.view.min(next.scrollback.len().min(u16::MAX as usize) as u16);
         Some(next)
     }
 
@@ -458,6 +462,25 @@ impl Terminal {
     /// Wraps at the right edge since the widget was built.
     pub fn wraps(&self) -> u64 {
         self.wraps
+    }
+
+    /// Scroll the viewport into the scrollback ring. Positive `lines` scrolls
+    /// back (up) toward older output, negative returns toward the live grid.
+    /// Returns false when the view did not move.
+    pub fn scroll_view(&mut self, lines: i32) -> bool {
+        let max = self.scrollback.len().min(u16::MAX as usize) as i32;
+        let next = (self.view as i32 + lines).clamp(0, max) as u16;
+        if next == self.view {
+            return false;
+        }
+        self.view = next;
+        self.pending = Rect::new(0, 0, self.width(), self.height());
+        true
+    }
+
+    /// Lines currently scrolled back from the live grid.
+    pub fn view_offset(&self) -> u16 {
+        self.view
     }
 
     // -- reading and writing -----------------------------------------------
@@ -814,7 +837,7 @@ impl Terminal {
         let Some((first_row, last_row)) = self.row_range(clip) else {
             return;
         };
-        let select = self.selection;
+        let select = if self.view == 0 { self.selection } else { None };
         let select_colour =
             (self.style.accent & 0x00FF_FFFF) | ((SELECTION_ALPHA as u32) << 24);
         for row in first_row..=last_row {
@@ -833,12 +856,37 @@ impl Terminal {
                 }
             }
             for column in 0..self.columns {
-                let cell = self.cell(row, column);
+                let cell = self.display_cell(row, column);
                 let origin = self.cell_rect(row, column);
                 if !origin.intersect(&clip).is_empty() {
                     self.paint_glyph(surface, clip, cell, origin);
                 }
             }
+        }
+    }
+
+    /// Cell shown at display row `row` when the viewport is scrolled back.
+    fn display_cell(&self, row: u16, column: u16) -> Cell {
+        if self.view == 0 {
+            return self.cell(row, column);
+        }
+        let history = self.scrollback.len() as i32;
+        let virtual_index = history - self.view as i32 + row as i32;
+        if virtual_index < 0 {
+            return Cell::BLANK;
+        }
+        let virtual_index = virtual_index as usize;
+        if virtual_index < self.scrollback.len() {
+            let back = self.scrollback.len() - 1 - virtual_index;
+            return self.scrollback.line(back)
+                .and_then(|line| line.get(column as usize).copied())
+                .unwrap_or(Cell::BLANK);
+        }
+        let grid_row = virtual_index - self.scrollback.len();
+        if grid_row < self.rows as usize {
+            self.cell(grid_row as u16, column)
+        } else {
+            Cell::BLANK
         }
     }
 
@@ -903,7 +951,7 @@ impl Terminal {
     }
 
     fn paint_cursor(&self, surface: &mut Surface, clip: Rect) {
-        if !self.cursor_visible {
+        if !self.cursor_visible || self.view != 0 {
             return;
         }
         let colour = self.style.accent | 0xFF00_0000;

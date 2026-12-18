@@ -597,9 +597,18 @@ impl Session {
     pub fn click(&mut self, surface: &mut gfx::Surface, rect: Rect, x: i32, y: i32) -> bool {
         self.app.cursor = (x.max(0) as u32, y.max(0) as u32);
         let canvas = TileCanvas { surface, rect };
-        let clicked = self.app.mouse(&canvas, input::Mouse { dx: 0, dy: 0, buttons: 1 });
-        self.app.mouse(&canvas, input::Mouse { dx: 0, dy: 0, buttons: 0 });
+        let clicked = self.app.mouse(&canvas, input::Mouse { dx: 0, dy: 0, wheel: 0, buttons: 1 });
+        self.app.mouse(&canvas, input::Mouse { dx: 0, dy: 0, wheel: 0, buttons: 0 });
         clicked
+    }
+
+    /// Wheel over the list: move the selection one row up or down.
+    pub fn scroll(&mut self, forward: bool) -> bool {
+        if !self.app.actions.is_idle() {
+            return false;
+        }
+        self.app.select(forward);
+        true
     }
 
     pub fn key(&mut self, byte: u8) -> SessionAction {
@@ -656,6 +665,10 @@ pub fn start() {
     loop {
         let mut redraw = false;
         while let Some(mouse) = input::poll_mouse() {
+            if mouse.wheel != 0 {
+                app.select(mouse.wheel > 0);
+                redraw = true;
+            }
             redraw |= app.mouse(&surface, mouse);
         }
         match input::try_read() {

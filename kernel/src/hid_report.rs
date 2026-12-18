@@ -148,6 +148,7 @@ pub enum Decoded {
         buttons: u8,
         x: i32,
         y: i32,
+        wheel: i32,
         absolute: bool,
     },
     Touch(TouchFrame),
@@ -189,7 +190,7 @@ fn relevant(kind: Option<Kind>, page: u16, usage: u16) -> bool {
     match kind {
         Some(Kind::Mouse { .. }) => {
             (page == 0x09 && (1..=5).contains(&usage))
-                || (page == 0x01 && (usage == 0x30 || usage == 0x31))
+                || (page == 0x01 && (usage == 0x30 || usage == 0x31 || usage == 0x38))
         }
         Some(Kind::Touch) => {
             (usage == 0x30 || usage == 0x31)
@@ -521,8 +522,10 @@ pub fn decode(layout: &ReportLayout, report: &[u8]) -> Option<Decoded> {
             let mut buttons = 0u8;
             let mut x = 0i32;
             let mut y = 0i32;
+            let mut wheel = 0i32;
             let mut seen_x = false;
             let mut seen_y = false;
+            let mut seen_wheel = false;
             let mut any = false;
             for field in layout.fields[..layout.field_count].iter() {
                 if field.report_id != report_id {
@@ -545,10 +548,14 @@ pub fn decode(layout: &ReportLayout, report: &[u8]) -> Option<Decoded> {
                     y = value;
                     seen_y = true;
                     any = true;
+                } else if field.usage_page == 0x01 && field.usage == 0x38 && !seen_wheel {
+                    wheel = value;
+                    seen_wheel = true;
+                    any = true;
                 }
             }
             if !any { return None; }
-            Some(Decoded::Mouse { buttons, x, y, absolute })
+            Some(Decoded::Mouse { buttons, x, y, wheel, absolute })
         }
         Kind::Touch => {
             let mut xs = [0i32; MAX_CONTACTS];

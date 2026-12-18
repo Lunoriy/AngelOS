@@ -3,7 +3,7 @@ BdsDxe: loading Boot0002 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1
 BdsDxe: starting Boot0002 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
 
 AngelOS! UEFI loader
-[loader] image      0x1ea7b398
+[loader] image      0x1e828f98
 [loader] framebuffer 1280x800 stride 1280 base 0xc0000000
 [loader] medium     disk
 [loader] bootmenu   preset  normal (no saved choice)
@@ -13,11 +13,12 @@ AngelOS! UEFI loader
 [loader] bootmenu   choice  normal "AngelOS!" | countdown expired | 5000 ms
 [loader] boot mode  normal (5000 ms in menu)
 [loader] rsdp       0x1fb7e000
-[loader] file       KERNEL.ELF (5033472 bytes)
-[loader] kernel     19566 KiB at 0x4000000, entry 0x4000000
-[loader] bootinfo   v3 168 bytes, 121 regions, 121 descriptors, 447 MiB usable
+[loader] update     no update marker
+[loader] file       KERNEL.ELF (5250104 bytes)
+[loader] kernel     19766 KiB at 0x4000000, entry 0x4000000
+[loader] bootinfo   v3 168 bytes, 117 regions, 117 descriptors, 447 MiB usable
 [loader] handoff    ExitBootServices
-[loader] jump       bootinfo 0x1df37000, magic 0x414e47454c424f4f, size 168
+[loader] jump       bootinfo 0x1df43000, magic 0x414e47454c424f4f, size 168
 
 <ESC>[1mAngelOS!<ESC>[0m
 Built for Performance. Engineered for Control.
@@ -25,13 +26,13 @@ Version 0.1.0 :: UEFI-native bring-up
 
 [ core ] loader       UEFI loader released firmware; kernel entry reached
 [ core ] ownership    firmware released; AngelOS! owns CPU, memory and devices
-[ mem  ] bootinfo     memory map re-parsed from handoff | 121 regions / 121 descriptors
-[ core ] bootinfo     validated | medium disk | framebuffer yes | rsdp 0x1fb7e000 | map 5808 bytes | kernel 19566 KiB
-[ mem  ] allocator    131072 frames (512 MiB) | 114504 free | bitmap 16 KiB at 0x531c000
+[ mem  ] bootinfo     memory map re-parsed from handoff | 117 regions / 117 descriptors
+[ core ] bootinfo     validated | medium disk | framebuffer yes | rsdp 0x1fb7e000 | map 5616 bytes | kernel 19766 KiB
+[ mem  ] allocator    131072 frames (512 MiB) | 114451 free | bitmap 16 KiB at 0x534e000
 [ gop  ] runtime      framebuffer mapped for live console: yes
 [ mem ] paging       4-level, own CR3 0x1feda000, 512 MiB identity-mapped, NX/W^X active
 [ mem ] hardening    CR4.SMEP=yes | CR4.SMAP=yes | AC cleared outside user copies
-[ mem ] w^x          text RX 2876 KiB | rodata 1652 KiB + data 15040 KiB NX | image 19568 KiB at 0x4000000 | CR0.WP on
+[ mem ] w^x          text RX 3036 KiB | rodata 1684 KiB + data 15048 KiB NX | image 19768 KiB at 0x4000000 | CR0.WP on
 [ mem ] heap         slab 8..1024 B | 8 classes | 4 KiB in 1 slab pages | GlobalAlloc: Box, Vec
 [ acpi ] tables       RSDT | MADT cpus=1 | MCFG ecam=0xb0000000 | IOAPIC 0xfec00000
 [ pm   ] power      FADT PM1a 0x604 PM1b none | PM timer 0x608 len 4 (24 bit)
@@ -45,41 +46,46 @@ Version 0.1.0 :: UEFI-native bring-up
 [ gfx ] compositor  back buffer 1280x800 | 4000 KiB | 1 surfaces | cursor 634,391 | first compose 0 us | damage tracking on | present: damaged rectangles only
 [ ahci ] controller  BAR5=0xc1084000 | version 0x10000 | PI=0x3f | port 0
 [ ahci ] sector 0    read 512 bytes | signature 0xaa55 | first 00 00 00 00
-[ ahci ] dma        sector 0 DMA wrote 0 bytes | verified | VA=0x44a6000 PA=0x44a6000
+[ ahci ] dma        sector 0 DMA wrote 0 bytes | verified | VA=0x44d7000 PA=0x44d7000
 [ nvme ] storage    unavailable: no NVMe controller in PCI scan
 [ ehci ] storage    unavailable: no EHCI controller in PCI scan
 [ gpt ] unavailable  no protective MBR entry (type 0xEE)
 [ gfx ] wallpaper    static monochrome 1280x800 | one surface behind every window
-[ arch ] gdt/tss      cs=0x08 ss=0x10 tr=0x18 | gdt 0x4a3f080/0x37 | ist1 0x4903080
+[ arch ] gdt/tss      cs=0x08 ss=0x10 tr=0x18 | gdt 0x4a71080/0x37 | ist1 0x4935080
 [ core ] interrupts   own IDT, PIC remapped to 0x20, PIT bootstrap 250 Hz, idle path sti;hlt
 [ irq  ] router       device vectors 0x60-0xfe | IOAPIC INTx + PIRQ | dispatcher lock-free
-[ bench] tsc          3406 MHz | measured against the PIT
+[ bench] tsc          3409 MHz | measured against the PIT
 [ xhci ] controller  00:03.0 | BAR0 0xe000000000 | version 0x0100 | 64 slots | 8 ports | 16 interrupts | scratchpad 0
 [ xhci ] reset       HCRST done | USBSTS 0x1 | halted=yes | CNR=no
-[ xhci ] memory      command ring 0x4a64000 | event ring 0x4a69000 | ERST 0x4a52000 | DCBAA 0x4a53000
+[ xhci ] memory      command ring 0x4a96000 | event ring 0x4a9b000 | ERST 0x4a84000 | DCBAA 0x4a85000
 [ xhci ] running     USBCMD.RS=1 after 6 us | HCH=0 | USBSTS 0x0
 [ xhci ] deferred    root-port enumeration runs on the first input poll
 [ core ] clock        LAPIC timer 250 Hz (measured 250 Hz) | LAPIC 0xfee00000 | IOAPIC 0xfec00000, 24 redirections masked
-[clock] rtc         2026-12-18 08:22:26 UTC | 250 Hz tick layer | local time from /etc/settings.conf
+[clock] rtc         2026-12-18 09:45:17 UTC | 250 Hz tick layer | local time from /etc/settings.conf
 [ smp ] cpus       1 discovered | BSP apic 0 | APs online 0/0
 [ smp ] online     1 CPU online | single-CPU fallback | boot CPU apic 0
 [vm ] high frame    no free frame above 1 GiB (machine has 512 MiB)
-[vm ] ist stacks  cpu 0 df 0x4903080 pf 0x4803080 | cpu 1 df 0x0 pf 0x0
+[vm ] ist stacks  cpu 0 df 0x4935080 pf 0x4835080 | cpu 1 df 0x0 pf 0x0
 [vm ] self test   RAM 512 MiB | identity-mapped 512 MiB
-[vm ] user space   root 0x1de13000 | page 0x8000000000 mapped in the user window
+[vm ] user space   root 0x1e008000 | page 0x8000000000 mapped in the user window
 [vm ] high memory test 4 checks: PASS
 [ boot ] phases       gdt 0 ms | irq 4 ms | tsc-cal 53 ms | apic 347 ms
-[ boot ] ready        568 ms to shell prompt | profile ANGEL MAX PERFORMANCE
+[ boot ] ready        574 ms to shell prompt | profile ANGEL MAX PERFORMANCE
 [ vfs ] tree       13 directories, 0 files | root/owner/mode checks: PASS
 [ vfs ] angelfs    no AngelData partition with room for a volume
 [ vfs ] store      unavailable: no GPT partition named AngelData
 [users] accounts   root uid=0 home=/root | angel uid=1000 home=/home/angel (persistent store when AngelData is available, real VFS directories)
 [login] gate       password prompt before the shell | PBKDF2-HMAC-SHA256, 50000 iterations, 3 wrong tries then 30 s | first boot asks for the root password
+[net6] dad        fe80::5054:ff:fe12:3456/64 | passed
+[net6] global     fec0::5054:ff:fe12:3456/64 | router advertisement
+[net6] router     fe80::2 | router advertisement
+[net6] ndp        fec0::2 -> 52:56:00:00:00:02 | resolved | ns 1 na 1
+[net6] ping6      fec0::2 | 3/3 replies | rtt 3 us | 0 timeouts | 1003 ms
 [ net ] adapter    Intel 8086:10d3 (e1000e) at 00:02.0 | BAR0 0xc1060000 | rx 32 tx 8 descriptors
 [ net ] link       mac 52:54:00:12:34:56 | link yes | interrupts masked, receive polled
 [ net ] config     0.0.0.0/0 gw 0.0.0.0 (default)
 [ net ] stack      ethernet + arp + ipv4 + icmp echo | ready
-[dhcp] start      DISCOVER xid 0xdff6f384 | retry 1/2/4 s | timeout 7000 ms | background
+[dhcp] start      DISCOVER xid 0xdfe7cf43 | retry 1/2/4 s | timeout 7000 ms | background
 [net] self-test  93 checks, 0 failures: PASS
 [audio] controller  none | no Intel HDA controller (PCI class 04/03)
 [web ] self-test  18 checks, 0 failures: PASS
@@ -95,7 +101,7 @@ New password: [ xhci ] port 5      connected | speed 3 | PLS 7 | power on
 [ xhci ] reset       slot 1 reset | addressed again as 1
 [ xhci ] device      0627:0001 | USB 0.2 | EP0 max packet 64 | 1 configuration(s)
 [ xhci ] config      set to 1 | interface 0 | protocol 1 (boot keyboard)
-[ xhci ] endpoint    0x81 IN | DCI 3 | max packet 8 | interval 7 | ring 0x4a6e000
+[ xhci ] endpoint    0x81 IN | DCI 3 | max packet 8 | interval 7 | ring 0x4aa0000
 [ xhci ] keyboard    slot 1 | address 1 | 0627:0001 | endpoint 0x81 | MPS 8 B | interval 7
 [ xhci ] port 6      connected | speed 3 | PLS 7 | power on
 [ xhci ] port 6      reset complete | speed 3 | PED=1
@@ -103,12 +109,13 @@ New password: [ xhci ] port 5      connected | speed 3 | PLS 7 | power on
 [ xhci ] reset       slot 2 reset | addressed again as 2
 [ xhci ] device      0627:0001 | USB 0.2 | EP0 max packet 64 | 1 configuration(s)
 [ xhci ] config      set to 1 | interface 0 | protocol 2 (boot mouse)
-[ xhci ] endpoint    0x81 IN | DCI 3 | max packet 4 | interval 7 | ring 0x4a6f000
+[ xhci ] mouse       report protocol | report 4 bytes | 8 field(s)
+[ xhci ] endpoint    0x81 IN | DCI 3 | max packet 4 | interval 7 | ring 0x4aa1000
 [ xhci ] mouse       slot 2 | address 2 | 0627:0001 | endpoint 0x81 | MPS 4 B | interval 7
 [ usb ] storage     no USB mass storage device found (no mass-storage interface on any root port)
+[dhcp] lease      10.0.2.15/24 gw 10.0.2.2 dns 10.0.2.3 | server 10.0.2.2 | lease 86400 s | mask option 1 | 53 ms
 [ xhci ] keyboard    key press received | USB HID boot keyboard is live
-*[dhcp] lease      10.0.2.15/24 gw 10.0.2.2 dns 10.0.2.3 | server 10.0.2.2 | lease 86400 s | mask option 1 | 46 ms
-******
+*******
 Retype new password: *******
   Password set for root.
 
@@ -117,6 +124,7 @@ Password: *******
 Welcome, root.
 
   AngelData is unavailable. Setup cannot be saved and will be offered next boot.
+[mouse] wheel      IntelliMouse 4-byte packets | z-axis enabled
 [ gfx ] output     1 output(s) online | canvas 1280x800
 
 
@@ -161,7 +169,7 @@ Type help for commands or banner off to hide the welcome.
 [init] status     source=builtin | service=running(pid=2,restarts=2)
 [svc] start attempt=3
 [svc] long-lived
-[ xhci ] mouse       report received | dx -127 dy 0 buttons 0x0
+[ xhci ] mouse       report received | dx -127 dy 0 wheel 0 buttons 0x0
 [mouse] action     ToggleStart at 208,16 | panel / menu
 [mouse] click      buttons 0x01 at 208,16 | 5 report(s)
 [mouse] action     OpenTerminal at 60,117 | panel / menu
@@ -169,23 +177,43 @@ Type help for commands or banner off to hide the welcome.
 version
 AngelOS! 0.1.0
   target      x86_64-unknown-none
+[init] supervisor alive
+
   build       release / no_std / panic=abort
   ownership   firmware released; no firmware services after handoff
 [0]
 [US] root@angelos:~# [mouse] action     Toggle at 1180,16 | panel / menu
 [mouse] click      buttons 0x01 at 1180,16 | 21 report(s)
-[init] supervisor alive
 [mouse] action     Profile at 1000,148 | panel / menu
 [mouse] click      buttons 0x01 at 1000,148 | 27 report(s)
 [mouse] focus      Files at 900,300 | window focused
 [mouse] click      buttons 0x01 at 900,300 | 32 report(s)
-[mouse] focus      Terminal at 300,300 | window focused
+[mouse] focus      Terminal at 300,300 | window focused[init] supervisor alive
+
 [mouse] click      buttons 0x01 at 300,300 | 39 report(s)
 [mouse] menu       context at 700,300
-[init] supervisor alive
-
 [mouse] context    buttons 0x02 at 700,300 | polled pointer
-[mouse] click      buttons 0x02 at 700,300 | 45 report(s)
 [mouse] action     OpenTerminal at 780,325 | panel / menu
-[mouse] click      buttons 0x01 at 780,325 | 48 report(s)
+[mouse] click      buttons 0x01 at 780,325 | 49 report(s)
+[mouse] click      buttons 0x01 at 200,46 | 59 report(s)
+[mouse] double     Terminal at 200,46 | title bar restore[init] supervisor alive
+
+[mouse] click      buttons 0x01 at 200,46 | 61 report(s)
+[mouse] click      buttons 0x01 at 200,46 | 63 report(s)
+[mouse] drag       start AngelOS terminal at 280,86 | floating
+[mouse] drag       AngelOS terminal to 280,86 | window 80,32 | side left top
+[mouse] drag       AngelOS terminal to 380,146 | window 180,32 | side left top
+[mouse] drag       drop AngelOS terminal at 380,146 | window 180,32
+[mouse] wheel      Terminal at 400,300 | delta 1 | scrollback moved
+[mouse] click      buttons 0x01 at 400,46 | 73 report(s)
+[mouse] double     Terminal at 400,46 | title bar maximize
 [init] supervisor alive
+[mouse] click      buttons 0x01 at 400,46 | 75 report(s)
+[mouse] click      buttons 0x01 at 800,200 | 81 report(s)
+[mouse] select     Terminal at 960,200 | row 7 cols 9..21
+[mouse] action     Toggle at 1180,16 | panel / menu
+[mouse] click      buttons 0x01 at 1180,16 | 89 report(s)
+[mouse] wheel      panel at 1180,100 | delta -1 | profile max
+[mouse] action     Dismiss at 700,300 | panel / menu
+[mouse] click      buttons 0x01 at 700,300 | 100 report(s)[init] supervisor alive
+

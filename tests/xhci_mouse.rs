@@ -114,7 +114,8 @@ fn a_malformed_report_is_dropped() {
         Some(MouseEvent {
             buttons: BUTTON_LEFT,
             dx: -2,
-            dy: 3
+            dy: 3,
+            wheel: 0
         })
     );
 }
@@ -150,6 +151,7 @@ fn accumulated_movement_saturates_instead_of_wrapping() {
         buttons: 0,
         dx: i32::MAX,
         dy: i32::MAX,
+        wheel: 0,
     });
     pointer.feed(decode_mouse_report(&report(0, 1, 1)).unwrap());
     assert_eq!(pointer.take_motion(), (i32::MAX, i32::MAX));
@@ -158,6 +160,7 @@ fn accumulated_movement_saturates_instead_of_wrapping() {
         buttons: 0,
         dx: i32::MIN,
         dy: i32::MIN,
+        wheel: 0,
     });
     back.feed(decode_mouse_report(&report(0, -1, -1)).unwrap());
     assert_eq!(back.take_motion(), (i32::MIN, i32::MIN));

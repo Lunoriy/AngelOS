@@ -1,11 +1,32 @@
-use super::{platform, Compositor, Rect};
-use super::wm::{AppHost, AppKind, Axis, Direction, InputEvent, MinSize, Mode, PanelAction, WindowId, WORKSPACES};
+use super::{font, platform, tokens, Compositor, Rect};
+use super::wm::{AppHost, AppKind, Axis, Direction, InputEvent, MinSize, Mode, PanelAction, WindowId, WindowManager, WORKSPACES};
 use crate::{auth_gate, files_ui, terminal};
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 static LOGOUT_REQUESTED: AtomicBool = AtomicBool::new(false);
 static CORNER_OVERRIDE: AtomicU8 = AtomicU8::new(0);
 static BASE_CORNERS: AtomicU8 = AtomicU8::new(0);
+
+/// Height of the floating title strip, in pixels.
+const TITLE_STRIP: i32 = tokens::FLOAT_TITLE_HEIGHT;
+
+#[derive(Clone, Copy)]
+struct DragState {
+    window: WindowId,
+    start_x: i32,
+    start_y: i32,
+    grab_dx: i32,
+    grab_dy: i32,
+    moved: bool,
+    title: &'static str,
+}
+
+#[derive(Clone, Copy)]
+struct SelectState {
+    window: WindowId,
+    anchor_row: u16,
+    anchor_col: u16,
+}
 
 struct Desktop {
     host: AppHost,
@@ -14,6 +35,89 @@ struct Desktop {
     files_rect: Option<Rect>,
     files_dirty: bool,
     power_armed: Option<PanelAction>,
+    title_terminal: Option<u32>,
+    title_files: Option<u32>,
+    drag: Option<DragState>,
+    selection: Option<SelectState>,
+}
+
+fn content_rect(rect: Rect, floating: bool) -> Rect {
+    if floating {
+        Rect::new(rect.x, rect.y + TITLE_STRIP, rect.width, (rect.height - TITLE_STRIP).max(1))
+    } else {
+        rect
+    }
+}
+
+fn app_title(kind: AppKind) -> &'static str {
+    match kind {
+        AppKind::Terminal => "AngelOS terminal",
+        AppKind::Files => "Files",
+        AppKind::Editor => "Editor",
+        AppKind::Settings => "Settings",
+    }
+}
+
+fn create_title_surface(compositor: &mut Compositor) -> Option<u32> {
+    let id = compositor.add_surface(240, TITLE_STRIP)?;
+    if let Some(surface) = compositor.surface_mut(id) {
+        surface.visible = false;
+        surface.opacity = super::OPAQUE;
+    }
+    Some(id)
+}
+
+fn ensure_title_surface(compositor: &mut Compositor, slot: &mut Option<u32>) {
+    if slot.is_none() {
+        *slot = create_title_surface(compositor);
+    }
+}
+
+fn hide_title(compositor: &mut Compositor, surface: Option<u32>) {
+    if let Some(id) = surface {
+        if let Some(layer) = compositor.surface_mut(id) {
+            layer.visible = false;
+        }
+    }
+}
+
+/// Place and paint the title strip of a floating window. Tiled windows have no
+/// strip, so their surface stays hidden.
+fn place_title(wm: &WindowManager, compositor: &mut Compositor, surface: Option<u32>,
+    id: WindowId, title: &str) {
+    let Some(sid) = surface else { return; };
+    let visible = wm.visible_rect(id);
+    let floating = wm.window(id).is_some_and(|window| matches!(window.mode, Mode::Floating(_)));
+    let Some(rect) = visible.filter(|_| floating) else {
+        hide_title(compositor, surface);
+        return;
+    };
+    let z = wm.layout().ok()
+        .and_then(|layout| layout.floats.iter().find(|float| float.id == id).map(|float| float.z as i32))
+        .unwrap_or(0);
+    if !compositor.resize_surface(sid, rect.width.max(1), TITLE_STRIP) {
+        hide_title(compositor, surface);
+        return;
+    }
+    let active = wm.focused() == Some(id);
+    let Some(layer) = compositor.surface_mut(sid) else { return; };
+    let clip = Rect::new(rect.x, rect.y, rect.width.max(1), TITLE_STRIP);
+    layer.visible = true;
+    layer.x = rect.x;
+    layer.y = rect.y;
+    layer.z = 500 + z * 2;
+    layer.clip = clip;
+    layer.opacity = super::OPAQUE;
+    layer.shadow = false;
+    layer.pixels.fill(0);
+    layer.fill_rect(Rect::new(0, 0, rect.width.max(1), TITLE_STRIP), tokens::TOPBAR);
+    layer.fill_rect(Rect::new(0, TITLE_STRIP - 1, rect.width.max(1), 1), tokens::RULE);
+    if active {
+        layer.fill_rect(Rect::new(0, 0, rect.width.max(1), 1), tokens::FOCUS);
+    }
+    let ink = if active { tokens::PRIMARY } else { tokens::SECONDARY };
+    font::draw(layer, font::ui(), 10, (TITLE_STRIP - font::UI_LINE) / 2, title, ink);
+    layer.invalidate_all();
 }
 
 static mut DESKTOP: Option<Desktop> = None;
@@ -48,8 +152,11 @@ pub fn start() -> bool {
     if !platform::init_native(&mut host, compositor) {
         crate::kprintln!("[ gfx ] output     native discovery unavailable");
     }
+    let title_terminal = create_title_surface(compositor);
+    let title_files = if files.is_some() { create_title_surface(compositor) } else { None };
     let mut desktop = Desktop { host, terminal: terminal_id, files,
-        files_rect: None, files_dirty: true, power_armed: None };
+        files_rect: None, files_dirty: true, power_armed: None,
+        title_terminal, title_files, drag: None, selection: None };
     compositor.show_cursor(true);
     if crate::gfx::virtio_gpu::has_virgl() {
         compositor.set_scene_renderer(Some(crate::gfx::virtio_gpu::render_scene));
@@ -67,21 +174,35 @@ impl Desktop {
             if let Some(app) = self.host.app(self.terminal) {
                 let floating = self.host.wm.window(self.terminal)
                     .is_some_and(|window| matches!(window.mode, Mode::Floating(_)));
-                terminal::platform::relayout_tile(compositor, app.surface, rect, floating);
+                let content = content_rect(rect, floating);
+                terminal::platform::relayout_tile(compositor, app.surface, content, floating);
             }
         }
+        place_title(&self.host.wm, compositor, self.title_terminal, self.terminal, "AngelOS terminal");
+        if self.files.is_some() {
+            ensure_title_surface(compositor, &mut self.title_files);
+        }
+        let files_id = self.files.as_ref().map(|(id, _)| *id);
         if let Some((id, session)) = &self.files {
             if let Some(rect) = self.host.wm.visible_rect(*id) {
                 if let Some(app) = self.host.app(*id) {
-                    if self.files_dirty || self.files_rect != Some(rect) {
+                    let floating = self.host.wm.window(*id)
+                        .is_some_and(|window| matches!(window.mode, Mode::Floating(_)));
+                    let content = content_rect(rect, floating);
+                    if self.files_dirty || self.files_rect != Some(content) {
                         if let Some(surface) = compositor.surface_mut(app.surface) {
-                            session.paint(surface, rect);
-                            self.files_rect = Some(rect);
+                            session.paint(surface, content);
+                            self.files_rect = Some(content);
                             self.files_dirty = false;
                         }
                     }
                 }
             }
+        }
+        if let Some(id) = files_id {
+            place_title(&self.host.wm, compositor, self.title_files, id, "Files");
+        } else {
+            hide_title(compositor, self.title_files);
         }
         compositor.frame();
     }
@@ -144,29 +265,296 @@ pub fn route_key(byte: u8) -> Option<u8> {
 }
 
 pub fn pointer_click(x: i32, y: i32) -> bool {
+    pointer_press(x, y, false)
+}
+
+/// One left-button press, with double-click state from the input layer.
+pub fn pointer_press(x: i32, y: i32, double_click: bool) -> bool {
     let Some(desktop) = state().as_mut() else { return false; };
     let Some(compositor) = platform::compositor() else { return false; };
     if let Some(action) = desktop.host.ui.action_at(x, y) {
         crate::kprintln!("[mouse] action     {:?} at {},{} | panel / menu", action, x, y);
+        desktop.drag = None;
+        desktop.selection = None;
         handle_panel_action(desktop, compositor, action);
         desktop.refresh(compositor);
         return true;
     }
+    let previous_focus = desktop.host.wm.focused();
     let owner = desktop.host.route(compositor, InputEvent::PointerPress { x, y }).ok().flatten();
     if let Some(app) = owner {
-        crate::kprintln!(
-            "[mouse] focus      {:?} at {},{} | window focused",
-            app.kind, x, y
-        );
+        if previous_focus != Some(app.id) {
+            crate::kprintln!(
+                "[mouse] focus      {:?} at {},{} | window focused",
+                app.kind, x, y
+            );
+        }
+        let rect = desktop.host.wm.visible_rect(app.id);
+        let floating = desktop.host.wm.window(app.id)
+            .is_some_and(|window| matches!(window.mode, Mode::Floating(_)));
+        let in_title = rect.is_some_and(|r| r.contains(x, y) && y < r.y + TITLE_STRIP);
+        if in_title {
+            if double_click {
+                if desktop.host.wm.toggle_float(app.id).is_ok() {
+                    desktop.drag = None;
+                    desktop.selection = None;
+                    crate::kprintln!(
+                        "[mouse] double     {:?} at {},{} | title bar {}",
+                        app.kind, x, y, if floating { "maximize" } else { "restore" }
+                    );
+                    desktop.refresh(compositor);
+                    return true;
+                }
+            }
+            if let Some(rect) = rect {
+                desktop.selection = None;
+                desktop.drag = Some(DragState {
+                    window: app.id,
+                    start_x: x,
+                    start_y: y,
+                    grab_dx: x - rect.x,
+                    grab_dy: y - rect.y,
+                    moved: false,
+                    title: app_title(app.kind),
+                });
+                return true;
+            }
+        }
+        if double_click {
+            crate::kprintln!(
+                "[mouse] double     {:?} at {},{} | {}",
+                app.kind, x, y, if app.kind == AppKind::Terminal { "terminal" } else { "window" }
+            );
+        }
         if app.kind == AppKind::Files {
-            if let (Some((_, session)), Some(rect)) = (&mut desktop.files, desktop.host.wm.visible_rect(app.id)) {
-                if let Some(surface) = compositor.surface_mut(app.surface) {
-                    if session.click(surface, rect, x, y) { desktop.files_dirty = true; }
+            if let Some(rect) = rect {
+                let content = content_rect(rect, floating);
+                if let Some((_, session)) = &mut desktop.files {
+                    if let Some(surface) = compositor.surface_mut(app.surface) {
+                        if session.click(surface, content, x, y) { desktop.files_dirty = true; }
+                    }
+                }
+            }
+        } else if app.kind == AppKind::Terminal {
+            if let Some(rect) = rect {
+                let content = content_rect(rect, floating);
+                if content.contains(x, y) {
+                    if let Some(term) = terminal::platform::terminal() {
+                        let col = ((x - content.x - 8) / font::MONO_WIDTH)
+                            .clamp(0, term.columns() as i32 - 1) as u16;
+                        let row = ((y - content.y - 8) / font::MONO_HEIGHT)
+                            .clamp(0, term.rows() as i32 - 1) as u16;
+                        let had_selection = term.selection().is_some();
+                        if had_selection {
+                            term.select(None);
+                            term.take_damage();
+                            terminal::platform::redraw_tile();
+                        }
+                        desktop.selection = Some(SelectState {
+                            window: app.id,
+                            anchor_row: row,
+                            anchor_col: col,
+                        });
+                        return true;
+                    }
+                }
+            }
+        }
+    } else {
+        desktop.drag = None;
+        desktop.selection = None;
+        if double_click {
+            crate::kprintln!("[mouse] double     desktop at {},{} | desktop", x, y);
+        }
+    }
+    desktop.refresh(compositor);
+    true
+}
+
+/// Left button held while the pointer moves: drag a title bar or extend the
+/// terminal text selection.
+pub fn pointer_drag(x: i32, y: i32) -> bool {
+    let Some(desktop) = state().as_mut() else { return false; };
+    let Some(compositor) = platform::compositor() else { return false; };
+    if let Some(mut selection) = desktop.selection {
+        let floating = desktop.host.wm.window(selection.window)
+            .is_some_and(|window| matches!(window.mode, Mode::Floating(_)));
+        let Some(rect) = desktop.host.wm.visible_rect(selection.window) else { return false; };
+        let content = content_rect(rect, floating);
+        if let Some(term) = terminal::platform::terminal() {
+            let col = ((x - content.x - 8) / font::MONO_WIDTH)
+                .clamp(0, term.columns() as i32 - 1) as u16;
+            let start = selection.anchor_col.min(col);
+            let end = selection.anchor_col.max(col).saturating_add(1);
+            if term.selection() != Some(terminal::Selection {
+                row: selection.anchor_row, start, end,
+            }) {
+                term.select(Some(terminal::Selection {
+                    row: selection.anchor_row, start, end,
+                }));
+                term.take_damage();
+                terminal::platform::redraw_tile();
+            }
+            selection.anchor_col = selection.anchor_col;
+            desktop.selection = Some(selection);
+            return true;
+        }
+        return false;
+    }
+    let Some(mut drag) = desktop.drag else { return false; };
+    if !drag.moved {
+        if (x - drag.start_x).abs().max((y - drag.start_y).abs()) < 3 {
+            return true;
+        }
+        let tiled = desktop.host.wm.window(drag.window)
+            .is_some_and(|window| window.mode == Mode::Tiled);
+        if tiled && desktop.host.wm.toggle_float(drag.window).is_ok() {
+            drag.moved = true;
+        } else if !tiled {
+            drag.moved = true;
+        }
+        if drag.moved {
+            crate::kprintln!("[mouse] drag       start {} at {},{} | floating", drag.title, x, y);
+        }
+        desktop.drag = Some(drag);
+    }
+    if drag.moved {
+        if let Some(window) = desktop.host.wm.window(drag.window) {
+            if let Mode::Floating(rect) = window.mode {
+                let target = Rect::new(x - drag.grab_dx, y - drag.grab_dy, rect.width, rect.height);
+                if desktop.host.wm.move_float(drag.window, target).is_ok() {
+                    desktop.host.sync(compositor);
+                    if let Some(moved) = desktop.host.wm.window(drag.window) {
+                        if let Mode::Floating(new_rect) = moved.mode {
+                            crate::kprintln!(
+                                "[mouse] drag       {} to {},{} | window {},{} | side {} {}",
+                                drag.title, x, y, new_rect.x, new_rect.y,
+                                if x >= 640 { "right" } else { "left" },
+                                if y >= 400 { "bottom" } else { "top" }
+                            );
+                        }
+                    }
+                    desktop.refresh(compositor);
                 }
             }
         }
     }
-    desktop.refresh(compositor);
+    true
+}
+
+/// Left button released: drop a dragged window or finish a text selection.
+pub fn pointer_release(x: i32, y: i32) -> bool {
+    let Some(desktop) = state().as_mut() else { return false; };
+    let mut handled = false;
+    if desktop.selection.take().is_some() {
+        if let Some(term) = terminal::platform::terminal() {
+            if let Some(current) = term.selection() {
+                crate::kprintln!(
+                    "[mouse] select     Terminal at {},{} | row {} cols {}..{}",
+                    x, y, current.row, current.start, current.end
+                );
+                handled = true;
+            }
+        }
+    }
+    if let Some(drag) = desktop.drag.take() {
+        if drag.moved {
+            if let Some(rect) = desktop.host.wm.visible_rect(drag.window) {
+                crate::kprintln!(
+                    "[mouse] drag       drop {} at {},{} | window {},{}",
+                    drag.title, x, y, rect.x, rect.y
+                );
+                handled = true;
+            }
+        }
+    }
+    handled
+}
+
+/// Wheel over the desktop: bar switches workspace, the open quick panel steps
+/// the volume, the terminal scrolls its scrollback and Files moves the list.
+pub fn wheel(delta: i32, x: i32, y: i32) -> bool {
+    let Some(desktop) = state().as_mut() else { return false; };
+    let Some(compositor) = platform::compositor() else { return false; };
+    let active = desktop.host.wm.output();
+    if y < active.y + 32 {
+        let current = desktop.host.wm.active_workspace();
+        let next = if delta < 0 {
+            (current + 1).min(WORKSPACES as u8)
+        } else {
+            current.saturating_sub(1).max(1)
+        };
+        if next != current {
+            let _ = desktop.host.switch_workspace(compositor, next);
+            desktop.refresh(compositor);
+        }
+        crate::kprintln!(
+            "[mouse] wheel      bar at {},{} | delta {} | workspace {}",
+            x, y, delta, desktop.host.wm.active_workspace()
+        );
+        return true;
+    }
+    if desktop.host.ui.panel_open() {
+        if let Some(current) = crate::audio::volume() {
+            let next = if delta > 0 {
+                current.saturating_add(10).min(100)
+            } else {
+                current.saturating_sub(10)
+            };
+            if crate::audio::set_volume(next).is_ok() {
+                crate::notifications::post("Volume changed");
+            }
+            desktop.refresh(compositor);
+            crate::kprintln!(
+                "[mouse] wheel      panel at {},{} | delta {} | volume {}",
+                x, y, delta, next
+            );
+            return true;
+        }
+        let all = crate::profile::Profile::ALL;
+        let index = all.iter().position(|item| *item == crate::profile::current()).unwrap_or(0);
+        let next = if delta > 0 { index + 1 } else { index + all.len() - 1 } % all.len();
+        crate::profile::apply(all[next]);
+        crate::notifications::post("Performance profile changed");
+        desktop.refresh(compositor);
+        crate::kprintln!(
+            "[mouse] wheel      panel at {},{} | delta {} | profile {}",
+            x, y, delta, crate::profile::current().short()
+        );
+        return true;
+    }
+    if let Some(id) = desktop.host.wm.layout().ok().and_then(|layout| layout.hit(x, y)) {
+        let floating = desktop.host.wm.window(id)
+            .is_some_and(|window| matches!(window.mode, Mode::Floating(_)));
+        if let Some(rect) = desktop.host.wm.visible_rect(id) {
+            let content = content_rect(rect, floating);
+            if content.contains(x, y) {
+                if id == desktop.terminal {
+                    let moved = terminal::platform::scroll_wheel(delta * 3);
+                    crate::kprintln!(
+                        "[mouse] wheel      Terminal at {},{} | delta {} | scrollback {}",
+                        x, y, delta, if moved { "moved" } else { "at end" }
+                    );
+                    return true;
+                }
+                if let Some((fid, session)) = desktop.files.as_mut() {
+                    if *fid == id {
+                        let changed = session.scroll(delta < 0);
+                        if changed {
+                            desktop.files_dirty = true;
+                            desktop.refresh(compositor);
+                        }
+                        crate::kprintln!(
+                            "[mouse] wheel      Files at {},{} | delta {} | list {}",
+                            x, y, delta, if changed { "scrolled" } else { "idle" }
+                        );
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    crate::kprintln!("[mouse] wheel      desktop at {},{} | delta {}", x, y, delta);
     true
 }
 
@@ -291,6 +679,9 @@ pub fn stop() {
     terminal::platform::unbind(compositor);
     CORNER_OVERRIDE.store(0, Ordering::Release);
     BASE_CORNERS.store(0, Ordering::Release);
+    for id in [desktop.title_terminal, desktop.title_files].into_iter().flatten() {
+        compositor.remove_surface(id);
+    }
     for app in desktop.host.apps() { compositor.remove_surface(app.surface); }
     desktop.host.ui.remove(compositor);
     compositor.show_cursor(false);

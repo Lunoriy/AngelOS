@@ -83,9 +83,11 @@ impl AppHost {
         let before_workspace = self.wm.active_workspace();
         let before_output = self.wm.active_output();
         let owner = self.wm.route_input(event)?;
+        // Focusing another window on the same workspace changes no pixels of
+        // the WM layer; the caller repaints the app that changed. Only a
+        // workspace or output switch needs a full sync here.
         if before_workspace != self.wm.active_workspace()
-            || before_output != self.wm.active_output()
-            || matches!(event, InputEvent::PointerPress { .. }) {
+            || before_output != self.wm.active_output() {
             self.sync(compositor);
         }
         Ok(owner.and_then(|id| self.app(id)))
@@ -186,20 +188,27 @@ impl AppHost {
                 if let Some(surface) = compositor.surface_mut(app.surface) { surface.visible = false; }
                 continue;
             };
-            if !compositor.resize_surface(app.surface, rect.width, rect.height) { return false; }
+            // A floating window has a 28 px title strip at the top; the app
+            // surface starts below it. Tiled windows fill their rect.
+            let content = match window.mode {
+                super::Mode::Tiled => rect,
+                super::Mode::Floating(_) => Rect::new(rect.x, rect.y + tokens::FLOAT_TITLE_HEIGHT,
+                    rect.width, (rect.height - tokens::FLOAT_TITLE_HEIGHT).max(1)),
+            };
+            if !compositor.resize_surface(app.surface, content.width, content.height) { return false; }
             let Some(surface) = compositor.surface_mut(app.surface) else { return false; };
             let z = match window.mode {
                 super::Mode::Tiled => 10,
                 super::Mode::Floating(_) => 100 + layout.floats.iter()
                     .find(|float| float.id == app.id).map(|float| float.z as i32).unwrap_or(0),
             };
-            if !surface.visible || surface.x != rect.x || surface.y != rect.y
-                || surface.z != z || surface.clip != rect {
+            if !surface.visible || surface.x != content.x || surface.y != content.y
+                || surface.z != z || surface.clip != content {
                 surface.visible = true;
-                surface.x = rect.x;
-                surface.y = rect.y;
+                surface.x = content.x;
+                surface.y = content.y;
                 surface.z = z;
-                surface.clip = rect;
+                surface.clip = content;
                 surface.opacity = OPAQUE;
                 surface.invalidate_all();
             }

@@ -554,6 +554,8 @@ pub struct MouseEvent {
     /// Movement downwards. The screen counts down as positive, so this value
     /// reaches the compositor without a sign flip.
     pub dy: i32,
+    /// Wheel movement in notches: positive scrolls up/back, negative down.
+    pub wheel: i32,
 }
 
 impl MouseEvent {
@@ -561,12 +563,13 @@ impl MouseEvent {
         buttons: 0,
         dx: 0,
         dy: 0,
+        wheel: 0,
     };
 
     /// True when the report carries neither a button nor movement. A mouse
     /// sends such a report once when it goes idle; nothing has to be drawn.
     pub fn idle(&self) -> bool {
-        self.buttons == 0 && self.dx == 0 && self.dy == 0
+        self.buttons == 0 && self.dx == 0 && self.dy == 0 && self.wheel == 0
     }
 }
 
@@ -586,6 +589,7 @@ pub fn decode_mouse_report(report: &[u8]) -> Option<MouseEvent> {
         buttons: report[0] & BUTTON_MASK,
         dx: report[1] as i8 as i32,
         dy: report[2] as i8 as i32,
+        wheel: 0,
     })
 }
 
@@ -658,6 +662,7 @@ impl MouseQueue {
 pub struct Pointer {
     dx: i32,
     dy: i32,
+    wheel: i32,
     buttons: u8,
     presses: u32,
     releases: u32,
@@ -669,6 +674,7 @@ impl Pointer {
         Pointer {
             dx: 0,
             dy: 0,
+            wheel: 0,
             buttons: 0,
             presses: 0,
             releases: 0,
@@ -681,6 +687,7 @@ impl Pointer {
         self.events += 1;
         self.dx = self.dx.saturating_add(event.dx);
         self.dy = self.dy.saturating_add(event.dy);
+        self.wheel = self.wheel.saturating_add(event.wheel);
         let down = event.buttons & !self.buttons;
         if down != 0 {
             self.presses += 1;
@@ -702,7 +709,19 @@ impl Pointer {
 
     /// True when a report has arrived that nobody has drawn yet.
     pub fn moved(&self) -> bool {
-        self.dx != 0 || self.dy != 0
+        self.dx != 0 || self.dy != 0 || self.wheel != 0
+    }
+
+    /// Remove the wheel steps collected so far and return them.
+    pub fn take_wheel(&mut self) -> i32 {
+        let wheel = self.wheel;
+        self.wheel = 0;
+        wheel
+    }
+
+    /// Wheel steps collected but not yet taken.
+    pub fn wheel(&self) -> i32 {
+        self.wheel
     }
 
     pub fn buttons(&self) -> u8 {
