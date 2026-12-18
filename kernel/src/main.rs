@@ -103,6 +103,8 @@ mod smp_abi;
 mod splash;
 mod store;
 mod sync;
+mod sys_update;
+mod sys_update_shell;
 mod syscall;
 mod terminal;
 mod uefi;
@@ -821,6 +823,7 @@ fn kernel_main() -> usize {
     } else {
         kprintln!("[ vfs ] store      unavailable: {}", store_error);
     }
+    sys_update_shell::confirm_boot();
     users::init();
     kprintln!("[users] accounts   root uid=0 home=/root | angel uid=1000 home=/home/angel (persistent store when AngelData is available, real VFS directories)");
     kprintln!(

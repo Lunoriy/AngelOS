@@ -838,7 +838,7 @@ pub trait Prompter {
     fn confirm_unsigned_index(&mut self, mirror: &Mirror, key_id: &str) -> bool;
 }
 
-fn attempt_error(url: &str, error: FetchError, attempts: usize) -> NetError {
+fn attempt_error(url: &str, error: FetchError, attempts: usize, timeout_ms: u64) -> NetError {
     match error {
         FetchError::NoNetwork => NetError::NoNetwork,
         FetchError::Network(detail) => NetError::Network(detail),
@@ -859,12 +859,12 @@ fn attempt_error(url: &str, error: FetchError, attempts: usize) -> NetError {
         },
         FetchError::Stall => NetError::Stalled {
             url: url.to_string(),
-            timeout_ms: ATTEMPT_TIMEOUT_MS,
+            timeout_ms,
             attempts,
         },
         FetchError::Timeout => NetError::TimedOut {
             url: url.to_string(),
-            timeout_ms: ATTEMPT_TIMEOUT_MS,
+            timeout_ms,
             attempts,
         },
         FetchError::Truncated { expected, got } => NetError::Truncated {
@@ -878,16 +878,17 @@ fn attempt_error(url: &str, error: FetchError, attempts: usize) -> NetError {
 
 /// Fetch one URL, parse the HTTP response, and retry a stall, timeout or
 /// truncated response at most [`MAX_RETRIES`] times. Other failures are final.
-fn fetch_retry<F: Fetcher + ?Sized>(
+fn fetch_retry_with_timeout<F: Fetcher + ?Sized>(
     fetcher: &mut F,
     url: &Url,
     max_bytes: usize,
+    timeout_ms: u64,
 ) -> Result<Vec<u8>, NetError> {
     let mut attempts = 0usize;
     let mut retries = 0usize;
     loop {
         attempts += 1;
-        let outcome = match fetcher.fetch(url, max_bytes, ATTEMPT_TIMEOUT_MS) {
+        let outcome = match fetcher.fetch(url, max_bytes, timeout_ms) {
             Ok(raw) => parse_http_response(&raw, max_bytes),
             Err(error) => Err(error),
         };
@@ -902,10 +903,30 @@ fn fetch_retry<F: Fetcher + ?Sized>(
                     retries += 1;
                     continue;
                 }
-                return Err(attempt_error(&url.text(), error, attempts));
+                return Err(attempt_error(&url.text(), error, attempts, timeout_ms));
             }
         }
     }
+}
+
+fn fetch_retry<F: Fetcher + ?Sized>(
+    fetcher: &mut F,
+    url: &Url,
+    max_bytes: usize,
+) -> Result<Vec<u8>, NetError> {
+    fetch_retry_with_timeout(fetcher, url, max_bytes, ATTEMPT_TIMEOUT_MS)
+}
+
+/// One HTTP/HTTPS GET with the package manager's retry rules and a caller
+/// chosen per-attempt budget. `pkg update` keeps the 5 s budget; a system
+/// update image is larger and passes a longer one.
+pub fn download<F: Fetcher + ?Sized>(
+    fetcher: &mut F,
+    url: &Url,
+    max_bytes: usize,
+    timeout_ms: u64,
+) -> Result<Vec<u8>, NetError> {
+    fetch_retry_with_timeout(fetcher, url, max_bytes, timeout_ms)
 }
 
 struct IndexFetch {

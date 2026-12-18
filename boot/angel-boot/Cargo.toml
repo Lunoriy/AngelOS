@@ -12,3 +12,4 @@ path = "src/main.rs"
 [dependencies]
 angel-bootinfo = { path = "../../libs/angel-bootinfo" }
 angel-splash = { path = "../../libs/angel-splash" }
+angel-update = { path = "../../libs/angel-update" }

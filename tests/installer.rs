@@ -11,6 +11,8 @@
 
 #![allow(dead_code)]
 
+extern crate alloc;
+
 #[path = "../kernel/src/installer_plan.rs"]
 mod plan;
 
@@ -692,4 +694,83 @@ fn nvme_esp_written_in_steps_reads_back_both_files() {
         Ok(kernel.len())
     );
     assert_eq!(kernel_back, kernel);
+}
+
+#[test]
+fn existing_esp_file_can_be_staged_and_replaced_without_touching_kernel() {
+    let loader = vec![0x11u8; 700];
+    let kernel: Vec<u8> = (0..5000u32).map(|index| (index % 251) as u8).collect();
+    let fat = fat_plan(loader.len(), kernel.len()).expect("files must fit");
+    let mut memory = Memory::new();
+    plan::format_esp_layout(&fat, &mut memory, 0x1234_5678).expect("layout");
+    plan::format_esp_file(&fat, &mut memory, fat.loader_start(), &loader).expect("loader");
+    plan::format_esp_file(&fat, &mut memory, fat.kernel_start(), &kernel).expect("kernel");
+
+    let volume = plan::parse_fat(&memory.sector(plan::ESP_START_LBA), plan::ESP_START_LBA)
+        .expect("BPB");
+    let boot = plan::open_dir(&volume, &mut memory, "EFI/BOOT").expect("EFI/BOOT");
+    let new_name = plan::short_name(b"KERNEL.NEW").unwrap();
+    let marker_name = plan::short_name(b"UPDATE.STA").unwrap();
+    let image: Vec<u8> = (0..9000u32).map(|index| (index % 239) as u8 ^ 0x5a).collect();
+    let marker = b"version=1\nstate=pending\nattempts=0\nsize=9000\nsha256=0000000000000000000000000000000000000000000000000000000000000000\n";
+
+    plan::write_file(&volume, &mut memory, boot, &new_name, &image).expect("stage new");
+    plan::write_file(&volume, &mut memory, boot, &marker_name, marker).expect("write marker");
+
+    let entry = plan::open_path(&volume, &mut memory, "EFI/BOOT/KERNEL.NEW").expect("new file");
+    assert_eq!(entry.size as usize, image.len());
+    let mut read_back = vec![0u8; image.len()];
+    assert_eq!(plan::read_file(&volume, &mut memory, &entry, &mut read_back), Ok(image.len()));
+    assert_eq!(read_back, image);
+    let marker_entry = plan::open_path(&volume, &mut memory, "EFI/BOOT/UPDATE.STA").expect("marker");
+    let mut marker_back = vec![0u8; marker.len()];
+    assert_eq!(
+        plan::read_file(&volume, &mut memory, &marker_entry, &mut marker_back),
+        Ok(marker.len())
+    );
+    assert_eq!(marker_back, marker);
+
+    // The running kernel stays byte for byte intact.
+    let old_entry = plan::open_path(&volume, &mut memory, plan::KERNEL_PATH).expect("old kernel");
+    let mut old_back = vec![0u8; kernel.len()];
+    assert_eq!(plan::read_file(&volume, &mut memory, &old_entry, &mut old_back), Ok(kernel.len()));
+    assert_eq!(old_back, kernel);
+
+    // Replacing the staged file with a shorter one updates the entry and frees
+    // the previous chain: a repeated update does not leak space.
+    let shorter = b"second staged image";
+    let free_before = {
+        let mut free = 0usize;
+        for cluster in 2..(volume.clusters + 2) {
+            let offset = cluster as usize * 4;
+            let sector = memory.sector(volume.fat_lba + (offset / 512) as u64);
+            let slot = offset % 512;
+            let value = u32::from_le_bytes([sector[slot], sector[slot + 1], sector[slot + 2], sector[slot + 3]]) & 0x0FFF_FFFF;
+            if value == 0 {
+                free += 1;
+            }
+        }
+        free
+    };
+    plan::write_file(&volume, &mut memory, boot, &new_name, shorter).expect("replace new");
+    let entry = plan::open_path(&volume, &mut memory, "EFI/BOOT/KERNEL.NEW").expect("new file");
+    assert_eq!(entry.size as usize, shorter.len());
+    let mut short_back = vec![0u8; shorter.len()];
+    assert_eq!(plan::read_file(&volume, &mut memory, &entry, &mut short_back), Ok(shorter.len()));
+    assert_eq!(short_back, shorter);
+    let free_after = {
+        let mut free = 0usize;
+        for cluster in 2..(volume.clusters + 2) {
+            let offset = cluster as usize * 4;
+            let sector = memory.sector(volume.fat_lba + (offset / 512) as u64);
+            let slot = offset % 512;
+            let value = u32::from_le_bytes([sector[slot], sector[slot + 1], sector[slot + 2], sector[slot + 3]]) & 0x0FFF_FFFF;
+            if value == 0 {
+                free += 1;
+            }
+        }
+        free
+    };
+    let clusters_used = (image.len() + 511) / 512;
+    assert!(free_after >= free_before + clusters_used - 2, "old KERNEL.NEW chain must be freed");
 }

@@ -894,6 +894,7 @@ fn execute(text: &str, aliases: bool) -> Option<i64> {
         #[cfg(feature = "desktop-pet")]
         "mai" => crate::gfx::desktop_pet::command(args),
         "install" => crate::installer::command(args),
+        "update" => crate::sys_update_shell::command(args),
         other => match crate::pkg_shell::find_installed(other) {
             crate::pkg_shell::InstalledProgram::Found(path) => {
                 command_installed_job(&path, other, args, background, line);

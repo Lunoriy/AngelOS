@@ -26,7 +26,9 @@ pub const HEADER_LEN: usize = 20;
 /// Largest receive window this client advertises.
 pub const WINDOW: u16 = 64240;
 /// Upper bound for one response, so a hostile peer cannot exhaust the heap.
-pub const MAX_RESPONSE: usize = 576 * 1024;
+/// The HTTP package mirror and `update apply` download signed images through
+/// this one-shot path, so the bound matches the update image limit.
+pub const MAX_RESPONSE: usize = 17 * 1024 * 1024;
 /// A SYN that earns no answer is sent again after this long.
 pub const SYN_RETRY_MS: u64 = 500;
 /// A silent connection is finished after this long without a segment.
@@ -287,7 +289,9 @@ pub fn get<W: Wire>(
                 } else {
                     // Out of order: acknowledge what we do have, so the peer can
                     // start over from the hole. One page does not justify a
-                    // reassembly queue.
+                    // reassembly queue. The duplicate traffic still proves the
+                    // peer is alive, so a loss burst does not look like a stall.
+                    idle_since = now;
                     let ack = build_segment(
                         local_port,
                         remote_port,

@@ -33,6 +33,16 @@ const KERNEL_PATH: &[u16] = &[
     0x5c, 0x45, 0x46, 0x49, 0x5c, 0x42, 0x4f, 0x4f, 0x54, 0x5c, 0x4b, 0x45, 0x52, 0x4e, 0x45,
     0x4c, 0x2e, 0x45, 0x4c, 0x46, 0x00,
 ];
+/// `\EFI\BOOT\KERNEL.NEW`, staged by `update apply` on the ESP.
+const KERNEL_NEW_PATH: &[u16] = &[
+    0x5c, 0x45, 0x46, 0x49, 0x5c, 0x42, 0x4f, 0x4f, 0x54, 0x5c, 0x4b, 0x45, 0x52, 0x4e, 0x45,
+    0x4c, 0x2e, 0x4e, 0x45, 0x57, 0x00,
+];
+/// `\EFI\BOOT\UPDATE.STA`, the update marker shared with the kernel.
+const UPDATE_MARKER_PATH: &[u16] = &[
+    0x5c, 0x45, 0x46, 0x49, 0x5c, 0x42, 0x4f, 0x4f, 0x54, 0x5c, 0x55, 0x50, 0x44, 0x41, 0x54,
+    0x45, 0x2e, 0x53, 0x54, 0x41, 0x00,
+];
 
 const EFI_SUCCESS: usize = 0;
 const EFI_BUFFER_TOO_SMALL: usize = 0x8000_0000_0000_0005;
@@ -446,7 +456,12 @@ fn free_pool(boot: &BootServices, pointer: *mut u8) {
 /// Read `\EFI\BOOT\KERNEL.ELF` from the ESP. This is deliberately a real
 /// file-system read: the loader and kernel are separate files at build and
 /// boot time, not one embedded payload.
-fn read_kernel_file(boot: &BootServices, image: Handle) -> Result<(*mut u8, usize), &'static str> {
+fn read_kernel_file(
+    boot: &BootServices,
+    image: Handle,
+    path: &[u16],
+    label: &'static str,
+) -> Result<(*mut u8, usize), &'static str> {
     let loaded = handle_protocol(boot, image, &LOADED_IMAGE_GUID)
         .ok_or("loaded-image protocol unavailable")?;
     let device = unsafe { (*(loaded as *const LoadedImage)).device_handle };
@@ -472,11 +487,14 @@ fn read_kernel_file(boot: &BootServices, image: Handle) -> Result<(*mut u8, usiz
     let close: extern "efiapi" fn(*mut FileProtocol) -> Status =
         unsafe { core::mem::transmute((*root).close) };
     let mut file = ptr::null_mut();
-    if open(root, &mut file, KERNEL_PATH.as_ptr(), EFI_FILE_MODE_READ, 0) != EFI_SUCCESS
+    if open(root, &mut file, path.as_ptr(), EFI_FILE_MODE_READ, 0) != EFI_SUCCESS
         || file.is_null()
     {
         let _ = close(root);
-        return Err("cannot open /EFI/BOOT/KERNEL.ELF");
+        return Err(match label {
+            "KERNEL.NEW" => "cannot open /EFI/BOOT/KERNEL.NEW",
+            _ => "cannot open /EFI/BOOT/KERNEL.ELF",
+        });
     }
 
     let get_info: extern "efiapi" fn(*mut FileProtocol, *const Guid, *mut usize, *mut u8) -> Status =
@@ -488,7 +506,10 @@ fn read_kernel_file(boot: &BootServices, image: Handle) -> Result<(*mut u8, usiz
     {
         let _ = close(file);
         let _ = close(root);
-        return Err("cannot read /EFI/BOOT/KERNEL.ELF metadata");
+        return Err(match label {
+            "KERNEL.NEW" => "cannot read /EFI/BOOT/KERNEL.NEW metadata",
+            _ => "cannot read /EFI/BOOT/KERNEL.ELF metadata",
+        });
     }
     let info_bytes = unsafe { core::slice::from_raw_parts(info.as_ptr() as *const u8, info_size) };
     let file_size = u64::from_le_bytes(info_bytes[8..16].try_into().unwrap()) as usize;
@@ -507,9 +528,12 @@ fn read_kernel_file(boot: &BootServices, image: Handle) -> Result<(*mut u8, usiz
     let _ = close(root);
     if status != EFI_SUCCESS || read_size != file_size {
         free_pool(boot, buffer);
-        return Err("short read from /EFI/BOOT/KERNEL.ELF");
+        return Err(match label {
+            "KERNEL.NEW" => "short read from /EFI/BOOT/KERNEL.NEW",
+            _ => "short read from /EFI/BOOT/KERNEL.ELF",
+        });
     }
-    bootln!("[loader] file       KERNEL.ELF ({} bytes)", file_size);
+    bootln!("[loader] file       {} ({} bytes)", label, file_size);
     Ok((buffer, file_size))
 }
 
@@ -935,12 +959,102 @@ struct LoadedKernel {
     size: u64,
 }
 
-fn load_kernel(boot: &BootServices, image: Handle) -> Result<LoadedKernel, &'static str> {
-    let (buffer, size) = read_kernel_file(boot, image)?;
+fn load_kernel(
+    boot: &BootServices,
+    image: Handle,
+    path: &[u16],
+    label: &'static str,
+) -> Result<LoadedKernel, &'static str> {
+    let (buffer, size) = read_kernel_file(boot, image, path, label)?;
     let elf = unsafe { core::slice::from_raw_parts(buffer, size) };
     let result = load_kernel_elf(boot, elf);
     free_pool(boot, buffer);
     result
+}
+
+/// Read the update marker (at most 256 bytes) from the ESP.
+fn read_marker_file(boot: &BootServices, image: Handle) -> Option<([u8; 256], usize)> {
+    let root = open_esp_root(boot, image)?;
+    let open: extern "efiapi" fn(*mut FileProtocol, *mut *mut FileProtocol, *const u16, u64, u64) -> Status =
+        unsafe { core::mem::transmute((*root).open) };
+    let close: extern "efiapi" fn(*mut FileProtocol) -> Status =
+        unsafe { core::mem::transmute((*root).close) };
+    let mut file = ptr::null_mut();
+    if open(root, &mut file, UPDATE_MARKER_PATH.as_ptr(), EFI_FILE_MODE_READ, 0) != EFI_SUCCESS
+        || file.is_null()
+    {
+        let _ = close(root);
+        return None;
+    }
+    let read: extern "efiapi" fn(*mut FileProtocol, *mut usize, *mut u8) -> Status =
+        unsafe { core::mem::transmute((*file).read) };
+    let mut buffer = [0u8; 256];
+    let mut size = buffer.len();
+    let status = read(file, &mut size, buffer.as_mut_ptr());
+    let _ = close(file);
+    let _ = close(root);
+    if status != EFI_SUCCESS || size == 0 || size > buffer.len() {
+        None
+    } else {
+        Some((buffer, size))
+    }
+}
+
+/// Rewrite the marker on the ESP through the firmware file protocol.
+fn write_marker_file(
+    boot: &BootServices,
+    image: Handle,
+    marker: &angel_update::Marker,
+) -> Result<(), Status> {
+    let mut buffer = [0u8; 256];
+    let text = marker.encode_text(&mut buffer).ok_or(1usize)?;
+    let root = open_esp_root(boot, image).ok_or(1usize)?;
+    let open: extern "efiapi" fn(*mut FileProtocol, *mut *mut FileProtocol, *const u16, u64, u64) -> Status =
+        unsafe { core::mem::transmute((*root).open) };
+    let close: extern "efiapi" fn(*mut FileProtocol) -> Status =
+        unsafe { core::mem::transmute((*root).close) };
+    let delete: extern "efiapi" fn(*mut FileProtocol) -> Status =
+        unsafe { core::mem::transmute((*root).delete) };
+    let mut old = ptr::null_mut();
+    if open(
+        root,
+        &mut old,
+        UPDATE_MARKER_PATH.as_ptr(),
+        EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE,
+        0,
+    ) == EFI_SUCCESS
+        && !old.is_null()
+    {
+        let _ = delete(old);
+    }
+    let mut file = ptr::null_mut();
+    let status = open(
+        root,
+        &mut file,
+        UPDATE_MARKER_PATH.as_ptr(),
+        EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE,
+        0,
+    );
+    if status != EFI_SUCCESS || file.is_null() {
+        let _ = close(root);
+        return Err(status);
+    }
+    let write: extern "efiapi" fn(*mut FileProtocol, *mut usize, *mut u8) -> Status =
+        unsafe { core::mem::transmute((*file).write) };
+    let flush: extern "efiapi" fn(*mut FileProtocol) -> Status =
+        unsafe { core::mem::transmute((*file).flush) };
+    let mut size = text.len();
+    let status = write(file, &mut size, text.as_ptr() as *mut u8);
+    let flush_status = flush(file);
+    let _ = close(file);
+    let _ = close(root);
+    if status != EFI_SUCCESS || size != text.len() {
+        return Err(status);
+    }
+    if flush_status != EFI_SUCCESS {
+        return Err(flush_status);
+    }
+    Ok(())
 }
 
 fn load_kernel_elf(boot: &BootServices, elf: &[u8]) -> Result<LoadedKernel, &'static str> {
@@ -1056,11 +1170,75 @@ pub extern "efiapi" fn efi_main(image: Handle, system_table: *mut SystemTable) -
     let rsdp = acpi_rsdp(table);
     bootln!("[loader] rsdp       {:#x}", rsdp);
 
-    let kernel = match load_kernel(boot, image) {
-        Ok(kernel) => kernel,
-        Err(error) => {
-            bootln!("[loader] fatal      {}", error);
-            return 1;
+    let marker = read_marker_file(boot, image);
+    let marker_slice = marker.as_ref().map(|(buffer, size)| &buffer[..*size]);
+    let action = angel_update::decide_boot(marker_slice);
+    bootln!("[loader] update     {}", action.event.text());
+    let mut active_marker = marker;
+    let mut boot_new = action.choice == angel_update::BootChoice::New;
+    if let Some(updated) = action.marker_write {
+        match write_marker_file(boot, image, &updated) {
+            Ok(()) => {
+                bootln!(
+                    "[loader] update     marker {} | attempts {}/{}",
+                    updated.state.text(),
+                    updated.attempts,
+                    angel_update::MAX_ATTEMPTS
+                );
+                let mut bytes = [0u8; 256];
+                if let Some(text) = updated.encode_text(&mut bytes) {
+                    let mut buffer = [0u8; 256];
+                    buffer[..text.len()].copy_from_slice(text.as_bytes());
+                    active_marker = Some((buffer, text.len()));
+                }
+            }
+            Err(status) => {
+                bootln!(
+                    "[loader] update     marker write failed ({:#x}); keeping KERNEL.ELF",
+                    status
+                );
+                if boot_new {
+                    boot_new = false;
+                }
+            }
+        }
+    }
+    let kernel = if boot_new {
+        match load_kernel(boot, image, KERNEL_NEW_PATH, "KERNEL.NEW") {
+            Ok(kernel) => kernel,
+            Err(error) => {
+                bootln!(
+                    "[loader] update     KERNEL.NEW rejected: {}; falling back to KERNEL.ELF",
+                    error
+                );
+                let active = active_marker
+                    .as_ref()
+                    .map(|(buffer, size)| &buffer[..*size]);
+                if let Some(failed) = angel_update::mark_load_failed(active) {
+                    match write_marker_file(boot, image, &failed) {
+                        Ok(()) => bootln!("[loader] update     marker failed; next start uses KERNEL.ELF"),
+                        Err(status) => bootln!(
+                            "[loader] update     failed-marker write failed ({:#x})",
+                            status
+                        ),
+                    }
+                }
+                match load_kernel(boot, image, KERNEL_PATH, "KERNEL.ELF") {
+                    Ok(kernel) => kernel,
+                    Err(error) => {
+                        bootln!("[loader] fatal      {}", error);
+                        return 1;
+                    }
+                }
+            }
+        }
+    } else {
+        match load_kernel(boot, image, KERNEL_PATH, "KERNEL.ELF") {
+            Ok(kernel) => kernel,
+            Err(error) => {
+                bootln!("[loader] fatal      {}", error);
+                return 1;
+            }
         }
     };
     bootln!(

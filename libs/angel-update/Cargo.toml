@@ -1,0 +1,8 @@
+[package]
+name = "angel-update"
+version = "0.1.0"
+edition = "2021"
+description = "AngelOS system update marker: shared by the UEFI loader and the kernel"
+publish = false
+
+[dependencies]

@@ -85,6 +85,7 @@ const COMMANDS: &[CommandHelp] = &[
     #[cfg(feature = "desktop-pet")]
     CommandHelp { name: "mai", argument: Some("[on|off|status|gesture]"), description: "local desktop pet" },
     CommandHelp { name: "install", argument: Some("[list|<n> [ERASE]]"), description: "install AngelOS to another AHCI disk: GPT, FAT32 ESP, AngelFS (root)" },
+    CommandHelp { name: "update", argument: Some("[check|status|apply <url>]"), description: "verified system update: stage a signed kernel image and reboot (root)" },
     CommandHelp { name: "settings", argument: None, description: "settings window: appearance, display, network, account, about" },
     CommandHelp { name: "uptime", argument: None, description: "time since boot" },
     CommandHelp { name: "history", argument: None, description: "command history" },
@@ -106,7 +107,7 @@ fn print_help() {
             "whoami" => "Accounts",
             "fault" => "Diagnostics and performance",
             "date" => "Clock and network",
-            "install" => "Administration and session",
+            "install" | "update" => "Administration and session",
             _ => "",
         };
         if !group.is_empty() {

@@ -17,6 +17,8 @@
 
 #![allow(dead_code)]
 
+use alloc::vec::Vec;
+
 pub const SECTOR_BYTES: usize = 512;
 pub const MAX_DISKS: usize = 8;
 
@@ -1350,6 +1352,290 @@ fn crc_update(mut crc: u32, bytes: &[u8]) -> u32 {
         }
     }
     crc
+}
+
+/// Combined read/write view of one sector device, used by the update writer.
+/// Any type that implements both existing sector traits gets this for free.
+pub trait FatIo: SectorReader + SectorSink {}
+impl<T: SectorReader + SectorSink> FatIo for T {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FatWriteError {
+    /// Writing is defined for FAT32 only; FAT16 (the ISO image) stays read-only.
+    Unsupported,
+    /// The file does not fit in the free clusters of the volume.
+    TooLarge,
+    /// The directory chain has no free entry slot.
+    NoSpace,
+    /// A sector read or write failed.
+    Io,
+}
+
+impl FatWriteError {
+    pub const fn text(self) -> &'static str {
+        match self {
+            FatWriteError::Unsupported => "the ESP is not a writable FAT32 volume",
+            FatWriteError::TooLarge => "the image does not fit in the free space of the ESP",
+            FatWriteError::NoSpace => "the ESP boot directory has no free entry slot",
+            FatWriteError::Io => "a sector read or write on the ESP failed",
+        }
+    }
+}
+
+fn clusters_for_bytes(volume: &FatVolume, bytes: usize) -> Option<usize> {
+    let cluster_bytes = volume.spc as usize * SECTOR_BYTES;
+    if cluster_bytes == 0 {
+        return None;
+    }
+    let needed = (bytes + cluster_bytes - 1) / cluster_bytes;
+    if needed > volume.clusters as usize {
+        None
+    } else {
+        Some(needed)
+    }
+}
+
+/// Find a directory entry for `name` or the first free slot in the directory
+/// chain. Returns the sector LBA, the entry offset and the old cluster when the
+/// name already exists.
+fn find_dir_slot(
+    volume: &FatVolume,
+    io: &mut impl FatIo,
+    dir_cluster: u32,
+    name: &[u8; 11],
+) -> Result<Option<(u64, usize, u32)>, FatWriteError> {
+    let mut cluster = dir_cluster;
+    let mut hops = 0u32;
+    let mut first_free: Option<(u64, usize)> = None;
+    'chains: while hops < volume.clusters {
+        let base = cluster_lba(volume, cluster).ok_or(FatWriteError::Io)?;
+        let mut sector_index = 0u32;
+        while sector_index < volume.spc {
+            let lba = base + sector_index as u64;
+            let mut sector = [0u8; SECTOR_BYTES];
+            if !io.read(lba, &mut sector) {
+                return Err(FatWriteError::Io);
+            }
+            let mut slot = 0usize;
+            while slot < 16 {
+                let offset = slot * 32;
+                let first = sector[offset];
+                if first == 0 {
+                    if first_free.is_none() {
+                        first_free = Some((lba, offset));
+                    }
+                    break 'chains;
+                }
+                let attr = sector[offset + 11];
+                if first == 0xE5 {
+                    if first_free.is_none() {
+                        first_free = Some((lba, offset));
+                    }
+                } else if attr != 0x0F
+                    && attr & 0x08 == 0
+                    && attr & 0x10 == 0
+                    && sector[offset..offset + 11] == name[..]
+                {
+                    let old = ((get_u16(&sector, offset + 20) as u32) << 16)
+                        | get_u16(&sector, offset + 26) as u32;
+                    return Ok(Some((lba, offset, old)));
+                }
+                slot += 1;
+            }
+            sector_index += 1;
+        }
+        match next_cluster(volume, io, cluster) {
+            Some(next) => cluster = next,
+            None => break,
+        }
+        hops += 1;
+    }
+    Ok(first_free.map(|(lba, offset)| (lba, offset, 0)))
+}
+
+/// Collect `needed` free clusters by scanning the first FAT copy in order.
+fn allocate_clusters(
+    volume: &FatVolume,
+    io: &mut impl FatIo,
+    needed: usize,
+) -> Result<Vec<u32>, FatWriteError> {
+    let mut chain = Vec::with_capacity(needed.min(1024));
+    if needed == 0 {
+        return Ok(chain);
+    }
+    let total = volume.clusters as u64 + 2;
+    let mut cluster = 2u64;
+    let mut cached_sector = u64::MAX;
+    let mut sector = [0u8; SECTOR_BYTES];
+    while cluster < total && chain.len() < needed {
+        let sector_index = (cluster * 4) / SECTOR_BYTES as u64;
+        if sector_index != cached_sector {
+            if !io.read(volume.fat_lba + sector_index, &mut sector) {
+                return Err(FatWriteError::Io);
+            }
+            cached_sector = sector_index;
+        }
+        let offset = ((cluster * 4) % SECTOR_BYTES as u64) as usize;
+        let value = get_u32(&sector, offset) & 0x0FFF_FFFF;
+        if value == 0 {
+            chain.push(cluster as u32);
+        }
+        cluster += 1;
+    }
+    if chain.len() < needed {
+        return Err(FatWriteError::TooLarge);
+    }
+    Ok(chain)
+}
+
+fn write_both_fat_sectors(
+    volume: &FatVolume,
+    io: &mut impl FatIo,
+    sector_index: u64,
+    sector: &[u8; SECTOR_BYTES],
+) -> Result<(), FatWriteError> {
+    if !io.write(volume.fat_lba + sector_index, sector) {
+        return Err(FatWriteError::Io);
+    }
+    if !io.write(volume.fat_lba + volume.fat_sectors as u64 + sector_index, sector) {
+        return Err(FatWriteError::Io);
+    }
+    Ok(())}
+
+/// Write the cluster chain into both FAT copies. The first cluster is linked
+/// to the second, the last gets the FAT32 end-of-chain marker.
+fn write_chain_fat(
+    volume: &FatVolume,
+    io: &mut impl FatIo,
+    chain: &[u32],
+) -> Result<(), FatWriteError> {
+    let mut index = 0usize;
+    while index < chain.len() {
+        let cluster = chain[index];
+        let sector_index = (cluster as u64 * 4) / SECTOR_BYTES as u64;
+        let mut sector = [0u8; SECTOR_BYTES];
+        if !io.read(volume.fat_lba + sector_index, &mut sector) {
+            return Err(FatWriteError::Io);
+        }
+        while index < chain.len()
+            && (chain[index] as u64 * 4) / SECTOR_BYTES as u64 == sector_index
+        {
+            let current = chain[index];
+            let next = if index + 1 < chain.len() {
+                chain[index + 1]
+            } else {
+                0x0FFF_FFFF
+            };
+            let offset = ((current as u64 * 4) % SECTOR_BYTES as u64) as usize;
+            let old = get_u32(&sector, offset) & 0xF000_0000;
+            put_u32(&mut sector, offset, old | (next & 0x0FFF_FFFF));
+            index += 1;
+        }
+        write_both_fat_sectors(volume, io, sector_index, &sector)?;
+    }
+    Ok(())
+}
+
+fn free_chain(
+    volume: &FatVolume,
+    io: &mut impl FatIo,
+    start: u32,
+) -> Result<(), FatWriteError> {
+    if start < 2 {
+        return Ok(());
+    }
+    let mut chain = Vec::new();
+    let mut cluster = start;
+    let mut hops = 0u32;
+    while hops < volume.clusters && cluster >= 2 && cluster < volume.clusters + 2 {
+        chain.push(cluster);
+        match next_cluster(volume, io, cluster) {
+            Some(next) => cluster = next,
+            None => break,
+        }
+        hops += 1;
+    }
+    let mut index = 0usize;
+    while index < chain.len() {
+        let current = chain[index];
+        let sector_index = (current as u64 * 4) / SECTOR_BYTES as u64;
+        let mut sector = [0u8; SECTOR_BYTES];
+        if !io.read(volume.fat_lba + sector_index, &mut sector) {
+            return Err(FatWriteError::Io);
+        }
+        while index < chain.len()
+            && (chain[index] as u64 * 4) / SECTOR_BYTES as u64 == sector_index
+        {
+            let offset = ((chain[index] as u64 * 4) % SECTOR_BYTES as u64) as usize;
+            let old = get_u32(&sector, offset) & 0xF000_0000;
+            put_u32(&mut sector, offset, old);
+            index += 1;
+        }
+        write_both_fat_sectors(volume, io, sector_index, &sector)?;
+    }
+    Ok(())
+}
+
+/// Write a file into an existing FAT32 directory. Data goes to free clusters
+/// first, then the FAT chain is linked, then the directory entry is updated;
+/// an existing file with the same 8.3 name is replaced only at the last step,
+/// so a failed write never damages the previous file or the running kernel.
+pub fn write_file(
+    volume: &FatVolume,
+    io: &mut impl FatIo,
+    dir_cluster: u32,
+    name: &[u8; 11],
+    data: &[u8],
+) -> Result<(), FatWriteError> {
+    if volume.fat16 {
+        return Err(FatWriteError::Unsupported);
+    }
+    if data.len() > u32::MAX as usize {
+        return Err(FatWriteError::TooLarge);
+    }
+    let needed = clusters_for_bytes(volume, data.len()).ok_or(FatWriteError::TooLarge)?;
+    let (entry_lba, entry_offset, old_cluster) =
+        find_dir_slot(volume, io, dir_cluster, name)?.ok_or(FatWriteError::NoSpace)?;
+    let chain = allocate_clusters(volume, io, needed)?;
+    let start_cluster = chain.first().copied().unwrap_or(0);
+
+    let mut offset = 0usize;
+    for &cluster in &chain {
+        let base = cluster_lba(volume, cluster).ok_or(FatWriteError::Io)?;
+        for sector_index in 0..volume.spc {
+            let mut sector = [0u8; SECTOR_BYTES];
+            let remaining = data.len().saturating_sub(offset);
+            let amount = remaining.min(SECTOR_BYTES);
+            if amount > 0 {
+                sector[..amount].copy_from_slice(&data[offset..offset + amount]);
+                offset += amount;
+            }
+            if !io.write(base + sector_index as u64, &sector) {
+                return Err(FatWriteError::Io);
+            }
+        }
+    }
+    write_chain_fat(volume, io, &chain)?;
+
+    let mut sector = [0u8; SECTOR_BYTES];
+    if !io.read(entry_lba, &mut sector) {
+        return Err(FatWriteError::Io);
+    }
+    for byte in &mut sector[entry_offset..entry_offset + 32] {
+        *byte = 0;
+    }
+    sector[entry_offset..entry_offset + 11].copy_from_slice(name);
+    sector[entry_offset + 11] = 0x20;
+    put_u16(&mut sector, entry_offset + 20, (start_cluster >> 16) as u16);
+    put_u16(&mut sector, entry_offset + 26, start_cluster as u16);
+    put_u32(&mut sector, entry_offset + 28, data.len() as u32);
+    if !io.write(entry_lba, &sector) {
+        return Err(FatWriteError::Io);
+    }
+    if old_cluster >= 2 && old_cluster != start_cluster {
+        let _ = free_chain(volume, io, old_cluster);
+    }
+    Ok(())
 }
 
 /// Most entries one directory listing returns. A mount point lists in part

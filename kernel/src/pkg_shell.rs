@@ -108,7 +108,7 @@ fn tcp_error_text(error: browser::tcp::TcpError) -> &'static str {
     }
 }
 
-struct KernelFetcher;
+pub(crate) struct KernelFetcher;
 
 impl pkg_net::Fetcher for KernelFetcher {
     fn fetch(

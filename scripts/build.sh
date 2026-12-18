@@ -35,6 +35,9 @@ fi
 if [[ "${ANGEL_LOCAL_FIXTURE:-0}" == 1 ]]; then
     FEATURES+=(local-fixture-root)
 fi
+if [[ "${ANGEL_UPDATE_TEST_KEY:-0}" == 1 ]]; then
+    FEATURES+=(local-update-key)
+fi
 KERNEL_FEATURES=()
 if [ "${#FEATURES[@]}" -gt 0 ]; then
     KERNEL_FEATURES+=(--features "$(IFS=,; echo "${FEATURES[*]}")")

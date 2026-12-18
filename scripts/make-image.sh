@@ -20,7 +20,7 @@ cd "$ROOT"
 
 # Tools fetched into the workspace by the development environment are preferred
 # over nothing, but a normal system install works too.
-export PATH="$ROOT/build/tools/root/usr/bin:$ROOT/build/tools/root/usr/sbin:$PATH"
+export PATH="$ROOT/build/tools/root/usr/bin:$ROOT/build/tools/root/usr/sbin:$ROOT/build/tools/root/sbin:$PATH"
 
 for tool in parted mkfs.fat mmd mcopy mdir; do
     if ! command -v "$tool" >/dev/null 2>&1; then
