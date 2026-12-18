@@ -1,0 +1,335 @@
+[=3h[=3h[=3hBdsDxe: failed to load Boot0001 "UEFI QEMU DVD-ROM QM00005 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x2,0xFFFF,0x0): Not Found
+BdsDxe: loading Boot0002 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
+BdsDxe: starting Boot0002 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
+
+AngelOS! UEFI loader
+[loader] image      0x5ea85218
+[loader] framebuffer 1280x800 stride 1280 base 0xc0000000
+[loader] medium     disk
+[loader] bootmenu   preset  normal (no saved choice)
+[loader] bootmenu   entries 1="AngelOS" 2="AngelOS, no splash" 3="Serial console"
+[loader] bootmenu   keys    arrows+Enter or 1-3 | 5 s countdown
+[loader] bootmenu   shown   countdown 5 s
+[loader] bootmenu   choice  normal "AngelOS!" | countdown expired | 5000 ms
+[loader] boot mode  normal (5000 ms in menu)
+[loader] rsdp       0x5fb7e000
+[loader] file       KERNEL.ELF (4720488 bytes)
+[loader] kernel     23440 KiB at 0x4000000, entry 0x4000000
+[loader] bootinfo   v3 168 bytes, 119 regions, 119 descriptors, 1470 MiB usable
+[loader] handoff    ExitBootServices
+[loader] jump       bootinfo 0x5e282000, magic 0x414e47454c424f4f, size 168
+
+AngelOS!
+Built for Performance. Engineered for Control.
+Version 0.1.0 :: UEFI-native bring-up
+
+[ core ] loader       UEFI loader released firmware; kernel entry reached
+[ core ] ownership    firmware released; AngelOS! owns CPU, memory and devices
+[ mem  ] bootinfo     memory map re-parsed from handoff | 119 regions / 119 descriptors
+[ core ] bootinfo     validated | medium disk | framebuffer yes | rsdp 0x5fb7e000 | map 5712 bytes | kernel 23440 KiB
+[ mem  ] allocator    393216 frames (1536 MiB) | 376501 free | bitmap 48 KiB at 0x56e5000
+[ gop  ] runtime      framebuffer mapped for live console: yes
+[ mem ] paging       4-level, own CR3 0x5feda000, 1536 MiB identity-mapped, NX/W^X active
+[ mem ] hardening    CR4.SMEP=yes | CR4.SMAP=yes | AC cleared outside user copies
+[ mem ] w^x          text RX 2724 KiB | rodata 768 KiB + data 19952 KiB NX | image 23444 KiB at 0x4000000 | CR0.WP on
+[ mem ] heap         slab 8..1024 B | 8 classes | 4 KiB in 1 slab pages | GlobalAlloc: Box, Vec
+[ gfx ] compositor  back buffer 1280x800 | 4000 KiB | 1 surfaces | cursor 634,391 | first compose 0 us | damage tracking on | present: damaged rectangles only
+[ acpi ] tables       RSDT | MADT cpus=1 | MCFG ecam=0xb0000000 | IOAPIC 0xfec00000
+[ pm   ] power      FADT PM1a 0x604 PM1b none | PM timer 0x608 len 4 (24 bit)
+[ pm   ] power      reset 0xcf9 space 1 width 8 value 0xf
+[ pm   ] power      S5 PM1a SLP_TYP 0 PM1b none | identity map (2 MiB leaf)
+[ acpi ] fadt       pm_timer=0x608 len=4 | 24 bit
+[ acpi ] hpet       base=0xfed00000 | 100 MHz | 3 timers | rev 0x1 | MMIO probed=yes
+[ pci ] ecam       segment 0 buses 0-255 | 5 devices, 10 functions | 8199 config pages
+[ ahci ] controller  BAR5=0xc1010000 | version 0x10000 | PI=0x3f | port 0
+[ ahci ] sector 0    read 512 bytes | signature 0xaa55 | first 00 00 00 00
+[ ahci ] dma        sector 0 DMA wrote 0 bytes | verified | VA=0x4459000 PA=0x4459000
+[ nvme ] storage    unavailable: no NVMe controller in PCI scan
+[ ehci ] storage    unavailable: no EHCI controller in PCI scan
+[ gpt ] header     revision 0x10000 | header CRC yes | entries CRC yes | 2 partitions
+[ gpt ] table      LBA 2 | entries 0x80 x 128 bytes | usable 34-1767390
+[ gpt ] partition 0  2048-133119 | EFI system | name 'ESP'
+[ gpt ] partition 1  133120-1763327 | Linux filesystem | name 'LinuxRuntime'
+[ gfx ] wallpaper    static monochrome 320x200 | one surface behind every window
+[ arch ] gdt/tss      cs=0x08 ss=0x10 tr=0x18 | gdt 0x49f3080/0x37 | ist1 0x48b7080
+[ core ] interrupts   own IDT, PIC remapped to 0x20, PIT bootstrap 250 Hz, idle path sti;hlt
+[ irq  ] router       device vectors 0x60-0xfe | IOAPIC INTx + PIRQ | dispatcher lock-free
+[ bench] tsc          3867 MHz | measured against the PIT
+[ xhci ] error      no xHCI function (class 0x0C/0x03/0x30) in the PCI device list
+[ core ] clock        LAPIC timer 250 Hz (measured 250 Hz) | LAPIC 0xfee00000 | IOAPIC 0xfec00000, 24 redirections masked
+[clock] rtc         2026-12-18 08:51:28 UTC | 250 Hz tick layer | local time from /etc/settings.conf
+[ smp ] cpus       1 discovered | BSP apic 0 | APs online 0/0
+[ smp ] online     1 CPU online | single-CPU fallback | boot CPU apic 0
+[vm ] ist stacks  cpu 0 df 0x48b7080 pf 0x47b7080 | cpu 1 df 0x0 pf 0x0
+[vm ] self test   RAM 1536 MiB | identity-mapped 1536 MiB
+[vm ] high frame   0x5febf000 above 1 GiB: write/read PASS
+[vm ] user space   root 0x5bfa7000 | page 0x8000000000 mapped in the user window
+[vm ] high memory test 5 checks: PASS
+[ boot ] phases       gdt 0 ms | irq 3 ms | tsc-cal 52 ms | apic 256 ms
+[ boot ] ready        922 ms to shell prompt | profile ANGEL MAX PERFORMANCE
+[ vfs ] tree       13 directories, 0 files | root/owner/mode checks: PASS
+[ vfs ] angelfs    no AngelData partition with room for a volume
+[ vfs ] store      unavailable: no GPT partition named AngelData
+[users] accounts   root uid=0 home=/root | angel uid=1000 home=/home/angel (persistent store when AngelData is available, real VFS directories)
+[login] gate       password prompt before the shell | PBKDF2-HMAC-SHA256, 50000 iterations, 3 wrong tries then 30 s | first boot asks for the root password
+[ net ] adapter    none | no supported NIC (Intel e1000/e1000e, Realtek r8169) in the PCI table
+[ net ] config     0.0.0.0/0 gw 0.0.0.0 (default)
+[ net ] stack      unavailable: no supported NIC (Intel e1000/e1000e, Realtek r8169) in the PCI table
+[net] self-test  93 checks, 0 failures: PASS
+[audio] controller  none | no Intel HDA controller (PCI class 04/03)
+[web ] self-test  18 checks, 0 failures: PASS
+[init] spawn      pid 1 | user-space service supervisor
+Kernel initialization successful.
+
+
+  AngelOS! first boot. No password is set for root.
+  Set one now; the shell starts after the next login.
+New password: *******
+Retype new password: *******
+  Password set for root.
+
+angelos login: root
+Password: *******
+Welcome, root.
+[ gfx ] output     1 output(s) online | canvas 1280x800
+
+
+
+                +#.                            #    .###+     +##+
+                #++                            #   .#.  .#   #.  ++
+               .# #    #.###    +##+#   +##.   #   #.    ++  #    .
+               +. #.   #+  +#  ++  ##  ++  #.  #   #     .#  ##.
+               #  ++   #    #  #   .#  #   .+  #   #      #   +##+
+              .#####   #    #  #    #  #####+  #   #     .#      #+
+              +.   #.  #    #  #   .#  #       #   #.    ++ ..   .#
+              #    ++  #    #  ++  ##  ++  #.  #   .#.  .#   #.  ++
+             .+     #  #    #   +##.#   +##.   #+   .###+    .###+
+                               #   .#
+                               ++  ++
+                                +##+
+AngelOS 0.1.0  |  x86-64  |  release  |  angel
+Type help for commands or banner off to hide the welcome.
+  layout   US (Ctrl+Alt+L switches; layout [us|de])
+[?]
+[US] root@angelos:~# browser firefox --headless --screenshot /tmp/a.png data:text/html,%3Cbody%20bgcolor=%23164a73%3E%3Ccenter%3E%3Cfont%20color=white%20size=7%3EFirefox%20on%20AngelOS%3C/font%3E%3Cbr%3E%3Cbr%3E%3Cfont%20color=white%20size=5%3EReal%20Gecko%20content%20process%
+[firefox] LinuxRuntime mounted at /linux (509 files)
+[firefox] ELF entry 0x800200d580; entering /lib64/ld-linux-x86-64.so.2 at 0x800601ab70
+[init] pid=1
+[init] angel-init service supervisor
+[init] config     /etc/init.conf missing; using built-in default service
+[init] start attempt=1
+[init] child pid=3
+[svc] start attempt=1
+[svc] simulated failure
+[init] child exit=1
+[init] restart policy: starting next attempt
+[init] start attempt=2
+[init] child pid=3
+[svc] start attempt=2
+[svc] heartbeat
+[svc] heartbeat
+*** You are running in headless mode.
+[exec] pid 4 path /linux/firefox/crashhelper
+[svc] heartbeat
+[svc] clean stop
+[exec] pid 4 path /linux/firefox/glxtest
+[open] pid 2 /linux/firefox/omni.ja -> 20
+[init] child exit=0
+[init] restart policy: starting next attempt
+[init] start attempt=3
+[init] child pid=3
+[init] long-lived service started
+[init] status     source=builtin | service=running(pid=3,restarts=2)
+[open] pid 2 /linux/firefox/browser/omni.ja -> 21
+[svc] start attempt=3
+[svc] long-lived
+[init] supervisor alive
+[init] supervisor alive
+[init] supervisor alive
+[init] supervisor alive
+[init] supervisor alive
+[GFX1-]: glxtest: Unable to open a connection to the X server
+[GFX1-]: No GPUs detected via PCI
+
+[init] supervisor alive
+[exec] pid 4 path /linux/firefox/firefox-esr
+[execarg 4] -contentproc
+[execarg 4] -parentBuildID
+[execarg 4] 20260609153453
+[execarg 4] -prefsHandle
+[execarg 4] 0:26821
+[execarg 4] -prefMapHandle
+[execarg 4] 1:268677
+[execarg 4] -ipcHandle
+[execarg 4] 2
+[execarg 4] -initialChannelId
+[execarg 4] {10ae1d24-1c3c-41a3-9e88-90904cd6ab7d}
+[execarg 4] -parentPid
+[execarg 4] 2
+[execarg 4] -crashReporter
+[execarg 4] 3
+[execarg 4] -crashHelper
+[execarg 4] 4
+[execarg 4] -appDir
+[execarg 4] /linux/firefox/browser
+[execarg 4] 1
+[execarg 4] socket
+[init] supervisor alive
+[init] supervisor alive
+[init] supervisor alive
+[openfail] pid 6 /proc/self/fd err 2
+[exec] pid 6 path /linux/firefox/firefox-esr
+[execarg 6] -contentproc
+[execarg 6] -isForBrowser
+[execarg 6] -prefsHandle
+[execarg 6] 0:26506
+[execarg 6] -prefMapHandle
+[execarg 6] 1:268677
+[execarg 6] -jsInitHandle
+[execarg 6] 2:242716
+[execarg 6] -parentBuildID
+[execarg 6] 20260609153453
+[execarg 6] -ipcHandle
+[execarg 6] 3
+[execarg 6] -initialChannelId
+[execarg 6] {4d1c0e78-7f0d-4dea-8fc1-e4189f819a05}
+[execarg 6] -parentPid
+[execarg 6] 2
+[execarg 6] -crashReporter
+[execarg 6] 4
+[execarg 6] -crashHelper
+[execarg 6] 5
+[execarg 6] -greomni
+[execarg 6] /linux/firefox/omni.ja
+[execarg 6] -appomni
+[execarg 6] /linux/firefox/browser/omni.ja
+[execarg 6] -appDir
+[execarg 6] /linux/firefox/browser
+[execarg 6] 2
+[execarg 6] tab
+[openfail] pid 7 /proc/self/fd err 2
+[exec] pid 7 path /linux/firefox/firefox-esr
+[execarg 7] -contentproc
+[execarg 7] -parentBuildID
+[execarg 7] 20260609153453
+[execarg 7] -prefsHandle
+[execarg 7] 0:26979
+[execarg 7] -prefMapHandle
+[execarg 7] 1:268677
+[execarg 7] -ipcHandle
+[execarg 7] 2
+[execarg 7] -initialChannelId
+[execarg 7] {1b9c83d7-650f-44c9-9304-227c90fe493b}
+[execarg 7] -parentPid
+[execarg 7] 2
+[execarg 7] -crashReporter
+[execarg 7] 3
+[execarg 7] -crashHelper
+[execarg 7] 4
+[execarg 7] -appDir
+[execarg 7] /linux/firefox/browser
+[execarg 7] 3
+[execarg 7] rdd
+[openfail] pid 6 /proc/self/task/192/stat err 2
+[openfail] pid 6 /proc/self/stat err 2
+[openfail] pid 7 /proc/self/task/197/stat err 2
+[openfail] pid 7 /proc/self/stat err 2
+[init] supervisor alive
+[openfail] pid 6 /proc/filesystems err 2
+[openfail] pid 6 /proc/mounts err 2
+[openfail] pid 7 /proc/filesystems err 2
+[openfail] pid 7 /proc/mounts err 2
+[openfail] pid 8 /proc/self/fd err 2
+[exec] pid 8 path /linux/firefox/firefox-esr
+[execarg 8] -contentproc
+[execarg 8] -isForBrowser
+[execarg 8] -prefsHandle
+[execarg 8] 0:27249
+[execarg 8] -prefMapHandle
+[execarg 8] 1:268677
+[execarg 8] -jsInitHandle
+[execarg 8] 2:242716
+[execarg 8] -parentBuildID
+[execarg 8] 20260609153453
+[execarg 8] -ipcHandle
+[execarg 8] 3
+[execarg 8] -initialChannelId
+[execarg 8] {c71fb5d5-6b1d-4b13-93fa-0f9e42c1d726}
+[execarg 8] -parentPid
+[execarg 8] 2
+[execarg 8] -crashReporter
+[execarg 8] 4
+[execarg 8] -crashHelper
+[execarg 8] 5
+[execarg 8] -greomni
+[execarg 8] /linux/firefox/omni.ja
+[execarg 8] -appomni
+[execarg 8] /linux/firefox/browser/omni.ja
+[execarg 8] -appDir
+[execarg 8] /linux/firefox/browser
+[execarg 8] 4
+[execarg 8] tab
+[openfail] pid 9 /proc/self/fd err 2
+[exec] pid 9 path /linux/firefox/firefox-esr
+[execarg 9] -contentproc
+[execarg 9] -parentBuildID
+[execarg 9] 20260609153453
+[execarg 9] -prefsHandle
+[execarg 9] 0:27249
+[execarg 9] -prefMapHandle
+[execarg 9] 1:268677
+[execarg 9] -ipcHandle
+[execarg 9] 2
+[execarg 9] -initialChannelId
+[execarg 9] {2d1f4f70-0d61-44fb-972c-fb950ad2fe70}
+[execarg 9] -parentPid
+[execarg 9] 2
+[execarg 9] -crashReporter
+[execarg 9] 3
+[execarg 9] -crashHelper
+[execarg 9] 4
+[execarg 9] -appDir
+[execarg 9] /linux/firefox/browser
+[execarg 9] 5
+[execarg 9] rdd
+[openfail] pid 8 /proc/self/task/207/stat err 2
+[openfail] pid 8 /proc/self/stat err 2
+[openfail] pid 9 /proc/self/task/208/stat err 2
+[openfail] pid 9 /proc/self/stat err 2
+[openfail] pid 6 /proc/stat err 2
+[init] supervisor alive
+[open] pid 6 /linux/firefox/omni.ja -> 3
+[open] pid 6 /linux/firefox/browser/omni.ja -> 4
+[openfail] pid 8 /proc/filesystems err 2
+[openfail] pid 8 /proc/mounts err 2
+[openfail] pid 9 /proc/filesystems err 2
+[openfail] pid 9 /proc/mounts err 2
+[openfail] pid 6 /proc/stat err 2
+[linux] syscall 143 not implemented (pid 2)
+[linux] syscall 145 not implemented (pid 2)
+[openfail] pid 6 /proc/self/cgroup err 2
+[openfail] pid 6 /proc/stat err 2
+[init] supervisor alive
+[openfail] pid 8 /proc/stat err 2
+[openfail] pid 9 /proc/stat err 2
+[open] pid 8 /linux/firefox/omni.ja -> 3
+[open] pid 8 /linux/firefox/browser/omni.ja -> 4
+[openfail] pid 8 /proc/stat err 2
+[openfail] pid 6 /proc/stat err 2
+[openfail] pid 8 /proc/self/cgroup err 2
+[openfail] pid 8 /proc/stat err 2
+[init] supervisor alive
+[openfail] pid 8 /proc/stat err 2
+[init] supervisor alive
+[init] supervisor alive
+[init] supervisor alive
+[openfail] pid 6 /proc/stat err 2
+[init] supervisor alive
+[png] start 36449
+... 640 base64 lines of the PNG omitted ...
+[png] end
+[init] supervisor alive
+[openfail] pid 6 /proc/self/stat err 2
+[openfail] pid 6 /proc/self/stat err 2
+[linux] syscall 48 not implemented (pid 2)
+[init] supervisor alive

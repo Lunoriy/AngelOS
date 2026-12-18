@@ -197,6 +197,13 @@ pub fn try_read() -> Option<u8> {
     }
 }
 
+/// True when at least one received byte waits in the UART.
+pub fn ready() -> bool {
+    unsafe {
+        PRESENT && (inb(PORT + 5) & 0x01 != 0)
+    }
+}
+
 /// Blocking read: parks the CPU in `hlt` between polls so the kernel idles at
 /// effectively zero load instead of spinning on the UART.
 pub fn read_byte() -> u8 {

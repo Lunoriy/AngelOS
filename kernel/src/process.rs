@@ -16,7 +16,7 @@ use crate::sync::SpinLock;
 use crate::{memmap, paging};
 
 pub const MAX_PROCESSES: usize = 16;
-pub const MAX_THREADS_PER_PROCESS: u32 = 16;
+pub const MAX_THREADS_PER_PROCESS: u32 = 256;
 
 /// Per-process working directory. Cloned threads share the process state, so
 /// they see the same path and a future chdir changes it for the whole group.
@@ -96,6 +96,8 @@ pub struct Process {
     /// Current program break of the Linux heap window.
     pub brk: AtomicU64,
     pub name: [u8; 16],
+    /// True between vfork clone and the child's execve or exit.
+    pub vfork_active: AtomicBool,
 }
 
 impl Process {
@@ -130,6 +132,7 @@ impl Process {
             linux_fds: FdTable::console(),
             brk: AtomicU64::new(BRK_BASE),
             name: [0; 16],
+            vfork_active: AtomicBool::new(false),
         }
     }
 
@@ -304,6 +307,7 @@ pub fn allocate_credentials(
                 (*slot).linux_fds.reset_console();
                 (*slot).brk.store(BRK_BASE, Ordering::Release);
                 (*slot).name = [0; 16];
+                (*slot).vfork_active.store(false, Ordering::Release);
                 let bytes = name.as_bytes();
                 let count = bytes.len().min(15);
                 for offset in 0..count {
@@ -317,6 +321,230 @@ pub fn allocate_credentials(
         }
     }
     None
+}
+
+/// Shared address-space reference table. Roots created by `create_user_root`
+/// are private until a vfork child shares them. Then each holder releases its
+/// reference through `root_release`; only the final release destroys pages.
+struct RootShare {
+    root: u64,
+    holders: u32,
+}
+
+static ROOT_SHARES: SpinLock<[RootShare; MAX_PROCESSES]> =
+    SpinLock::new([const { RootShare { root: 0, holders: 0 } }; MAX_PROCESSES]);
+
+/// Add one holder for a root that another process already owns.
+pub fn root_share(root: u64) -> bool {
+    if root == 0 {
+        return false;
+    }
+    let mut shares = ROOT_SHARES.lock();
+    for entry in shares.iter_mut() {
+        if entry.root == root {
+            entry.holders = entry.holders.saturating_add(1);
+            return true;
+        }
+    }
+    for entry in shares.iter_mut() {
+        if entry.root == 0 {
+            entry.root = root;
+            entry.holders = 2;
+            return true;
+        }
+    }
+    false
+}
+
+/// Drop one holder reference. Returns true when the caller must destroy the
+/// root immediately because no holder remains.
+pub fn root_release(root: u64) -> bool {
+    if root == 0 {
+        return false;
+    }
+    let mut shares = ROOT_SHARES.lock();
+    for entry in shares.iter_mut() {
+        if entry.root != root {
+            continue;
+        }
+        if entry.holders > 1 {
+            entry.holders -= 1;
+            return false;
+        }
+        entry.root = 0;
+        entry.holders = 0;
+        return true;
+    }
+    true
+}
+
+/// Copy Linux descriptors from a parent into a fresh vfork child table.
+fn linux_fds_clone(parent: usize, child: usize) -> bool {
+    let parent_table = &PROCESSES[parent].linux_fds;
+    let child_table = &PROCESSES[child].linux_fds;
+    for fd in 0..MAX_FDS as u64 {
+        child_table.close(fd);
+    }
+    let mut failed = false;
+    for fd in 0..MAX_FDS as u64 {
+        let kind = parent_table.kind(fd);
+        if kind == FdKind::Closed {
+            continue;
+        }
+        let flags = parent_table.flags(fd);
+        let offset = parent_table.offset(fd);
+        let aux = parent_table.aux(fd);
+        let mut open_entry = None;
+        match kind {
+            FdKind::PipeRead => {
+                if !crate::linux_ipc::pipe_retain(aux, true) {
+                    failed = true;
+                    break;
+                }
+            }
+            FdKind::PipeWrite => {
+                if !crate::linux_ipc::pipe_retain(aux, false) {
+                    failed = true;
+                    break;
+                }
+            }
+            FdKind::EventFd => {
+                if !crate::linux_ipc::eventfd_retain(aux) {
+                    failed = true;
+                    break;
+                }
+            }
+            FdKind::Epoll => {
+                if !crate::linux_ipc::epoll_retain(aux) {
+                    failed = true;
+                    break;
+                }
+            }
+            FdKind::UnixSocket => {
+                if !crate::linux_ipc::socketpair_retain(aux) {
+                    failed = true;
+                    break;
+                }
+            }
+            FdKind::Socket => continue,
+            FdKind::File => {
+                if let Some(slot) = linux_slot(parent, fd) {
+                    let open = LINUX_OPEN.lock();
+                    if let Some(entry) = open[slot].as_ref() {
+                        open_entry = Some((String::from(entry.path.as_str()), entry.is_dir));
+                    }
+                }
+                if open_entry.is_none() {
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        if !child_table.install(fd, kind, flags, offset, aux) {
+            failed = true;
+            break;
+        }
+        if let Some((path, is_dir)) = open_entry {
+            if let Some(slot) = linux_slot(child, fd) {
+                LINUX_OPEN.lock()[slot] = Some(OpenFile { path, is_dir });
+            }
+        }
+    }
+    if failed {
+        // Drop every descriptor copied so far and their shared object refs.
+        for fd in 0..MAX_FDS as u64 {
+            linux_fd_close(child, fd);
+        }
+        return false;
+    }
+    true
+}
+
+/// Inherit process-wide state from a parent into a fresh process slot.
+fn inherit_child_state(parent: usize, child: usize) -> bool {
+    if parent >= MAX_PROCESSES || child >= MAX_PROCESSES || parent == child {
+        return false;
+    }
+    let p = &PROCESSES[parent];
+    let c = &PROCESSES[child];
+    c.uid.store(p.uid.load(Ordering::Acquire), Ordering::Release);
+    c.gid.store(p.gid.load(Ordering::Acquire), Ordering::Release);
+    c.euid.store(p.euid.load(Ordering::Acquire), Ordering::Release);
+    c.egid.store(p.egid.load(Ordering::Acquire), Ordering::Release);
+    let groups = p.group_count.load(Ordering::Acquire);
+    c.group_count.store(groups, Ordering::Release);
+    let mut group = 0usize;
+    while group < MAX_GROUPS {
+        c.groups[group].store(p.groups[group].load(Ordering::Acquire), Ordering::Release);
+        group += 1;
+    }
+    c.umask.store(p.umask.load(Ordering::Acquire), Ordering::Release);
+    c.blocked.store(p.blocked.load(Ordering::Acquire), Ordering::Release);
+    c.ignored.store(p.ignored.load(Ordering::Acquire), Ordering::Release);
+    c.pending.store(0, Ordering::Release);
+    c.fds.store(p.fds.load(Ordering::Acquire), Ordering::Release);
+    c.next_mmap.store(p.next_mmap.load(Ordering::Acquire), Ordering::Release);
+    c.brk.store(p.brk.load(Ordering::Acquire), Ordering::Release);
+    c.linux.store(1, Ordering::Release);
+    {
+        let cwd = String::from(p.cwd.lock().as_str());
+        c.cwd.lock().set(&cwd);
+    }
+    {
+        let mut termios = LINUX_TERMIOS.lock();
+        termios[child] = termios[parent];
+    }
+    unsafe {
+        let target = &PROCESSES[child] as *const Process as *mut Process;
+        (*target).name = p.name;
+    }
+    if !linux_fds_clone(parent, child) {
+        return false;
+    }
+    true
+}
+
+/// Finish a vfork child before its image is published: it shares the parent's
+/// address-space root until execve or exit.
+pub fn setup_vfork_child(parent: usize, child: usize) -> bool {
+    if !inherit_child_state(parent, child) {
+        return false;
+    }
+    PROCESSES[child].vfork_active.store(true, Ordering::Release);
+    true
+}
+
+/// Finish a fork child: it has its own copied address-space root and inherits
+/// the parent's Linux mapping metadata.
+pub fn setup_fork_child(parent: usize, child: usize) -> bool {
+    if !inherit_child_state(parent, child) {
+        return false;
+    }
+    let mut tables = LINUX_MAPS.lock();
+    let parent_maps = tables[parent].clone();
+    tables[child] = parent_maps;
+    true
+}
+
+pub fn vfork_active(index: usize) -> bool {
+    index < MAX_PROCESSES && PROCESSES[index].vfork_active.load(Ordering::Acquire)
+}
+
+/// Wake a blocked parent after its vfork child execs or exits.
+pub fn finish_vfork(index: usize) {
+    if index >= MAX_PROCESSES {
+        return;
+    }
+    if !PROCESSES[index].vfork_active.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let parent_pid = PROCESSES[index].parent;
+    if let Some(parent) = index_for_pid(parent_pid) {
+        let thread = PROCESSES[parent].thread_id.load(Ordering::Acquire);
+        if thread != 0 {
+            crate::sched::wake_by_id(thread);
+        }
+    }
 }
 
 pub fn fd_open(index: usize, fd: u64) -> bool {
@@ -500,6 +728,90 @@ pub fn linux_fd_duplicate(
     Ok(new_fd)
 }
 
+/// Capture a Linux descriptor for an SCM_RIGHTS send. Shared objects get one
+/// extra reference; the payload owns it until installed or released.
+pub fn linux_fd_capture_payload(
+    index: usize,
+    fd: u64,
+) -> Result<crate::linux_ipc::FdPayload, i64> {
+    if index >= MAX_PROCESSES {
+        return Err(linux_syscall::EBADF);
+    }
+    let kind = PROCESSES[index].linux_fds.kind(fd);
+    if kind == FdKind::Closed {
+        return Err(linux_syscall::EBADF);
+    }
+    let flags = PROCESSES[index].linux_fds.flags(fd);
+    let offset = PROCESSES[index].linux_fds.offset(fd);
+    let aux = PROCESSES[index].linux_fds.aux(fd);
+    let mut file_path = None;
+    match kind {
+        FdKind::File => {
+            file_path = Some(linux_open_get(index, fd).ok_or(linux_syscall::EBADF)?);
+        }
+        FdKind::PipeRead => {
+            if !crate::linux_ipc::pipe_retain(aux, true) {
+                return Err(linux_syscall::EBADF);
+            }
+        }
+        FdKind::PipeWrite => {
+            if !crate::linux_ipc::pipe_retain(aux, false) {
+                return Err(linux_syscall::EBADF);
+            }
+        }
+        FdKind::EventFd => {
+            if !crate::linux_ipc::eventfd_retain(aux) {
+                return Err(linux_syscall::EBADF);
+            }
+        }
+        FdKind::Epoll => {
+            if !crate::linux_ipc::epoll_retain(aux) {
+                return Err(linux_syscall::EBADF);
+            }
+        }
+        FdKind::UnixSocket => {
+            if !crate::linux_ipc::socketpair_retain(aux) {
+                return Err(linux_syscall::EBADF);
+            }
+        }
+        FdKind::Socket | FdKind::TimerFd | FdKind::SignalFd | FdKind::MemFd => {
+            return Err(linux_syscall::EINVAL);
+        }
+        _ => {}
+    }
+    Ok(crate::linux_ipc::FdPayload {
+        kind,
+        flags,
+        offset,
+        aux,
+        file_path,
+    })
+}
+
+/// Install a received SCM_RIGHTS payload as a new descriptor in `index`.
+/// The payload's retained object reference moves into the descriptor table.
+pub fn linux_fd_install_payload(
+    index: usize,
+    payload: crate::linux_ipc::FdPayload,
+    cloexec: bool,
+) -> Result<u64, i64> {
+    if index >= MAX_PROCESSES {
+        crate::linux_ipc::release_payload(&payload);
+        return Err(linux_syscall::EBADF);
+    }
+    let flags = (payload.flags & !linux_syscall::O_CLOEXEC)
+        | if cloexec { linux_syscall::O_CLOEXEC } else { 0 };
+    let Some(fd) = linux_fd_alloc_object(index, payload.kind, flags, payload.aux) else {
+        crate::linux_ipc::release_payload(&payload);
+        return Err(linux_syscall::EMFILE);
+    };
+    PROCESSES[index].linux_fds.set_offset(fd, payload.offset);
+    if let Some((path, is_dir)) = payload.file_path {
+        linux_open_store(index, fd, &path, is_dir);
+    }
+    Ok(fd)
+}
+
 /// Allocate the lowest closed Linux descriptor to a file.
 pub fn linux_fd_alloc(index: usize, flags: u32) -> Option<u64> {
     if index >= MAX_PROCESSES {
@@ -526,6 +838,18 @@ pub fn linux_fd_socket(index: usize, fd: u64) -> Option<usize> {
         None
     } else {
         PROCESSES[index].linux_fds.socket_id(fd)
+    }
+}
+
+/// Close every open Linux descriptor when a process exits.
+pub fn linux_close_all(index: usize) {
+    if index >= MAX_PROCESSES {
+        return;
+    }
+    for fd in 0..MAX_FDS as u64 {
+        if PROCESSES[index].linux_fds.kind(fd) != FdKind::Closed {
+            linux_fd_close(index, fd);
+        }
     }
 }
 
@@ -941,7 +1265,7 @@ impl Memory for ProcessMemory {
     }
 
     fn map_page(&mut self, va: u64, frame: u64, writable: bool, executable: bool) -> bool {
-        paging::map_user_page(self.root, va, frame, writable, executable)
+        paging::map_user_page_rwx(self.root, va, frame, writable, executable)
     }
 
     fn unmap_page(&mut self, va: u64) -> bool {
@@ -949,13 +1273,10 @@ impl Memory for ProcessMemory {
     }
 
     fn protect_page(&mut self, va: u64, writable: bool, executable: bool) -> bool {
-        if writable && executable {
-            return false;
-        }
         let Some(physical) = paging::translate_in(self.root, va) else {
             return false;
         };
-        paging::map_user_page(
+        paging::map_user_page_rwx(
             self.root,
             va,
             physical & !(linux_mmap::PAGE_SIZE - 1),
@@ -980,7 +1301,11 @@ impl Memory for ProcessMemory {
         // only the requested range. On a mounted volume it reads just this
         // AngelFS inode block, not the whole file.
         let out = unsafe { core::slice::from_raw_parts_mut(pointer, want) };
-        if crate::linux_runtime::owns_path(&file.path) {
+        if crate::linux_shm::is_path(&file.path) {
+            let mut temp = alloc::vec![0u8; want];
+            crate::linux_shm::read_at(&file.path, offset as u64, &mut temp)?;
+            out.copy_from_slice(&temp);
+        } else if crate::linux_runtime::owns_path(&file.path) {
             crate::linux_runtime::read_at(&file.path, offset as u64, out)?;
         } else {
             crate::vfs::read_at(&file.path, offset, out, file.uid, file.gid).map_err(backing_errno)?;
@@ -1012,9 +1337,37 @@ impl Memory for ProcessMemory {
         let offset = usize::try_from(offset).map_err(|_| linux_syscall::EFBIG)?;
         // SAFETY: length was clamped to the 4096-byte frame and file size.
         let data = unsafe { core::slice::from_raw_parts(frame as *const u8, length) };
+        if crate::linux_shm::is_path(&file.path) {
+            crate::linux_shm::write_at(&file.path, offset as u64, data)?;
+            return Ok(());
+        }
         crate::vfs::write_at(&file.path, offset, data, file.uid, file.gid)
             .map(|_| ())
             .map_err(backing_errno)
+    }
+
+    fn map_shared_frame(
+        &mut self,
+        file: &FileBacking,
+        offset: u64,
+        page: u64,
+        writable: bool,
+        executable: bool,
+    ) -> bool {
+        if !crate::linux_shm::is_path(&file.path) {
+            return false;
+        }
+        let Ok(frame) = crate::linux_shm::shared_frame(&file.path, offset) else {
+            return false;
+        };
+        paging::map_user_page(self.root, page, frame, writable, executable)
+    }
+
+    fn release_shared_frame(&mut self, file: &FileBacking, frame: u64) {
+        if crate::linux_shm::is_path(&file.path) {
+            return;
+        }
+        self.free_frame(frame);
     }
 }
 
@@ -1056,9 +1409,7 @@ pub fn linux_mmap_at(
     if length == 0 || prot & !7 != 0 {
         return Err(linux_syscall::EINVAL);
     }
-    let writable = prot & 2 != 0;
-    let executable = prot & 4 != 0;
-    if writable && executable {
+    if prot & !7 != 0 {
         return Err(linux_syscall::EINVAL);
     }
     if fixed {
@@ -1088,11 +1439,7 @@ pub fn linux_mmap_at(
         }
         unmap_user_pages(root, address, end);
         table.remove_range(address, end);
-        if !map_anon_pages(root, address, end, writable, executable) {
-            return Err(linux_syscall::ENOMEM);
-        }
         if let Err(errno) = table.add_anon(address, end, prot) {
-            unmap_user_pages(root, address, end);
             return Err(errno);
         }
         let cursor = PROCESSES[index].next_mmap.load(Ordering::Acquire);
@@ -1101,26 +1448,29 @@ pub fn linux_mmap_at(
         }
         return Ok(address);
     }
-    if LINUX_MAPS.lock()[index].len() >= linux_mmap::MAX_MAPS {
-        return Err(linux_syscall::ENOMEM);
-    }
-    let Some(address) = mmap(index, length, prot) else {
-        return Err(linux_syscall::ENOMEM);
-    };
     let Some(size) = length
         .checked_add(memmap::PAGE_SIZE - 1)
         .map(|value| value & !(memmap::PAGE_SIZE - 1))
     else {
         return Err(linux_syscall::ENOMEM);
     };
-    let end = address.checked_add(size).ok_or(linux_syscall::ENOMEM)?;
-    if LINUX_MAPS.lock()[index].add_anon(address, end, prot).is_err() {
-        let root = root(index);
-        if root != 0 {
-            unmap_user_pages(root, address, end);
-        }
+    let cursor = PROCESSES[index].next_mmap.load(Ordering::Acquire);
+    let address = (cursor + memmap::PAGE_SIZE - 1) & !(memmap::PAGE_SIZE - 1);
+    let Some(end) = address.checked_add(size) else {
+        return Err(linux_syscall::ENOMEM);
+    };
+    if address < paging::USER_BASE || end > paging::USER_LIMIT {
         return Err(linux_syscall::ENOMEM);
     }
+    let mut tables = LINUX_MAPS.lock();
+    if tables[index].len() >= linux_mmap::MAX_MAPS {
+        return Err(linux_syscall::ENOMEM);
+    }
+    if let Err(errno) = tables[index].add_anon(address, end, prot) {
+        return Err(errno);
+    }
+    drop(tables);
+    PROCESSES[index].next_mmap.store(end, Ordering::Release);
     Ok(address)
 }
 
@@ -1148,6 +1498,7 @@ pub fn linux_mmap_file_at(
     if index >= MAX_PROCESSES || root(index) == 0 {
         return Err(linux_syscall::ENOMEM);
     }
+
     if length == 0 || !linux_mmap::valid_prot(prot) {
         return Err(linux_syscall::EINVAL);
     }
@@ -1215,6 +1566,20 @@ pub fn linux_mmap_file_at(
     Ok(start)
 }
 
+/// File path and file offset behind a Linux mapping containing `address`.
+pub fn linux_mapping_file(index: usize, address: u64) -> Option<(String, u64)> {
+    if index >= MAX_PROCESSES {
+        return None;
+    }
+    let tables = LINUX_MAPS.lock();
+    let mapping = tables[index].mapping_at(address)?;
+    let file = mapping.file.as_ref()?;
+    Some((
+        String::from(file.path.as_str()),
+        file.offset.saturating_add(address.saturating_sub(mapping.start)),
+    ))
+}
+
 /// Linux mprotect(2): works on anonymous and file-backed mappings. A
 /// shared file mapping on a read-only descriptor refuses PROT_WRITE with
 /// -EACCES before changing any page.
@@ -1224,6 +1589,7 @@ pub fn linux_mprotect(
     length: u64,
     prot: u64,
 ) -> Result<(), i64> {
+
     if index >= MAX_PROCESSES {
         return Err(linux_syscall::EINVAL);
     }
@@ -1233,14 +1599,15 @@ pub fn linux_mprotect(
     }
     let mut tables = LINUX_MAPS.lock();
     let mut memory = ProcessMemory { root };
-    match tables[index].mprotect(&mut memory, address, length, prot) {
+    let res = tables[index].mprotect(&mut memory, address, length, prot);
+    match res {
         Ok(()) => Ok(()),
         Err(linux_syscall::ENOMEM) => {
             // The kernel-loaded PIE and its interpreter are not in the Linux
             // mapping table, but glibc still applies RELRO protection to
             // them. Accept the call when every page is already mapped and
             // apply the page permissions directly.
-            if address % memmap::PAGE_SIZE != 0 || prot & !7 != 0 || prot & 6 == 6 {
+            if address % memmap::PAGE_SIZE != 0 || prot & !7 != 0 {
                 return Err(linux_syscall::EINVAL);
             }
             let Some(size) = length
@@ -1413,10 +1780,11 @@ pub fn release(index: usize) {
     PROCESSES[index].kill.store(false, Ordering::Release);
     PROCESSES[index].group_exit.store(false, Ordering::Release);
     let root = PROCESSES[index].root.swap(0, Ordering::AcqRel);
+    PROCESSES[index].vfork_active.store(false, Ordering::Release);
     PROCESSES[index].state.store(FREE, Ordering::Release);
     drop(guard);
     interrupts::irq_restore(flags);
-    if root != 0 {
+    if root != 0 && root_release(root) {
         paging::destroy_user_root(root);
     }
 }
@@ -1623,15 +1991,17 @@ pub fn thread_exit_with_signal(index: usize, thread_code: i32, signal: u32) -> u
         return 0;
     }
     // The group exit code wins when exit_group requested the teardown.
+    let _ = &process;
     let code = if process.group_exit.load(Ordering::Acquire) {
         process.exit_code.load(Ordering::Acquire)
     } else {
         process.exit_code.store(thread_code, Ordering::Release);
         thread_code
     };
-    // Release pipe ends and native file metadata before the parent can observe
-    // the process as done.
+    // Release pipe ends, Linux descriptors and native file metadata before the
+    // parent can observe the process as done.
     crate::pipes::close_all(index);
+    linux_close_all(index);
     clear_native_open(index);
     let flags = interrupts::irq_save();
     let guard = WAIT_LOCK.lock();
@@ -1658,7 +2028,13 @@ pub fn thread_exit_with_signal(index: usize, thread_code: i32, signal: u32) -> u
     }
     drop(guard);
     interrupts::irq_restore(flags);
-    process.root.swap(0, Ordering::AcqRel)
+    finish_vfork(index);
+    let root = process.root.swap(0, Ordering::AcqRel);
+    if root != 0 && root_release(root) {
+        root
+    } else {
+        0
+    }
 }
 
 pub fn thread_count(index: usize) -> u32 {
@@ -2081,6 +2457,66 @@ pub fn wait4_call(parent_pid: u32, child_pid: i64, options: u64) -> (i64, u32) {
             return (pid as i64, status);
         }
         if options & 1 != 0 {
+            drop(guard);
+            interrupts::irq_restore(flags);
+            return (0, 0);
+        }
+        if crate::signals::interrupt_pending() {
+            drop(guard);
+            interrupts::irq_restore(flags);
+            return (-4, 0);
+        }
+        crate::sched::block_current();
+        drop(guard);
+        interrupts::irq_restore(flags);
+        crate::sched::wait_blocked();
+    }
+}
+
+/// waitid(2): peek or reap one child without encoding a wait4 status. Only
+/// P_ALL and P_PID are meaningful for Firefox's process watcher; WNOWAIT
+/// keeps the zombie in the process table for a later wait4/waitid.
+pub fn waitid_call(parent_pid: u32, idtype: u64, id: u64, options: u64) -> (i64, u32) {
+    const WNOHANG: u64 = 1;
+    const WNOWAIT: u64 = 0x0100_0000;
+    const ALLOWED: u64 = WNOHANG | 2 | 4 | 8 | WNOWAIT | 0x2000_0000 | 0x4000_0000;
+    if options & !ALLOWED != 0 {
+        return (-22, 0);
+    }
+    let child_pid = match idtype {
+        0 => -1,
+        1 => id as u32 as i64,
+        _ => return (-22, 0),
+    };
+    loop {
+        let flags = interrupts::irq_save();
+        let guard = WAIT_LOCK.lock();
+        let Some(index) = find_child(parent_pid, child_pid) else {
+            drop(guard);
+            interrupts::irq_restore(flags);
+            return (-10, 0);
+        };
+        let current = state(index);
+        if current == ZOMBIE || current == NOT_RESPONDING {
+            let pid = PROCESSES[index].pid;
+            let code = exit_code(index);
+            let signal = term_signal(index);
+            if options & WNOWAIT == 0 {
+                drop(guard);
+                interrupts::irq_restore(flags);
+                release(index);
+            } else {
+                drop(guard);
+                interrupts::irq_restore(flags);
+            }
+            let status = if signal != 0 {
+                signal & 0x7f
+            } else {
+                ((code as u32) & 0xff) << 8
+            };
+            return (pid as i64, status);
+        }
+        if options & WNOHANG != 0 {
             drop(guard);
             interrupts::irq_restore(flags);
             return (0, 0);

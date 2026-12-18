@@ -89,6 +89,8 @@ fn image(name: &str) -> Option<&'static [u8]> {
 
 const MAX_ARGS: usize = crate::pipes::ring3::MAX_STACK_ARGS;
 const MAX_ARG_BYTES: usize = crate::pipes::ring3::MAX_STACK_ARG_BYTES;
+const LINUX_MAX_ARGS: usize = 128;
+const LINUX_MAX_ARG_BYTES: usize = 2048;
 
 fn write_user(root: u64, address: u64, bytes: &[u8]) -> bool {
     let mut offset = 0usize;
@@ -243,12 +245,12 @@ fn build_linux_stack(
     envp: &[&[u8]],
     image: Option<(&elf::LinuxImage, crate::permissions::Credentials)>,
 ) -> Option<u64> {
-    if argv.len() > MAX_ARGS || envp.len() > MAX_ARGS {
+    if argv.len() > LINUX_MAX_ARGS || envp.len() > LINUX_MAX_ARGS {
         return None;
     }
     let mut string_bytes = 0u64;
     for string in argv.iter().chain(envp.iter()) {
-        if string.len() + 1 > MAX_ARG_BYTES {
+        if string.len() + 1 > LINUX_MAX_ARG_BYTES {
             return None;
         }
         string_bytes = string_bytes.checked_add((string.len() + 1) as u64)?;
@@ -308,8 +310,8 @@ fn build_linux_stack(
         return None;
     }
 
-    let mut arg_pointers = [0u64; MAX_ARGS];
-    let mut env_pointers = [0u64; MAX_ARGS];
+    let mut arg_pointers = [0u64; LINUX_MAX_ARGS];
+    let mut env_pointers = [0u64; LINUX_MAX_ARGS];
     let mut cursor = strings_start;
     for index in 0..argv.len() {
         let string = argv[index];
@@ -877,26 +879,58 @@ pub fn exec_linux_bytes(
     argv: &[&[u8]],
     envp: &[&[u8]],
 ) -> Result<crate::linux_syscall::ExecImage, i64> {
-    if argv.len() > MAX_ARGS || envp.len() > MAX_ARGS {
+    if argv.len() > LINUX_MAX_ARGS || envp.len() > LINUX_MAX_ARGS {
         return Err(crate::linux_syscall::E2BIG);
     }
-    elf::validate(bytes).map_err(exec_errno)?;
-    if !elf::abi_from_elf(bytes, false).is_linux() {
-        return Err(crate::linux_syscall::ENOEXEC);
-    }
-    let root = paging::create_user_root().ok_or(crate::linux_syscall::ENOMEM)?;
-    let loaded = match elf::load(root, bytes) {
-        Ok(loaded) => loaded,
-        Err(error) => {
-            paging::destroy_user_root(root);
-            return Err(exec_errno(error));
+    let dynamic = elf::is_pie_executable(bytes);
+    if !dynamic {
+        elf::validate(bytes).map_err(exec_errno)?;
+        if !elf::abi_from_elf(bytes, false).is_linux() {
+            return Err(crate::linux_syscall::ENOEXEC);
         }
-    };
-    let user_rsp = match build_stack(root, LINUX_STACK_TOP, true, argv, envp) {
-        Some(rsp) => rsp,
-        None => {
+    }
+    let (uid, gid) = process::credentials(index).ok_or(crate::linux_syscall::EINVAL)?;
+    let root = paging::create_user_root().ok_or(crate::linux_syscall::ENOMEM)?;
+    let built = (|| -> Result<(u64, u64), i64> {
+        if dynamic {
+            let interpreter = crate::linux_runtime::read_image(crate::linux_runtime::INTERPRETER)
+                .map_err(|errno| errno)?;
+            let (entry, image) =
+                elf::load_linux_pie(root, bytes, &interpreter).map_err(exec_errno)?;
+            let bottom = map_stack(root, LINUX_STACK_TOP, LINUX_STACK_PAGES)
+                .ok_or(crate::linux_syscall::ENOMEM)?;
+            let creds = crate::permissions::Credentials::from_uid_gid(uid, gid);
+            let stack = build_linux_stack(
+                root,
+                LINUX_STACK_TOP,
+                bottom,
+                argv,
+                envp,
+                Some((&image, creds)),
+            )
+                .ok_or(crate::linux_syscall::ENOMEM)?;
+            Ok((entry, stack))
+        } else {
+            let loaded = elf::load(root, bytes).map_err(exec_errno)?;
+            let bottom = map_stack(root, LINUX_STACK_TOP, LINUX_STACK_PAGES)
+                .ok_or(crate::linux_syscall::ENOMEM)?;
+            let stack = build_linux_stack(
+                root,
+                LINUX_STACK_TOP,
+                bottom,
+                argv,
+                envp,
+                None,
+            )
+                .ok_or(crate::linux_syscall::ENOMEM)?;
+            Ok((loaded.entry, stack))
+        }
+    })();
+    let (entry, user_rsp) = match built {
+        Ok(result) => result,
+        Err(errno) => {
             paging::destroy_user_root(root);
-            return Err(crate::linux_syscall::ENOMEM);
+            return Err(errno);
         }
     };
     let old_root = match process::linux_replace_root(index, root, name) {
@@ -915,11 +949,12 @@ pub fn exec_linux_bytes(
         }
     }
     paging::switch_user_root(root);
-    if old_root != 0 {
+    if old_root != 0 && process::root_release(old_root) {
         paging::destroy_user_root(old_root);
     }
+    process::finish_vfork(index);
     Ok(crate::linux_syscall::ExecImage {
-        entry: loaded.entry,
+        entry,
         stack: user_rsp,
     })
 }
@@ -936,6 +971,17 @@ pub fn exec_linux_path(
 ) -> Result<crate::linux_syscall::ExecImage, i64> {
     let (uid, gid) = process::credentials(index).ok_or(crate::linux_syscall::EINVAL)?;
     let mut builtin = false;
+    if crate::linux_runtime::owns_path(path) {
+        let entry = crate::linux_runtime::stat(path)?;
+        if entry.mode & crate::linux_syscall::S_IFMT != crate::linux_syscall::S_IFREG
+            || entry.mode & 0o111 == 0
+        {
+            return Err(crate::linux_syscall::EACCES);
+        }
+        let bytes = crate::linux_runtime::read_image(path)?;
+        let name = path.rsplit('/').next().unwrap_or("linux");
+        return exec_linux_bytes(index, &bytes, name, argv, envp);
+    }
     let bytes = match crate::vfs::read_file(path, uid, gid) {
         Ok(bytes) => bytes,
         Err(_) if path == LINUX_PROBE_PATH => {
@@ -1138,6 +1184,243 @@ pub fn run_bad_elf() -> bool {
         }
     }
     ok
+}
+
+/// Clone a vfork child process. The child shares the parent's address-space
+/// root and descriptor objects until it execs or exits; the parent blocks in
+/// this syscall until that happens.
+pub fn clone_vfork(
+    index: usize,
+    frame: *mut crate::syscall::SyscallFrame,
+    flags: u64,
+    child_stack: u64,
+    tls: u64,
+) -> Result<u64, i64> {
+    use crate::linux_syscall::{
+        CLONE_VFORK, CLONE_VM, EAGAIN, EFAULT, EINVAL, ENOMEM, ESRCH,
+    };
+    let _ = tls;
+    let vfork_only = CLONE_VM | CLONE_VFORK | 0xff;
+    if flags & (CLONE_VM | CLONE_VFORK) != (CLONE_VM | CLONE_VFORK)
+        || flags & !vfork_only != 0
+    {
+        return Err(EINVAL);
+    }
+    if process::state(index) != process::RUNNING || process::kill_requested(index) {
+        return Err(ESRCH);
+    }
+    let root = process::root(index);
+    if root == 0 {
+        return Err(ESRCH);
+    }
+    if child_stack == 0 || child_stack & 15 != 0 {
+        return Err(EINVAL);
+    }
+    if child_stack < 8 || !paging::user_range_ok(root, child_stack - 8, 8, true, false) {
+        return Err(EFAULT);
+    }
+    if frame.is_null() {
+        return Err(EFAULT);
+    }
+    let (uid, gid) = process::credentials(index).ok_or(ESRCH)?;
+    let creds = crate::permissions::Credentials::from_uid_gid(uid, gid);
+    if !process::root_share(root) {
+        return Err(ENOMEM);
+    }
+    let parent_pid = process::pid(index);
+    let child = match process::allocate_credentials(parent_pid, root, "vfork", creds) {
+        Some(child) => child,
+        None => {
+            // Drop the extra root holder; the parent still owns the root.
+            if process::root_release(root) {
+                paging::destroy_user_root(root);
+            }
+            return Err(EAGAIN);
+        }
+    };
+    if !process::setup_vfork_child(index, child) {
+        process::release(child);
+        return Err(EAGAIN);
+    }
+    let parent = unsafe { &*frame };
+    let context = sched::Context {
+        rax: 0,
+        rcx: parent.rip,
+        rdx: parent.rdx,
+        rbx: parent.rbx,
+        rbp: parent.rbp,
+        rsi: parent.rsi,
+        rdi: parent.rdi,
+        r8: parent.r8,
+        r9: parent.r9,
+        r10: parent.r10,
+        r11: parent.rflags,
+        r12: parent.r12,
+        r13: parent.r13,
+        r14: parent.r14,
+        r15: parent.r15,
+        rip: parent.rip,
+        cs: crate::arch::USER_CODE as u64,
+        rflags: parent.rflags | 0x202,
+        user_rsp: child_stack,
+        user_ss: crate::arch::USER_DATA as u64,
+    };
+    let cpu = smp::current_index();
+    let priority = sched::current_priority();
+    let child_pid = process::pid(child);
+    if sched::spawn_user_clone(
+        cpu,
+        priority,
+        &context,
+        root,
+        child,
+        child_pid as u64,
+        "user",
+        true,
+        sched::current_fs_base(),
+        0,
+    )
+    .is_none()
+    {
+        process::release(child);
+        return Err(EAGAIN);
+    }
+    process::set_thread(child, child_pid as u64);
+    // vfork: the parent sleeps until the child execs or terminates.
+    while process::vfork_active(child) {
+        sched::sleep_ms(1);
+    }
+    Ok(child_pid as u64)
+}
+
+/// Clone a process with a private copy of the parent's address space and
+/// descriptor table (fork semantics; no CLONE_VM / CLONE_THREAD).
+pub fn clone_fork(
+    index: usize,
+    frame: *mut crate::syscall::SyscallFrame,
+    flags: u64,
+    child_stack: u64,
+    parent_tid: u64,
+    child_tid: u64,
+) -> Result<u64, i64> {
+    use crate::linux_syscall::{
+        CLONE_CHILD_CLEARTID, CLONE_CHILD_SETTID, CLONE_PARENT_SETTID, EAGAIN, EFAULT,
+        EINVAL, ENOMEM, ESRCH,
+    };
+    if process::state(index) != process::RUNNING || process::kill_requested(index) {
+        return Err(ESRCH);
+    }
+    let root = process::root(index);
+    if root == 0 {
+        return Err(ESRCH);
+    }
+    if child_stack != 0 && (child_stack < 8 || child_stack & 15 != 0) {
+        return Err(EINVAL);
+    }
+    if frame.is_null() {
+        return Err(EFAULT);
+    }
+    let parent = unsafe { &*frame };
+    let user_rsp = if child_stack != 0 {
+        if !paging::user_range_ok(root, child_stack - 8, 8, true, false) {
+            return Err(EFAULT);
+        }
+        child_stack
+    } else {
+        parent.user_rsp
+    };
+    let (uid, gid) = process::credentials(index).ok_or(ESRCH)?;
+    let creds = crate::permissions::Credentials::from_uid_gid(uid, gid);
+    let new_root = paging::clone_user_root(root).ok_or(ENOMEM)?;
+    if flags & CLONE_PARENT_SETTID != 0
+        && parent_tid != 0
+        && !paging::user_range_ok(root, parent_tid, 4, true, false)
+    {
+        paging::destroy_user_root(new_root);
+        return Err(EFAULT);
+    }
+    if flags & (CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID) != 0
+        && child_tid != 0
+        && !paging::user_range_ok(new_root, child_tid, 4, true, false)
+    {
+        paging::destroy_user_root(new_root);
+        return Err(EFAULT);
+    }
+    let parent_pid = process::pid(index);
+    let child = match process::allocate_credentials(parent_pid, new_root, "fork", creds) {
+        Some(child) => child,
+        None => {
+            paging::destroy_user_root(new_root);
+            return Err(EAGAIN);
+        }
+    };
+    if !process::setup_fork_child(index, child) {
+        process::release(child);
+        return Err(EAGAIN);
+    }
+    let child_pid = process::pid(child);
+    if flags & CLONE_CHILD_SETTID != 0
+        && child_tid != 0
+        && !write_user(new_root, child_tid, &(child_pid as u32).to_le_bytes())
+    {
+        process::release(child);
+        return Err(EFAULT);
+    }
+    if flags & CLONE_PARENT_SETTID != 0
+        && parent_tid != 0
+        && !write_user(root, parent_tid, &(child_pid as u32).to_le_bytes())
+    {
+        process::release(child);
+        return Err(EFAULT);
+    }
+    let clear_child_tid = if flags & CLONE_CHILD_CLEARTID != 0 {
+        child_tid
+    } else {
+        0
+    };
+    let context = sched::Context {
+        rax: 0,
+        rcx: parent.rip,
+        rdx: parent.rdx,
+        rbx: parent.rbx,
+        rbp: parent.rbp,
+        rsi: parent.rsi,
+        rdi: parent.rdi,
+        r8: parent.r8,
+        r9: parent.r9,
+        r10: parent.r10,
+        r11: parent.rflags,
+        r12: parent.r12,
+        r13: parent.r13,
+        r14: parent.r14,
+        r15: parent.r15,
+        rip: parent.rip,
+        cs: crate::arch::USER_CODE as u64,
+        rflags: parent.rflags | 0x202,
+        user_rsp,
+        user_ss: crate::arch::USER_DATA as u64,
+    };
+    let cpu = smp::current_index();
+    let priority = sched::current_priority();
+    if sched::spawn_user_clone(
+        cpu,
+        priority,
+        &context,
+        new_root,
+        child,
+        child_pid as u64,
+        "user",
+        true,
+        sched::current_fs_base(),
+        clear_child_tid,
+    )
+    .is_none()
+    {
+        process::release(child);
+        return Err(EAGAIN);
+    }
+    process::set_thread(child, child_pid as u64);
+    Ok(child_pid as u64)
 }
 
 /// Create a shared-memory thread through Linux clone(2). The child's saved

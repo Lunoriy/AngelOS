@@ -40,7 +40,9 @@ pub const SYS_RT_SIGPROCMASK: u64 = 14;
 pub const SYS_MUNMAP: u64 = 11;
 pub const SYS_BRK: u64 = 12;
 pub const SYS_IOCTL: u64 = 16;
+pub const SYS_FCHOWN: u64 = 93;
 pub const SYS_PREAD64: u64 = 17;
+
 pub const SYS_PWRITE64: u64 = 18;
 pub const SYS_WRITEV: u64 = 20;
 pub const SYS_ACCESS: u64 = 21;
@@ -58,12 +60,16 @@ pub const SYS_CONNECT: u64 = 42;
 pub const SYS_ACCEPT: u64 = 43;
 pub const SYS_SENDTO: u64 = 44;
 pub const SYS_RECVFROM: u64 = 45;
+pub const SYS_SENDMSG: u64 = 46;
+pub const SYS_RECVMSG: u64 = 47;
 pub const SYS_BIND: u64 = 49;
 pub const SYS_LISTEN: u64 = 50;
 pub const SYS_SOCKETPAIR: u64 = 53;
 pub const SYS_SETSOCKOPT: u64 = 54;
 pub const SYS_GETSOCKOPT: u64 = 55;
 pub const SYS_CLONE: u64 = 56;
+pub const SYS_FORK: u64 = 57;
+pub const SYS_VFORK: u64 = 58;
 pub const SYS_EXECVE: u64 = 59;
 pub const SYS_EXIT: u64 = 60;
 pub const SYS_KILL: u64 = 62;
@@ -76,11 +82,16 @@ pub const SYS_FTRUNCATE: u64 = 77;
 pub const SYS_GETCWD: u64 = 79;
 pub const SYS_CHDIR: u64 = 80;
 pub const SYS_RENAME: u64 = 82;
+pub const SYS_LINK: u64 = 86;
 pub const SYS_MKDIR: u64 = 83;
 pub const SYS_RMDIR: u64 = 84;
 pub const SYS_UNLINK: u64 = 87;
 pub const SYS_SYMLINK: u64 = 88;
 pub const SYS_READLINK: u64 = 89;
+pub const SYS_READLINKAT: u64 = 267;
+pub const SYS_CHMOD: u64 = 90;
+pub const SYS_FCHMOD: u64 = 91;
+pub const SYS_CHOWN: u64 = 92;
 pub const SYS_UMASK: u64 = 95;
 pub const SYS_TIME: u64 = 201;
 pub const SYS_GETTIMEOFDAY: u64 = 96;
@@ -116,6 +127,7 @@ pub const SYS_SCHED_SETATTR: u64 = 314;
 pub const SYS_SCHED_GETATTR: u64 = 315;
 pub const SYS_READAHEAD: u64 = 187;
 pub const SYS_FUTEX: u64 = 202;
+pub const SYS_CLOCK_NANOSLEEP: u64 = 230;
 pub const SYS_SCHED_SETAFFINITY: u64 = 203;
 pub const SYS_SCHED_GETAFFINITY: u64 = 204;
 pub const SYS_GETDENTS64: u64 = 217;
@@ -123,6 +135,8 @@ pub const SYS_SET_TID_ADDRESS: u64 = 218;
 pub const SYS_FADVISE64: u64 = 221;
 pub const SYS_CLOCK_GETTIME: u64 = 228;
 pub const SYS_CLOCK_GETRES: u64 = 229;
+pub const SYS_WAIT4: u64 = 61;
+pub const SYS_WAITID: u64 = 247;
 pub const SYS_EXIT_GROUP: u64 = 231;
 pub const SYS_EPOLL_WAIT: u64 = 232;
 pub const SYS_EPOLL_CTL: u64 = 233;
@@ -131,6 +145,9 @@ pub const SYS_OPENAT: u64 = 257;
 pub const SYS_NEWFSTATAT: u64 = 262;
 pub const SYS_RENAMEAT: u64 = 264;
 pub const SYS_PPOLL: u64 = 271;
+pub const SYS_FALLOCATE: u64 = 285;
+pub const SYS_GETPRIORITY: u64 = 140;
+pub const SYS_SETPRIORITY: u64 = 141;
 pub const SYS_SET_ROBUST_LIST: u64 = 273;
 pub const SYS_EPOLL_PWAIT: u64 = 281;
 pub const SYS_EVENTFD: u64 = 284;
@@ -148,6 +165,7 @@ pub const SYS_CLONE3: u64 = 435;
 
 /// Linux clone(2) flags supported by the shared-memory thread model.
 pub const CLONE_VM: u64 = 0x0000_0100;
+pub const CLONE_VFORK: u64 = 0x0000_4000;
 pub const CLONE_FS: u64 = 0x0000_0200;
 pub const CLONE_FILES: u64 = 0x0000_0400;
 pub const CLONE_SIGHAND: u64 = 0x0000_0800;
@@ -207,6 +225,7 @@ pub const ENOTEMPTY: i64 = 39;
 pub const EOVERFLOW: i64 = 75;
 pub const ENOTSOCK: i64 = 88;
 pub const EDESTADDRREQ: i64 = 89;
+pub const EMSGSIZE: i64 = 90;
 pub const EPROTONOSUPPORT: i64 = 93;
 pub const EOPNOTSUPP: i64 = 95;
 pub const EAFNOSUPPORT: i64 = 97;
@@ -231,7 +250,7 @@ pub const PATH_MAX: usize = 240;
 /// ELF `e_ident[EI_OSABI]` value that selects the Linux syscall table.
 pub const ELF_OSABI_LINUX: u8 = 3;
 
-pub const MAX_FDS: usize = 32;
+pub const MAX_FDS: usize = 256;
 
 const FD_CLOSED: u8 = 0;
 pub const FD_CONSOLE_IN: u8 = 1;
@@ -283,6 +302,8 @@ pub const F_SETFL: u64 = 4;
 pub const F_GETLK: u64 = 5;
 pub const F_SETLK: u64 = 6;
 pub const F_SETLKW: u64 = 7;
+pub const F_SETPIPE_SZ: u64 = 1031;
+pub const F_GETPIPE_SZ: u64 = 1032;
 pub const F_DUPFD_CLOEXEC: u64 = 1030;
 pub const FD_CLOEXEC: u32 = 1;
 
@@ -340,8 +361,8 @@ pub const ONLCR: u32 = 0o4;
 pub const TERMIOS_SIZE: usize = 36;
 
 /// Largest argv/envp copied by execve, and the longest single string.
-pub const MAX_EXEC_ARGS: usize = 16;
-pub const MAX_EXEC_ARG_BYTES: usize = 256;
+pub const MAX_EXEC_ARGS: usize = 128;
+pub const MAX_EXEC_ARG_BYTES: usize = 2048;
 
 pub const SEEK_SET: u32 = 0;
 pub const SEEK_CUR: u32 = 1;
@@ -427,6 +448,13 @@ where
         Abi::Native => native(),
         Abi::Linux => linux(),
     }
+}
+
+/// Result of a recvmsg(2) call on a UNIX socketpair.
+pub struct UnixRecvResult {
+    pub data: alloc::vec::Vec<u8>,
+    pub fds: alloc::vec::Vec<u64>,
+    pub truncated: bool,
 }
 
 /// Which kernel endpoint a Linux descriptor names.
@@ -1134,6 +1162,13 @@ pub trait Services {
     fn read_link(&mut self, _path: &str, _out: &mut [u8]) -> Result<usize, i64> {
         Err(ENOSYS)
     }
+    fn read_link_at(&mut self, dirfd: u64, path: &str, out: &mut [u8]) -> Result<usize, i64> {
+        if path.starts_with('/') || dirfd == AT_FDCWD {
+            self.read_link(path, out)
+        } else {
+            Err(EBADF)
+        }
+    }
     /// Fill `out` with random bytes for getrandom(2).
     fn get_random(&mut self, _out: &mut [u8]) -> Result<(), i64> {
         Err(ENOSYS)
@@ -1166,13 +1201,47 @@ pub trait Services {
     ) -> Result<u64, i64> {
         Err(ENOSYS)
     }
+    /// Create a fork child with a copied address space and descriptor table.
+    fn clone_fork(
+        &mut self,
+        _flags: u64,
+        _child_stack: u64,
+        _parent_tid: u64,
+        _child_tid: u64,
+    ) -> Result<u64, i64> {
+        Err(ENOSYS)
+    }
+    /// Create a vfork child: it shares the parent address space and the
+    /// parent blocks until the child calls execve or exits.
+    fn clone_vfork(
+        &mut self,
+        _flags: u64,
+        _child_stack: u64,
+        _tls: u64,
+    ) -> Result<u64, i64> {
+        Err(ENOSYS)
+    }
+    /// Wait for one child process and return its Linux wait status.
+    fn wait_child(&mut self, _pid: i64, _options: u64) -> Result<(u64, u32), i64> {
+        Err(ENOSYS)
+    }
+    /// waitid(2): return `(pid, wait_status)`; `pid == 0` means WNOHANG found
+    /// no ready child. WNOWAIT leaves the zombie in the table.
+    fn waitid_child(
+        &mut self,
+        _idtype: u64,
+        _id: u64,
+        _options: u64,
+    ) -> Result<(u64, u32), i64> {
+        Err(ENOSYS)
+    }
     /// Send a signal to a thread selected by (tgid, tid). SIGKILL terminates
     /// the whole process; other signals are recorded as process-wide pending.
     fn tgkill(&mut self, _tgid: u64, _tid: u64, _signal: u64) -> Result<(), i64> {
         Err(ENOSYS)
     }
     /// Sleep on a user futex word until woken, killed or the value differs.
-    fn futex_wait(&mut self, _address: u64, _expected: u64, _timeout: u64) -> Result<(), i64> {
+    fn futex_wait(&mut self, _address: u64, _expected: u64, _timeout_ms: u64) -> Result<(), i64> {
         Err(ENOSYS)
     }
     /// Wake up to `count` waiters on a futex word in FIFO order.
@@ -1283,6 +1352,27 @@ pub trait Services {
         Err(ENOSYS)
     }
     fn unix_write(&mut self, _fd: u64, _address: u64, _count: u64) -> Result<u64, i64> {
+        Err(ENOSYS)
+    }
+    /// sendmsg(2) on an AF_UNIX socketpair, with optional SCM_RIGHTS fds.
+    fn unix_sendmsg(
+        &mut self,
+        _fd: u64,
+        _data: &[u8],
+        _fds: &[u64],
+        _nonblock: bool,
+    ) -> Result<u64, i64> {
+        Err(ENOSYS)
+    }
+    /// recvmsg(2) on an AF_UNIX socketpair. Returned fds are already installed.
+    fn unix_recvmsg(
+        &mut self,
+        _fd: u64,
+        _max: u64,
+        _max_fds: usize,
+        _nonblock: bool,
+        _cloexec: bool,
+    ) -> Result<UnixRecvResult, i64> {
         Err(ENOSYS)
     }
     /// Create an anonymous pipe and return (read fd, write fd).
@@ -1458,9 +1548,9 @@ fn copy_user_string_table(
     bounds: UserBounds,
     services: &mut impl Services,
     table: u64,
-    buffers: &mut [[u8; MAX_EXEC_ARG_BYTES]; MAX_EXEC_ARGS],
-    lengths: &mut [usize; MAX_EXEC_ARGS],
+    out: &mut alloc::vec::Vec<alloc::vec::Vec<u8>>,
 ) -> Result<usize, i64> {
+    out.clear();
     if table == 0 {
         return Ok(0);
     }
@@ -1479,12 +1569,12 @@ fn copy_user_string_table(
         if pointer == 0 {
             return Ok(index);
         }
-        let mut length = 0usize;
+        let mut string: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
         loop {
-            if length >= MAX_EXEC_ARG_BYTES {
+            if string.len() >= MAX_EXEC_ARG_BYTES {
                 return Err(E2BIG);
             }
-            let Some(byte_address) = pointer.checked_add(length as u64) else {
+            let Some(byte_address) = pointer.checked_add(string.len() as u64) else {
                 return Err(EFAULT);
             };
             if !buffer_ok(bounds, services, byte_address, 1, false) {
@@ -1495,14 +1585,12 @@ fn copy_user_string_table(
                 return Err(EFAULT);
             }
             if byte[0] == 0 {
-                lengths[index] = length;
+                out.push(string);
                 break;
             }
-            buffers[index][length] = byte[0];
-            length += 1;
+            string.push(byte[0]);
         }
     }
-    // No NULL terminator was found within the argument limit.
     Err(E2BIG)
 }
 

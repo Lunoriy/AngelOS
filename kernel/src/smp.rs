@@ -52,6 +52,8 @@ pub struct PerCpu {
     pub proc_runs: AtomicU64,
     /// User page-table root currently loaded on this CPU; zero before use.
     pub active_root: AtomicU64,
+    /// Pointer to the current thread's 512-byte FXSAVE area (`gs:88`).
+    pub fpu_ptr: AtomicU64,
 }
 
 impl PerCpu {
@@ -69,6 +71,7 @@ impl PerCpu {
             switches: AtomicU64::new(0),
             proc_runs: AtomicU64::new(0),
             active_root: AtomicU64::new(0),
+            fpu_ptr: AtomicU64::new(0),
         }
     }
 }

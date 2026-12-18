@@ -70,6 +70,69 @@ pub struct Context {
     pub user_ss: u64,
 }
 
+/// 16-byte aligned legacy FXSAVE area (x87 + MXCSR + XMM0-15).
+#[repr(align(16))]
+pub struct FpuState(pub [u8; 512]);
+
+impl FpuState {
+    const fn default_user() -> Self {
+        let mut bytes = [0u8; 512];
+        bytes[0] = 0x7f; // x87 control word 0x037f
+        bytes[1] = 0x03;
+        bytes[24] = 0x80; // MXCSR 0x1f80
+        bytes[25] = 0x1f;
+        bytes[28] = 0xff; // MXCSR_MASK
+        bytes[29] = 0xff;
+        Self(bytes)
+    }
+}
+
+struct FpuSlot(core::cell::UnsafeCell<FpuState>);
+// SAFETY: each slot is owned by exactly one live Thread and accessed only by
+// that thread's CPU (entry/exit saves are serialized by context switches).
+unsafe impl Sync for FpuSlot {}
+
+static FPU_BUFFERS: [FpuSlot; MAX_TRACKED_THREADS] =
+    [const { FpuSlot(core::cell::UnsafeCell::new(FpuState::default_user())) }; MAX_TRACKED_THREADS];
+static FPU_SLOTS: SpinLock<[bool; MAX_TRACKED_THREADS]> =
+    SpinLock::new([false; MAX_TRACKED_THREADS]);
+
+fn alloc_fpu_slot() -> u8 {
+    let flags = interrupts::irq_save();
+    let mut slots = FPU_SLOTS.lock();
+    let mut chosen = 0usize;
+    for (index, used) in slots.iter_mut().enumerate() {
+        if !*used {
+            *used = true;
+            chosen = index;
+            break;
+        }
+    }
+    drop(slots);
+    interrupts::irq_restore(flags);
+    // Reset to the architectural user default in case the slot was used before.
+    unsafe {
+        let ptr = FPU_BUFFERS[chosen].0.get() as *mut FpuState;
+        *ptr = FpuState::default_user();
+    }
+    chosen as u8
+}
+
+fn free_fpu_slot(slot: u8) {
+    let flags = interrupts::irq_save();
+    let mut slots = FPU_SLOTS.lock();
+    if (slot as usize) < MAX_TRACKED_THREADS {
+        slots[slot as usize] = false;
+    }
+    drop(slots);
+    interrupts::irq_restore(flags);
+}
+
+fn fpu_ptr(slot: u8) -> *mut u8 {
+    let index = (slot as usize).min(MAX_TRACKED_THREADS - 1);
+    FPU_BUFFERS[index].0.get() as *mut u8
+}
+
 pub struct Thread {
     pub id: u64,
     pub state: AtomicU8,
@@ -111,9 +174,10 @@ pub struct Thread {
     pub fs_base: AtomicU64,
     /// Address cleared and futex-woken when this thread exits.
     pub clear_child_tid: AtomicU64,
+    pub fpu_slot: u8,
 }
 
-const MAX_TRACKED_THREADS: usize = 64;
+const MAX_TRACKED_THREADS: usize = 512;
 
 struct Registry {
     threads: [u64; MAX_TRACKED_THREADS],
@@ -200,6 +264,7 @@ impl Thread {
             wake_at: AtomicU64::new(0),
             fs_base: AtomicU64::new(0),
             clear_child_tid: AtomicU64::new(0),
+            fpu_slot: alloc_fpu_slot(),
         }));
         register_thread(thread);
         thread
@@ -260,6 +325,7 @@ impl Thread {
             wake_at: AtomicU64::new(0),
             fs_base: AtomicU64::new(0),
             clear_child_tid: AtomicU64::new(0),
+            fpu_slot: alloc_fpu_slot(),
         }));
         register_thread(thread);
         thread
@@ -331,9 +397,16 @@ impl Thread {
             wake_at: AtomicU64::new(0),
             fs_base: AtomicU64::new(0),
             clear_child_tid: AtomicU64::new(0),
+            fpu_slot: alloc_fpu_slot(),
         }));
         register_thread(thread);
         thread
+    }
+}
+
+impl Drop for Thread {
+    fn drop(&mut self) {
+        free_fpu_slot(self.fpu_slot);
     }
 }
 
@@ -508,6 +581,14 @@ core::arch::global_asm!(
     .section .text
     .globl angel_jump_context
 angel_jump_context:
+    # Restore the target thread's SSE/x87 state when it returns to ring 3.
+    test byte ptr [rdi + 128], 3
+    jz .Ljump_nofpu
+    mov rax, qword ptr gs:88
+    test rax, rax
+    jz .Ljump_nofpu
+    fxrstor64 [rax]
+.Ljump_nofpu:
     mov rsp, rdi
     pop rax
     pop rcx
@@ -533,7 +614,12 @@ fn current_ptr() -> *mut Thread {
 }
 
 fn set_current(pointer: *mut Thread) {
-    smp::current().current.store(pointer as u64, Ordering::Release);
+    let pcpu = smp::current();
+    pcpu.current.store(pointer as u64, Ordering::Release);
+    if !pointer.is_null() {
+        // SAFETY: the pointer names a live Thread.
+        unsafe { pcpu.fpu_ptr.store(fpu_ptr((*pointer).fpu_slot) as u64, Ordering::Release) };
+    }
 }
 
 const MAX_SLEEPERS: usize = 32;
@@ -671,6 +757,10 @@ impl FutexQueue {
         }
     }
 
+    fn contains(&self, thread: u64) -> bool {
+        self.entries[..self.len].iter().any(|entry| entry.thread == thread)
+    }
+
     /// Remove up to `count` waiters for one virtual address in FIFO order.
     fn wake(&mut self, process: usize, address: u64, count: usize, out: &mut [u64]) -> usize {
         let mut woken = 0usize;
@@ -735,17 +825,16 @@ pub fn current_kill_code() -> Option<i32> {
     }
 }
 
-/// Block on a futex word until woken by [`futex_wake`] or killed. Only the
-/// no-timeout form is supported; a non-null timeout pointer returns -ENOSYS.
-pub fn futex_wait(root: u64, address: u64, expected: u32, _timeout: u64) -> Result<(), i64> {
+/// Block on a futex word until woken by [`futex_wake`], killed, or the
+/// optional relative timeout (`u64::MAX` = infinite) expires.
+pub fn futex_wait(root: u64, address: u64, expected: u32, timeout: u64) -> Result<(), i64> {
     const EFAULT: i64 = 14;
     const EAGAIN: i64 = 11;
     const EINVAL: i64 = 22;
+    const ETIMEDOUT: i64 = 110;
     if address % 4 != 0 {
         return Err(EINVAL);
     }
-    // Timeouts are accepted and currently treated as an untimed wait: the
-    // waiter blocks until a matching futex_wake arrives.
     let current = current_ptr();
     if current.is_null() || unsafe { !(*current).user } {
         return Err(EINVAL);
@@ -775,27 +864,65 @@ pub fn futex_wait(root: u64, address: u64, expected: u32, _timeout: u64) -> Resu
         interrupts::irq_restore(flags);
         return Err(EAGAIN);
     }
+    let deadline = if timeout == u64::MAX {
+        None
+    } else {
+        let hz = cpu::info().tsc_hz.max(1);
+        let cycles = (hz as u128).saturating_mul(timeout as u128) / 1000;
+        let cycles = cycles.min(u64::MAX as u128) as u64;
+        Some(unsafe { core::arch::x86_64::_rdtsc() }.saturating_add(cycles))
+    };
+    let mut queued_sleeper = false;
     unsafe {
         (*current).wake_at.store(0, Ordering::Release);
         (*current).state.store(STATE_BLOCKED, Ordering::Release);
     }
     drop(queue);
+    if let Some(deadline) = deadline {
+        queued_sleeper = SLEEPERS.lock().push(current as u64, deadline);
+    }
     interrupts::irq_restore(flags);
     loop {
         if let Some(code) = current_kill_code() {
             FUTEX.lock().remove_thread(current as u64);
+            SLEEPERS.lock().remove(current as u64);
             exit_code(code);
         }
-        if unsafe { (*current).state.load(Ordering::Acquire) } != STATE_BLOCKED {
+        let state = unsafe { (*current).state.load(Ordering::Acquire) };
+        if state != STATE_BLOCKED {
             break;
+        }
+        if let Some(deadline) = deadline {
+            if unsafe { core::arch::x86_64::_rdtsc() } >= deadline {
+                break;
+            }
         }
         interrupts::idle();
     }
     if let Some(code) = current_kill_code() {
         FUTEX.lock().remove_thread(current as u64);
+        SLEEPERS.lock().remove(current as u64);
         exit_code(code);
     }
-    unsafe { (*current).wake_at.store(0, Ordering::Release) };
+    let still_queued = {
+        let flags = interrupts::irq_save();
+        let queued = FUTEX.lock().contains(current as u64);
+        if queued {
+            FUTEX.lock().remove_thread(current as u64);
+        }
+        if queued_sleeper {
+            SLEEPERS.lock().remove(current as u64);
+        }
+        interrupts::irq_restore(flags);
+        queued
+    };
+    unsafe {
+        (*current).wake_at.store(0, Ordering::Release);
+        (*current).state.store(STATE_RUNNING, Ordering::Release);
+    }
+    if still_queued && deadline.is_some() {
+        return Err(ETIMEDOUT);
+    }
     Ok(())
 }
 
@@ -1198,6 +1325,7 @@ fn switch_to(cpu: usize, next: *mut Thread) -> *mut Context {
         (*next).state.store(STATE_RUNNING, Ordering::Release);
         (*next).quantum.store(QUANTUM_TICKS, Ordering::Relaxed);
         crate::syscall::set_fs_base((*next).fs_base.load(Ordering::Acquire));
+        pcpu.fpu_ptr.store(fpu_ptr((*next).fpu_slot) as u64, Ordering::Release);
         if (*next).user {
             note_user_active(cpu, true);
             pcpu.proc_runs.fetch_add(1, Ordering::Relaxed);
@@ -1840,6 +1968,12 @@ pub fn spawn_user_clone(
         (*thread).tid = tid;
         (*thread).fs_base.store(fs_base, Ordering::Release);
         (*thread).clear_child_tid.store(clear_child_tid, Ordering::Release);
+        let parent = current_ptr();
+        if !parent.is_null() {
+            let dst = core::slice::from_raw_parts_mut(fpu_ptr((*thread).fpu_slot), 512);
+            let src = core::slice::from_raw_parts(fpu_ptr((*parent).fpu_slot), 512);
+            dst.copy_from_slice(src);
+        }
     }
     if enqueue(cpu, thread) {
         Some(tid)

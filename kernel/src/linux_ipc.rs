@@ -2,14 +2,19 @@
 //! The dispatcher and the syscall services own blocking and user copies; this
 //! module only keeps the shared state under short spinlock sections.
 
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crate::linux_syscall::FdKind;
 use crate::sync::SpinLock;
 
-const MAX_PIPES: usize = 16;
-pub const PIPE_CAPACITY: usize = 4096;
-const MAX_EVENTFDS: usize = 32;
-const MAX_EPOLLS: usize = 16;
-const MAX_UNIX_SOCKETS: usize = 32;
-pub const MAX_EPOLL_ENTRIES: usize = 64;
+const MAX_PIPES: usize = 64;
+pub const PIPE_CAPACITY: usize = 64 * 1024;
+pub const SOCKET_CAPACITY: usize = 16 * 1024 * 1024;
+const MAX_EVENTFDS: usize = 128;
+const MAX_EPOLLS: usize = 64;
+const MAX_UNIX_SOCKETS: usize = 256;
+pub const MAX_EPOLL_ENTRIES: usize = 128;
 
 struct Pipe {
     used: bool,
@@ -392,13 +397,30 @@ pub fn epoll_entries(id: u64, out: &mut [EpollEntry; MAX_EPOLL_ENTRIES]) -> Opti
     Some(count)
 }
 
+/// A descriptor passed in an SCM_RIGHTS control message. The retained kernel
+/// object reference moves with the payload until the receiver installs it or
+/// the message is discarded.
+pub struct FdPayload {
+    pub kind: FdKind,
+    pub flags: u32,
+    pub offset: u64,
+    pub aux: u64,
+    pub file_path: Option<(String, bool)>,
+}
+
+struct UnixRights {
+    position: u64,
+    fds: Vec<FdPayload>,
+}
+
+
 struct UnixSocket {
     used: bool,
     refs: u16,
     peer: Option<usize>,
-    buffer: [u8; PIPE_CAPACITY],
-    head: usize,
-    len: usize,
+    buffer: Vec<u8>,
+    read_seq: u64,
+    rights: Vec<UnixRights>,
 }
 
 impl UnixSocket {
@@ -407,10 +429,27 @@ impl UnixSocket {
             used: false,
             refs: 0,
             peer: None,
-            buffer: [0; PIPE_CAPACITY],
-            head: 0,
-            len: 0,
+            buffer: Vec::new(),
+            read_seq: 0,
+            rights: Vec::new(),
         }
+    }
+}
+
+fn release_payloads(payloads: Vec<FdPayload>) {
+    for payload in payloads {
+        release_payload(&payload);
+    }
+}
+
+pub fn release_payload(payload: &FdPayload) {
+    match payload.kind {
+        FdKind::PipeRead => pipe_release(payload.aux, true),
+        FdKind::PipeWrite => pipe_release(payload.aux, false),
+        FdKind::EventFd => eventfd_release(payload.aux),
+        FdKind::Epoll => epoll_release(payload.aux),
+        FdKind::UnixSocket => socketpair_release(payload.aux),
+        _ => {}
     }
 }
 
@@ -427,6 +466,7 @@ pub struct UnixState {
     pub own_len: usize,
     pub peer_len: usize,
     pub peer_open: bool,
+    pub own_ready: bool,
 }
 
 /// Create a connected AF_UNIX socketpair and return both endpoint ids.
@@ -449,17 +489,17 @@ pub fn socketpair_create() -> Option<(u64, u64)> {
         used: true,
         refs: 1,
         peer: Some(b),
-        buffer: [0; PIPE_CAPACITY],
-        head: 0,
-        len: 0,
+        buffer: Vec::new(),
+        read_seq: 0,
+        rights: Vec::new(),
     };
     table.slots[b] = UnixSocket {
         used: true,
         refs: 1,
         peer: Some(a),
-        buffer: [0; PIPE_CAPACITY],
-        head: 0,
-        len: 0,
+        buffer: Vec::new(),
+        read_seq: 0,
+        rights: Vec::new(),
     };
     Some((a as u64, b as u64))
 }
@@ -477,23 +517,30 @@ pub fn socketpair_retain(id: u64) -> bool {
 }
 
 pub fn socketpair_release(id: u64) {
-    let mut table = UNIX_SOCKETS.lock();
-    let index = id as usize;
-    if index >= MAX_UNIX_SOCKETS || !table.slots[index].used {
-        return;
-    }
-    let slot = &mut table.slots[index];
-    slot.refs = slot.refs.saturating_sub(1);
-    if slot.refs != 0 {
-        return;
-    }
-    let peer = slot.peer.take();
-    table.slots[index] = UnixSocket::empty();
-    if let Some(peer) = peer {
-        if peer < MAX_UNIX_SOCKETS && table.slots[peer].used {
-            table.slots[peer].peer = None;
+    let mut dropped: Vec<FdPayload> = Vec::new();
+    {
+        let mut table = UNIX_SOCKETS.lock();
+        let index = id as usize;
+        if index >= MAX_UNIX_SOCKETS || !table.slots[index].used {
+            return;
+        }
+        let slot = &mut table.slots[index];
+        slot.refs = slot.refs.saturating_sub(1);
+        if slot.refs != 0 {
+            return;
+        }
+        let peer = slot.peer.take();
+        for rights in slot.rights.drain(..) {
+            dropped.extend(rights.fds);
+        }
+        table.slots[index] = UnixSocket::empty();
+        if let Some(peer) = peer {
+            if peer < MAX_UNIX_SOCKETS && table.slots[peer].used {
+                table.slots[peer].peer = None;
+            }
         }
     }
+    release_payloads(dropped);
 }
 
 pub fn socketpair_state(id: u64) -> Option<UnixState> {
@@ -504,20 +551,33 @@ pub fn socketpair_state(id: u64) -> Option<UnixState> {
     }
     let (peer_len, peer_open) = match slot.peer {
         Some(peer) if peer < MAX_UNIX_SOCKETS && table.slots[peer].used => {
-            (table.slots[peer].len, true)
+            (table.slots[peer].buffer.len(), true)
         }
         _ => (0, false),
     };
     Some(UnixState {
-        own_len: slot.len,
+        own_len: slot.buffer.len(),
         peer_len,
         peer_open,
+        own_ready: !slot.buffer.is_empty() || !slot.rights.is_empty(),
     })
 }
 
 /// Move bytes into the peer's receive buffer. Returns the number accepted, or
 /// -EPIPE when the peer is closed.
 pub fn socketpair_push(id: u64, data: &[u8]) -> Result<usize, i64> {
+    let mut payloads = Vec::new();
+    socketpair_push_fds(id, data, &mut payloads)
+}
+
+/// Move a whole message plus optional SCM_RIGHTS payloads into the peer's
+/// receive queue. The push is atomic: if the message does not fit, EAGAIN is
+/// returned and the payloads stay untouched in `fds`.
+pub fn socketpair_push_fds(
+    id: u64,
+    data: &[u8],
+    fds: &mut Vec<FdPayload>,
+) -> Result<usize, i64> {
     let mut table = UNIX_SOCKETS.lock();
     let index = id as usize;
     if index >= MAX_UNIX_SOCKETS || !table.slots[index].used {
@@ -527,34 +587,65 @@ pub fn socketpair_push(id: u64, data: &[u8]) -> Result<usize, i64> {
         return Err(crate::linux_syscall::EPIPE);
     };
     let target = &mut table.slots[peer];
-    let space = PIPE_CAPACITY - target.len;
-    if space == 0 {
+    if !target.used {
+        return Err(crate::linux_syscall::EPIPE);
+    }
+    if target.buffer.len().saturating_add(data.len()) > SOCKET_CAPACITY {
         return Err(crate::linux_syscall::EAGAIN);
     }
-    let amount = data.len().min(space);
-    let tail = (target.head + target.len) % PIPE_CAPACITY;
-    let first = amount.min(PIPE_CAPACITY - tail);
-    target.buffer[tail..tail + first].copy_from_slice(&data[..first]);
-    if amount > first {
-        target.buffer[..amount - first].copy_from_slice(&data[first..amount]);
+    let amount = data.len();
+    let position = target.read_seq + target.buffer.len() as u64;
+    if amount > 0 {
+        if target.buffer.try_reserve(amount).is_err() {
+            return Err(crate::linux_syscall::ENOMEM);
+        }
+        target.buffer.extend_from_slice(data);
     }
-    target.len += amount;
+    if !fds.is_empty() {
+        target.rights.push(UnixRights {
+            position,
+            fds: core::mem::take(fds),
+        });
+    }
     Ok(amount)
 }
 
-/// Drain bytes from this endpoint's receive buffer.
-pub fn socketpair_pop(id: u64, out: &mut [u8]) -> usize {
+/// Drain bytes and any SCM_RIGHTS payloads whose first byte was consumed.
+pub fn socketpair_pop_with_rights(id: u64, out: &mut [u8]) -> (usize, Vec<FdPayload>) {
     let mut table = UNIX_SOCKETS.lock();
     let index = id as usize;
     if index >= MAX_UNIX_SOCKETS || !table.slots[index].used {
-        return 0;
+        return (0, Vec::new());
     }
     let slot = &mut table.slots[index];
-    let amount = out.len().min(slot.len);
-    for (offset, byte) in out[..amount].iter_mut().enumerate() {
-        *byte = slot.buffer[(slot.head + offset) % PIPE_CAPACITY];
+    let amount = out.len().min(slot.buffer.len());
+    out[..amount].copy_from_slice(&slot.buffer[..amount]);
+    if amount > 0 {
+        let remaining = slot.buffer.len() - amount;
+        slot.buffer.copy_within(amount.., 0);
+        slot.buffer.truncate(remaining);
     }
-    slot.head = (slot.head + amount) % PIPE_CAPACITY;
-    slot.len -= amount;
+    slot.read_seq += amount as u64;
+    let mut fds = Vec::new();
+    while let Some(first) = slot.rights.first() {
+        let deliver = if amount == 0 {
+            first.position == slot.read_seq
+        } else {
+            first.position < slot.read_seq
+        };
+        if !deliver {
+            break;
+        }
+        let rights = slot.rights.remove(0);
+        fds.extend(rights.fds);
+    }
+    (amount, fds)
+}
+
+/// Drain bytes from this endpoint's receive buffer. Rights are discarded as a
+/// plain read(2) does not expose ancillary data.
+pub fn socketpair_pop(id: u64, out: &mut [u8]) -> usize {
+    let (amount, fds) = socketpair_pop_with_rights(id, out);
+    release_payloads(fds);
     amount
 }

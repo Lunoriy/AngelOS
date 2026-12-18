@@ -56,7 +56,7 @@ const CR4_SMAP: u64 = 1 << 21;
 /// the kernel. Starting at 512 GiB puts the user window in PML4[1], a slot the
 /// identity map can never reach, so the size of RAM no longer matters.
 pub const USER_BASE: u64 = 0x0000_0080_0000_0000;
-pub const USER_LIMIT: u64 = USER_BASE + GIB;
+pub const USER_LIMIT: u64 = USER_BASE + 64 * GIB;
 pub const USER_STACK_TOP: u64 = USER_BASE + 0x1000_0000;
 /// First byte of virtual address space the identity map can occupy.
 pub const IDENTITY_LIMIT: u64 = GIB * 512;
@@ -314,6 +314,9 @@ unsafe fn enable_smep_smap() {
     if features & cpu::F_SMAP != 0 {
         cr4 |= CR4_SMAP;
     }
+    // XMM instructions in ring 3 need OSFXSR and OSXMMEXCPT even when the
+    // firmware happened to leave them clear on this CPU.
+    cr4 |= (1 << 9) | (1 << 10);
     unsafe { asm!("mov cr4, {}", in(reg) cr4, options(nomem, nostack, preserves_flags)) };
 }
 
@@ -648,6 +651,51 @@ pub fn create_user_root() -> Option<u64> {
     Some(root)
 }
 
+/// Deep-copy a process address space for fork(): every present user page gets
+/// a fresh frame with the same contents and permissions. The kernel's shared
+/// low-half tables are built by `create_user_root`.
+pub fn clone_user_root(source: u64) -> Option<u64> {
+    if source == 0 {
+        return None;
+    }
+    let dest = create_user_root()?;
+    let mut address = USER_BASE;
+    while address < USER_LIMIT {
+        if let Some(leaf) = unsafe { user_leaf(source, address) } {
+            if leaf.entry & USER == 0 {
+                address += PAGE;
+                continue;
+            }
+            let frame = match memmap::alloc_zeroed_frame() {
+                Some(frame) => frame,
+                None => {
+                    destroy_user_root(dest);
+                    return None;
+                }
+            };
+            let physical = leaf.entry & ADDR_MASK;
+            // SAFETY: both frames are live, distinct 4 KiB RAM frames reachable
+            // through the kernel identity map.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    physical as *const u8,
+                    frame as *mut u8,
+                    PAGE as usize,
+                );
+            }
+            let writable = leaf.entry & WRITE != 0;
+            let executable = leaf.entry & NX == 0;
+            if !map_user_page(dest, address, frame, writable, executable) {
+                memmap::free_frames(frame, 1);
+                destroy_user_root(dest);
+                return None;
+            }
+        }
+        address += PAGE;
+    }
+    Some(dest)
+}
+
 pub fn switch_user_root(root: u64) {
     if root == 0 {
         return;
@@ -737,6 +785,23 @@ unsafe fn user_leaf(root: u64, va: u64) -> Option<Leaf> {
 /// Map one user page. Both W+X and addresses outside the user window are
 /// rejected; every level gets U/S so ring 3 can traverse it.
 pub fn map_user_page(root: u64, va: u64, pa: u64, writable: bool, executable: bool) -> bool {
+    map_user_page_policy(root, va, pa, writable, executable, false)
+}
+
+/// Map one user page allowing writable and executable together. Linux JIT
+/// allocators request RWX pages inside their reserved arena on x86-64.
+pub fn map_user_page_rwx(root: u64, va: u64, pa: u64, writable: bool, executable: bool) -> bool {
+    map_user_page_policy(root, va, pa, writable, executable, true)
+}
+
+fn map_user_page_policy(
+    root: u64,
+    va: u64,
+    pa: u64,
+    writable: bool,
+    executable: bool,
+    allow_wx: bool,
+) -> bool {
     if root == 0
         || va % PAGE != 0
         || pa % PAGE != 0
@@ -745,8 +810,13 @@ pub fn map_user_page(root: u64, va: u64, pa: u64, writable: bool, executable: bo
     {
         return false;
     }
-    let Some(flags) = ring3::user_leaf_flags(writable, executable) else {
-        return false;
+    let flags = if allow_wx && writable && executable {
+        ring3::PRESENT | ring3::USER | ring3::WRITE
+    } else {
+        let Some(flags) = ring3::user_leaf_flags(writable, executable) else {
+            return false;
+        };
+        flags
     };
     let slot = match unsafe { walk_in(root, va, true) } {
         Some(slot) => slot,
@@ -858,7 +928,10 @@ pub fn destroy_user_root(root: u64) -> bool {
                         let pt_slot = (pt as *mut u64).add(pt_index);
                         let leaf = core::ptr::read_volatile(pt_slot);
                         if leaf & PRESENT != 0 {
-                            memmap::free_frames(leaf & ADDR_MASK, 1);
+                            let frame = leaf & ADDR_MASK;
+                            if !crate::linux_shm::owns_frame(frame) {
+                                memmap::free_frames(frame, 1);
+                            }
                         }
                     }
                     memmap::free_frames(pt, 1);
@@ -899,6 +972,60 @@ pub fn translate_in(root: u64, va: u64) -> Option<u64> {
 pub fn translate(va: u64) -> Option<u64> {
     let leaf = unsafe { leaf(va) }?;
     Some((leaf.entry & ADDR_MASK & !(leaf.size - 1)) | (va & (leaf.size - 1)))
+}
+
+/// First present user page at or after `va` in `root`, skipping empty page
+/// table ranges at every level.
+pub fn next_user_page(root: u64, mut va: u64, end: u64) -> Option<u64> {
+    if root == 0 {
+        return None;
+    }
+    va &= !(PAGE - 1);
+    while va < end {
+        let pml4 = unsafe { entry(root, ((va >> 39) & 0x1FF) as usize) };
+        let pml4e = unsafe { core::ptr::read_volatile(pml4) };
+        if pml4e & PRESENT == 0 {
+            va = (va + (1u64 << 39)) & !((1u64 << 39) - 1);
+            continue;
+        }
+        let pdpt = unsafe { entry(pml4e & ADDR_MASK, ((va >> 30) & 0x1FF) as usize) };
+        let pdpte = unsafe { core::ptr::read_volatile(pdpt) };
+        if pdpte & PRESENT == 0 {
+            va = (va + (1u64 << 30)) & !((1u64 << 30) - 1);
+            continue;
+        }
+        if pdpte & HUGE != 0 {
+            return Some(va);
+        }
+        let pd = unsafe { entry(pdpte & ADDR_MASK, ((va >> 21) & 0x1FF) as usize) };
+        let pde = unsafe { core::ptr::read_volatile(pd) };
+        if pde & PRESENT == 0 {
+            va = (va + MIB2) & !(MIB2 - 1);
+            continue;
+        }
+        if pde & HUGE != 0 {
+            return Some(va);
+        }
+        let pt = unsafe { entry(pde & ADDR_MASK, ((va >> 12) & 0x1FF) as usize) };
+        let pte = unsafe { core::ptr::read_volatile(pt) };
+        if pte & PRESENT != 0 {
+            return Some(va);
+        }
+        va += PAGE;
+    }
+    None
+}
+
+/// Effective permissions of `va` in a specific user root.
+pub fn permissions_in(root: u64, va: u64) -> Option<Permissions> {
+    let leaf = unsafe { user_leaf(root, va) }?;
+    Some(Permissions {
+        writable: leaf.entry & WRITE != 0,
+        executable: leaf.entry & NX == 0,
+        uncached: leaf.entry & PCD != 0,
+        page_size: leaf.size,
+        physical: (leaf.entry & ADDR_MASK & !(leaf.size - 1)) | (va & (leaf.size - 1)),
+    })
 }
 
 /// Effective permissions and physical address of `va`, read from the page

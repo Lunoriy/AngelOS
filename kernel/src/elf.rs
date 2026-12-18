@@ -196,6 +196,15 @@ fn valid_user_range(start: u64, length: u64) -> bool {
     start >= paging::USER_BASE && end <= paging::USER_LIMIT && end >= start
 }
 
+/// True when the header names a position-independent executable (ET_DYN).
+pub fn is_pie_executable(bytes: &[u8]) -> bool {
+    bytes.len() >= 18
+        && bytes[0..4] == ELF_MAGIC
+        && bytes[4] == ELFCLASS64
+        && bytes[5] == ELFDATA2LSB
+        && read_u16(bytes, 16) == Some(ET_DYN)
+}
+
 /// Validate the ELF header and every PT_LOAD before allocating a single frame.
 pub fn validate(bytes: &[u8]) -> Result<u64, Error> {
     Ok(parse(bytes, ImageKind::Static)?.entry)

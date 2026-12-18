@@ -183,6 +183,13 @@ angel_exc_common:
     push r13
     push r14
     push r15
+    test byte ptr [rsp + 144], 3
+    jz .Lexc_save_done
+    mov rax, qword ptr gs:88
+    test rax, rax
+    jz .Lexc_save_done
+    fxsave64 [rax]
+.Lexc_save_done:
     mov rbx, rsp
     mov rdi, rsp
     add rdi, 120
@@ -191,6 +198,13 @@ angel_exc_common:
     mov rsp, rbx
     test eax, eax
     jz .Langel_exception_halt
+    test byte ptr [rsp + 144], 3
+    jz .Lexc_restore_done
+    mov rax, qword ptr gs:88
+    test rax, rax
+    jz .Lexc_restore_done
+    fxrstor64 [rax]
+.Lexc_restore_done:
 
     # Resolved user page fault: restore the interrupted context and retry.
     pop r15
@@ -287,8 +301,24 @@ angel_timer_stub:
     push r13
     push r14
     push r15
+    mov rax, qword ptr [rip + {save}]
+    test byte ptr [rax + 8], 3
+    jz .Ltstub_save_done
+    mov rax, qword ptr gs:88
+    test rax, rax
+    jz .Ltstub_save_done
+    fxsave64 [rax]
+.Ltstub_save_done:
     sub rsp, 40
     call angel_timer_tick
+    mov rax, qword ptr [rip + {save}]
+    test byte ptr [rax + 8], 3
+    jz .Ltstub_restore_done
+    mov rax, qword ptr gs:88
+    test rax, rax
+    jz .Ltstub_restore_done
+    fxrstor64 [rax]
+.Ltstub_restore_done:
     add rsp, 40
     pop r15
     pop r14
@@ -339,11 +369,25 @@ angel_pit_sched_stub:
     push rdx
     push rcx
     push rax
+    test byte ptr [rsp + 128], 3
+    jz .Lpit_save_done
+    mov rax, qword ptr gs:88
+    test rax, rax
+    jz .Lpit_save_done
+    fxsave64 [rax]
+.Lpit_save_done:
     mov rdi, rsp
     sub rsp, 40
     and rsp, -16
     call angel_pit_sched_tick
     mov rsp, rax
+    test byte ptr [rsp + 128], 3
+    jz .Lpit_restore_done
+    mov rax, qword ptr gs:88
+    test rax, rax
+    jz .Lpit_restore_done
+    fxrstor64 [rax]
+.Lpit_restore_done:
     pop rax
     pop rcx
     pop rdx
@@ -431,11 +475,25 @@ angel_lapic_timer_stub:
     push rdx
     push rcx
     push rax
+    test byte ptr [rsp + 128], 3
+    jz .Llapic_save_done
+    mov rax, qword ptr gs:88
+    test rax, rax
+    jz .Llapic_save_done
+    fxsave64 [rax]
+.Llapic_save_done:
     mov rdi, rsp
     sub rsp, 40
     and rsp, -16
     call angel_sched_tick
     mov rsp, rax
+    test byte ptr [rsp + 128], 3
+    jz .Llapic_restore_done
+    mov rax, qword ptr gs:88
+    test rax, rax
+    jz .Llapic_restore_done
+    fxrstor64 [rax]
+.Llapic_restore_done:
     pop rax
     pop rcx
     pop rdx
@@ -479,11 +537,25 @@ macro_rules! ipi_stub {
             "push rdx\n",
             "push rcx\n",
             "push rax\n",
+            "test byte ptr [rsp + 128], 3\n",
+            "jz 1f\n",
+            "mov rax, qword ptr gs:88\n",
+            "test rax, rax\n",
+            "jz 1f\n",
+            "fxsave64 [rax]\n",
+            "1:\n",
             "mov rbp, rsp\n",
             "sub rsp, 40\n",
             "and rsp, -16\n",
             "call ", stringify!($handler), "\n",
             "mov rsp, rbp\n",
+            "test byte ptr [rsp + 128], 3\n",
+            "jz 2f\n",
+            "mov rax, qword ptr gs:88\n",
+            "test rax, rax\n",
+            "jz 2f\n",
+            "fxrstor64 [rax]\n",
+            "2:\n",
             "pop rax\n",
             "pop rcx\n",
             "pop rdx\n",
@@ -518,7 +590,21 @@ angel_ioapic_irq_stub:
     push rax
     push rcx
     push rdx
+    test byte ptr [rsp + 32], 3
+    jz .Lio_save_done
+    mov rax, qword ptr gs:88
+    test rax, rax
+    jz .Lio_save_done
+    fxsave64 [rax]
+.Lio_save_done:
     call angel_ioapic_irq
+    test byte ptr [rsp + 32], 3
+    jz .Lio_restore_done
+    mov rax, qword ptr gs:88
+    test rax, rax
+    jz .Lio_restore_done
+    fxrstor64 [rax]
+.Lio_restore_done:
     pop rdx
     pop rcx
     pop rax
@@ -529,7 +615,21 @@ angel_oneshot_stub:
     push rax
     push rcx
     push rdx
+    test byte ptr [rsp + 32], 3
+    jz .Lone_save_done
+    mov rax, qword ptr gs:88
+    test rax, rax
+    jz .Lone_save_done
+    fxsave64 [rax]
+.Lone_save_done:
     call angel_oneshot_irq
+    test byte ptr [rsp + 32], 3
+    jz .Lone_restore_done
+    mov rax, qword ptr gs:88
+    test rax, rax
+    jz .Lone_restore_done
+    fxrstor64 [rax]
+.Lone_restore_done:
     pop rdx
     pop rcx
     pop rax

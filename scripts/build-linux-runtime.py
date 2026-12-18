@@ -75,6 +75,14 @@ def collect(root: Path) -> dict[str, Path]:
             virtual = f"/linux/lib/{name}"
             if virtual not in files:
                 add_file(files, virtual, path)
+    # Minimal font set and fontconfig config for Firefox text rendering.
+    fonts = root / "build/firefox-runtime/sysroot/usr/share/fonts/truetype/dejavu"
+    if fonts.is_dir():
+        for path in sorted(fonts.glob("*.ttf")):
+            add_file(files, f"/linux/usr/share/fonts/truetype/dejavu/{path.name}", path)
+    config = root / "assets/linux/fonts.conf"
+    if config.is_file():
+        add_file(files, "/linux/etc/fonts/fonts.conf", config)
     return files
 
 

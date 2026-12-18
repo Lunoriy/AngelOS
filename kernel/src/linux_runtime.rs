@@ -17,6 +17,8 @@ pub const ENVIRONMENT: &[&[u8]] = &[
     b"HOME=/root",
     b"TMPDIR=/tmp",
     b"PATH=/bin:/usr/bin",
+    b"GDK_BACKEND=x11",
+    b"FONTCONFIG_FILE=/linux/etc/fonts/fonts.conf",
     b"MOZ_DISABLE_CONTENT_SANDBOX=1",
     b"MOZ_DISABLE_GMP_SANDBOX=1",
     b"MOZ_DISABLE_RDD_SANDBOX=1",
@@ -164,6 +166,55 @@ pub fn stat(path: &str) -> Result<linux::Stat, i64> {
         blksize: 4096, blocks: size.div_ceil(SECTOR as u64) as i64,
         ..linux::Stat::default()
     })
+}
+
+/// Direct children of a runtime directory as `(ino, is_dir, name)`.
+pub fn list(path: &str) -> Result<Vec<(u64, bool, String)>, i64> {
+    let name = canonical(path).ok_or(linux::ENOENT)?;
+    let mounted = RUNTIME.lock();
+    let runtime = mounted.as_ref().ok_or(linux::ENOENT)?;
+    if runtime.file(&name).is_ok() {
+        return Err(linux::ENOTDIR);
+    }
+    let mut prefix = String::from(name.trim_end_matches('/'));
+    prefix.push('/');
+    let mut out: Vec<(u64, bool, String)> = Vec::new();
+    let start = runtime.entries.partition_point(|entry| entry.path.as_str() < prefix.as_str());
+    let mut last: Option<String> = None;
+    let mut found_any = false;
+    for index in start..runtime.entries.len() {
+        let entry_path = runtime.entries[index].path.as_str();
+        if !entry_path.starts_with(prefix.as_str()) {
+            break;
+        }
+        found_any = true;
+        let rest = &entry_path[prefix.len()..];
+        let (child, is_dir) = match rest.split_once('/') {
+            Some((child, _)) => (child, true),
+            None => (rest, false),
+        };
+        if last.as_deref() == Some(child) {
+            continue;
+        }
+        last = Some(String::from(child));
+        out.push((index as u64 + 2, is_dir, String::from(child)));
+    }
+    if !found_any && !runtime.entries.iter().any(|entry| entry.path.starts_with(prefix.as_str())) {
+        // Empty runtime directories are not stored; check the parent directory
+        // exists through stat() below by reusing its logic without the lock.
+        let as_dir = prefix.trim_end_matches('/');
+        let parent = as_dir.rfind('/').map(|i| &as_dir[..i]).unwrap_or("");
+        if parent.is_empty() {
+            return Err(linux::ENOENT);
+        }
+        let mut parent_prefix = String::from(parent);
+        parent_prefix.push('/');
+        let parent_index = runtime.entries.partition_point(|entry| entry.path.as_str() < parent_prefix.as_str());
+        if !runtime.entries.get(parent_index).is_some_and(|entry| entry.path.as_str().starts_with(parent_prefix.as_str())) {
+            return Err(linux::ENOENT);
+        }
+    }
+    Ok(out)
 }
 
 pub fn read_at(path: &str, offset: u64, out: &mut [u8]) -> Result<usize, i64> {

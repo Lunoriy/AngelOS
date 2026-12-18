@@ -60,6 +60,50 @@ fn write_i32_pair(
     services.write_user_bytes(address, &raw)
 }
 
+const MSGHDR_SIZE: u64 = 56;
+const MSG_TRUNC: i32 = 0x20;
+const MSG_CTRUNC: i32 = 8;
+const MSG_DONTWAIT: u64 = 0x40;
+const MSG_NOSIGNAL: u64 = 0x4000;
+const MSG_CMSG_CLOEXEC: u64 = 0x4000_0000;
+const SCM_RIGHTS_VALUE: i32 = 1;
+const SOL_SOCKET_VALUE: i32 = 1;
+
+fn read_u64_at(bytes: &[u8], offset: usize) -> u64 {
+    u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
+}
+
+fn read_i32_at(bytes: &[u8], offset: usize) -> i32 {
+    i32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+}
+
+/// Read the iovec array from a msghdr and collect (address, length) pairs.
+fn read_msg_iovs(
+    bounds: UserBounds,
+    services: &mut impl Services,
+    pointer: u64,
+    count: u64,
+) -> Result<alloc::vec::Vec<(u64, u64)>, i64> {
+    if count > 1024 {
+        return Err(EINVAL);
+    }
+    let mut iovecs = alloc::vec::Vec::with_capacity(count as usize);
+    if count == 0 {
+        return Ok(iovecs);
+    }
+    if pointer == 0 || !buffer_ok(bounds, services, pointer, count * 16, false) {
+        return Err(EFAULT);
+    }
+    for index in 0..count {
+        let mut raw = [0u8; 16];
+        if !services.read_user_bytes(pointer + index * 16, &mut raw) {
+            return Err(EFAULT);
+        }
+        iovecs.push((read_u64_at(&raw, 0), read_u64_at(&raw, 8)));
+    }
+    Ok(iovecs)
+}
+
 /// One poll pass over the user pollfd array. Writes revents back for every
 /// entry and returns how many descriptors are ready.
 fn poll_scan(
@@ -211,7 +255,7 @@ fn write(
             Outcome::Return(count as i64)
         }
         FdKind::UnixSocket => {
-            if count > MAX_IO_BYTES {
+            if count > crate::linux_ipc::SOCKET_CAPACITY as u64 {
                 return error(EINVAL);
             }
             if count == 0 {
@@ -332,7 +376,7 @@ pub fn dispatch(
                 FdKind::Epoll | FdKind::TimerFd | FdKind::SignalFd | FdKind::MemFd
                 | FdKind::PipeWrite => return error(EINVAL),
                 FdKind::UnixSocket => {
-                    if count > MAX_IO_BYTES {
+                    if count > crate::linux_ipc::SOCKET_CAPACITY as u64 {
                         return error(EINVAL);
                     }
                     if count == 0 {
@@ -530,6 +574,19 @@ pub fn dispatch(
             }
             Outcome::Return(target as i64)
         }
+        SYS_CHMOD | SYS_CHOWN => {
+            let mut path_buffer = [0u8; PATH_MAX + 1];
+            if copy_user_path(bounds, services, args[0], &mut path_buffer).is_err() {
+                return error(EFAULT);
+            }
+            Outcome::Return(0)
+        }
+        SYS_FCHMOD | SYS_FCHOWN => {
+            if services.fd_kind(args[0]) == FdKind::Closed {
+                return error(EBADF);
+            }
+            Outcome::Return(0)
+        }
         SYS_PREAD64 | SYS_PWRITE64 => {
             let fd = args[0];
             let address = args[1];
@@ -584,6 +641,15 @@ pub fn dispatch(
                 Err(errno) => error(errno),
             }
         }
+        SYS_LINK => {
+            let mut path_buffer = [0u8; PATH_MAX + 1];
+            if copy_user_path(bounds, services, args[0], &mut path_buffer).is_err()
+                || copy_user_path(bounds, services, args[1], &mut path_buffer).is_err()
+            {
+                return error(EFAULT);
+            }
+            error(EPERM)
+        }
         SYS_UNLINK => {
             let mut path_buffer = [0u8; PATH_MAX + 1];
             let length = match copy_user_path(bounds, services, args[0], &mut path_buffer) {
@@ -627,9 +693,7 @@ pub fn dispatch(
             let prot = args[2];
             let flags = args[3];
             let offset = args[5];
-            if prot & !(PROT_READ | PROT_WRITE | PROT_EXEC) != 0
-                || (prot & PROT_WRITE != 0 && prot & PROT_EXEC != 0)
-            {
+            if prot & !(PROT_READ | PROT_WRITE | PROT_EXEC) != 0 {
                 return error(EINVAL);
             }
             if length == 0 {
@@ -718,7 +782,6 @@ pub fn dispatch(
             let prot = args[2];
             if address % PAGE_SIZE != 0
                 || prot & !(PROT_READ | PROT_WRITE | PROT_EXEC) != 0
-                || (prot & PROT_WRITE != 0 && prot & PROT_EXEC != 0)
             {
                 return error(EINVAL);
             }
@@ -857,6 +920,59 @@ pub fn dispatch(
                 _ => error(ENOTTY),
             }
         }
+        SYS_WAIT4 => {
+            let status_ptr = args[1];
+            if status_ptr != 0 && !buffer_ok(bounds, services, status_ptr, 4, true) {
+                return error(EFAULT);
+            }
+            let child = args[0] as i64;
+            match services.wait_child(child, args[2]) {
+                Ok((pid, status)) => {
+                    if status_ptr != 0
+                        && !services.write_user_bytes(status_ptr, &status.to_le_bytes())
+                    {
+                        return error(EFAULT);
+                    }
+                    Outcome::Return(pid as i64)
+                }
+                Err(errno) => error(errno),
+            }
+        }
+        SYS_WAITID => {
+            let idtype = args[0];
+            let id = args[1];
+            let infop = args[2];
+            let options = args[3];
+            if infop != 0 && !buffer_ok(bounds, services, infop, 128, true) {
+                return error(EFAULT);
+            }
+            match services.waitid_child(idtype, id, options) {
+                Ok((pid, status)) => {
+                    if infop != 0 {
+                        let mut info = [0u8; 128];
+                        if pid != 0 {
+                            let signal = status & 0x7f;
+                            let exited = signal == 0;
+                            let si_code: i32 = if exited { 1 } else { 2 };
+                            let si_status: i32 = if exited {
+                                ((status >> 8) & 0xff) as i32
+                            } else {
+                                signal as i32
+                            };
+                            info[0..4].copy_from_slice(&17i32.to_le_bytes());
+                            info[8..12].copy_from_slice(&si_code.to_le_bytes());
+                            info[16..20].copy_from_slice(&(pid as i32).to_le_bytes());
+                            info[24..28].copy_from_slice(&si_status.to_le_bytes());
+                        }
+                        if !services.write_user_bytes(infop, &info) {
+                            return error(EFAULT);
+                        }
+                    }
+                    Outcome::Return(0)
+                }
+                Err(errno) => error(errno),
+            }
+        }
         SYS_EXECVE => {
             let mut path_buffer = [0u8; PATH_MAX + 1];
             let length = match copy_user_path(bounds, services, args[0], &mut path_buffer) {
@@ -866,16 +982,13 @@ pub fn dispatch(
             let Ok(path) = core::str::from_utf8(&path_buffer[..length]) else {
                 return error(EINVAL);
             };
-            let mut arg_buffers = [[0u8; MAX_EXEC_ARG_BYTES]; MAX_EXEC_ARGS];
-            let mut arg_lengths = [0usize; MAX_EXEC_ARGS];
-            let mut env_buffers = [[0u8; MAX_EXEC_ARG_BYTES]; MAX_EXEC_ARGS];
-            let mut env_lengths = [0usize; MAX_EXEC_ARGS];
+            let mut arg_buffers: alloc::vec::Vec<alloc::vec::Vec<u8>> = alloc::vec::Vec::new();
+            let mut env_buffers: alloc::vec::Vec<alloc::vec::Vec<u8>> = alloc::vec::Vec::new();
             let argc = match copy_user_string_table(
                 bounds,
                 services,
                 args[1],
                 &mut arg_buffers,
-                &mut arg_lengths,
             ) {
                 Ok(count) => count,
                 Err(errno) => return error(errno),
@@ -885,20 +998,19 @@ pub fn dispatch(
                 services,
                 args[2],
                 &mut env_buffers,
-                &mut env_lengths,
             ) {
                 Ok(count) => count,
                 Err(errno) => return error(errno),
             };
-            let mut argv: [&[u8]; MAX_EXEC_ARGS] = [&[]; MAX_EXEC_ARGS];
-            let mut envp: [&[u8]; MAX_EXEC_ARGS] = [&[]; MAX_EXEC_ARGS];
-            for index in 0..argc {
-                argv[index] = &arg_buffers[index][..arg_lengths[index]];
+            let mut argv: alloc::vec::Vec<&[u8]> = alloc::vec::Vec::new();
+            for buffer in arg_buffers.iter().take(argc) {
+                argv.push(buffer.as_slice());
             }
-            for index in 0..envc {
-                envp[index] = &env_buffers[index][..env_lengths[index]];
+            let mut envp: alloc::vec::Vec<&[u8]> = alloc::vec::Vec::new();
+            for buffer in env_buffers.iter().take(envc) {
+                envp.push(buffer.as_slice());
             }
-            match services.execve(path, &argv[..argc], &envp[..envc]) {
+            match services.execve(path, &argv, &envp) {
                 Ok(image) => {
                     let _ = services.close_cloexec_fds();
                     Outcome::Exec(image)
@@ -1072,6 +1184,230 @@ pub fn dispatch(
             }
             Outcome::Return(bytes as i64)
         }
+        SYS_SENDMSG => {
+            let fd = args[0];
+            let msg = args[1];
+            let flags = args[2];
+            let kind = services.fd_kind(fd);
+            if kind == FdKind::Closed {
+                return error(EBADF);
+            }
+            if kind != FdKind::UnixSocket {
+                return error(ENOTSOCK);
+            }
+            if flags & !(MSG_DONTWAIT | MSG_NOSIGNAL) != 0 {
+                return error(EINVAL);
+            }
+            if msg == 0 || !buffer_ok(bounds, services, msg, MSGHDR_SIZE, false) {
+                return error(EFAULT);
+            }
+            let mut header = [0u8; 56];
+            if !services.read_user_bytes(msg, &mut header) {
+                return error(EFAULT);
+            }
+            let iov_pointer = read_u64_at(&header, 16);
+            let iov_count = read_u64_at(&header, 24);
+            let control_pointer = read_u64_at(&header, 32);
+            let control_length = read_u64_at(&header, 40);
+            let iovecs = match read_msg_iovs(bounds, services, iov_pointer, iov_count) {
+                Ok(iovecs) => iovecs,
+                Err(errno) => return error(errno),
+            };
+            let mut total = 0u64;
+            for &(_address, length) in &iovecs {
+                total = match total.checked_add(length) {
+                    Some(value) => value,
+                    None => return error(EINVAL),
+                };
+            }
+            if total > crate::linux_ipc::SOCKET_CAPACITY as u64 {
+                return error(EMSGSIZE);
+            }
+            let mut data = alloc::vec![0u8; total as usize];
+            let mut copied = 0usize;
+            for &(address, length) in &iovecs {
+                let count = length as usize;
+                if count == 0 {
+                    continue;
+                }
+                if !buffer_ok(bounds, services, address, length, false) {
+                    return error(EFAULT);
+                }
+                if !services.read_user_bytes(address, &mut data[copied..copied + count]) {
+                    return error(EFAULT);
+                }
+                copied += count;
+            }
+            let mut fds: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+            if control_pointer != 0 && control_length != 0 {
+                if control_length > MAX_IO_BYTES {
+                    return error(EINVAL);
+                }
+                if !buffer_ok(bounds, services, control_pointer, control_length, false) {
+                    return error(EFAULT);
+                }
+                let mut control = alloc::vec![0u8; control_length as usize];
+                if !services.read_user_bytes(control_pointer, &mut control) {
+                    return error(EFAULT);
+                }
+                let mut offset = 0usize;
+                while offset + 16 <= control.len() {
+                    let length = read_u64_at(&control, offset);
+                    if length < 16 || length as usize > control.len() - offset {
+                        return error(EINVAL);
+                    }
+                    let level = read_i32_at(&control, offset + 8);
+                    let kind = read_i32_at(&control, offset + 12);
+                    if level == SOL_SOCKET_VALUE && kind == SCM_RIGHTS_VALUE {
+                        let payload = length as usize - 16;
+                        if payload % 4 != 0 {
+                            return error(EINVAL);
+                        }
+                        let mut inner = 0usize;
+                        while inner < payload {
+                            let value = read_i32_at(&control, offset + 16 + inner);
+                            if value < 0 {
+                                return error(EBADF);
+                            }
+                            fds.push(value as u64);
+                            inner += 4;
+                        }
+                    }
+                    let aligned = ((length as usize) + 7) & !7usize;
+                    if aligned == 0 {
+                        break;
+                    }
+                    offset += aligned;
+                }
+            }
+            let nonblock = flags & MSG_DONTWAIT != 0;
+            match services.unix_sendmsg(fd, &data, &fds, nonblock) {
+                Ok(amount) => Outcome::Return(amount as i64),
+                Err(errno) => error(errno),
+            }
+        }
+        SYS_RECVMSG => {
+            let fd = args[0];
+            let msg = args[1];
+            let flags = args[2];
+            let kind = services.fd_kind(fd);
+            if kind == FdKind::Closed {
+                return error(EBADF);
+            }
+            if kind != FdKind::UnixSocket {
+                return error(ENOTSOCK);
+            }
+            if flags & !(MSG_DONTWAIT | MSG_NOSIGNAL | MSG_CMSG_CLOEXEC) != 0 {
+                return error(EINVAL);
+            }
+            if msg == 0 || !buffer_ok(bounds, services, msg, MSGHDR_SIZE, true) {
+                return error(EFAULT);
+            }
+            let mut header = [0u8; 56];
+            if !services.read_user_bytes(msg, &mut header) {
+                return error(EFAULT);
+            }
+            let iov_pointer = read_u64_at(&header, 16);
+            let iov_count = read_u64_at(&header, 24);
+            let control_pointer = read_u64_at(&header, 32);
+            let control_length = read_u64_at(&header, 40);
+            let iovecs = match read_msg_iovs(bounds, services, iov_pointer, iov_count) {
+                Ok(iovecs) => iovecs,
+                Err(errno) => return error(errno),
+            };
+            let mut total = 0u64;
+            for &(address, length) in &iovecs {
+                if length == 0 {
+                    continue;
+                }
+                if !buffer_ok(bounds, services, address, length, true) {
+                    return error(EFAULT);
+                }
+                total = total.saturating_add(length);
+                if total > crate::linux_ipc::SOCKET_CAPACITY as u64 {
+                    total = crate::linux_ipc::SOCKET_CAPACITY as u64;
+                    break;
+                }
+            }
+            let mut max_fds = 0usize;
+            if control_pointer != 0 && control_length != 0 {
+                if control_length > MAX_IO_BYTES {
+                    return error(EINVAL);
+                }
+                if !buffer_ok(bounds, services, control_pointer, control_length, true) {
+                    return error(EFAULT);
+                }
+                if control_length >= 16 {
+                    max_fds = (((control_length - 16) / 4).min((MAX_FDS - 3) as u64)) as usize;
+                }
+            }
+            let nonblock = flags & MSG_DONTWAIT != 0;
+            let cloexec = flags & MSG_CMSG_CLOEXEC != 0;
+            let result = match services.unix_recvmsg(fd, total, max_fds, nonblock, cloexec) {
+                Ok(result) => result,
+                Err(errno) => return error(errno),
+            };
+            let mut written = 0usize;
+            for &(address, length) in &iovecs {
+                if written >= result.data.len() {
+                    break;
+                }
+                let chunk = ((length as usize).min(result.data.len() - written)) as usize;
+                if chunk == 0 {
+                    continue;
+                }
+                if !services.write_user_bytes(address, &result.data[written..written + chunk]) {
+                    for new_fd in &result.fds {
+                        services.close_fd(*new_fd);
+                    }
+                    return error(EFAULT);
+                }
+                written += chunk;
+            }
+            let mut out_flags = 0i32;
+            let mut out_controllen = 0u64;
+            let _ = MSG_TRUNC;
+            if !result.fds.is_empty() {
+                let payload = result.fds.len() * 4;
+                let cmsg_len = 16 + payload;
+                let aligned = (cmsg_len + 7) & !7usize;
+                if control_pointer != 0 && control_length as usize >= aligned {
+                    let mut raw = alloc::vec![0u8; aligned];
+                    raw[0..8].copy_from_slice(&(cmsg_len as u64).to_le_bytes());
+                    raw[8..12].copy_from_slice(&SOL_SOCKET_VALUE.to_le_bytes());
+                    raw[12..16].copy_from_slice(&SCM_RIGHTS_VALUE.to_le_bytes());
+                    for (index, new_fd) in result.fds.iter().enumerate() {
+                        raw[16 + index * 4..20 + index * 4]
+                            .copy_from_slice(&(*new_fd as i32).to_le_bytes());
+                    }
+                    if !services.write_user_bytes(control_pointer, &raw) {
+                        for new_fd in &result.fds {
+                            services.close_fd(*new_fd);
+                        }
+                        return error(EFAULT);
+                    }
+                    out_controllen = aligned as u64;
+                } else {
+                    for new_fd in &result.fds {
+                        services.close_fd(*new_fd);
+                    }
+                    out_flags |= MSG_CTRUNC;
+                }
+            }
+            if result.truncated {
+                out_flags |= MSG_CTRUNC;
+            }
+            let mut tail = [0u8; 16];
+            tail[0..8].copy_from_slice(&out_controllen.to_le_bytes());
+            tail[8..12].copy_from_slice(&out_flags.to_le_bytes());
+            if !services.write_user_bytes(msg + 40, &tail) {
+                for new_fd in &result.fds {
+                    services.close_fd(*new_fd);
+                }
+                return error(EFAULT);
+            }
+            Outcome::Return(written as i64)
+        }
         SYS_BRK => Outcome::Return(services.brk(args[0]) as i64),
         SYS_GETPID => Outcome::Return(services.getpid() as i64),
         SYS_GETTID => Outcome::Return(services.gettid() as i64),
@@ -1084,6 +1420,45 @@ pub fn dispatch(
             let child_stack = args[1];
             let parent_tid = args[2];
             let child_tid = args[3];
+            let vfork_only = CLONE_VM | CLONE_VFORK | 0xff;
+            if flags & (CLONE_VM | CLONE_VFORK) == (CLONE_VM | CLONE_VFORK)
+                && flags & !vfork_only == 0
+            {
+                if child_stack == 0 || child_stack & 15 != 0 {
+                    return error(EINVAL);
+                }
+                return match services.clone_vfork(flags, child_stack, args[4]) {
+                    Ok(pid) => Outcome::Return(pid as i64),
+                    Err(errno) => error(errno),
+                };
+            }
+            let fork_allowed = crate::linux_syscall::CLONE_PARENT_SETTID
+                | crate::linux_syscall::CLONE_CHILD_SETTID
+                | crate::linux_syscall::CLONE_CHILD_CLEARTID
+                | 0xff;
+            if flags & (CLONE_VM | CLONE_THREAD) == 0 && flags & !fork_allowed == 0 {
+                if child_stack != 0 && child_stack & 15 != 0 {
+                    return error(EINVAL);
+                }
+                if flags & crate::linux_syscall::CLONE_PARENT_SETTID != 0
+                    && parent_tid != 0
+                    && !buffer_ok(bounds, services, parent_tid, 4, true)
+                {
+                    return error(EFAULT);
+                }
+                if flags & (crate::linux_syscall::CLONE_CHILD_SETTID
+                    | crate::linux_syscall::CLONE_CHILD_CLEARTID)
+                    != 0
+                    && child_tid != 0
+                    && !buffer_ok(bounds, services, child_tid, 4, true)
+                {
+                    return error(EFAULT);
+                }
+                return match services.clone_fork(flags, child_stack, parent_tid, child_tid) {
+                    Ok(pid) => Outcome::Return(pid as i64),
+                    Err(errno) => error(errno),
+                };
+            }
             if flags & CLONE_THREAD_REQUIRED != CLONE_THREAD_REQUIRED
                 || flags & !CLONE_ALLOWED != 0
             {
@@ -1115,6 +1490,18 @@ pub fn dispatch(
             }
             Outcome::Return(tid as i64)
         }
+        SYS_FORK => {
+            match services.clone_fork(17u64, 0, 0, 0) {
+                Ok(pid) => Outcome::Return(pid as i64),
+                Err(errno) => error(errno),
+            }
+        }
+        SYS_VFORK => match services.clone_fork(17u64, 0, 0, 0) {
+            Ok(pid) => Outcome::Return(pid as i64),
+            Err(errno) => error(errno),
+        },
+        SYS_GETPRIORITY => Outcome::Return(20),
+        SYS_SETPRIORITY => Outcome::Return(0),
         SYS_CLONE3 => error(ENOSYS),
         SYS_TGKILL => {
             let signal = args[2];
@@ -1138,7 +1525,35 @@ pub fn dispatch(
                 if !buffer_ok(bounds, services, address, 4, false) {
                     return error(EFAULT);
                 }
-                match services.futex_wait(address, value, args[3]) {
+                let timeout_ms = if args[3] == 0 {
+                    u64::MAX
+                } else {
+                    if !buffer_ok(bounds, services, args[3], 16, false) {
+                        return error(EFAULT);
+                    }
+                    let mut raw = [0u8; 16];
+                    if !services.read_user_bytes(args[3], &mut raw) {
+                        return error(EFAULT);
+                    }
+                    let seconds = i64::from_le_bytes(raw[0..8].try_into().unwrap());
+                    let nanos = i64::from_le_bytes(raw[8..16].try_into().unwrap());
+                    if seconds < 0 || nanos < 0 || nanos >= 1_000_000_000 {
+                        return error(EINVAL);
+                    }
+                    let millis = (seconds as i128) * 1000 + ((nanos as i128) + 999_999) / 1_000_000;
+                    let mut relative = millis;
+                    if op == FUTEX_WAIT_BITSET {
+                        let (now_sec, now_nsec) = if operation & FUTEX_CLOCK_REALTIME != 0 {
+                            crate::clock::realtime_timespec()
+                        } else {
+                            crate::clock::monotonic_timespec()
+                        };
+                        let now_ms = (now_sec as i128) * 1000 + (now_nsec as i128) / 1_000_000;
+                        relative = millis - now_ms;
+                    }
+                    if relative <= 0 { 0 } else { relative.min(u64::MAX as i128) as u64 }
+                };
+                match services.futex_wait(address, value, timeout_ms) {
                     Ok(()) => Outcome::Return(0),
                     Err(errno) => error(errno),
                 }
@@ -1190,6 +1605,33 @@ pub fn dispatch(
                 Ok(amount) => {
                     if amount > count as usize
                         || !services.write_user_bytes(args[1], &buffer[..amount])
+                    {
+                        return error(EFAULT);
+                    }
+                    Outcome::Return(amount as i64)
+                }
+                Err(errno) => error(errno),
+            }
+        }
+        SYS_READLINKAT => {
+            let dirfd = args[0] as i32 as i64 as u64;
+            let mut path_buffer = [0u8; PATH_MAX + 1];
+            let length = match copy_user_path(bounds, services, args[1], &mut path_buffer) {
+                Ok(length) => length,
+                Err(errno) => return error(errno),
+            };
+            let Ok(path) = core::str::from_utf8(&path_buffer[..length]) else {
+                return error(EINVAL);
+            };
+            let count = args[3].min(PATH_MAX as u64);
+            if count == 0 || !buffer_ok(bounds, services, args[2], count, true) {
+                return error(EFAULT);
+            }
+            let mut buffer = [0u8; PATH_MAX + 1];
+            match services.read_link_at(dirfd, path, &mut buffer[..count as usize]) {
+                Ok(amount) => {
+                    if amount > count as usize
+                        || !services.write_user_bytes(args[2], &buffer[..amount])
                     {
                         return error(EFAULT);
                     }
@@ -1367,8 +1809,45 @@ pub fn dispatch(
                     Outcome::Return(0)
                 }
                 F_SETLK | F_SETLKW => Outcome::Return(0),
+                F_GETPIPE_SZ => Outcome::Return(crate::linux_ipc::PIPE_CAPACITY as i64),
+                F_SETPIPE_SZ => Outcome::Return(crate::linux_ipc::PIPE_CAPACITY as i64),
                 _ => error(EINVAL),
             }
+        }
+        SYS_CLOCK_NANOSLEEP => {
+            let clock = args[0];
+            let flags = args[1];
+            let request = args[2];
+            let remaining = args[3];
+            if clock != 0 && clock != 1 && clock != 7 {
+                return error(EINVAL);
+            }
+            if flags & !1 != 0 {
+                return error(EINVAL);
+            }
+            if !buffer_ok(bounds, services, request, 16, false) {
+                return error(EFAULT);
+            }
+            let mut raw = [0u8; 16];
+            if !services.read_user_bytes(request, &mut raw) {
+                return error(EFAULT);
+            }
+            let seconds = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+            let nanos = i64::from_le_bytes(raw[8..16].try_into().unwrap());
+            if nanos < 0 || nanos >= 1_000_000_000 {
+                return error(EINVAL);
+            }
+            let mut millis = seconds.saturating_mul(1000).saturating_add((nanos / 1_000_000) as u64);
+            if millis > 2000 {
+                millis = 2000;
+            }
+            if remaining != 0 && buffer_ok(bounds, services, remaining, 16, true) {
+                let _ = services.write_user_bytes(remaining, &[0u8; 16]);
+            }
+            if millis > 0 {
+                crate::sched::sleep_ms(millis);
+            }
+            Outcome::Return(0)
         }
         SYS_SYMLINK => {
             let mut target_buffer = [0u8; PATH_MAX + 1];
@@ -1581,6 +2060,15 @@ pub fn dispatch(
                 Err(errno) => error(errno),
             }
         }
+        SYS_FALLOCATE => {
+            if services.fd_kind(args[0]) == FdKind::Closed {
+                return error(EBADF);
+            }
+            if args[1] != 0 {
+                return error(EOPNOTSUPP);
+            }
+            Outcome::Return(0)
+        }
         SYS_FTRUNCATE => {
             if (args[1] as i64) < 0 {
                 return error(EINVAL);
@@ -1734,7 +2222,7 @@ pub fn dispatch(
             Outcome::Return(0)
         }
         SYS_SCHED_GETAFFINITY => {
-            if args[1] == 0 || args[1] > 1024 {
+            if args[1] == 0 || args[1] > 65536 {
                 return error(EINVAL);
             }
             if !buffer_ok(bounds, services, args[2], args[1], true) {
@@ -1742,14 +2230,20 @@ pub fn dispatch(
             }
             match services.get_affinity(args[0]) {
                 Ok(mask) => {
-                    let mut raw = [0u8; 8];
-                    raw.copy_from_slice(&mask.to_le_bytes());
+                    let raw = mask.to_le_bytes();
                     let size = args[1] as usize;
-                    let mut out = [0u8; 1024];
-                    let copy = size.min(8);
-                    out[..copy].copy_from_slice(&raw[..copy]);
-                    if !services.write_user_bytes(args[2], &out[..size]) {
-                        return error(EFAULT);
+                    let mut offset = 0usize;
+                    while offset < size {
+                        let take = (size - offset).min(256);
+                        let mut chunk = [0u8; 256];
+                        if offset == 0 {
+                            let copy = take.min(8);
+                            chunk[..copy].copy_from_slice(&raw[..copy]);
+                        }
+                        if !services.write_user_bytes(args[2] + offset as u64, &chunk[..take]) {
+                            return error(EFAULT);
+                        }
+                        offset += take;
                     }
                     Outcome::Return(0)
                 }
@@ -1912,7 +2406,32 @@ pub fn dispatch(
             }
         }
         SYS_MREMAP => error(ENOSYS),
-        SYS_MEMFD_CREATE => error(ENOSYS),
+        SYS_MEMFD_CREATE => {
+            let flags = args[1];
+            if flags & !3 != 0 {
+                return error(EINVAL);
+            }
+            let mut name = [0u8; PATH_MAX + 1];
+            if let Err(errno) = copy_user_path(bounds, services, args[0], &mut name) {
+                return error(errno);
+            }
+            static NEXT_MEMFD: core::sync::atomic::AtomicU64 =
+                core::sync::atomic::AtomicU64::new(1);
+            let id = NEXT_MEMFD.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            let path = alloc::format!(
+                "/dev/shm/.memfd-{}-{}",
+                crate::process::current_pid(),
+                id
+            );
+            match services.open_file(
+                &path,
+                crate::linux_syscall::O_RDWR | crate::linux_syscall::O_CLOEXEC,
+                0o600,
+            ) {
+                Ok(fd) => Outcome::Return(fd as i64),
+                Err(errno) => error(errno),
+            }
+        }
         SYS_SOCKETPAIR => {
             let domain = args[0];
             let kind = args[1];
@@ -1975,16 +2494,19 @@ pub fn dispatch(
                 FdKind::Socket | FdKind::UnixSocket => {}
                 _ => return error(ENOTSOCK),
             }
-            if !buffer_ok(bounds, services, args[4], 4, true) {
+            let optname = args[2];
+            let optval = args[3];
+            let optlen = args[4];
+            if !buffer_ok(bounds, services, optlen, 4, true) {
                 return error(EFAULT);
             }
             let mut length_raw = [0u8; 4];
-            if !services.read_user_bytes(args[4], &mut length_raw) {
+            if !services.read_user_bytes(optlen, &mut length_raw) {
                 return error(EFAULT);
             }
             let length = u32::from_le_bytes(length_raw) as usize;
             let mut value = [0u8; 16];
-            let full: usize = match args[1] {
+            let full: usize = match optname {
                 3 => {
                     // SO_TYPE
                     value[..4].copy_from_slice(&(SOCK_STREAM as i32).to_le_bytes());
@@ -1993,7 +2515,7 @@ pub fn dispatch(
                 4 => 4, // SO_ERROR
                 7 | 8 => {
                     // SO_SNDBUF / SO_RCVBUF
-                    value[..4].copy_from_slice(&(212992i32).to_le_bytes());
+                    value[..4].copy_from_slice(&(crate::linux_ipc::SOCKET_CAPACITY as i32).to_le_bytes());
                     4
                 }
                 17 => {
@@ -2005,17 +2527,19 @@ pub fn dispatch(
             };
             let amount = length.min(full);
             if amount > 0 {
-                if !buffer_ok(bounds, services, args[2], amount as u64, true) {
+                if !buffer_ok(bounds, services, optval, amount as u64, true) {
                     return error(EFAULT);
                 }
-                if !services.write_user_bytes(args[2], &value[..amount]) {
+                if !services.write_user_bytes(optval, &value[..amount]) {
                     return error(EFAULT);
                 }
             }
-            let _ = services.write_user_bytes(args[4], &(amount as u32).to_le_bytes());
+            let _ = services.write_user_bytes(optlen, &(amount as u32).to_le_bytes());
             Outcome::Return(0)
         }
-        SYS_EXIT | SYS_EXIT_GROUP => Outcome::Exit(args[0] as i32),
+        SYS_EXIT | SYS_EXIT_GROUP => {
+            Outcome::Exit(args[0] as i32)
+        }
         _ => {
             services.unknown_syscall(number);
             error(ENOSYS)

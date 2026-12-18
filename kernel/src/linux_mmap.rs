@@ -15,7 +15,7 @@ pub const PAGE_SIZE: u64 = 4096;
 pub const PROT_READ: u64 = 1;
 pub const PROT_WRITE: u64 = 2;
 pub const PROT_EXEC: u64 = 4;
-pub const MAX_MAPS: usize = 2048;
+pub const MAX_MAPS: usize = 8192;
 
 /// A file kept by a mapping after the descriptor is closed. `size` is the
 /// file length seen at mmap time; pages past it are zero-filled and writeback
@@ -61,11 +61,25 @@ pub trait Memory {
         frame: u64,
         length: usize,
     ) -> Result<(), i64>;
+    /// Map a page of a shared in-memory file directly to its shared frame.
+    fn map_shared_frame(
+        &mut self,
+        _file: &FileBacking,
+        _offset: u64,
+        _page: u64,
+        _writable: bool,
+        _executable: bool,
+    ) -> bool {
+        false
+    }
+    /// Drop a shared file page after munmap; shared stores keep their frame.
+    fn release_shared_frame(&mut self, file: &FileBacking, frame: u64) {
+        self.free_frame(frame);
+    }
 }
 
 pub fn valid_prot(prot: u64) -> bool {
     prot & !(PROT_READ | PROT_WRITE | PROT_EXEC) == 0
-        && !(prot & PROT_WRITE != 0 && prot & PROT_EXEC != 0)
 }
 
 fn validate_file_prot(file: &FileBacking, prot: u64) -> Result<(), i64> {
@@ -90,6 +104,7 @@ fn align_up(length: u64) -> Option<u64> {
         .map(|value| value & !(PAGE_SIZE - 1))
 }
 
+#[derive(Clone)]
 pub struct MmapTable {
     maps: Vec<Mapping>,
     free: Vec<(u64, u64)>,
@@ -138,6 +153,20 @@ impl MmapTable {
         Some(self.maps.remove(index))
     }
 
+    /// Clone `mapping` for a sub-range, advancing the file offset by the
+    /// moved start so lazy page-in still reads the right bytes.
+    fn slice(mapping: &Mapping, start: u64, end: u64) -> Mapping {
+        let mut out = mapping.clone();
+        if let Some(file) = out.file.as_mut() {
+            if start > mapping.start {
+                file.offset = file.offset.saturating_add(start - mapping.start);
+            }
+        }
+        out.start = start;
+        out.end = end;
+        out
+    }
+
     /// Trim or drop every mapping overlapping `[start, end)` without touching
     /// page tables. MAP_FIXED replacement uses this before recording the new
     /// mapping over the same range.
@@ -152,14 +181,10 @@ impl MmapTable {
                 continue;
             }
             if mapping.start < start {
-                let mut left = mapping.clone();
-                left.end = start;
-                kept.push(left);
+                kept.push(Self::slice(mapping, mapping.start, start));
             }
             if mapping.end > end {
-                let mut right = mapping.clone();
-                right.start = end;
-                kept.push(right);
+                kept.push(Self::slice(mapping, end, mapping.end));
             }
         }
         self.maps = kept;
@@ -319,19 +344,21 @@ impl MmapTable {
             return false;
         }
         let Some(file) = mapping.file.clone() else {
-            return false;
-        };
-        let Some(frame) = memory.alloc_zeroed_frame() else {
-            return false;
+            if !readable && !writable && !executable_prot {
+                return false;
+            }
+            let Some(frame) = memory.alloc_zeroed_frame() else {
+                return false;
+            };
+            if !memory.map_page(page, frame, writable, executable_prot) {
+                memory.free_frame(frame);
+                return false;
+            }
+            return true;
         };
         let Some(offset) = file.offset.checked_add(page - mapping.start) else {
-            memory.free_frame(frame);
             return false;
         };
-        if memory.fill_frame(&file, offset, frame).is_err() {
-            memory.free_frame(frame);
-            return false;
-        }
         let map_writable = if file.shared {
             writable && file.writable_fd
         } else {
@@ -339,6 +366,24 @@ impl MmapTable {
             // maps read-only so a later write takes the copy-on-write path.
             writable && write
         };
+        if file.shared
+            && memory.map_shared_frame(
+                &file,
+                offset,
+                page,
+                map_writable,
+                executable_prot,
+            )
+        {
+            return true;
+        }
+        let Some(frame) = memory.alloc_zeroed_frame() else {
+            return false;
+        };
+        if memory.fill_frame(&file, offset, frame).is_err() {
+            memory.free_frame(frame);
+            return false;
+        }
         if !memory.map_page(page, frame, map_writable, executable_prot) {
             memory.free_frame(frame);
             return false;
@@ -379,19 +424,17 @@ impl MmapTable {
                 continue;
             }
             if mapping.start < address {
-                let mut left = mapping.clone();
-                left.end = address;
-                updated.push(left);
+                updated.push(Self::slice(mapping, mapping.start, address));
             }
-            let mut middle = mapping.clone();
-            middle.start = mapping.start.max(address);
-            middle.end = mapping.end.min(end);
+            let mut middle = Self::slice(
+                mapping,
+                mapping.start.max(address),
+                mapping.end.min(end),
+            );
             middle.prot = prot;
             updated.push(middle);
             if mapping.end > end {
-                let mut right = mapping.clone();
-                right.start = end;
-                updated.push(right);
+                updated.push(Self::slice(mapping, end, mapping.end));
             }
         }
         if updated.len() > MAX_MAPS {
@@ -433,14 +476,10 @@ impl MmapTable {
                 continue;
             }
             if mapping.start < start {
-                let mut left = mapping.clone();
-                left.end = start;
-                updated.push(left);
+                updated.push(Self::slice(mapping, mapping.start, start));
             }
             if mapping.end > end {
-                let mut right = mapping.clone();
-                right.start = end;
-                updated.push(right);
+                updated.push(Self::slice(mapping, end, mapping.end));
             }
         }
         if updated.len() > MAX_MAPS {
@@ -470,10 +509,19 @@ impl MmapTable {
         while page < end {
             if let Some(frame) = memory.translate(page) {
                 let frame = frame & !(PAGE_SIZE - 1);
+                let shared_file = self
+                    .mapping_at(page)
+                    .and_then(|mapping| mapping.file.as_ref())
+                    .filter(|file| file.shared)
+                    .cloned();
                 if !memory.unmap_page(page) {
                     return Err(EIO);
                 }
-                memory.free_frame(frame);
+                if let Some(file) = shared_file {
+                    memory.release_shared_frame(&file, frame);
+                } else {
+                    memory.free_frame(frame);
+                }
             }
             page += PAGE_SIZE;
         }

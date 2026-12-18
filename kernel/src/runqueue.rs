@@ -7,7 +7,7 @@
 
 /// Maximum runnable threads per CPU queue. Pushing past this fails and the
 /// caller keeps the current thread running.
-pub const MAX_QUEUE: usize = 32;
+pub const MAX_QUEUE: usize = 256;
 
 pub struct Queue<T: Copy> {
     entries: [Option<T>; MAX_QUEUE],

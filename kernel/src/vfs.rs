@@ -27,7 +27,7 @@ use alloc::vec::Vec;
 
 use angelfs::EntryInfo;
 use crate::fs_mount;
-use crate::permissions::{self, Credentials, EACCES, EEXIST, EINVAL, EIO, ENOENT, ENOTDIR, ENOTEMPTY, EPERM};
+use crate::permissions::{self, Credentials, EACCES, EEXIST, EINVAL, EIO, EISDIR, ENOENT, ENOTDIR, ENOTEMPTY, EPERM};
 use crate::store::{self, FileRecord, Record};
 use crate::sync::SpinLock;
 
@@ -1086,18 +1086,43 @@ pub fn rename_as(from: &str, to: &str, creds: Credentials) -> Result<(), VfsErro
         &creds,
     )
     .map_err(|_| VfsError::permission_denied())?;
-    if state.nodes[to_parent]
+    let existing = state.nodes[to_parent]
         .children
         .iter()
-        .any(|child| {
+        .copied()
+        .find(|child| {
             state
                 .nodes
                 .get(*child)
                 .map(|node| node.alive && node.name == to_name)
                 .unwrap_or(false)
-        })
-    {
-        return Err(VfsError::new(EEXIST, "destination already exists"));
+        });
+    if let Some(destination) = existing {
+        if source == destination {
+            return Ok(());
+        }
+        let source_dir = state.nodes[source].is_dir;
+        let destination_dir = state.nodes[destination].is_dir;
+        if source_dir != destination_dir {
+            return Err(VfsError::new(
+                if destination_dir { EISDIR } else { ENOTDIR },
+                "cannot replace a directory with a file or vice versa",
+            ));
+        }
+        if destination_dir
+            && state.nodes[destination]
+                .children
+                .iter()
+                .any(|child| state.nodes.get(*child).map(|node| node.alive).unwrap_or(false))
+        {
+            return Err(VfsError::new(ENOTEMPTY, "destination directory is not empty"));
+        }
+        // POSIX rename replaces an existing destination atomically. Drop the
+        // old node so open paths now resolve through the new name.
+        state.nodes[destination].alive = false;
+        state.nodes[to_parent]
+            .children
+            .retain(|child| *child != destination);
     }
     let mut cursor = to_parent;
     loop {
