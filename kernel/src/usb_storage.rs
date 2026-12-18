@@ -2,9 +2,9 @@
 //!
 //! `xhci.rs` finds the sticks and owns their rings; this module is what the
 //! block layer, the mount and the shell ask: the geometry of the stick, whether
-//! it is still attached, and 512-byte sector reads. A stick that left its port
+//! it is still attached, and 512-byte sector I/O. A stick that left its port
 //! says so: its record keeps the state "gone", the error names the removal, and
-//! every read returns false.
+//! every I/O request returns false.
 
 use super::usb_endpoints::MAX_DEVICES;
 use super::{storage, storages, StorageInfo};
@@ -127,6 +127,22 @@ pub fn read_blocks(lba: u64, blocks: u32, out: &mut [u8]) -> bool {
         return false;
     }
     super::storage_read(lba, blocks, out).is_ok()
+}
+
+/// Write one 512-byte sector through the bulk-only WRITE(10) path.
+pub fn write_sector(lba: u64, input: &[u8; SECTOR_BYTES]) -> bool {
+    let info = info();
+    if !info.ready || info.block_bytes != SECTOR_BYTES as u32 {
+        return false;
+    }
+    let mut data = *input;
+    super::storage_write(lba, 1, &mut data).is_ok()
+}
+
+/// Synchronize the stick's cache after writes.
+pub fn flush_cache() -> bool {
+    let info = info();
+    info.ready && info.block_bytes == SECTOR_BYTES as u32 && super::storage_flush().is_ok()
 }
 
 /// Size in MiB, rounded down, for the shell line.
