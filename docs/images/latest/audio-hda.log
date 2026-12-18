@@ -1,0 +1,133 @@
+[2J[01;01H[=3h[2J[01;01H[2J[01;01H[=3h[2J[01;01HBdsDxe: failed to load Boot0001 "UEFI QEMU DVD-ROM QM00005 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x2,0xFFFF,0x0): Not Found
+BdsDxe: loading Boot0002 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
+BdsDxe: starting Boot0002 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
+
+AngelOS! UEFI loader
+[loader] image      0x1e9ecc98
+[loader] framebuffer 0x0 stride 0 base 0x0
+[loader] medium     disk
+[loader] bootmenu   preset  normal (no saved choice)
+[loader] bootmenu   unavailable (no usable framebuffer); normal start, no delay
+[loader] rsdp       0x1fb7e000
+[loader] update     no update marker
+[loader] file       KERNEL.ELF (5335720 bytes)
+[loader] kernel     19846 KiB at 0x4000000, entry 0x4000000
+[loader] bootinfo   v3 168 bytes, 117 regions, 117 descriptors, 449 MiB usable
+[loader] handoff    ExitBootServices
+[loader] jump       bootinfo 0x1e1d7000, magic 0x414e47454c424f4f, size 168
+
+AngelOS!
+Built for Performance. Engineered for Control.
+Version 0.1.0 :: UEFI-native bring-up
+
+[ core ] loader       UEFI loader released firmware; kernel entry reached
+[ core ] ownership    firmware released; AngelOS! owns CPU, memory and devices
+[ mem  ] bootinfo     memory map re-parsed from handoff | 117 regions / 117 descriptors
+[ core ] bootinfo     validated | medium disk | framebuffer none | rsdp 0x1fb7e000 | map 5616 bytes | kernel 19846 KiB
+[ mem  ] allocator    131072 frames (512 MiB) | 115109 free | bitmap 16 KiB at 0x5362000
+[ gop  ] runtime      framebuffer mapped for live console: no (banner only)
+[ mem ] paging       4-level, own CR3 0x1feda000, 512 MiB identity-mapped, NX/W^X active
+[ mem ] hardening    CR4.SMEP=yes | CR4.SMAP=yes | AC cleared outside user copies
+[ mem ] w^x          text RX 3112 KiB | rodata 1688 KiB + data 15048 KiB NX | image 19848 KiB at 0x4000000 | CR0.WP on
+[ mem ] heap         slab 8..1024 B | 8 classes | 4 KiB in 1 slab pages | GlobalAlloc: Box, Vec
+[ acpi ] tables       RSDT | MADT cpus=1 | MCFG ecam=0xb0000000 | IOAPIC 0xfec00000
+[ pm   ] power      FADT PM1a 0x604 PM1b none | PM timer 0x608 len 4 (24 bit)
+[ pm   ] power      reset 0xcf9 space 1 width 8 value 0xf
+[ pm   ] power      S5 PM1a SLP_TYP 0 PM1b none | identity map (2 MiB leaf)
+[ acpi ] fadt       pm_timer=0x608 len=4 | 24 bit
+[ acpi ] hpet       base=0xfed00000 | 100 MHz | 3 timers | rev 0x1 | MMIO probed=yes
+[ pci ] ecam       segment 0 buses 0-255 | 5 devices, 10 functions | 8199 config pages
+[ gpu ] no PCI display controller found
+[ gpu ] scanout: no framebuffer available
+[ gfx ] error        compositor unavailable: no framebuffer geometry | console stays direct
+[ ahci ] controller  BAR5=0xc0004000 | version 0x10000 | PI=0x3f | port 0
+[ ahci ] sector 0    read 512 bytes | signature 0xaa55 | first 00 00 00 00
+[ ahci ] dma        sector 0 DMA wrote 0 bytes | verified | VA=0x44eb000 PA=0x44eb000
+[ nvme ] storage    unavailable: no NVMe controller in PCI scan
+[ ehci ] storage    unavailable: no EHCI controller in PCI scan
+[ gpt ] unavailable  no protective MBR entry (type 0xEE)
+[ gfx ] wallpaper    none (no compositor) | background stays 0xFF080808
+[ arch ] gdt/tss      cs=0x08 ss=0x10 tr=0x18 | gdt 0x4a85080/0x37 | ist1 0x4949080
+[ core ] interrupts   own IDT, PIC remapped to 0x20, PIT bootstrap 250 Hz, idle path sti;hlt
+[ irq  ] router       device vectors 0x60-0xfe | IOAPIC INTx + PIRQ | dispatcher lock-free
+[ bench] tsc          3856 MHz | measured against the PIT
+[ xhci ] error      no xHCI function (class 0x0C/0x03/0x30) in the PCI device list
+[ core ] clock        LAPIC timer 250 Hz (measured 250 Hz) | LAPIC 0xfee00000 | IOAPIC 0xfec00000, 24 redirections masked
+[clock] rtc         2026-12-18 10:43:29 UTC | 250 Hz tick layer | local time from /etc/settings.conf
+[ smp ] cpus       1 discovered | BSP apic 0 | APs online 0/0
+[ smp ] online     1 CPU online | single-CPU fallback | boot CPU apic 0
+[vm ] high frame    no free frame above 1 GiB (machine has 512 MiB)
+[vm ] ist stacks  cpu 0 df 0x4949080 pf 0x4849080 | cpu 1 df 0x0 pf 0x0
+[vm ] self test   RAM 512 MiB | identity-mapped 512 MiB
+[vm ] user space   root 0x1e1ee000 | page 0x8000000000 mapped in the user window
+[vm ] high memory test 4 checks: PASS
+[ boot ] phases       gdt 0 ms | irq 1 ms | tsc-cal 48 ms | apic 95 ms
+[ boot ] ready        688 ms to shell prompt | profile ANGEL MAX PERFORMANCE
+[ vfs ] tree       13 directories, 0 files | root/owner/mode checks: PASS
+[ vfs ] angelfs    no AngelData partition with room for a volume
+[ vfs ] store      unavailable: no GPT partition named AngelData
+[users] accounts   root uid=0 home=/root | angel uid=1000 home=/home/angel (persistent store when AngelData is available, real VFS directories)
+[login] gate       password prompt before the shell | PBKDF2-HMAC-SHA256, 50000 iterations, 3 wrong tries then 30 s | first boot asks for the root password
+[ net ] adapter    none | no supported NIC (Intel e1000/e1000e, Realtek r8169) in the PCI table
+[ net ] config     0.0.0.0/0 gw 0.0.0.0 (default)
+[ net ] stack      unavailable: no supported NIC (Intel e1000/e1000e, Realtek r8169) in the PCI table
+[net] self-test  93 checks, 0 failures: PASS
+[audio] controller  Intel HDA 8086:2668 at 00:01.0 | BAR0 0xc0000000 | GCAP 0x4401
+[audio] codec       cad 0 | afg 1 dac 2 pin 3 (line-out) | path 2 | gain 66 | 48000 Hz 16-bit stereo | interrupts masked, LPIB polled
+[audio] volume     100% | mute off
+[audio] boot beep   880 Hz 120 ms | frames 5760 | refills 7 | 136 ms | ok
+[web ] self-test  18 checks, 0 failures: PASS
+[init] spawn      pid 1 | user-space service supervisor
+Kernel initialization successful.
+
+
+  AngelOS! first boot. No password is set for root.
+  Set one now; the shell starts after the next login.
+New password: *******
+Retype new password: *******
+  Password set for root.
+
+angelos login: root
+Password: *******
+Welcome, root.
+
+  AngelData is unavailable. Setup cannot be saved and will be offered next boot.
+[mouse] wheel      IntelliMouse 4-byte packets | z-axis enabled
+[desktop] compositor unavailable; shell stays on the text console
+[term] window unavailable: no compositor to draw on
+
+
+
+                +#.                            #    .###+     +##+
+                #++                            #   .#.  .#   #.  ++
+               .# #    #.###    +##+#   +##.   #   #.    ++  #    .
+               +. #.   #+  +#  ++  ##  ++  #.  #   #     .#  ##.
+               #  ++   #    #  #   .#  #   .+  #   #      #   +##+
+              .#####   #    #  #    #  #####+  #   #     .#      #+
+              +.   #.  #    #  #   .#  #       #   #.    ++ ..   .#
+              #    ++  #    #  ++  ##  ++  #.  #   .#.  .#   #.  ++
+             .+     #  #    #   +##.#   +##.   #+   .###+    .###+
+                               #   .#
+                               ++  ++
+                                +##+
+AngelOS 0.1.0  |  x86-64  |  release  |  angel
+Type help for commands or banner off to hide the welcome.
+  layout   US (Ctrl+Alt+L switches; layout [us|de])
+[US] root@~# tone 440 300
+[audio] tone       440 Hz 300 ms | frames 14400 | refills 16 | codec 0 dac 2 pin 3 (line-out) | 329 ms | ok
+[US] root@~# volume 35
+[audio] volume     35% | mute off | ok
+[US] root@~# volume mute
+[audio] volume     35% | mute on | ok
+[US] root@~# volume unmute
+[audio] volume     35% | mute off | ok
+[US] root@~# cat /etc/settings.conf
+[vfs] cat       /etc/settings.conf (90 bytes)
+# AngelOS settings
+timezone=Europe/Berlin
+timezone_offset_minutes=60
+volume=35
+mute=false
+[US] root@~# play TONE.WAV
+[audio] play       TONE.WAV | 44100 Hz 2 ch 16-bit | source 13230 frames | stream 14400 frames | refills 16 | 329 ms | ok
+[US] root@~# 
