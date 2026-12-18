@@ -1,0 +1,40 @@
+name: upload-boot-shots
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  upload:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - name: upload the two boot screenshots
+        run: |
+          set -euo pipefail
+          cat shots-upload/menu-* | tr -d '\n' | base64 -d > docs/images/latest/boot-menu.png
+          cat shots-upload/splash-* | tr -d '\n' | base64 -d > docs/images/latest/boot-splash.png
+          python3 - <<'PY'
+          import struct
+          for name in ("boot-menu", "boot-splash"):
+              data = open(f"docs/images/latest/{name}.png", "rb").read()
+              assert data[:8] == b"\x89PNG\r\n\x1a\n", name
+              width, height = struct.unpack(">II", data[16:24])
+              assert (width, height) == (1920, 1080), (name, width, height)
+              print(name, width, height, len(data))
+          PY
+          git config user.name "Lunoriy"
+          git config user.email "297418407+Lunoriy@users.noreply.github.com"
+          git rm -r -q shots-upload
+          git rm -q .github/workflows/upload-boot-shots.yml
+          git add docs/images/latest/boot-menu.png docs/images/latest/boot-splash.png
+          git commit -q -m "Refresh boot screenshots at 1920x1080 [skip ci]"
+          for i in 1 2 3; do
+            git push origin HEAD:main && break
+            git pull --rebase -q origin main
+          done
