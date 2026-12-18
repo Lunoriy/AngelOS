@@ -1,19 +1,14 @@
-branch=gpu-composite
-base=fbe286c1a2f725d2c9e2e32567e99b38fffeee5e
+branch=final-ui-proof
+base=1e62cde8f16c207f602779e183be3458a366d118
 reapply=false
-Switched to a new branch 'integrate/gpu-composite'
+Switched to a new branch 'integrate/final-ui-proof'
 M	build/gates.txt
-branch 'integrate/gpu-composite' set up to track 'origin/main'.
+branch 'integrate/final-ui-proof' set up to track 'origin/main'.
 checkout code=0
-Auto-merging kernel/src/gfx/desktop.rs
-Auto-merging kernel/src/gfx/mod.rs
 Automatic merge went well; stopped before committing as requested
 merge code=0
 unmerged: 
 main.rs: no conflict
 commit code=0
-head is now d312392
-d312392 Merge branch 'gpu-composite' into main
-stage gates
-gate check=0 build=0 docs=0 smoke=0
-stage record
+head is now f754d80
+f754d80 Refresh the 1080p VirGL proof and wrap the boot log at words

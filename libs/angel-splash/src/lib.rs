@@ -296,11 +296,29 @@ fn commit_log_line(log: &mut Log, columns: usize) {
     let mut start = 0usize;
     let mut chunk = [0u8; LOG_LINE_BYTES];
     while start < log.current_len {
-        let end = (start + columns).min(log.current_len);
+        let limit = (start + columns).min(log.current_len);
+        let mut end = limit;
+        if limit < log.current_len {
+            // Break at the last space that fits so words stay whole.
+            let mut index = limit;
+            while index > start {
+                if log.current[index - 1] == b' ' {
+                    end = index - 1;
+                    break;
+                }
+                index -= 1;
+            }
+            if end == start {
+                end = limit;
+            }
+        }
         let len = end - start;
         chunk[..len].copy_from_slice(&log.current[start..end]);
         push_log_chunk(log, &chunk[..len]);
         start = end;
+        while start < log.current_len && log.current[start] == b' ' {
+            start += 1;
+        }
     }
     log.current_len = 0;
 }

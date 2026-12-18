@@ -157,3 +157,13 @@ The probe writes a screenshot and serial log under `build/`. The checked-in
 an active scanout after login. Pass
 `--fallback` to run the same probe with standard VGA and firmware scanout,
 or `--machine pc` to exercise the legacy PCI configuration ports.
+
+For the 1920×1080 VirGL compositor path, pass the mode and the clear flag:
+
+```sh
+python3 scripts/test-virtio-gpu.py --virgl --width 1920 --height 1080 \
+    --clear-shot --screenshot docs/images/latest/gpu-virgl-1920x1080.png
+```
+
+The [1920×1080 desktop capture](images/latest/gpu-virgl-1920x1080.png) shows
+the tiled shell at that mode.

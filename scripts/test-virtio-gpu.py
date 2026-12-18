@@ -17,7 +17,7 @@ from PIL import Image, ImageGrab
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / "build"
-PROMPT = "root@angelos:/root#"
+PROMPT = "root@angelos:~#"
 
 
 def wait_for(probe, description, seconds=60):
@@ -75,8 +75,8 @@ def run(args):
             drive = f"fat:rw:{esp}"
         monitor = work / "qmp"
         if args.virgl:
-            display = ["-display", "sdl,gl=on", "-vga", "none",
-                       "-device", "virtio-gpu-gl-pci"]
+            device = f"virtio-gpu-gl-pci,xres={args.width},yres={args.height}"
+            display = ["-display", "sdl,gl=on", "-vga", "none", "-device", device]
         elif args.fallback:
             display = ["-display", "none", "-vga", "std"]
         else:
@@ -162,6 +162,24 @@ def run(args):
                     after = re.search(cursor, report)
                     if not after or int(after[1]) <= int(before[1]):
                         raise RuntimeError("pointer movement did not update the cursor plane")
+                if args.panel_screenshot:
+                    hmp("mouse_move 10000 -10000")
+                    time.sleep(0.2)
+                    hmp(f"mouse_move -{args.width - 100} 17")
+                    time.sleep(0.3)
+                    hmp("mouse_button 1")
+                    time.sleep(0.1)
+                    hmp("mouse_button 0")
+                    time.sleep(0.6)
+                    with capture(monitor, work, args.virgl) as panel:
+                        panel.save(args.panel_screenshot, optimize=True)
+                    hmp("mouse_button 1")
+                    time.sleep(0.1)
+                    hmp("mouse_button 0")
+                    time.sleep(0.4)
+                if args.clear_shot:
+                    send("clear")
+                    time.sleep(0.4)
                 with capture(monitor, work, args.virgl) as image:
                     if mode is not None and image.size != mode:
                         raise RuntimeError(f"GPU reported {mode} but QEMU captured {image.size}")
@@ -185,6 +203,10 @@ def main():
     backends.add_argument("--fallback", action="store_true", help="boot with standard VGA and no virtio-gpu")
     backends.add_argument("--virgl", action="store_true", help="use virtio-gpu-gl-pci on a dedicated X11 display")
     parser.add_argument("--disk", type=Path, help="fresh GPT image from scripts/make-image.sh")
+    parser.add_argument("--width", type=int, default=1280, help="VirGL display width")
+    parser.add_argument("--height", type=int, default=800, help="VirGL display height")
+    parser.add_argument("--panel-screenshot", type=Path, help="also save the open quick settings dropdown")
+    parser.add_argument("--clear-shot", action="store_true", help="clear the terminal before the desktop capture")
     parser.add_argument("--screenshot", type=Path, default=BUILD / "gpu-desktop.png")
     run(parser.parse_args())
 
