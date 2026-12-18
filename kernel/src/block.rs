@@ -13,7 +13,7 @@
 //! may be used again.
 //!
 //! A CD-ROM is read only; `write` and `flush` refuse it with [`Error::ReadOnly`].
-//! A USB stick is read through xHCI (read only) or EHCI (writable).
+//! A USB stick uses xHCI or EHCI for sector reads, writes and flushes.
 
 use crate::sync::SpinLock;
 use crate::{ahci, ehci, nvme, xhci::usb_storage};
@@ -29,7 +29,7 @@ pub enum Device {
     Nvme,
     /// An ATAPI CD-ROM. Reads only.
     Cd,
-    /// A USB stick through xHCI (reads only, hotplug) or EHCI (writable).
+    /// A USB stick through xHCI or EHCI.
     Usb,
 }
 
@@ -76,7 +76,7 @@ fn usb_ready() -> bool {
 pub fn read_only(device: Device) -> bool {
     match device {
         Device::Cd => true,
-        Device::Usb => !ehci::available(),
+        Device::Usb => !ehci::available() && !usb_storage::present(),
         _ => false,
     }
 }
@@ -455,7 +455,11 @@ pub fn write(device: Device, lba: u64, input: &[u8; SECTOR_BYTES]) -> Result<(),
         Device::Ahci => bool_result(ahci::write_sector(lba, input)),
         Device::Nvme => nvme::write_block(lba, input).map_err(nvme_error),
         Device::Cd => Err(Error::Io),
-        Device::Usb => bool_result(ehci::write_sector(lba, input)),
+        Device::Usb => bool_result(if ehci::available() {
+            ehci::write_sector(lba, input)
+        } else {
+            usb_storage::write_sector(lba, input)
+        }),
     };
     if let Err(error) = result {
         // A failed device write must never make stale cache data authoritative.
@@ -489,7 +493,11 @@ pub fn flush(device: Device) -> Result<(), Error> {
         Device::Ahci => bool_result(ahci::flush_cache()),
         Device::Nvme => nvme::flush().map_err(nvme_error),
         Device::Cd => Err(Error::Io),
-        Device::Usb => bool_result(ehci::flush_cache()),
+        Device::Usb => bool_result(if ehci::available() {
+            ehci::flush_cache()
+        } else {
+            usb_storage::flush_cache()
+        }),
     };
     if let Err(error) = result {
         invalidate(device);
