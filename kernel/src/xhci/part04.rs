@@ -48,6 +48,7 @@ pub fn init() -> Info {
     // xHCI HCSPARAMS1: MaxSlots [7:0], MaxIntrs [15:8], MaxPorts [31:24].
     let ports = ((hcsparams1 >> 24) & 0xFF) as u8;
     let hcsparams2 = ctl.read32(base, HCSPARAMS2);
+    let hccparams1 = ctl.read32(base, HCCPARAMS1);
     let scratchpad = (hcsparams2 >> 16) & 0x1F | (((hcsparams2 >> 21) & 0x1F) << 5);
     let dboff_raw = ctl.read32(base, DBOFF);
     let rtsoff_raw = ctl.read32(base, RTSOFF);
@@ -107,6 +108,10 @@ pub fn init() -> Info {
         max_intrs,
         scratchpad
     );
+
+    if let Err(error) = take_ownership(ctl, hccparams1) {
+        return disable(ctl, "handoff failed", error);
+    }
 
     let status = match reset_controller(ctl) {
         Ok(status) => status,

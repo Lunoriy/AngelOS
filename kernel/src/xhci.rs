@@ -12,7 +12,7 @@
 //!   (protocol 2) gets one interrupt IN endpoint armed after the scan;
 //! * an interface with class 8, subclass 6, protocol 0x50 gets the bulk-only
 //!   transport: two bulk rings, one CBW/CSW page and one data page, all owned by
-//!   that device, and INQUIRY, READ CAPACITY(10) and READ(10) over it.
+//!   that device, and INQUIRY, READ CAPACITY(10), READ(10) and WRITE(10) over it.
 //!
 //! Every device owns its own context page, endpoint-0 ring, interrupt ring,
 //! report page, bulk rings and data pages, all indexed by the device index in
@@ -36,3 +36,4 @@ include!("xhci/part01.rs");
 include!("xhci/part02.rs");
 include!("xhci/part03.rs");
 include!("xhci/part04.rs");
+include!("xhci/legacy.rs");

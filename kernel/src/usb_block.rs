@@ -7,8 +7,8 @@
 //! [`Transport`] is the one seam. `xhci.rs` implements it on hardware and
 //! `tests/usb_storage.rs` implements it with a fake stick.
 //!
-//! Reading only. There is no write command in this file, so no caller can send
-//! one.
+//! Reads and writes use page-sized READ(10)/WRITE(10) commands. A flush sends
+//! SYNCHRONIZE CACHE(10) after writes.
 
 use super::usb_msc::{self, Command, Error};
 
@@ -18,11 +18,10 @@ pub const SECTOR_BYTES: usize = 512;
 
 /// The bytes-and-waits side of one stick, as the block layer sees it.
 pub trait Transport {
-    /// Run one SCSI command through the bulk-only transport. `out` is the data
-    /// stage buffer of an IN command and has the expected byte count as its
-    /// length; an OUT or no-data command gets an empty slice. The return value
-    /// is how many data bytes the device moved.
-    fn execute(&mut self, command: Command, out: &mut [u8]) -> Result<usize, Error>;
+    /// Run one SCSI command through the bulk-only transport. `data` receives
+    /// an IN stage or supplies an OUT stage. Its length covers the command's
+    /// declared transfer. The return value is the completed data byte count.
+    fn execute(&mut self, command: Command, data: &mut [u8]) -> Result<usize, Error>;
 
     /// Clear Feature(ENDPOINT_HALT) on both bulk endpoints and run the
     /// Bulk-Only Mass Storage Reset. Called after a stall.
@@ -153,7 +152,7 @@ pub fn read<T: Transport>(
         return Err(Error::Range);
     }
     let end = lba.checked_add(blocks as u64).ok_or(Error::Range)?;
-    if end > u32::MAX as u64 + 1 {
+    if end > geometry.sectors || end > u32::MAX as u64 + 1 {
         return Err(Error::Range);
     }
     let per_command = (usb_msc::MAX_TRANSFER_BYTES as u64 / block_bytes).max(1) as u32;
@@ -170,5 +169,52 @@ pub fn read<T: Transport>(
         }
         done += step;
     }
+    Ok(())
+}
+
+/// Write whole blocks in bounded WRITE(10) data stages. The caller keeps the
+/// mutable input until every CSW has been checked.
+pub fn write<T: Transport>(
+    transport: &mut T,
+    geometry: &Geometry,
+    lba: u64,
+    blocks: u32,
+    data: &mut [u8],
+) -> Result<(), Error> {
+    if blocks == 0 {
+        return Ok(());
+    }
+    let block_bytes = geometry.block_bytes as usize;
+    if block_bytes != SECTOR_BYTES
+        || (blocks as usize)
+            .checked_mul(block_bytes)
+            .is_none_or(|n| n > data.len())
+    {
+        return Err(Error::Range);
+    }
+    let end = lba.checked_add(blocks as u64).ok_or(Error::Range)?;
+    if end > geometry.sectors || end > u32::MAX as u64 + 1 {
+        return Err(Error::Range);
+    }
+    let per_command = (usb_msc::MAX_TRANSFER_BYTES as usize / block_bytes) as u32;
+    let mut done = 0u32;
+    while done < blocks {
+        let step = (blocks - done).min(per_command);
+        let command =
+            usb_msc::write_10((lba + done as u64) as u32, step as u16, geometry.block_bytes)?;
+        let offset = done as usize * block_bytes;
+        let length = step as usize * block_bytes;
+        let moved = run(transport, command, &mut data[offset..offset + length])?;
+        if moved != length {
+            return Err(short(length, moved));
+        }
+        done += step;
+    }
+    Ok(())
+}
+
+/// Ask the medium to commit completed writes.
+pub fn flush<T: Transport>(transport: &mut T) -> Result<(), Error> {
+    run(transport, usb_msc::synchronize_cache_10(), &mut [])?;
     Ok(())
 }
