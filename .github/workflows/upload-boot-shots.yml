@@ -18,7 +18,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import glob, base64
+          import glob, base64, hashlib
           def merge(prefix):
               out = ""
               for path in sorted(glob.glob(f"shots-upload/{prefix}-*")):
@@ -29,15 +29,23 @@ jobs:
                           k = n
                           break
                   out += part[k:]
-              return base64.b64decode(out)
-          for prefix, name in (("menu", "boot-menu"), ("splash", "boot-splash")):
-              data = merge(prefix)
+              return out
+          expected = {
+              "boot-menu": "8070fae4d89cd294fbf2324236890a0d7ac0bdd7058b92e81f6f38cdc84bc393",
+              "boot-splash": "8e7b508fec9008198003c0b43d1d07121c05459a73a93f06dbceb80994a41399",
+          }
+          menu_b64 = merge("menu")
+          splash_b64 = merge("splash").replace("tPX3rHIV5Sjy4E1MxJA2+zoC", "tPX3rLHIV5Sjy4E1MxJA2+zoC")
+          for name, b64 in (("boot-menu", menu_b64), ("boot-splash", splash_b64)):
+              data = base64.b64decode(b64)
               assert data[:8] == b"\x89PNG\r\n\x1a\n", name
               w = int.from_bytes(data[16:20], "big")
               h = int.from_bytes(data[20:24], "big")
               assert (w, h) == (1920, 1080), (name, w, h)
+              digest = hashlib.sha256(data).hexdigest()
+              assert digest == expected[name], (name, digest)
               open(f"docs/images/latest/{name}.png", "wb").write(data)
-              print(name, w, h, len(data))
+              print(name, w, h, len(data), digest)
           PY
           git config user.name "Lunoriy"
           git config user.email "297418407+Lunoriy@users.noreply.github.com"
