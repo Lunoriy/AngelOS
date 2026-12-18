@@ -23,10 +23,11 @@ const MAX_PIXELS: u64 = 16 * 1024 * 1024;
 /// screen black and reports the missing logo instead of inventing one.
 static RAW: &[u8] = include_bytes!("../../build/splash/angelos.rgba");
 
-/// Generated once by `scripts/gen-font.py`; the boot path only expands alpha
-/// cells, so there is no font engine in the kernel.
-static FONT: &[u8] = include_bytes!("../../assets/font/angel-13x15.fnt");
-const FONT_MAGIC: &[u8; 8] = b"ANGLFONT";
+/// Generated once by `scripts/gen-font-hd.py` (16 px anti-aliased Aileron mono);
+/// the boot path only expands alpha cells, so there is no font engine in the
+/// kernel.
+static FONT: &[u8] = include_bytes!("../../assets/font/angel-mono.fnt");
+const FONT_MAGIC: &[u8; 8] = b"ANGLADV1";
 const FONT_HEADER: usize = 12;
 const CONSOLE_MARGIN: u32 = 16;
 const BANNER_TOP: u32 = 8;
@@ -148,6 +149,8 @@ struct Console {
     text_top: u32,
     escape: u8,
     csi_param: u32,
+    word: [u8; 64],
+    word_len: u32,
 }
 
 impl Console {
@@ -163,6 +166,8 @@ impl Console {
             text_top: 0,
             escape: 0,
             csi_param: 0,
+            word: [0; 64],
+            word_len: 0,
         }
     }
 }
@@ -689,7 +694,9 @@ fn load_font() -> Option<Font> {
     if width == 0 || height == 0 || count == 0 {
         return None;
     }
-    let expected = FONT_HEADER as u64 + count as u64 * width as u64 * height as u64;
+    let advances = count as usize;
+    let table = FONT_HEADER + advances;
+    let expected = table as u64 + count as u64 * width as u64 * height as u64;
     if FONT.len() as u64 != expected {
         return None;
     }
@@ -698,7 +705,7 @@ fn load_font() -> Option<Font> {
         height,
         first,
         count,
-        pixels: &FONT[FONT_HEADER..],
+        pixels: &FONT[table..],
     })
 }
 
@@ -882,6 +889,8 @@ fn console_init(screen: &Screen, banner_bottom: u32) {
         text_top,
         escape: 0,
         csi_param: 0,
+        word: [0; 64],
+        word_len: 0,
     };
     // SAFETY: single-threaded boot phase; serial output is mirrored from here.
     unsafe {
@@ -906,6 +915,7 @@ pub fn console_byte(byte: u8) {
         return;
     }
     if console.escape == 1 {
+        console.word_len = 0;
         if byte == b'[' {
             console.escape = 2;
             console.csi_param = 0;
@@ -930,15 +940,18 @@ pub fn console_byte(byte: u8) {
                 b'J' if console.csi_param == 2 => {
                     console.x = 0;
                     console.row = 0;
+                    console.word_len = 0;
                     clear_console_area(console.text_top);
                 }
                 b'H' => {
                     console.x = 0;
                     console.row = 0;
+                    console.word_len = 0;
                 }
                 b'K' => {
                     clear_console_row(console, console.row);
                     console.x = 0;
+                    console.word_len = 0;
                 }
                 _ => {}
             }
@@ -953,10 +966,17 @@ pub fn console_byte(byte: u8) {
         return;
     }
     match byte {
-        0x1B => console.escape = 1,
-        b'\r' => console.x = 0,
+        0x1B => {
+            console.escape = 1;
+            console.word_len = 0;
+        }
+        b'\r' => {
+            console.x = 0;
+            console.word_len = 0;
+        }
         b'\n' => {
             console.x = 0;
+            console.word_len = 0;
             if console.row + 1 >= console.rows {
                 scroll_console(console);
             } else {
@@ -964,6 +984,7 @@ pub fn console_byte(byte: u8) {
             }
         }
         0x08 | 0x7F => {
+            console.word_len = 0;
             if console.x > 0 {
                 console.x -= 1;
                 clear_console_cell(console, console.x, console.row);
@@ -972,16 +993,19 @@ pub fn console_byte(byte: u8) {
         0x0C => {
             console.x = 0;
             console.row = 0;
+            console.word_len = 0;
             clear_console_area(console.text_top);
         }
         b'\t' => {
+            console.word_len = 0;
             let target = (console.x + 4) & !3;
             while console.x < target && console.x < console.cols {
                 draw_glyph(console, console.x, console.row, b' ');
                 console.x += 1;
             }
         }
-        0x20..=0x7E => {
+        0x20 => {
+            console.word_len = 0;
             if console.x >= console.cols {
                 console.x = 0;
                 if console.row + 1 >= console.rows {
@@ -992,6 +1016,49 @@ pub fn console_byte(byte: u8) {
             }
             draw_glyph(console, console.x, console.row, byte);
             console.x += 1;
+        }
+        0x21..=0x7E => {
+            if console.x >= console.cols {
+                let word_len = console.word_len;
+                if word_len > 0 && word_len < console.cols {
+                    // Move the unfinished word to the next row so words stay whole.
+                    if console.row + 1 >= console.rows {
+                        scroll_console(console);
+                    } else {
+                        console.row += 1;
+                    }
+                    let old_row = console.row.saturating_sub(1);
+                    let mut col = console.cols - word_len;
+                    while col < console.cols {
+                        clear_console_cell(console, col, old_row);
+                        col += 1;
+                    }
+                    console.x = 0;
+                    let mut index = 0u32;
+                    while index < word_len {
+                        let ch = console.word[index as usize];
+                        draw_glyph(console, console.x, console.row, ch);
+                        console.x += 1;
+                        index += 1;
+                    }
+                } else {
+                    console.x = 0;
+                    console.word_len = 0;
+                    if console.row + 1 >= console.rows {
+                        scroll_console(console);
+                    } else {
+                        console.row += 1;
+                    }
+                }
+            }
+            draw_glyph(console, console.x, console.row, byte);
+            console.x += 1;
+            if (console.word_len as usize) < console.word.len() {
+                console.word[console.word_len as usize] = byte;
+                console.word_len += 1;
+            } else {
+                console.word_len = 0;
+            }
         }
         _ => {}
     }
@@ -1288,4 +1355,3 @@ pub fn self_test() -> (usize, usize) {
 
     (checks, failures)
 }
-
