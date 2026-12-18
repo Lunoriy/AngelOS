@@ -905,6 +905,9 @@ impl Controller {
         if command.data_bytes > usb_msc::MAX_TRANSFER_BYTES {
             return Err(usb_msc::Error::Range);
         }
+        if command.data_bytes > 0 && out.len() < command.data_bytes as usize {
+            return Err(usb_msc::Error::Range);
+        }
         let lun = self.msc_lun[device.min(MAX_DEVICES - 1)];
         let tag = self.msc_tag[device.min(MAX_DEVICES - 1)].wrapping_add(1).max(1);
         self.msc_tag[device.min(MAX_DEVICES - 1)] = tag;
@@ -937,6 +940,15 @@ impl Controller {
 
         if command.data_bytes > 0 {
             let data = device_page(ptr::addr_of_mut!(MSC_DATA), device);
+            if !command.in_data {
+                // The OUT payload must be in the device's DMA page before the
+                // transfer TRB and doorbell make it visible to the controller.
+                unsafe {
+                    for (index, byte) in out[..command.data_bytes as usize].iter().enumerate() {
+                        ptr::write_volatile((data + index as u64) as *mut u8, *byte);
+                    }
+                }
+            }
             let link = self.msc_bulk(
                 device,
                 command.in_data,
