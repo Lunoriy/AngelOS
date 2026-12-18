@@ -466,11 +466,13 @@ fn r8169_rx_descriptor_post_and_parse() {
     let opts1 = u32::from_le_bytes([desc[0], desc[1], desc[2], desc[3]]);
     assert_eq!(opts1, core::DESC_OWN | core::RX_OWNER_LENGTH | core::DESC_RING_END);
 
-    // NIC writes back length including the 4-byte FCS and clears DescOwn.
+    // NIC writes back length including the 4-byte FCS, sets the first/last
+    // fragment bits and clears DescOwn.
     let write_rx = |desc: &mut [u8; 16], opts1: u32| {
         desc[0..4].copy_from_slice(&opts1.to_le_bytes());
     };
-    write_rx(&mut desc, 64);
+    let frame = core::DESC_FIRST_FRAG | core::DESC_LAST_FRAG;
+    write_rx(&mut desc, frame | 64);
     assert_eq!(
         core::parse_rx_descriptor(&desc),
         Some(core::RxOutcome {
@@ -478,7 +480,7 @@ fn r8169_rx_descriptor_post_and_parse() {
             length: 60
         })
     );
-    write_rx(&mut desc, 1518);
+    write_rx(&mut desc, frame | 1518);
     assert_eq!(
         core::parse_rx_descriptor(&desc),
         Some(core::RxOutcome {
@@ -488,7 +490,7 @@ fn r8169_rx_descriptor_post_and_parse() {
     );
     // Error summary, CRC, runt and watchdog bits make the frame unusable.
     for error in [core::RX_RES, core::RX_CRC, core::RX_RUNT, core::RX_RWT] {
-        write_rx(&mut desc, 64 | error);
+        write_rx(&mut desc, frame | 64 | error);
         assert_eq!(
             core::parse_rx_descriptor(&desc),
             Some(core::RxOutcome {
@@ -498,9 +500,12 @@ fn r8169_rx_descriptor_post_and_parse() {
         );
     }
     // Length only covering the FCS, and a frame above the maximum.
-    write_rx(&mut desc, 4);
+    write_rx(&mut desc, frame | 4);
     assert!(!core::parse_rx_descriptor(&desc).unwrap().usable);
-    write_rx(&mut desc, 1519);
+    write_rx(&mut desc, frame | 1519);
+    assert!(!core::parse_rx_descriptor(&desc).unwrap().usable);
+    // A released descriptor without both fragment bits is unusable.
+    write_rx(&mut desc, 64);
     assert!(!core::parse_rx_descriptor(&desc).unwrap().usable);
 }
 

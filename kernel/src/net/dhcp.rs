@@ -574,7 +574,14 @@ fn send_step(engine: &mut Engine, step: Step, now: u64) {
     let budget = engine
         .exchange_started_ms
         .saturating_add(angeldhcp::TOTAL_TIMEOUT_MS);
-    engine.deadline_ms = now.saturating_add(timeout).min(budget);
+    let deadline = now.saturating_add(timeout);
+    // A reply that was polled late still advances the exchange: give the
+    // next step its own timeout instead of a deadline already in the past.
+    engine.deadline_ms = if now < budget {
+        deadline.min(budget)
+    } else {
+        deadline
+    };
     match step {
         Step::SendRenew { .. } => match transmit_renew(&step) {
             UdpSend::Sent => {
@@ -642,6 +649,7 @@ pub fn tick(now: u64) {
     let mut message = [0u8; MESSAGE_MAX];
     let maybe_len = take_message(&mut message);
     let mut engine = ENGINE.lock();
+    let mut advanced = false;
     if let Some(len) = maybe_len {
         if engine.mode != Mode::Idle {
             let step = match engine.client.as_mut() {
@@ -653,6 +661,7 @@ pub fn tick(now: u64) {
             } else {
                 engine.received += 1;
                 handle_step(&mut engine, step, now);
+                advanced = true;
             }
         } else {
             engine.ignored += 1;
@@ -673,7 +682,7 @@ pub fn tick(now: u64) {
             }
         }
     }
-    if engine.mode != Mode::Idle && now >= engine.deadline_ms {
+    if engine.mode != Mode::Idle && !advanced && now >= engine.deadline_ms {
         engine.pending = None;
         let budget = engine
             .exchange_started_ms
