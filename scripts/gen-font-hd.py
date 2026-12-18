@@ -41,9 +41,10 @@ FIRST = 32
 COUNT = 95
 
 SPECS = [
-    ("angel-ui.fnt", 16, 21, False),
-    ("angel-mono.fnt", 14, 20, True),
-    ("angel-display.fnt", 56, 72, False),
+    ("angel-ui.fnt", 18, 24, False),
+    ("angel-mono.fnt", 16, 22, True),
+    ("angel-display.fnt", 72, 92, False),
+    ("angel-display-compact.fnt", 44, 56, False),
 ]
 
 
