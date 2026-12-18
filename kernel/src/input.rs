@@ -36,6 +36,13 @@ static mut PENDING_INDEX: usize = 0;
 static mut PENDING_LEN: usize = 0;
 /// A byte a panel read but does not own. Returned before any device byte.
 static mut UNREAD: i16 = -1;
+/// Bytes read from the console while a foreground job was running. They were
+/// not control characters, so they wait here for the program's next read.
+const STASH_CAP: usize = 128;
+static mut STASH: [(u8, bool, bool, bool, bool); STASH_CAP] =
+    [(0, false, false, false, false); STASH_CAP];
+static mut STASH_HEAD: usize = 0;
+static mut STASH_LEN: usize = 0;
 /// True when the byte returned by `try_read` came from the serial UART. The
 /// desktop still delivers serial bytes to the shell when the active output has
 /// no focused window; a keyboard byte stays with the visible app.
@@ -329,7 +336,32 @@ pub fn try_read() -> Option<u8> {
     read_event(false).map(|e| e.0)
 }
 
-pub fn read_event(browser: bool) -> Option<(u8, bool, bool, bool)> {
+fn stash_event(byte: u8, shift: bool, ctrl: bool, alt: bool, serial: bool) {
+    // SAFETY: only the boot/shell thread calls the input driver.
+    unsafe {
+        if STASH_LEN < STASH_CAP {
+            let tail = (STASH_HEAD + STASH_LEN) % STASH_CAP;
+            STASH[tail] = (byte, shift, ctrl, alt, serial);
+            STASH_LEN += 1;
+        }
+    }
+}
+
+fn pop_stashed_event() -> Option<(u8, bool, bool, bool, bool)> {
+    // SAFETY: only the boot/shell thread calls the input driver.
+    unsafe {
+        if STASH_LEN == 0 {
+            return None;
+        }
+        let entry = STASH[STASH_HEAD];
+        STASH_HEAD = (STASH_HEAD + 1) % STASH_CAP;
+        STASH_LEN -= 1;
+        Some(entry)
+    }
+}
+
+/// One unfiltered console event from any source.
+fn read_raw_event(browser: bool) -> Option<(u8, bool, bool, bool)> {
     crate::browser::worker::reap_detached();
     // SAFETY: only the shell thread writes this flag.
     unsafe { FROM_SERIAL = false; }
@@ -351,6 +383,38 @@ pub fn read_event(browser: bool) -> Option<(u8, bool, bool, bool)> {
         crate::xhci::try_event().or_else(|| poll_keyboard(browser).map(ps2))
     } else {
         poll_keyboard(browser).map(ps2).or_else(crate::xhci::try_event)
+    }
+}
+
+/// Non-blocking read. Terminal control characters go to the foreground process
+/// group as signals and are not returned.
+pub fn read_event(browser: bool) -> Option<(u8, bool, bool, bool)> {
+    if let Some((byte, shift, ctrl, alt, serial)) = pop_stashed_event() {
+        // SAFETY: only the shell thread writes this flag.
+        unsafe { FROM_SERIAL = serial; }
+        return Some((byte, shift, ctrl, alt));
+    }
+    let (byte, shift, ctrl, alt) = read_raw_event(browser)?;
+    match crate::jobctl::filter_byte(byte) {
+        Some(byte) => Some((byte, shift, ctrl, alt)),
+        None => None,
+    }
+}
+
+/// Called by the shell while it waits for a foreground job. Control characters
+/// become signals for the foreground group; ordinary bytes are kept for the
+/// program's next read so no typed input is lost.
+pub fn pump_terminal() {
+    loop {
+        let Some((byte, shift, ctrl, alt)) = read_raw_event(false) else {
+            return;
+        };
+        // SAFETY: only the shell thread writes this flag.
+        let serial = unsafe { FROM_SERIAL };
+        match crate::jobctl::filter_byte(byte) {
+            Some(byte) => stash_event(byte, shift, ctrl, alt, serial),
+            None => return,
+        }
     }
 }
 

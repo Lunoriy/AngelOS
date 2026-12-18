@@ -489,10 +489,16 @@ impl linux_syscall::Services for LinuxServices {
         let Some(buffer) = copy_user_bytes_mut(self.root, address, length) else {
             return Err(linux_syscall::EFAULT);
         };
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        if !crate::jobctl::terminal_read_allowed_for(self.index) {
+            return Err(linux_syscall::EAGAIN);
+        }
         let mut count = 0usize;
         paging::user_access_begin();
         while count < buffer.len() {
-            match serial::try_read() {
+            match crate::input::try_read() {
                 Some(byte) => {
                     buffer[count] = byte;
                     count += 1;

@@ -517,11 +517,20 @@ static int signal_default(const char *role, i64 signal) {
     return result == child && (status & 0x7f) == signal;
 }
 
+static int wait_stopped(i64 child, int expected_signal) {
+    int status = 0;
+    i64 result = user_wait4(child, &status, WUNTRACED, 0);
+    return result == child && status == ((expected_signal << 8) | 0x7f);
+}
+
 static int test_signals_default(void) {
     if (!signal_default("sleep_loop", SIGTERM)) {
         return 0;
     }
     if (!signal_default("sleep_loop", SIGINT)) {
+        return 0;
+    }
+    if (!signal_default("sleep_loop", SIGQUIT)) {
         return 0;
     }
     if (!signal_default("sleep_loop", SIGKILL)) {
@@ -549,7 +558,17 @@ static int test_signals_default(void) {
     if (user_kill(child, SIGSTOP) != 0) {
         return 0;
     }
-    user_sleep(150);
+    if (!wait_stopped(child, SIGSTOP)) {
+        user_kill(child, SIGKILL);
+        wait_pid_retry(child, &status, 2000);
+        return 0;
+    }
+    int stop_status = -1;
+    if (user_wait4(child, &stop_status, WUNTRACED | WNOHANG, 0) != 0) {
+        user_kill(child, SIGKILL);
+        wait_pid_retry(child, &status, 2000);
+        return 0;
+    }
     /* Process state 4 is stopped; state 3 is not-responding. */
     if (process_state(child) != 4) {
         user_kill(child, SIGKILL);
@@ -565,6 +584,21 @@ static int test_signals_default(void) {
         wait_pid_retry(child, &status, 2000);
         return 0;
     }
+    user_kill(child, SIGTSTP);
+    if (!wait_stopped(child, SIGTSTP)) {
+        user_kill(child, SIGKILL);
+        wait_pid_retry(child, &status, 2000);
+        return 0;
+    }
+    user_kill(child, SIGCONT);
+    user_kill(child, SIGTTIN);
+    if (!wait_stopped(child, SIGTTIN)) {
+        user_kill(child, SIGKILL);
+        wait_pid_retry(child, &status, 2000);
+        return 0;
+    }
+    user_kill(child, SIGCONT);
+    user_sleep(100);
     user_kill(child, SIGTERM);
     result = wait_pid_retry(child, &status, 4000);
     if (result != child || (status & 0x7f) != SIGTERM) {

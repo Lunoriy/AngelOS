@@ -234,10 +234,16 @@ impl Shell {
         self.draft_len = 0;
 
         loop {
-            #[cfg(feature = "desktop-pet")]
-            let byte = input::read_byte_with_idle(crate::gfx::desktop_pet::tick);
-            #[cfg(not(feature = "desktop-pet"))]
-            let byte = input::read_byte();
+            let byte = {
+                let mut idle_work = || {
+                    #[cfg(feature = "desktop-pet")]
+                    crate::gfx::desktop_pet::tick();
+                    if background_tick(true) {
+                        redraw(len);
+                    }
+                };
+                input::read_byte_with_idle(&mut idle_work)
+            };
             if utf8.is_pending() || byte >= 0x80 {
                 if let Some(ch) = utf8.feed(byte) {
                     if !ch.is_control() && push_line_char(&mut len, ch) {

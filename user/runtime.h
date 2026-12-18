@@ -76,11 +76,15 @@ struct angel_stat {
 #define SYS_THREAD_LIST 27
 
 #define SIGINT 2
+#define SIGQUIT 3
 #define SIGKILL 9
 #define SIGTERM 15
 #define SIGCHLD 17
 #define SIGCONT 18
 #define SIGSTOP 19
+#define SIGTSTP 20
+#define SIGTTIN 21
+#define WUNTRACED 2
 #define EPIPE (-32)
 
 #define PROT_READ 1

@@ -56,8 +56,15 @@ pub const STOPPED: u8 = 4;
 pub struct Process {
     pub pid: u32,
     pub parent: u32,
+    /// Process group id. A program started by the kernel shell starts its own
+    /// group with its pid; children inherit the parent's group.
+    pub pgid: AtomicU32,
     pub state: AtomicU8,
     pub exit_code: AtomicI32,
+    /// Signal that stopped the process, and whether a WUNTRACED waiter has
+    /// already consumed that stop event.
+    pub stop_signal: AtomicU32,
+    pub stop_reported: AtomicBool,
     /// Set by the parent through SYS_KILL; the child exits at its next
     /// syscall boundary (or as soon as its sleep is interrupted).
     pub kill: AtomicBool,
@@ -99,8 +106,11 @@ impl Process {
         Self {
             pid: 0,
             parent: 0,
+            pgid: AtomicU32::new(0),
             state: AtomicU8::new(FREE),
             exit_code: AtomicI32::new(0),
+            stop_signal: AtomicU32::new(0),
+            stop_reported: AtomicBool::new(false),
             kill: AtomicBool::new(false),
             term_signal: AtomicU32::new(0),
             pending: AtomicU64::new(0),
@@ -137,6 +147,18 @@ impl Process {
 
 static PROCESSES: [Process; MAX_PROCESSES] = [const { Process::empty() }; MAX_PROCESSES];
 static WAIT_LOCK: SpinLock<()> = SpinLock::new(());
+
+/// Process group that currently owns the terminal. The kernel shell uses its
+/// own group, so terminal signals and SIGTTIN never target the shell.
+static FOREGROUND_PGID: AtomicU32 = AtomicU32::new(crate::jobctl::SHELL_PGID);
+
+pub fn foreground_pgid() -> u32 {
+    FOREGROUND_PGID.load(Ordering::Acquire)
+}
+
+pub fn set_foreground_pgid(pgid: u32) {
+    FOREGROUND_PGID.store(pgid, Ordering::Release);
+}
 
 /// One open VFS file or directory behind a Linux descriptor.
 struct OpenFile {
@@ -254,13 +276,28 @@ pub fn allocate_credentials(
             .compare_exchange(FREE, RUNNING, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
+            let pid = (index + 1) as u32;
+            let parent_pgid = if parent != 0 {
+                index_for_pid(parent)
+                    .map(|parent_index| PROCESSES[parent_index].pgid.load(Ordering::Acquire))
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let pgid = crate::jobctl::child_pgid(
+                (parent_pgid != 0).then_some(parent_pgid),
+                pid,
+            );
             // SAFETY: this slot is exclusively reserved by the CAS above. The
             // process table is static; the fields are atomics or write-once
             // plain integers before publication to a thread.
             unsafe {
                 let slot = process as *const Process as *mut Process;
-                (*slot).pid = (index + 1) as u32;
+                (*slot).pid = pid;
                 (*slot).parent = parent;
+                (*slot).pgid.store(pgid, Ordering::Release);
+                (*slot).stop_signal.store(0, Ordering::Release);
+                (*slot).stop_reported.store(false, Ordering::Release);
                 (*slot).exit_code.store(0, Ordering::Release);
                 (*slot).kill.store(false, Ordering::Release);
                 (*slot).term_signal.store(0, Ordering::Release);
@@ -1614,6 +1651,76 @@ pub fn state(index: usize) -> u8 {
     }
 }
 
+pub fn pgid(index: usize) -> u32 {
+    if index >= MAX_PROCESSES {
+        0
+    } else {
+        PROCESSES[index].pgid.load(Ordering::Acquire)
+    }
+}
+
+/// Move a process into a process group. Group 0 is the kernel shell and is not
+/// a valid target for a process.
+pub fn set_pgid(index: usize, pgid: u32) -> bool {
+    if index >= MAX_PROCESSES || pgid == 0 || PROCESSES[index].state.load(Ordering::Acquire) == FREE {
+        return false;
+    }
+    PROCESSES[index].pgid.store(pgid, Ordering::Release);
+    true
+}
+
+/// Record a stop signal and move a running process to STOPPED. Serialised with
+/// wait4 through WAIT_LOCK so a waiter cannot miss the stop event. Returns the
+/// parent pid for the notification after the signal lock is released.
+pub fn mark_stopped(index: usize, signal: u32) -> u32 {
+    if index >= MAX_PROCESSES {
+        return 0;
+    }
+    let flags = interrupts::irq_save();
+    let guard = WAIT_LOCK.lock();
+    let process = &PROCESSES[index];
+    let parent = process.parent;
+    if process.state.load(Ordering::Acquire) == RUNNING {
+        process.stop_signal.store(signal, Ordering::Release);
+        process.stop_reported.store(false, Ordering::Release);
+        process.state.store(STOPPED, Ordering::Release);
+    }
+    drop(guard);
+    interrupts::irq_restore(flags);
+    parent
+}
+
+pub fn stop_signal(index: usize) -> u32 {
+    if index >= MAX_PROCESSES {
+        0
+    } else {
+        PROCESSES[index].stop_signal.load(Ordering::Acquire)
+    }
+}
+
+/// Claim the pending stop event for a WUNTRACED waiter. Returns true when a
+/// previous waiter already consumed it.
+pub fn take_stop_report(index: usize) -> bool {
+    if index >= MAX_PROCESSES {
+        return true;
+    }
+    PROCESSES[index].stop_reported.swap(true, Ordering::AcqRel)
+}
+
+/// Continue a stopped process. Returns true when it was stopped.
+pub fn continue_process(index: usize) -> bool {
+    if index >= MAX_PROCESSES {
+        return false;
+    }
+    let process = &PROCESSES[index];
+    if process.state.load(Ordering::Acquire) == STOPPED {
+        process.state.store(RUNNING, Ordering::Release);
+        true
+    } else {
+        false
+    }
+}
+
 pub fn exit_code(index: usize) -> i32 {
     if index >= MAX_PROCESSES {
         -1
@@ -1790,10 +1897,11 @@ pub fn wait(parent_pid: u32, child_pid: u32) -> i32 {
 
 /// `wait4(2)` for a ring-3 parent. Returns `(pid, wstatus)` on success, `(0, 0)`
 /// for WNOHANG with a running child, or a negative errno in the first tuple
-/// field. The status uses the Linux encoding: exit code in bits 8..15, or the
-/// terminating signal in bits 0..6.
+/// field. The status uses the Linux encoding: exit code in bits 8..15, the
+/// terminating signal in bits 0..6, or a stopped event with the stop signal
+/// in bits 8..15 and 0x7f in the low byte when WUNTRACED is set.
 pub fn wait4_call(parent_pid: u32, child_pid: i64, options: u64) -> (i64, u32) {
-    if options & !1 != 0 || child_pid < -1 {
+    if !crate::jobctl::wait_options_valid(options) || child_pid < -1 {
         return (-22, 0);
     }
     loop {
@@ -1812,14 +1920,27 @@ pub fn wait4_call(parent_pid: u32, child_pid: i64, options: u64) -> (i64, u32) {
             drop(guard);
             interrupts::irq_restore(flags);
             release(index);
-            let status = if signal != 0 {
-                signal & 0x7f
-            } else {
-                ((code as u32) & 0xff) << 8
-            };
-            return (pid as i64, status);
+            return (
+                pid as i64,
+                crate::jobctl::wait_status_exited(code, signal),
+            );
         }
-        if options & 1 != 0 {
+        if crate::jobctl::should_report_stop(
+            current == STOPPED,
+            options & crate::jobctl::WUNTRACED != 0,
+            false,
+        ) && !take_stop_report(index)
+        {
+            let pid = PROCESSES[index].pid;
+            let signal = stop_signal(index);
+            drop(guard);
+            interrupts::irq_restore(flags);
+            return (
+                pid as i64,
+                crate::jobctl::wait_status_stopped(signal),
+            );
+        }
+        if options & crate::jobctl::WNOHANG != 0 {
             drop(guard);
             interrupts::irq_restore(flags);
             return (0, 0);
@@ -1833,6 +1954,26 @@ pub fn wait4_call(parent_pid: u32, child_pid: i64, options: u64) -> (i64, u32) {
         drop(guard);
         interrupts::irq_restore(flags);
         crate::sched::wait_blocked();
+    }
+}
+
+/// Wait used by the kernel shell: poll a direct child with WNOHANG from the
+/// shell thread and idle between checks. There is no timeout. Returns the same
+/// `(pid, wstatus)` pair as `wait4_call`; options may include WUNTRACED so a
+/// stopped child comes back instead of waiting for an exit.
+pub fn wait_job_status(child_pid: u32, options: u64) -> (i64, u32) {
+    if child_pid == 0 {
+        return (-22, 0);
+    }
+    loop {
+        let (pid, status) = wait4_call(0, child_pid as i64, options | crate::jobctl::WNOHANG);
+        if pid != 0 {
+            return (pid, status);
+        }
+        // Route typed control characters to the foreground job even when that
+        // job is not reading the console itself.
+        crate::input::pump_terminal();
+        interrupts::idle();
     }
 }
 

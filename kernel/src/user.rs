@@ -416,9 +416,54 @@ fn spawn_as_priority_affinity(
 ) -> Option<u32> {
     let bytes = image(name)?;
     spawn_bytes_priority_affinity(
-        bytes, name, parent_pid, cpu, uid, gid, argv, envp, priority, pinned, false, false,
+        bytes, name, parent_pid, cpu, uid, gid, argv, envp, priority, pinned, false, false, false,
     )
     .ok()
+}
+
+fn spawn_job_cpu(
+    name: &str,
+    cpu: usize,
+    uid: u32,
+    gid: u32,
+    argv: &[&[u8]],
+    envp: &[&[u8]],
+    priority: u8,
+    pinned: bool,
+    foreground: bool,
+) -> Option<u32> {
+    let bytes = image(name)?;
+    let creds = crate::permissions::Credentials::from_uid_gid(uid, gid)
+        .with_umask(crate::users::shell_umask());
+    spawn_bytes_credentials_affinity(
+        bytes,
+        name,
+        0,
+        cpu,
+        creds,
+        argv,
+        envp,
+        priority,
+        pinned,
+        false,
+        false,
+        foreground,
+    )
+    .ok()
+}
+
+/// Spawn an embedded image as a shell job. Every shell job starts its own
+/// process group (equal to its pid); with `foreground` the group becomes the
+/// terminal foreground group before the new thread can run.
+pub fn spawn_job_as(
+    name: &str,
+    uid: u32,
+    gid: u32,
+    argv: &[&[u8]],
+    envp: &[&[u8]],
+    foreground: bool,
+) -> Option<u32> {
+    spawn_job_cpu(name, smp::current_index(), uid, gid, argv, envp, 0, true, foreground)
 }
 
 /// Spawn an embedded image with inherited credentials, groups and umask.
@@ -432,7 +477,7 @@ pub fn spawn_with_credentials(
 ) -> Option<u32> {
     let bytes = image(name)?;
     spawn_bytes_credentials_affinity(
-        bytes, name, parent_pid, cpu, creds, argv, envp, 0, true, false, false,
+        bytes, name, parent_pid, cpu, creds, argv, envp, 0, true, false, false, false,
     )
     .ok()
 }
@@ -440,7 +485,7 @@ pub fn spawn_with_credentials(
 pub(crate) fn spawn_renderer() -> Option<usize> {
     let pid = spawn_bytes_priority_affinity(
         crate::browser::worker::IMAGE, "browser", 0, smp::current_index(),
-        65534, 65534, &[], &[], 1, true, false, false,
+        65534, 65534, &[], &[], 1, true, false, false, false,
     ).ok()?;
     process::index_for_pid(pid)
 }
@@ -458,6 +503,7 @@ fn spawn_bytes_priority_affinity(
     pinned: bool,
     osabi_none_linux_marker: bool,
     require_linux: bool,
+    foreground: bool,
 ) -> Result<u32, SpawnError> {
     let creds = crate::permissions::Credentials::from_uid_gid(uid, gid)
         .with_umask(crate::users::shell_umask());
@@ -473,6 +519,7 @@ fn spawn_bytes_priority_affinity(
         pinned,
         osabi_none_linux_marker,
         require_linux,
+        foreground,
     )
 }
 
@@ -488,6 +535,7 @@ fn spawn_bytes_credentials_affinity(
     pinned: bool,
     osabi_none_linux_marker: bool,
     require_linux: bool,
+    foreground: bool,
 ) -> Result<u32, SpawnError> {
     // Validate before allocating the process root so malformed input cannot
     // even create an address space.
@@ -528,6 +576,11 @@ fn spawn_bytes_credentials_affinity(
     }
     process::set_linux_abi(index, abi.is_linux());
     let pid = process::pid(index);
+    if foreground {
+        // Set the foreground group before the thread is queued, so an early
+        // terminal read cannot see a stale shell group and stop itself.
+        process::set_foreground_pgid(process::pgid(index));
+    }
     let Some(_sched_id) = sched::spawn_user_affinity(
         cpu,
         priority,
@@ -540,6 +593,9 @@ fn spawn_bytes_credentials_affinity(
     ) else {
         if renderer { crate::browser::worker::release(index); }
         process::release(index);
+        if foreground {
+            process::set_foreground_pgid(crate::jobctl::SHELL_PGID);
+        }
         return Err(SpawnError::Scheduler);
     };
     // The kernel thread id of the leader is its process id.
@@ -547,13 +603,20 @@ fn spawn_bytes_credentials_affinity(
     Ok(pid)
 }
 
+/// Wait for a shell child and give the terminal back to the shell group.
+fn wait_shell_child(pid: u32) -> i32 {
+    let code = process::wait(0, pid);
+    process::set_foreground_pgid(crate::jobctl::SHELL_PGID);
+    code
+}
+
 /// Shell-side synchronous execution: spawn, wait for the child, return status.
 pub fn run_on(name: &str, cpu: usize) -> bool {
-    let Some(pid) = spawn_on(name, 0, cpu) else {
+    let Some(pid) = spawn_job_cpu(name, cpu, 0, 0, &[], &[], 0, true, true) else {
         crate::kprintln!("  user        '{}' rejected on cpu {}", name, cpu);
         return false;
     };
-    let code = process::wait(0, pid);
+    let code = wait_shell_child(pid);
     if code == 0 {
         true
     } else {
@@ -573,11 +636,11 @@ pub fn run_with_args_as(
     argv: &[&[u8]],
     envp: &[&[u8]],
 ) -> bool {
-    let Some(pid) = spawn_as(name, 0, smp::current_index(), uid, gid, argv, envp) else {
+    let Some(pid) = spawn_job_as(name, uid, gid, argv, envp, true) else {
         crate::kprintln!("  user        '{}' rejected (unknown name, malformed ELF or out of memory)", name);
         return false;
     };
-    let code = process::wait(0, pid);
+    let code = wait_shell_child(pid);
     if code == 0 {
         true
     } else {
@@ -590,32 +653,32 @@ pub fn run(name: &str) -> bool {
     run_as(name, 0, 0)
 }
 
-/// Run an ELF image stored in the VFS, such as an installed package program.
-/// The bytes are read with the caller's credentials and then pass through the
-/// same validation and loader path as the embedded images.
-pub fn run_file_as(
+/// Spawn an ELF image stored in the VFS, such as an installed package program,
+/// as a shell job. The bytes are read with the caller's credentials and then
+/// pass through the same validation and loader path as the embedded images.
+pub fn spawn_file_job(
     path: &str,
     name: &str,
     uid: u32,
     gid: u32,
     argv: &[&[u8]],
     envp: &[&[u8]],
-) -> bool {
+    foreground: bool,
+) -> Result<u32, alloc::string::String> {
     let creds = crate::permissions::Credentials::from_uid_gid(uid, gid)
         .with_umask(crate::users::shell_umask());
     let bytes = match crate::vfs::execute_file_as(path, creds) {
         Ok(bytes) => bytes,
         Err(error) => {
-            crate::kprintln!(
+            return Err(alloc::format!(
                 "  user        '{}' cannot be loaded from {}: {}",
                 name,
                 path,
                 error.message
-            );
-            return false;
+            ));
         }
     };
-    let pid = match spawn_bytes_credentials_affinity(
+    spawn_bytes_credentials_affinity(
         &bytes,
         name,
         0,
@@ -627,14 +690,31 @@ pub fn run_file_as(
         true,
         false,
         false,
-    ) {
+        foreground,
+    )
+    .map_err(|error| {
+        alloc::format!("  user        '{}' rejected: {}", name, error.as_str())
+    })
+}
+
+/// Run an ELF image stored in the VFS in the foreground and keep the old
+/// `[user] name PASS/FAIL` line.
+pub fn run_file_as(
+    path: &str,
+    name: &str,
+    uid: u32,
+    gid: u32,
+    argv: &[&[u8]],
+    envp: &[&[u8]],
+) -> bool {
+    let pid = match spawn_file_job(path, name, uid, gid, argv, envp, true) {
         Ok(pid) => pid,
-        Err(error) => {
-            crate::kprintln!("  user        '{}' rejected: {}", name, error.as_str());
+        Err(message) => {
+            crate::kprintln!("{}", message);
             return false;
         }
     };
-    let code = process::wait(0, pid);
+    let code = wait_shell_child(pid);
     if code == 0 {
         true
     } else {
@@ -643,17 +723,18 @@ pub fn run_file_as(
     }
 }
 
-/// Run a Linux x86-64 ELF from the VFS with the explicit Linux loader policy.
-/// OSABI 3 selects Linux by itself; OSABI 0 requires the documented marker.
-/// The process receives the separate Linux stack and brk/mmap layout.
-pub fn run_linux_file(
+/// Spawn a Linux x86-64 ELF from the VFS as a shell job with the explicit
+/// Linux loader policy. OSABI 3 selects Linux by itself; OSABI 0 requires the
+/// documented marker.
+pub fn spawn_linux_job(
     path: &str,
     uid: u32,
     gid: u32,
     argv: &[&[u8]],
     envp: &[&[u8]],
     osabi_none_linux_marker: bool,
-) -> bool {
+    foreground: bool,
+) -> Result<u32, alloc::string::String> {
     let bytes = match crate::vfs::read_file(path, uid, gid) {
         Ok(bytes) => bytes,
         Err(_) if path == LINUX_PROBE_PATH => {
@@ -663,12 +744,11 @@ pub fn run_linux_file(
             alloc::vec::Vec::from(elf::LINUX_PROBE_CHILD)
         }
         Err(error) => {
-            crate::kprintln!("[linux] cannot load '{}': {}", path, error);
-            return false;
+            return Err(alloc::format!("[linux] cannot load '{}': {}", path, error));
         }
     };
     let name = path.rsplit('/').next().unwrap_or("linux-probe");
-    let pid = match spawn_bytes_priority_affinity(
+    spawn_bytes_priority_affinity(
         &bytes,
         name,
         0,
@@ -681,14 +761,29 @@ pub fn run_linux_file(
         true,
         osabi_none_linux_marker,
         true,
-    ) {
+        foreground,
+    )
+    .map_err(|error| alloc::format!("[linux] rejected '{}': {}", path, error.as_str()))
+}
+
+/// Run a Linux x86-64 ELF from the VFS in the foreground with the explicit
+/// Linux loader policy.
+pub fn run_linux_file(
+    path: &str,
+    uid: u32,
+    gid: u32,
+    argv: &[&[u8]],
+    envp: &[&[u8]],
+    osabi_none_linux_marker: bool,
+) -> bool {
+    let pid = match spawn_linux_job(path, uid, gid, argv, envp, osabi_none_linux_marker, true) {
         Ok(pid) => pid,
-        Err(error) => {
-            crate::kprintln!("[linux] rejected '{}': {}", path, error.as_str());
+        Err(message) => {
+            crate::kprintln!("{}", message);
             return false;
         }
     };
-    let code = process::wait(0, pid);
+    let code = wait_shell_child(pid);
     if code == 0 {
         true
     } else {
@@ -861,11 +956,15 @@ fn boot_image(name: &str) -> Option<(alloc::string::String, alloc::vec::Vec<u8>)
     None
 }
 
-/// Shell `run <name>`: load a Ring-3 ELF from the boot volume, the built-in
-/// program set or the VFS, wait for it to finish and always print the exit
-/// status. A fault kills only the child: the kernel prints the fault report
-/// and this call returns a negative status.
-pub fn run_command(name: &str, args: &[&str], uid: u32, gid: u32) -> i64 {
+/// Spawn a shell `run <name>` job from the boot volume, the built-in program
+/// set or the VFS. `foreground` gives the job the terminal before it can run.
+pub fn spawn_command_job(
+    name: &str,
+    args: &[&str],
+    uid: u32,
+    gid: u32,
+    foreground: bool,
+) -> Result<u32, i64> {
     let creds = crate::permissions::Credentials::from_uid_gid(uid, gid)
         .with_umask(crate::users::shell_umask());
     let mut argv: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
@@ -898,6 +997,7 @@ pub fn run_command(name: &str, args: &[&str], uid: u32, gid: u32) -> i64 {
             true,
             false,
             false,
+            foreground,
         )
     } else if let Some(bytes) = image(name) {
         spawn_bytes_credentials_affinity(
@@ -912,6 +1012,7 @@ pub fn run_command(name: &str, args: &[&str], uid: u32, gid: u32) -> i64 {
             true,
             false,
             false,
+            foreground,
         )
     } else {
         match crate::vfs::execute_file_as(name, creds) {
@@ -927,32 +1028,43 @@ pub fn run_command(name: &str, args: &[&str], uid: u32, gid: u32) -> i64 {
                 true,
                 false,
                 false,
+                foreground,
             ),
             Err(error) => {
                 crate::kprintln!("[run] rejected   {}: {}", name, error.message);
-                return 126;
+                return Err(126);
             }
         }
     };
-    let pid = match spawn {
-        Ok(pid) => pid,
+    match spawn {
+        Ok(pid) => Ok(pid),
         Err(error) => {
             crate::kprintln!("[run] rejected   {}: {}", name, error.as_str());
-            return 126;
+            Err(126)
         }
+    }
+}
+
+/// Shell `run <name>` in the foreground: wait for it to finish and always print
+/// the exit status. A fault kills only the child: the kernel prints the fault
+/// report and this call returns a negative status.
+pub fn run_command(name: &str, args: &[&str], uid: u32, gid: u32) -> i64 {
+    let pid = match spawn_command_job(name, args, uid, gid, true) {
+        Ok(pid) => pid,
+        Err(code) => return code,
     };
-    let code = process::wait(0, pid);
+    let code = wait_shell_child(pid);
     crate::kprintln!("[run] {} pid {} exit status {}", name, pid, code);
     i64::from(code)
 }
 
 /// Run a user image under a shell login identity.
 pub fn run_as(name: &str, uid: u32, gid: u32) -> bool {
-    let Some(pid) = spawn_as(name, 0, smp::current_index(), uid, gid, &[], &[]) else {
+    let Some(pid) = spawn_job_as(name, uid, gid, &[], &[], true) else {
         crate::kprintln!("  user        '{}' rejected (unknown name, malformed ELF or out of memory)", name);
         return false;
     };
-    let code = process::wait(0, pid);
+    let code = wait_shell_child(pid);
     if code == 0 {
         true
     } else {
@@ -966,12 +1078,12 @@ pub fn run_as(name: &str, uid: u32, gid: u32) -> bool {
 pub fn security() -> bool {
     let mut failures = 0usize;
     for name in ["fault", "stackoverflow", "kernelaccess", "codewrite"] {
-        let Some(pid) = spawn(name, 0) else {
+        let Some(pid) = spawn_job_as(name, 0, 0, &[], &[], true) else {
             crate::kprintln!("[user] security {} spawn FAIL", name);
             failures += 1;
             continue;
         };
-        let code = process::wait(0, pid);
+        let code = wait_shell_child(pid);
         if code == -1 {
             crate::kprintln!("[user] security {} killed safely: PASS", name);
         } else {
