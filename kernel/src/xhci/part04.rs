@@ -108,6 +108,10 @@ pub fn init() -> Info {
         scratchpad
     );
 
+    if let Err(error) = take_ownership(ctl, hccparams1) {
+        return disable(ctl, "handoff failed", error);
+    }
+
     let status = match reset_controller(ctl) {
         Ok(status) => status,
         Err(error) => return disable(ctl, "reset failed", error),
