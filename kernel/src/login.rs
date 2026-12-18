@@ -216,6 +216,9 @@ pub trait Console {
     fn read_line(&mut self, echo: bool) -> Option<usize>;
     /// The bytes of the last line that `read_line` returned.
     fn line(&self, length: usize) -> &str;
+    /// Forget a secret after the caller has copied it. Scripted consoles may
+    /// keep their input; the kernel console erases its reusable line buffer.
+    fn clear_line(&mut self) {}
 }
 
 /// What the prompt needs from the account table.
@@ -270,6 +273,7 @@ impl Console for TerminalConsole {
     // The password path uses `MaskedEditor`, which decodes UTF-8 and masks
     // each code point with one `*`.
     fn read_line(&mut self, echo: bool) -> Option<usize> {
+        self.line.fill(0);
         self.len = 0;
         if !echo {
             use crate::mask::{MaskedEditor, MaskResult, ERASE, MASK};
@@ -328,6 +332,11 @@ impl Console for TerminalConsole {
         let limit = length.min(self.len);
         core::str::from_utf8(&self.line[..limit]).unwrap_or("")
     }
+
+    fn clear_line(&mut self) {
+        self.line.fill(0);
+        self.len = 0;
+    }
 }
 
 /// A password that was typed. The bytes live in this buffer and nowhere else.
@@ -356,6 +365,7 @@ fn read_secret<C: Console>(console: &mut C, prompt: &str) -> Option<Secret> {
         len: text.len().min(PASSWORD_MAX),
     };
     secret.bytes[..secret.len].copy_from_slice(&text.as_bytes()[..secret.len]);
+    console.clear_line();
     Some(secret)
 }
 

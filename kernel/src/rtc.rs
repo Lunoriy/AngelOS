@@ -961,4 +961,29 @@ pub mod settings {
         LOADED.store(true, Ordering::Relaxed);
         Ok(minutes)
     }
+
+    /// Save a named zone supported by the clock and apply its rule now.
+    pub fn set_named_zone(name: &str) -> Result<(), &'static str> {
+        let Some(zone) = super::Zone::parse(name) else {
+            return Err("unsupported time zone");
+        };
+        let canonical = match zone {
+            super::Zone::Utc => "UTC",
+            super::Zone::EuropeBerlin => "Europe/Berlin",
+            super::Zone::Fixed => return Err("unsupported time zone"),
+        };
+        let fallback = if zone == super::Zone::Utc { 0 } else { 60 };
+        let replacement = alloc::format!(
+            "timezone={}\ntimezone_offset_minutes={}\n", canonical, fallback
+        );
+        let merged = match read_text() {
+            Some(existing) => crate::settings::merge_preserving(
+                &existing, &["timezone", "timezone_offset_minutes"], &replacement),
+            None => replacement,
+        };
+        write_text(&merged)?;
+        super::set_zone(zone, fallback);
+        LOADED.store(true, Ordering::Relaxed);
+        Ok(())
+    }
 }

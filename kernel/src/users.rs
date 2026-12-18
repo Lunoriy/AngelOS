@@ -490,12 +490,32 @@ impl login::Verifier for Session {
     }
 
     fn authenticate(&mut self, name: &str, password: &str, now: u64) -> Auth {
-        authenticate_at(name, password, now)
+        let result = authenticate_at(name, password, now);
+        if result == Auth::Ok {
+            if let Some(account) = switch_shell(name) {
+                let _ = vfs::chdir_as(account.home(), shell_credentials());
+            }
+        }
+        result
     }
 
     fn set_password(&mut self, name: &str, password: &str) -> bool {
         set_password(name, password)
     }
+}
+
+/// The factory account is only a demonstration credential. A first-boot
+/// choice may replace it, but a changed account must never be overwritten.
+pub fn is_default_demo_angel() -> bool {
+    let Some(account) = lookup("angel") else { return false; };
+    account.uid == 1000 && !account.locked && account.password_set
+        && (Credential { salt: account.salt, hash: account.hash }).verify("angel")
+}
+
+/// Check that setup account changes really reached AngelData before a done
+/// marker can be committed. The normal account commands remain unchanged.
+pub fn persist_setup_accounts() -> bool {
+    persist_accounts()
 }
 
 /// Set a password and unlock the account. Returns false for unknown accounts.
