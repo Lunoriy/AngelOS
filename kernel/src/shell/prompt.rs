@@ -4,6 +4,28 @@ use super::config::Theme;
 use super::ui::Ink;
 use crate::terminal::palette::{ACCENT, DIM};
 
+fn hostname() -> alloc::string::String {
+    #[cfg(any(target_os = "none", target_os = "uefi"))]
+    {
+        let mut buffer = [0u8; 64];
+        if let Ok(len) = crate::vfs::read_at(
+            "/etc/hostname", 0, &mut buffer,
+            crate::users::shell_uid(), crate::users::shell_gid(),
+        ) {
+            if let Ok(text) = core::str::from_utf8(&buffer[..len]) {
+                let text = text.trim();
+                if !text.is_empty() && text.len() <= 63
+                    && text.bytes().all(|byte| byte.is_ascii_lowercase()
+                        || byte.is_ascii_digit() || byte == b'-')
+                {
+                    return alloc::string::String::from(text);
+                }
+            }
+        }
+    }
+    alloc::string::String::from("angelos")
+}
+
 pub struct Prompt<'a> {
     pub theme: Theme,
     pub template: Option<&'a str>,
@@ -117,6 +139,7 @@ impl Prompt<'_> {
             }
         }
         let needs_space = !template.ends_with(' ');
+        let host = hostname();
         while !template.is_empty() {
             let Some(at) = template.find(['{', '}']) else {
                 write!(out, "{}", Printable(template))?;
@@ -135,7 +158,7 @@ impl Prompt<'_> {
                 "layout" => write!(out, "[{}]", Printable(self.layout))?,
                 "priv" => emit(out, ink, ACCENT, marker)?,
                 "user" => emit(out, ink, ACCENT, self.user)?,
-                "host" => emit(out, ink, ACCENT, "angelos")?,
+                "host" => emit(out, ink, ACCENT, host.as_str())?,
                 "time" => emit(out, ink, DIM, self.time)?,
                 "path" => {
                     let path = ShortPath(self.path, self.home, self.limit() / 2);
@@ -183,9 +206,10 @@ impl Display for Prompt<'_> {
             write!(f, "{} {label} ", Ink(DIM, Printable(self.time)))?;
             remaining = remaining.saturating_sub(width.0);
         }
-        if self.theme != Theme::Compact && remaining >= self.user.len() + 11 {
-            write!(f, "{}:", Ink(ACCENT, format_args!("{}@angelos", Printable(self.user))))?;
-            remaining -= self.user.len() + 9;
+        let host = hostname();
+        if self.theme != Theme::Compact && remaining >= self.user.len() + host.len() + 3 {
+            write!(f, "{}:", Ink(ACCENT, format_args!("{}@{}", Printable(self.user), Printable(&host))))?;
+            remaining -= self.user.len() + host.len() + 1;
         }
         write!(f, "{}{} ", Ink(DIM, ShortPath(self.path, self.home, remaining)), Ink(ACCENT, marker))
     }
