@@ -135,21 +135,25 @@ pub fn lock_config(bus: &dyn RegisterBus) {
 }
 
 /// Read the factory MAC from the six IDR/MAC byte registers (`MAC0..MAC5`),
-/// falling back to the two dword registers and then to the shared fallback.
-pub fn read_mac(bus: &dyn RegisterBus) -> [u8; 6] {
+/// falling back to the two dword registers. Returns `None` when neither path
+/// yields a valid unicast address.
+pub fn read_mac_valid(bus: &dyn RegisterBus) -> Option<[u8; 6]> {
     let mut bytes = [0u8; 6];
     for (index, slot) in bytes.iter_mut().enumerate() {
         *slot = bus.read8(MAC0 + index as u32);
     }
     if let Some(mac) = nic::mac_from_bytes(&bytes) {
-        return mac;
+        return Some(mac);
     }
     let low = bus.read32(MAC0);
     let high = bus.read32(MAC4);
-    if let Some(mac) = nic::mac_from_idr(low, high) {
-        return mac;
-    }
-    nic::FALLBACK_MAC
+    nic::mac_from_idr(low, high)
+}
+
+/// Read the factory MAC from the registers, or the shared fallback when the
+/// controller exposes no usable address.
+pub fn read_mac(bus: &dyn RegisterBus) -> [u8; 6] {
+    read_mac_valid(bus).unwrap_or(nic::FALLBACK_MAC)
 }
 
 /// Fill one TX descriptor: `opts1` at 0..4, `opts2` at 4..8 and the buffer
@@ -302,14 +306,17 @@ pub fn init_sequence(
         lock_config(bus);
         return Err("descriptor ring is not 256-byte aligned");
     }
-    let mac = read_mac(bus);
+    let mac = match read_mac_valid(bus) {
+        Some(mac) => mac,
+        None => {
+            // Realtek filters incoming unicast through the MAC registers. A
+            // synthetic fallback address that was never installed there cannot
+            // receive replies, so do not report this controller as ready.
+            lock_config(bus);
+            return Err("controller MAC address is unavailable");
+        }
+    };
     lock_config(bus);
-    if mac == nic::FALLBACK_MAC {
-        // Realtek filters incoming unicast through the MAC registers. A
-        // synthetic fallback address that was never installed there cannot
-        // receive replies, so do not report this controller as ready.
-        return Err("controller MAC address is unavailable");
-    }
     start(bus);
     Ok(mac)
 }
