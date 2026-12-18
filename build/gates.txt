@@ -12,3 +12,6 @@ main.rs: no conflict
 commit code=0
 head is now 23430f8
 23430f8 Stream HTTPS downloads to VFS files and add Linux angel_https_get
+stage gates
+gate check=0 build=0 docs=0 smoke=0
+stage record
