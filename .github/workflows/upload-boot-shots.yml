@@ -17,16 +17,27 @@ jobs:
       - name: upload the two boot screenshots
         run: |
           set -euo pipefail
-          cat shots-upload/menu-* | tr -d '\n' | base64 -d > docs/images/latest/boot-menu.png
-          cat shots-upload/splash-* | tr -d '\n' | base64 -d > docs/images/latest/boot-splash.png
           python3 - <<'PY'
-          import struct
-          for name in ("boot-menu", "boot-splash"):
-              data = open(f"docs/images/latest/{name}.png", "rb").read()
+          import glob, base64
+          def merge(prefix):
+              out = ""
+              for path in sorted(glob.glob(f"shots-upload/{prefix}-*")):
+                  part = open(path).read().replace("\n", "").replace("\r", "")
+                  k = 0
+                  for n in range(min(len(out), len(part)), 0, -1):
+                      if out.endswith(part[:n]):
+                          k = n
+                          break
+                  out += part[k:]
+              return base64.b64decode(out)
+          for prefix, name in (("menu", "boot-menu"), ("splash", "boot-splash")):
+              data = merge(prefix)
               assert data[:8] == b"\x89PNG\r\n\x1a\n", name
-              width, height = struct.unpack(">II", data[16:24])
-              assert (width, height) == (1920, 1080), (name, width, height)
-              print(name, width, height, len(data))
+              w = int.from_bytes(data[16:20], "big")
+              h = int.from_bytes(data[20:24], "big")
+              assert (w, h) == (1920, 1080), (name, w, h)
+              open(f"docs/images/latest/{name}.png", "wb").write(data)
+              print(name, w, h, len(data))
           PY
           git config user.name "Lunoriy"
           git config user.email "297418407+Lunoriy@users.noreply.github.com"
@@ -34,7 +45,10 @@ jobs:
           git rm -q .github/workflows/upload-boot-shots.yml
           git add docs/images/latest/boot-menu.png docs/images/latest/boot-splash.png
           git commit -q -m "Refresh boot screenshots at 1920x1080 [skip ci]"
-          for i in 1 2 3; do
-            git push origin HEAD:main && break
-            git pull --rebase -q origin main
+          for i in 1 2 3 4; do
+            git push origin HEAD:main && exit 0
+            git fetch -q origin main
+            git rebase -q origin/main || exit 1
+            sleep 3
           done
+          exit 1
