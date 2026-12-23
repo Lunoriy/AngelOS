@@ -59,7 +59,7 @@ fn cards<'a>(entries: impl Iterator<Item = &'a Entry>) -> String {
 }
 
 pub fn start(bookmarks: &[Entry], history: &[Entry], private: bool) -> String {
-    let mut body = String::from("<div class=hero><h1>AngelOS</h1><form action=\"https://html.duckduckgo.com/html/\"><input name=q autofocus placeholder=\"Search the web\"><button>Search</button></form></div>");
+    let mut body = String::from("<div class=hero><h1>AngelOS</h1><form action=\"https://html.duckduckgo.com/html/\"><input name=q placeholder=\"Search the web\"><button>Search</button></form></div>");
     if private { body.push_str("<div class=box style=\"margin:0\"><p style=\"margin:0\">Private tab: pages are not added to the history.</p></div>"); }
     if !bookmarks.is_empty() { body.push_str("<h2>Bookmarks</h2>"); body.push_str(&cards(bookmarks.iter().take(12))); }
     let mut seen: alloc::vec::Vec<&str> = alloc::vec::Vec::new();

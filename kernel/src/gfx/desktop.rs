@@ -112,6 +112,8 @@ struct Desktop {
     power_armed: Option<PanelAction>,
     grab: Grab,
     strip_hover: Option<(WindowId, StripButton)>,
+    /// Second picture for the window that paints, see `paint_window`.
+    spare: Vec<u32>,
     toast: Option<(Toast, u64)>,
     notes_seen: u64,
     status_at: u64,
@@ -168,7 +170,7 @@ pub fn start() -> bool {
     }
     let mut desktop = Desktop {
         host, terminal: terminal_id, windows: Vec::new(), power_armed: None, grab: Grab::None,
-        strip_hover: None, toast: None, notes_seen: crate::notifications::sequence(), status_at: 0,
+        strip_hover: None, spare: Vec::new(), toast: None, notes_seen: crate::notifications::sequence(), status_at: 0,
         typed: Vec::new(),
     };
     desktop.adopt(terminal_id, AppKind::Terminal, None);
@@ -232,11 +234,24 @@ impl Desktop {
         if !window.dirty && window.painted == Some(key) { return; }
         let Some(app) = window.app.as_mut() else { return; };
         let Some(surface) = compositor.surface_mut(entry.surface) else { return; };
-        surface.pixels.fill(0);
+        // The app paints a whole picture into the spare buffer. Only the part
+        // that differs from the last one is composed again.
+        let count = surface.pixels.len();
+        let compare = window.painted == Some(key) && {
+            self.spare.clear();
+            self.spare.try_reserve_exact(count).is_ok()
+        };
+        if compare {
+            self.spare.resize(count, 0);
+            core::mem::swap(&mut self.spare, &mut surface.pixels);
+        } else { surface.pixels.fill(0); }
         surface.fill_round_rect_corners(Rect::new(0, 0, content.width, content.height), radius,
             super::CORNER_BOTTOM_LEFT | super::CORNER_BOTTOM_RIGHT, tokens::GLASS_TINT);
         app.paint(surface, focused);
-        surface.invalidate_all();
+        if compare {
+            let changed = difference(&self.spare, &surface.pixels, surface.width);
+            surface.invalidate(changed);
+        } else { surface.invalidate_all(); }
         window.dirty = false;
         window.painted = Some(key);
     }
@@ -283,14 +298,13 @@ impl Desktop {
             layer.clip = place;
             layer.opacity = super::OPAQUE;
             layer.shadow = false;
-            layer.set_blur_radius(tokens::BLUR_RADIUS);
         }
         if window.strip_key.as_ref() != Some(&key) {
             let body = Rect::new(0, 0, rect.width, TITLE_STRIP);
             layer.pixels.fill(0);
             layer.fill_round_rect_corners(body, key.radius,
                 super::CORNER_TOP_LEFT | super::CORNER_TOP_RIGHT,
-                if key.active { 0xF01C_1C1C } else { tokens::TOPBAR });
+                if key.active { 0xFF1C_1C1C } else { 0xFF10_1010 });
             layer.fill_rect(Rect::new(0, TITLE_STRIP - 1, rect.width, 1), tokens::RULE);
             if key.active {
                 layer.fill_rect(Rect::new(key.radius, 0, rect.width - 2 * key.radius, 1), tokens::SECONDARY);
@@ -456,6 +470,19 @@ fn centred(work: Rect, width: i32, height: i32) -> Rect {
 }
 
 /// Run app code and act on its answer. Returns false when the app did nothing.
+/// The smallest rectangle that holds every pixel two pictures differ in.
+fn difference(old: &[u32], new: &[u32], width: i32) -> Rect {
+    let stride = width.max(1) as usize;
+    let mut area = Rect::EMPTY;
+    for (y, (before, after)) in old.chunks_exact(stride).zip(new.chunks_exact(stride)).enumerate() {
+        if before == after { continue; }
+        let first = before.iter().zip(after).position(|(a, b)| a != b).unwrap_or(0);
+        let last = before.iter().zip(after).rposition(|(a, b)| a != b).unwrap_or(stride - 1);
+        area = area.union(&Rect::new(first as i32, y as i32, (last - first + 1) as i32, 1));
+    }
+    area
+}
+
 fn with_app(id: WindowId, run: impl FnOnce(&mut dyn WindowApp) -> Reply) -> bool {
     let Some(mut app) = state().as_mut().and_then(|desktop| desktop.window(id)?.app.take()) else { return false; };
     let reply = run(&mut *app);

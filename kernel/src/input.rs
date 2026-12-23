@@ -479,6 +479,7 @@ fn read_raw_event(browser: bool) -> Option<(u8, bool, bool, bool)> {
         unsafe { FROM_SERIAL = true; }
         return Some((byte, false, false, false));
     }
+    crate::serial::drain_foreign();
     crate::net::background_tick();
     if crate::xhci::keyboard_live() {
         crate::xhci::try_event().or_else(|| poll_keyboard(browser).map(ps2))

@@ -163,6 +163,7 @@ pub fn boot_time_ms() -> u64 {
 
 #[panic_handler]
 fn panic_handler(info: &PanicInfo) -> ! {
+    serial::write_through();
     splash::panic_takeover();
     serial::print_fmt(format_args!("\n[kernel] panic {}\n", info));
     interrupts::halt()

@@ -429,6 +429,22 @@ pub struct FrameStats {
 }
 
 /// The compositor: back buffer, surfaces, damage and frame budget.
+/// The finished picture behind one glass surface: everything below it, already
+/// blurred. While nothing below changes, a new frame of the surface starts from
+/// here and neither the blur nor the lower surfaces run again.
+struct Backdrop {
+    surface: u32,
+    rect: Rect,
+    /// Every pixel of `rect` was written since the cache was made.
+    complete: bool,
+    /// Something below changed in this frame. The damage covers every pixel
+    /// that differs, so the cache is good again once the frame is done.
+    stale: bool,
+    /// The top byte says whether the pixel is blurred (0xFF) or sharp (0), as
+    /// it is outside the rounded corners of the surface.
+    pixels: Vec<u32>,
+}
+
 pub struct Compositor {
     width: i32,
     height: i32,
@@ -442,6 +458,10 @@ pub struct Compositor {
     /// not allocated in `new` so a machine with a tight heap still gets a
     /// compositor: a blur that cannot allocate is skipped, not fatal.
     blur_scratch: Vec<u32>,
+    backdrops: Vec<Backdrop>,
+    /// What changed since the last frame, with the surface it came from. The id
+    /// 0 stands for changes that belong to no surface.
+    sources: Vec<(u32, Rect)>,
     surfaces: Vec<Surface>,
     damage: Damage,
     /// Area left behind by removed surfaces since the last frame. It lives
@@ -596,6 +616,8 @@ impl Compositor {
             blur_base,
             repaint: Vec::new(),
             blur_scratch: Vec::new(),
+            backdrops: Vec::new(),
+            sources: Vec::new(),
             surfaces: Vec::new(),
             damage: Damage::new(),
             removed_damage: Rect::EMPTY,
@@ -865,11 +887,14 @@ impl Compositor {
     fn collect_damage(&mut self) {
         if self.force_full {
             self.damage.add(self.bounds());
+            self.sources.push((0, self.bounds()));
             self.force_full = false;
         }
         let bounds = self.bounds();
         if !self.removed_damage.is_empty() {
-            self.damage.add(self.removed_damage.expand(tokens::SHADOW_RADIUS + tokens::SHADOW_OFFSET_Y).intersect(&bounds));
+            let area = self.removed_damage.expand(tokens::SHADOW_RADIUS + tokens::SHADOW_OFFSET_Y).intersect(&bounds);
+            self.damage.add(area);
+            self.sources.push((0, area));
             self.removed_damage = Rect::EMPTY;
         }
         for index in 0..self.surfaces.len() {
@@ -888,7 +913,9 @@ impl Compositor {
             }
             if !surface.visible || (self.cursor_on_plane && self.cursor_surface == Some(surface.id)) {
                 if !surface.last_rect.is_empty() {
-                    self.damage.add(surface.last_rect.expand(tokens::SHADOW_RADIUS + tokens::SHADOW_OFFSET_Y).intersect(&bounds));
+                    let area = surface.last_rect.expand(tokens::SHADOW_RADIUS + tokens::SHADOW_OFFSET_Y).intersect(&bounds);
+                    self.damage.add(area);
+                    self.sources.push((surface.id, area));
                     surface.last_rect = Rect::EMPTY;
                 }
                 surface.pending = Rect::EMPTY;
@@ -898,12 +925,15 @@ impl Compositor {
                 let reach = if surface.shadow {
                     tokens::SHADOW_RADIUS + tokens::SHADOW_OFFSET_Y
                 } else { 0 };
-                self.damage.add(current.union(&surface.last_rect).expand(reach).intersect(&bounds));
+                let area = current.union(&surface.last_rect).expand(reach).intersect(&bounds);
+                self.damage.add(area);
+                self.sources.push((surface.id, area));
                 surface.last_rect = current;
             }
             let pending = surface.pending_rect();
             if !pending.is_empty() {
                 self.damage.add(pending.intersect(&bounds));
+                self.sources.push((surface.id, pending));
                 surface.pending = Rect::EMPTY;
             }
         }
@@ -932,6 +962,7 @@ impl Compositor {
 
     fn prepare_frame(&mut self) -> bool {
         self.damage.clear();
+        self.sources.clear();
         self.repaint.clear();
         self.sync_cursor_plane();
         self.collect_damage();
@@ -944,15 +975,22 @@ impl Compositor {
         self.sort_surfaces();
 
         let bounds = self.bounds();
-        for surface in self.surfaces.iter() {
+        // A change spreads into the glass above it, and from there further up,
+        // but never into a surface below. Changes of no surface count as lowest.
+        let mut spread: Vec<(usize, Rect)> = self.sources.iter().map(|(id, rect)| {
+            (self.surfaces.iter().position(|surface| surface.id == *id && surface.visible).map_or(0, |index| index + 1), *rect)
+        }).collect();
+        for (index, surface) in self.surfaces.iter().enumerate() {
             if !surface.visible || surface.blur_radius == 0 {
                 continue;
             }
-            let previous = self.damage;
-            for rect in previous.rects() {
-                let affected = rect.expand(surface.blur_radius).intersect(&surface.visible_rect());
+            for at in 0..spread.len() {
+                let (level, rect) = spread[at];
+                if level > index { continue; }
+                let affected = rect.expand(surface.blur_radius).intersect(&surface.visible_rect()).intersect(&bounds);
                 if !affected.is_empty() {
-                    self.damage.add(affected.intersect(&bounds));
+                    self.damage.add(affected);
+                    spread.push((index + 1, affected));
                 }
             }
         }
@@ -960,8 +998,99 @@ impl Compositor {
         true
     }
 
+    /// Drop the backdrops that no longer match their surface or what is below.
+    fn check_backdrops(&mut self) {
+        let halo = self.damage_halo();
+        let bounds = self.bounds();
+        let (surfaces, sources) = (&self.surfaces, &self.sources);
+        self.backdrops.retain(|cache| {
+            let Some(index) = surfaces.iter().position(|surface| surface.id == cache.surface) else { return false; };
+            let surface = &surfaces[index];
+            surface.visible && surface.blur_radius > 0 && surface.visible_rect().intersect(&bounds) == cache.rect
+        });
+        for cache in &mut self.backdrops {
+            let index = surfaces.iter().position(|surface| surface.id == cache.surface).unwrap_or(0);
+            let reach = cache.rect.expand(halo + surfaces[index].blur_radius);
+            // A hidden surface left its place in the list, so its id counts as below.
+            let below = |id: u32| id == 0 || surfaces.iter().position(|surface| surface.id == id)
+                .is_none_or(|other| other < index || !surfaces[other].visible);
+            if sources.iter().any(|(id, rect)| below(*id) && !rect.intersect(&reach).is_empty()) { cache.stale = true; }
+        }
+    }
+
+    /// Paint one damaged rectangle from the backdrop cache. False when the
+    /// cache does not cover it; nothing on the display changed then.
+    fn render_cached(&mut self, rect: Rect) -> bool {
+        let hidden = |surface: &Surface| !surface.visible || (self.cursor_on_plane && self.cursor_surface == Some(surface.id));
+        let cached = |surface: &Surface| self.backdrops.iter().find(|cache| cache.surface == surface.id && cache.complete && !cache.stale);
+        let mut from = None;
+        for (index, surface) in self.surfaces.iter().enumerate().rev() {
+            if hidden(surface) || surface.blur_radius == 0 || surface.visible_rect().intersect(&rect).is_empty() { continue; }
+            let Some(cache) = cached(surface) else { return false; };
+            if cache.rect.intersect(&rect) == rect { from = Some(index); break; }
+        }
+        let Some(from) = from else { return false; };
+        let stride = self.stride;
+        for index in from..self.surfaces.len() {
+            let surface = &self.surfaces[index];
+            if hidden(surface) { continue; }
+            if surface.shadow && index > from { draw_shadow(&mut self.work, stride, rect, surface.visible_rect()); }
+            if surface.blur_radius > 0 {
+                if let Some(cache) = self.backdrops.iter().find(|cache| cache.surface == surface.id) {
+                    let area = cache.rect.intersect(&rect);
+                    for y in area.y..area.bottom() {
+                        let to = (y * stride + area.x) as usize;
+                        let source = ((y - cache.rect.y) * cache.rect.width + area.x - cache.rect.x) as usize;
+                        let top = if surface.shadow { ((y - surface.y) * surface.width + area.x - surface.x) as usize } else { 0 };
+                        for x in 0..area.width as usize {
+                            let pixel = cache.pixels[source + x];
+                            // A corner that opened or closed needs the slow way.
+                            if surface.shadow && (surface.pixels[top + x] >> 24 == 0) != (pixel >> 24 == 0) { return false; }
+                            self.work[to + x] = pixel | 0xFF00_0000;
+                        }
+                    }
+                }
+            }
+            compose_surface(&mut self.work, stride, rect, surface);
+        }
+        true
+    }
+
+    /// Keep what is behind a surface, right before the surface goes on top.
+    fn keep_backdrop(&mut self, index: usize, tile: Rect, damaged: Rect) {
+        let surface = &self.surfaces[index];
+        let behind = surface.visible_rect().intersect(&self.bounds());
+        if behind.is_empty() { return; }
+        let position = match self.backdrops.iter().position(|cache| cache.surface == surface.id && cache.rect == behind) {
+            Some(position) => position,
+            None => {
+                // A first frame that shows only a part is not worth keeping.
+                if damaged.intersect(&behind) != behind { return; }
+                let mut pixels = Vec::new();
+                let count = behind.area() as usize;
+                if pixels.try_reserve_exact(count).is_err() { return; }
+                pixels.resize(count, 0);
+                self.backdrops.push(Backdrop { surface: surface.id, rect: behind, complete: false, stale: false, pixels });
+                self.backdrops.len() - 1
+            }
+        };
+        let cache = &mut self.backdrops[position];
+        let area = behind.intersect(&damaged).intersect(&tile);
+        if area == behind { cache.complete = true; }
+        for y in area.y..area.bottom() {
+            let from = (y * self.stride + area.x) as usize;
+            let to = ((y - behind.y) * behind.width + area.x - behind.x) as usize;
+            let top = ((y - surface.y) * surface.width + area.x - surface.x) as usize;
+            for x in 0..area.width as usize {
+                let sharp = surface.shadow && surface.pixels[top + x] >> 24 == 0;
+                cache.pixels[to + x] = (self.work[from + x] & 0xFF_FFFF) | if sharp { 0 } else { 0xFF00_0000 };
+            }
+        }
+    }
+
     fn render_cpu(&mut self) -> i64 {
         let start = now_cycles();
+        self.check_backdrops();
         let mut rects = [Rect::EMPTY; MAX_DAMAGE];
         let count = self.damage.len();
         for index in 0..count {
@@ -978,14 +1107,16 @@ impl Compositor {
             if rect.is_empty() {
                 continue;
             }
-            let tile = rect.expand(halo).intersect(&bounds);
+            let cached = self.render_cached(*rect);
+            let tile = if cached { Rect::EMPTY } else { rect.expand(halo).intersect(&bounds) };
             for y in tile.y..tile.bottom() {
                 let row = y as usize * stride as usize;
                 for pixel in &mut self.work[row + tile.x as usize..row + tile.right() as usize] {
                     *pixel = self.background;
                 }
             }
-            for surface in self.surfaces.iter() {
+            for index in 0..if cached { 0 } else { self.surfaces.len() } {
+                let surface = &self.surfaces[index];
                 if !surface.visible || (self.cursor_on_plane && self.cursor_surface == Some(surface.id)) {
                     continue;
                 }
@@ -1027,7 +1158,8 @@ impl Compositor {
                         }
                     }
                 }
-                compose_surface(&mut self.work, stride, tile, surface);
+                if surface.blur_radius > 0 { self.keep_backdrop(index, tile, *rect); }
+                compose_surface(&mut self.work, stride, tile, &self.surfaces[index]);
             }
             for y in rect.y..rect.bottom() {
                 let row = y as usize * stride as usize;
@@ -1053,6 +1185,7 @@ impl Compositor {
             }
         }
 
+        for cache in &mut self.backdrops { cache.stale = false; }
         self.stats.frames += 1;
         self.stats.composed_pixels += composed as u64;
         self.stats.damage_merges = self.damage.merges();

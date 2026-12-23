@@ -1433,6 +1433,7 @@ extern "C" fn idle_entry(_argument: u64) -> ! {
 }
 
 extern "C" fn shell_entry(_argument: u64) -> ! {
+    crate::serial::own_screen();
     crate::shell::run()
 }
 

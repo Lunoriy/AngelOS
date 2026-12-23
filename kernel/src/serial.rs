@@ -4,6 +4,8 @@
 //! TERMINAL transport in stage 1: it needs no firmware service, so it keeps
 //! working after `ExitBootServices`, when the kernel owns the machine.
 
+use crate::sync::SpinLock;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::fmt;
 
 pub const COM1: u16 = 0x3F8;
@@ -128,16 +130,74 @@ pub fn write_byte(byte: u8) {
     emit_byte(byte, true, true);
 }
 
+/// Thread that draws the desktop, zero until the shell runs.
+static SCREEN_OWNER: AtomicU64 = AtomicU64::new(0);
+/// Set once by a panic: from then on every byte goes to the screen at once.
+static DIRECT: AtomicBool = AtomicBool::new(false);
+const FOREIGN: usize = 32 * 1024;
+
+/// Screen output of the other threads. They must not touch the terminal or the
+/// compositor while the desktop thread draws, so it takes their text from here.
+struct Foreign { bytes: [u8; FOREIGN], head: usize, len: usize }
+static FOREIGN_OUTPUT: SpinLock<Foreign> = SpinLock::new(Foreign { bytes: [0; FOREIGN], head: 0, len: 0 });
+
+/// The calling thread draws the desktop from now on.
+pub fn own_screen() { SCREEN_OWNER.store(crate::sched::current_thread_id(), Ordering::Release); }
+
+pub fn write_through() { DIRECT.store(true, Ordering::Release); }
+
+fn owns_screen() -> bool {
+    let owner = SCREEN_OWNER.load(Ordering::Acquire);
+    owner == 0 || DIRECT.load(Ordering::Acquire) || owner == crate::sched::current_thread_id()
+}
+
+fn queue_byte(byte: u8) {
+    let flags = crate::interrupts::irq_save();
+    {
+        let mut foreign = FOREIGN_OUTPUT.lock();
+        // The newest text wins when nobody read for a long time.
+        if foreign.len == FOREIGN { foreign.head = (foreign.head + 1) % FOREIGN; foreign.len -= 1; }
+        let at = (foreign.head + foreign.len) % FOREIGN;
+        foreign.bytes[at] = byte;
+        foreign.len += 1;
+    }
+    crate::interrupts::irq_restore(flags);
+}
+
+/// Put what other threads printed into the terminal. Desktop thread only.
+pub fn drain_foreign() {
+    if SCREEN_OWNER.load(Ordering::Acquire) == 0 || !owns_screen() { return; }
+    let mut chunk = [0u8; 256];
+    loop {
+        let flags = crate::interrupts::irq_save();
+        let count = {
+            let mut foreign = FOREIGN_OUTPUT.lock();
+            let count = foreign.len.min(chunk.len());
+            for slot in &mut chunk[..count] { *slot = foreign.bytes[foreign.head]; foreign.head = (foreign.head + 1) % FOREIGN; }
+            foreign.len -= count;
+            count
+        };
+        crate::interrupts::irq_restore(flags);
+        if count == 0 { return; }
+        for &byte in &chunk[..count] { screen_byte(byte); }
+        if count < chunk.len() { let _ = crate::terminal::platform::flush(); return; }
+    }
+}
+
+fn screen_byte(byte: u8) {
+    // The terminal window owns the screen once it exists: the byte lands in
+    // a surface cell and nothing is written to the GOP buffer. Only when
+    // there is no window does the direct console run.
+    if !crate::terminal::platform::console_byte(byte) {
+        crate::splash::console_byte(byte);
+    }
+}
+
 /// Send one byte to the selected sinks. A dead UART is skipped so a machine
 /// without COM1 still boots with the screen log only.
 pub fn emit_byte(byte: u8, uart: bool, screen: bool) {
     if screen {
-        // The terminal window owns the screen once it exists: the byte lands in
-        // a surface cell and nothing is written to the GOP buffer. Only when
-        // there is no window does the direct console run.
-        if !crate::terminal::platform::console_byte(byte) {
-            crate::splash::console_byte(byte);
-        }
+        if owns_screen() { screen_byte(byte); } else { queue_byte(byte); }
     }
     if !uart || unsafe { !PRESENT } {
         return;
@@ -166,7 +226,7 @@ pub fn emit(text: &str, uart: bool, screen: bool) {
             emit_byte(b'\r', uart, screen);
         }
         emit_byte(byte, uart, screen);
-        if byte == b'\n' { crate::splash::orbital_tick(); }
+        if byte == b'\n' && owns_screen() { crate::splash::orbital_tick(); }
     }
 }
 
@@ -230,5 +290,5 @@ pub fn print_fmt(args: fmt::Arguments) {
     // One formatted write is one batch of output: compose and present the
     // damaged rectangle now, so scrolling and typing reach the window at once.
     // Before the terminal exists this is a no-op.
-    let _ = crate::terminal::platform::flush();
+    if owns_screen() { let _ = crate::terminal::platform::flush(); }
 }
