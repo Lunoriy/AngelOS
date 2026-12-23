@@ -6,14 +6,14 @@ use crate::gfx::{tokens, Compositor, Rect, Surface, OPAQUE};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AppKind {
-    Terminal, Files, Editor, Viewer, Settings, Monitor,
+    Terminal, Files, Browser, Editor, Viewer, Settings, Monitor,
     Calculator, Calendar, Paint, Mines, Puzzle, Snake,
 }
 
 impl AppKind {
     /// Every app, in launcher order.
-    pub const ALL: [AppKind; 12] = [
-        AppKind::Terminal, AppKind::Files, AppKind::Editor, AppKind::Viewer,
+    pub const ALL: [AppKind; 13] = [
+        AppKind::Terminal, AppKind::Files, AppKind::Browser, AppKind::Editor, AppKind::Viewer,
         AppKind::Settings, AppKind::Monitor, AppKind::Calculator, AppKind::Calendar,
         AppKind::Paint, AppKind::Mines, AppKind::Puzzle, AppKind::Snake,
     ];
@@ -22,6 +22,7 @@ impl AppKind {
         match self {
             AppKind::Terminal => "Terminal",
             AppKind::Files => "Files",
+            AppKind::Browser => "Browser",
             AppKind::Editor => "Editor",
             AppKind::Viewer => "Images",
             AppKind::Settings => "Settings",
@@ -40,6 +41,7 @@ impl AppKind {
         match self {
             AppKind::Terminal => "shell console command prompt konsole",
             AppKind::Files => "folder explorer browse dateien ordner",
+            AppKind::Browser => "web internet www firefox chrome video seite",
             AppKind::Editor => "text notes write notizen",
             AppKind::Viewer => "picture photo png jpeg gif bmp bilder",
             AppKind::Settings => "preferences wallpaper network account einstellungen",
@@ -57,6 +59,7 @@ impl AppKind {
         match self {
             AppKind::Terminal => Icon::Terminal,
             AppKind::Files => Icon::Folder,
+            AppKind::Browser => Icon::Network,
             AppKind::Editor => Icon::Notes,
             AppKind::Viewer => Icon::Image,
             AppKind::Settings => Icon::Settings,

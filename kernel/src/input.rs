@@ -464,7 +464,6 @@ fn pop_stashed_event() -> Option<(u8, bool, bool, bool, bool)> {
 
 /// One unfiltered console event from any source.
 fn read_raw_event(browser: bool) -> Option<(u8, bool, bool, bool)> {
-    crate::browser::worker::reap_detached();
     // SAFETY: only the shell thread writes this flag.
     unsafe { FROM_SERIAL = false; }
     // SAFETY: the input thread owns the PS/2 decoder and pending bytes.

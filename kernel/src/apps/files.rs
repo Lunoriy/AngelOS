@@ -50,7 +50,8 @@ pub struct Files {
 /// What opens a file of this name.
 pub fn app_for(name: &str) -> AppKind {
     let extension = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
-    if matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "gif" | "bmp") { AppKind::Viewer } else { AppKind::Editor }
+    if matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "gif" | "bmp") { AppKind::Viewer }
+    else if matches!(extension.as_str(), "html" | "htm" | "svg" | "mp4" | "m4v") { AppKind::Browser } else { AppKind::Editor }
 }
 
 fn icon_for(entry: &vfs::Entry) -> Icon {
@@ -59,6 +60,8 @@ fn icon_for(entry: &vfs::Entry) -> Icon {
     match extension.as_str() {
         "txt" | "md" | "conf" | "log" | "rs" | "c" | "h" | "sh" | "toml" | "json" => Icon::Text,
         "zip" | "tar" | "gz" | "apk" | "xz" => Icon::Archive,
+        "mp4" | "m4v" => Icon::Play,
+        "html" | "htm" => Icon::Network,
         _ if app_for(&entry.name) == AppKind::Viewer => Icon::Image,
         _ => Icon::File,
     }

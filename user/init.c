@@ -543,6 +543,8 @@ static int run_default_mode(const char *reason, int broken) {
         puts("[init] restart policy: starting next attempt\n");
     }
     log_status_line();
+    /* One line only: this text goes to the terminal of the user. */
+    int announced = 0;
     for (;;) {
         u64 elapsed = 0;
         while (elapsed < 5000) {
@@ -551,7 +553,8 @@ static int run_default_mode(const char *reason, int broken) {
             }
             elapsed += 100;
         }
-        puts("[init] supervisor alive\n");
+        if (!announced) puts("[init] supervisor alive\n");
+        announced = 1;
     }
 }
 

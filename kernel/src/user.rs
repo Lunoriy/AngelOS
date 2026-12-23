@@ -484,14 +484,6 @@ pub fn spawn_with_credentials(
     .ok()
 }
 
-pub(crate) fn spawn_renderer() -> Option<usize> {
-    let pid = spawn_bytes_priority_affinity(
-        crate::browser::worker::IMAGE, "browser", 0, smp::current_index(),
-        65534, 65534, &[], &[], 1, true, false, false, false,
-    ).ok()?;
-    process::index_for_pid(pid)
-}
-
 fn spawn_bytes_priority_affinity(
     bytes: &[u8],
     name: &str,
@@ -569,13 +561,6 @@ fn spawn_bytes_credentials_affinity(
             return Err(SpawnError::Process);
         }
     };
-    // Bind the filter before publishing a runnable thread. Neither a process
-    // name nor a user-supplied ELF can request a renderer result channel.
-    let renderer = core::ptr::eq(bytes, crate::browser::worker::IMAGE);
-    if renderer && !crate::browser::worker::reserve(index) {
-        process::release(index);
-        return Err(SpawnError::Process);
-    }
     process::set_linux_abi(index, abi.is_linux());
     let pid = process::pid(index);
     if foreground {
@@ -593,7 +578,6 @@ fn spawn_bytes_credentials_affinity(
         "user",
         pinned,
     ) else {
-        if renderer { crate::browser::worker::release(index); }
         process::release(index);
         if foreground {
             process::set_foreground_pgid(crate::jobctl::SHELL_PGID);

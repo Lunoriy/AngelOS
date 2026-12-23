@@ -485,7 +485,7 @@ fn with_app(id: WindowId, run: impl FnOnce(&mut dyn WindowApp) -> Reply) -> bool
 ///
 /// For the terminal `path` is a command line that is typed into the shell.
 pub fn open_app(kind: AppKind, path: Option<String>) -> bool {
-    let needs_files = matches!(kind, AppKind::Files | AppKind::Editor | AppKind::Viewer | AppKind::Paint);
+    let needs_files = matches!(kind, AppKind::Files | AppKind::Editor | AppKind::Viewer | AppKind::Paint | AppKind::Browser);
     if needs_files && auth_gate::authorize(auth_gate::Scope::UserFiles).is_err() { return false; }
     let Some(desktop) = state().as_mut() else { return false; };
     let Some(compositor) = platform::compositor() else { return false; };
@@ -503,6 +503,13 @@ pub fn open_app(kind: AppKind, path: Option<String>) -> bool {
             desktop.refresh(compositor);
             return true;
         }
+    }
+    if let (AppKind::Browser, Some(id)) = (kind, existing) {
+        // One window holds every page; an address opens another tab.
+        crate::browser::service::send(crate::browser::service::Order::NewTab { private: false, address: path });
+        desktop.focus(compositor, id);
+        desktop.refresh(compositor);
+        return true;
     }
     let Some(app) = apps::create(kind, path) else { return false; };
     let Some(desktop) = state().as_mut() else { return false; };
@@ -724,6 +731,11 @@ pub fn pointer_move(x: i32, y: i32) {
     }
     if changed { desktop.host.ui.paint(&desktop.host.wm, compositor); }
     if changed || strip_changed { compositor.frame(); }
+    if popup { return; }
+    let below = desktop.host.wm.layout().ok().and_then(|layout| layout.hit(x, y)).filter(|id| *id != desktop.terminal);
+    if let Some((id, content)) = below.and_then(|id| Some((id, desktop.content(id)?))) {
+        if content.contains(x, y) { with_app(id, |app| app.hover(x - content.x, y - content.y)); }
+    }
 }
 
 /// Left button held while the pointer moves.
@@ -868,7 +880,8 @@ pub fn wheel(delta: i32, x: i32, y: i32) -> bool {
             crate::kprintln!("[mouse] wheel      Terminal at {},{} | delta {} | scrollback {}",
                 x, y, delta, if moved { "moved" } else { "at end" });
         } else {
-            with_app(id, |app| app.wheel(delta));
+            let Some(content) = desktop.content(id) else { return true; };
+            with_app(id, |app| app.wheel_at(x - content.x, y - content.y, delta));
         }
         return true;
     }

@@ -14,7 +14,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 /// Upper bound for the body this stage keeps. The window shows text, not files.
-pub const MAX_BODY: usize = 512 * 1024;
+pub const MAX_BODY: usize = 15 * 1024 * 1024;
 /// Upper bound for one header block.
 pub const MAX_HEAD: usize = 32 * 1024;
 /// Redirects followed for one request before giving up.
@@ -71,7 +71,10 @@ impl Response {
     /// True when the body can be handed to the HTML-to-text path.
     pub fn is_textual(&self) -> bool {
         let media = self.media_type();
-        media.starts_with("text/") || media == "application/xhtml+xml"
+        media.starts_with("text/")
+            || matches!(media.as_str(), "application/xhtml+xml" | "application/javascript" | "application/x-javascript"
+                | "application/json" | "application/xml" | "image/svg+xml")
+            || media.ends_with("+json")
     }
 
     /// Body as text, replacing anything that is not valid UTF-8 with U+FFFD.
@@ -179,8 +182,10 @@ pub fn parse(bytes: &[u8]) -> Result<Response, ParseError> {
         Some(length) => {
             let expected: usize = length.parse().map_err(|_| ParseError::BadHeader)?;
             let available = rest.len().min(expected);
-            response.body.extend_from_slice(&rest[..available.min(MAX_BODY)]);
-            response.truncated = available < expected || expected > MAX_BODY;
+            let available = available.min(MAX_BODY);
+            let room = response.body.try_reserve_exact(available).is_ok();
+            if room { response.body.extend_from_slice(&rest[..available]); }
+            response.truncated = !room || available < expected || expected > MAX_BODY;
         }
         None => {
             // HTTP/1.0 and any server that closes the connection to end the
@@ -199,6 +204,35 @@ pub fn is_complete(bytes: &[u8]) -> bool {
     parse(bytes).is_ok_and(|response| {
         !response.truncated && (response.chunked || response.header("content-length").is_some())
     })
+}
+
+/// A stop condition that looks at new bytes only: [`is_complete`] would read a
+/// long body again for every record that arrives.
+#[derive(Default)]
+pub struct Completion { head: core::cell::Cell<Option<(usize, Option<usize>)>> }
+
+impl Completion {
+    pub fn reached(&self, bytes: &[u8]) -> bool {
+        if self.head.get().is_none() {
+            let Some((end, start)) = find_head_end(bytes) else { return bytes.len() > MAX_HEAD; };
+            let head = core::str::from_utf8(&bytes[..end]).unwrap_or("");
+            let status: u16 = head.get(9..12).and_then(|code| code.parse().ok()).unwrap_or(0);
+            let field = |name: &str| head.split('\n').skip(1).find_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
+            });
+            let length = if matches!(status, 204 | 304) { Some(0) }
+                else if field("transfer-encoding").is_some() { None }
+                else { Some(field("content-length").and_then(|value| value.parse().ok()).unwrap_or(usize::MAX)) };
+            self.head.set(Some((start, length)));
+        }
+        let Some((start, length)) = self.head.get() else { return false; };
+        match length {
+            Some(length) => bytes.len() - start >= length,
+            // The last chunk is empty; trailers are rare enough for a full look.
+            None => bytes.ends_with(b"\r\n\r\n") && is_complete(bytes),
+        }
+    }
 }
 
 fn find_head_end(bytes: &[u8]) -> Option<(usize, usize)> {

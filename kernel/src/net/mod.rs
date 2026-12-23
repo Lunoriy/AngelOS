@@ -569,7 +569,28 @@ pub fn tick() -> usize {
     poll()
 }
 
-fn handle_frame(frame: &[u8]) {
+/// TCP payloads for the browser client that another reader took off the ring:
+/// the shell, the desktop and the browser thread all drain the same controller.
+static STRAY: SpinLock<alloc::collections::VecDeque<(Ipv4, alloc::vec::Vec<u8>)>> = SpinLock::new(alloc::collections::VecDeque::new());
+/// Browser connections that are open right now.
+static STRAY_USERS: AtomicU32 = AtomicU32::new(0);
+/// Local ports of the browser client start here.
+pub const DIRECT_PORTS: u16 = 50_000;
+
+/// Announce or end the use of [`take_stray`].
+pub fn keep_stray(on: bool) {
+    if on { STRAY_USERS.fetch_add(1, Ordering::AcqRel); return; }
+    if STRAY_USERS.fetch_sub(1, Ordering::AcqRel) == 1 { STRAY.lock().clear(); }
+}
+
+/// Next TCP segment from `peer` that another reader received.
+pub fn take_stray(peer: Ipv4) -> Option<alloc::vec::Vec<u8>> {
+    let mut queue = STRAY.lock();
+    let index = queue.iter().position(|(source, _)| *source == peer)?;
+    queue.remove(index).map(|(_, segment)| segment)
+}
+
+pub(crate) fn handle_frame(frame: &[u8]) {
     let header = match ethernet::parse(frame) {
         Ok(header) => header,
         Err(_) => {
@@ -669,6 +690,13 @@ fn handle_ipv4(source_mac: Mac, payload: &[u8]) {
             return;
         }
         ipv4::PROTOC_TCP => {
+            let port = if body.len() >= 4 { u16::from_be_bytes([body[2], body[3]]) } else { 0 };
+            if port >= DIRECT_PORTS && STRAY_USERS.load(Ordering::Acquire) > 0 {
+                let segment = body.to_vec();
+                let mut queue = STRAY.lock();
+                if queue.len() < 128 { queue.push_back((header.source, segment)); }
+                return;
+            }
             socket::handle_segment(header.source, body);
             return;
         }

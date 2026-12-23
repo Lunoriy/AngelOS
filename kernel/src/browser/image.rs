@@ -14,9 +14,9 @@ mod jpeg;
 #[path = "gif.rs"]
 mod gif;
 
-pub const MAX_DIMENSION: u32 = 2048;
-pub const MAX_PIXELS: usize = 1_000_000;
-const MAX_INFLATE: usize = 8 * 1024 * 1024;
+pub const MAX_DIMENSION: u32 = 8192;
+pub const MAX_PIXELS: usize = 3_900_000;
+const MAX_INFLATE: usize = 15_700_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Image {
@@ -386,6 +386,7 @@ pub fn decode_png(data: &[u8]) -> Result<Image, ImageError> {
     let mut pos = 8usize;
     let mut header: Option<PngHeader> = None;
     let mut idat: Vec<u8> = Vec::new();
+    idat.try_reserve_exact(data.len()).map_err(|_| ImageError::TooLarge)?;
     let mut palette: Vec<u8> = Vec::new();
     let mut transparency: Vec<u8> = Vec::new();
     let mut saw_iend = false;
@@ -873,6 +874,8 @@ pub fn inflate_zlib(data: &[u8], max_out: usize) -> Result<Vec<u8>, ImageError> 
     let limit = max_out.min(MAX_INFLATE);
     let mut reader = BitReader::new(&data[2..]);
     let mut out = Vec::new();
+    // Growing by doubling would pass the largest heap block.
+    if limit > 4 << 20 { out.try_reserve_exact(limit).map_err(|_| ImageError::TooLarge)?; }
     loop {
         let final_block = reader.read_bits(1)? != 0;
         let block_type = reader.read_bits(2)?;

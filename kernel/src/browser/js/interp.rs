@@ -1,11 +1,13 @@
 //! Tree-walking interpreter and DOM bridge for the browser JavaScript subset.
 
+use super::super::face::Fonts;
 use super::super::{css, html, image, layout};
 use super::ast::*;
 use super::parser;
 use super::regex;
 use super::value::*;
 use super::{FetchedResource, JsError, Script, MAX_DEPTH, MAX_LOG_LINES, MAX_SCRIPT_BYTES, MAX_STEPS, MAX_TIMERS};
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
@@ -29,6 +31,7 @@ struct FetchResource {
     request_body: Option<String>,
     allow_origin: Option<String>,
     content_type: String,
+    url: String,
 }
 
 impl FetchResource {
@@ -42,9 +45,13 @@ impl FetchResource {
             request_body: resource.request_body,
             allow_origin: resource.allow_origin,
             content_type: resource.content_type,
+            url: resource.url,
         }
     }
 }
+
+/// A request of a script the page has to send.
+pub struct PendingFetch { pub id: u32, pub url: String, pub method: String, pub body: Option<String> }
 
 struct Microtask {
     handler: Option<Value>,
@@ -122,10 +129,25 @@ pub struct Runtime {
     document_cookie: String,
     events: Vec<EventState>,
     last_event_prevented: bool,
-    images: Vec<(String, image::Image)>,
-    layout_cache: Option<layout::Layout>,
-    hover_node: Option<usize>,
+    fonts: Rc<Fonts>,
+    /// Pictures of the page, by the address as written.
+    pub images: layout::Images,
+    /// Size of each video that has loaded, by node.
+    pub media: BTreeMap<usize, (i32, i32)>,
+    pointer: css::Pointer,
+    dark: bool,
+    pictures: core::cell::RefCell<layout::Pictures>,
+    art: u64,
+    cascade: Option<(u64, css::Cascade)>,
+    page: Option<(u64, Rc<layout::Layout>)>,
     scroll_request: Option<i32>,
+    scroll_now: i32,
+    /// True while a browser answers requests that were not prefetched.
+    pub online: bool,
+    requests: Vec<PendingFetch>,
+    waiting: Vec<(u32, PromiseRef)>,
+    next_request: u32,
+    navigation: Option<String>,
 }
 
 impl Runtime {
@@ -156,10 +178,22 @@ impl Runtime {
             document_cookie: String::new(),
             events: Vec::new(),
             last_event_prevented: false,
-            images: Vec::new(),
-            layout_cache: None,
-            hover_node: None,
+            fonts: Rc::new(Fonts::new()),
+            images: BTreeMap::new(),
+            media: BTreeMap::new(),
+            pointer: css::Pointer::default(),
+            dark: false,
+            pictures: Default::default(),
+            art: 0,
+            cascade: None,
+            page: None,
             scroll_request: None,
+            scroll_now: 0,
+            online: false,
+            requests: Vec::new(),
+            waiting: Vec::new(),
+            next_request: 1,
+            navigation: None,
         };
         runtime.setup_globals();
         runtime
@@ -206,17 +240,77 @@ impl Runtime {
     pub fn set_viewport(&mut self, width: usize, height: usize) {
         self.viewport_width = width.max(1) as f64;
         self.viewport_height = height.max(1) as f64;
-        self.layout_cache = None;
+        self.cascade = None;
+        self.page = None;
         let global = self.global_env();
         Env::declare(&global, "innerWidth", Value::Number(self.viewport_width));
         Env::declare(&global, "innerHeight", Value::Number(self.viewport_height));
     }
 
-    /// Image table used by layout-backed DOM getters (`offsetWidth`, rects).
-    pub fn set_images(&mut self, images: Vec<(String, image::Image)>) {
-        self.images = images;
-        self.layout_cache = None;
+    /// Add a picture under the address the page uses for it.
+    pub fn add_image(&mut self, source: &str, image: Rc<image::Image>) {
+        self.images.insert(source.to_string(), image);
+        self.page = None;
     }
+
+    /// Share the compiled-in faces between pages.
+    pub fn set_fonts(&mut self, fonts: Rc<Fonts>) { self.fonts = fonts; }
+
+    pub fn fonts(&self) -> Rc<Fonts> { Rc::clone(&self.fonts) }
+
+    pub fn set_dark(&mut self, dark: bool) {
+        if self.dark != dark { self.dark = dark; self.cascade = None; self.page = None; }
+    }
+
+    pub fn pointer(&self) -> css::Pointer { self.pointer }
+
+    /// Move the pointer and the keyboard focus. The layout is only thrown away
+    /// when a rule of the page looks at them.
+    pub fn set_pointer(&mut self, pointer: css::Pointer) -> bool {
+        if pointer == self.pointer { return false; }
+        let hover = pointer.hover != self.pointer.hover && self.cascade.as_ref().is_none_or(|(_, cascade)| cascade.uses_hover());
+        let focus = pointer.focus != self.pointer.focus;
+        self.pointer = pointer;
+        if hover || focus { self.page = None; }
+        hover || focus
+    }
+
+    /// The width or height of a video became known.
+    pub fn set_media(&mut self, node: usize, size: (i32, i32)) {
+        if self.media.insert(node, size) != Some(size) { self.page = None; }
+    }
+
+    /// Address `location` was set to by a script.
+    pub fn take_navigation(&mut self) -> Option<String> { self.navigation.take() }
+
+    /// Requests scripts made since the last call.
+    pub fn take_requests(&mut self) -> Vec<PendingFetch> { core::mem::take(&mut self.requests) }
+
+    /// Settle the promise of one request.
+    pub fn finish_request(&mut self, id: u32, result: Result<FetchedResource, String>) -> Vec<JsError> {
+        let Some(index) = self.waiting.iter().position(|(known, _)| *known == id) else { return Vec::new(); };
+        let (_, promise) = self.waiting.remove(index);
+        self.steps_left = MAX_STEPS;
+        self.depth = 0;
+        let result = result.and_then(|resource| {
+            let resource = FetchResource::from_fetched(resource);
+            let url = resource.url.clone();
+            if self.readable(&url, &resource) { Ok(resource) } else { Err(String::from("TypeError: CORS blocked cross-origin response")) }
+        });
+        match result {
+            Ok(resource) => { let response = self.response_object(resource); self.resolve_promise(&promise, response); }
+            Err(message) => self.reject_promise(&promise, Value::Error(message)),
+        }
+        let mut errors = self.run_microtasks();
+        errors.extend(self.run_timers());
+        errors
+    }
+
+    /// True while timers, animation frames or requests may still change the page.
+    pub fn busy(&self) -> bool { !self.timers.is_empty() || !self.animation_frames.is_empty() || !self.waiting.is_empty() }
+
+    /// Where the page is scrolled to, for `scrollTop`.
+    pub fn set_scroll(&mut self, y: i32) { self.scroll_now = y; }
 
     pub fn set_clock_ms(&mut self, unix_ms: f64) {
         if unix_ms.is_finite() {
@@ -228,27 +322,38 @@ impl Runtime {
         self.scroll_request.take()
     }
 
-    fn invalidate_layout(&mut self) {
-        self.layout_cache = None;
+    /// True when [`Self::layout`] has nothing to do.
+    pub fn settled(&self) -> bool {
+        self.page.as_ref().is_some_and(|(version, _)| *version == self.document.version)
     }
 
-    fn ensure_layout(&mut self) -> &layout::Layout {
-        if self.layout_cache.is_none() {
-            let width = self.viewport_width.max(1.0) as i32;
-            self.layout_cache = Some(layout::Layout::build_document(
-                &self.document,
-                &self.images,
-                width,
-            ));
+    /// The layout of the page as it is now.
+    pub fn layout(&mut self) -> Rc<layout::Layout> {
+        if let Some((version, page)) = &self.page {
+            if *version == self.document.version { return Rc::clone(page); }
         }
-        self.layout_cache.as_ref().unwrap()
+        if self.art != self.document.art {
+            self.art = self.document.art;
+            self.pictures.borrow_mut().clear();
+        }
+        if self.cascade.as_ref().is_none_or(|(sheets, _)| *sheets != self.document.sheets) {
+            let media = css::Media { width: self.viewport_width as i32, height: self.viewport_height as i32, dark: self.dark };
+            self.cascade = Some((self.document.sheets, css::Cascade::of(&self.document, media)));
+        }
+        let (_, cascade) = self.cascade.as_ref().unwrap();
+        let page = Rc::new(layout::Layout::new(&layout::Input {
+            doc: &self.document, cascade, fonts: &self.fonts, images: &self.images, media: &self.media,
+            pointer: self.pointer, pictures: &self.pictures,
+        }));
+        self.page = Some((self.document.version, Rc::clone(&page)));
+        page
     }
 
-    fn node_rect(&mut self, node: usize) -> Option<(i32, i32, i32, i32)> {
-        let width = self.viewport_width.max(1.0) as i32;
-        let images = self.images.clone();
-        let rect = layout::Layout::build_document(&self.document, &images, width).node_rect(node);
-        rect
+    fn node_rect(&mut self, node: usize) -> Option<(i32, i32, i32, i32)> { self.layout().node_rect(node) }
+
+    /// Remember an address a script wants to open.
+    fn go(&mut self, target: &str) {
+        if self.navigation.is_none() && !target.trim().is_empty() { self.navigation = Some(target.trim().to_string()); }
     }
 
     pub fn document(&self) -> &html::Document {
@@ -2358,25 +2463,44 @@ impl Runtime {
         }
         match self.fetch_resource(&url, &method, body.as_deref()) {
             Ok(resource) => {
-                let id = self.responses.len() as u32;
-                self.responses.push(resource.clone());
-                let response = Value::object(vec![
-                    ("ok".to_string(), Value::Bool(resource.ok)),
-                    ("status".to_string(), Value::Number(resource.status)),
-                    (
-                        "statusText".to_string(),
-                        Value::String(resource.status_text.clone()),
-                    ),
-                    ("json".to_string(), Value::Native(NativeId::ResponseJson(id))),
-                    ("text".to_string(), Value::Native(NativeId::ResponseText(id))),
-                ]);
+                let response = self.response_object(resource);
                 self.resolve_promise(&promise, response);
+            }
+            Err(error) if self.online && self.waiting.len() < 32 && error.message.starts_with("Failed to fetch: ") => {
+                let id = self.next_request;
+                self.next_request += 1;
+                self.requests.push(PendingFetch { id, url: resolve_url(&self.url, &url), method, body });
+                self.waiting.push((id, Rc::clone(&promise)));
             }
             Err(error) => {
                 self.reject_promise(&promise, Value::Error(error.message));
             }
         }
         Ok(Value::Promise(promise))
+    }
+
+    fn response_object(&mut self, resource: FetchResource) -> Value {
+        let id = self.responses.len() as u32;
+        let object = Value::object(vec![
+            ("ok".to_string(), Value::Bool(resource.ok)),
+            ("status".to_string(), Value::Number(resource.status)),
+            ("statusText".to_string(), Value::String(resource.status_text.clone())),
+            ("url".to_string(), Value::String(resource.url.clone())),
+            ("json".to_string(), Value::Native(NativeId::ResponseJson(id))),
+            ("text".to_string(), Value::Native(NativeId::ResponseText(id))),
+        ]);
+        self.responses.push(resource);
+        object
+    }
+
+    /// May a script of this page read an answer from `url`?
+    fn readable(&self, url: &str, resource: &FetchResource) -> bool {
+        let origin = url_origin(&self.url).unwrap_or_default();
+        if !origin.is_empty() && origin == url_origin(url).unwrap_or_default() { return true; }
+        resource.allow_origin.as_deref().is_some_and(|value| {
+            let value = value.trim();
+            value == "*" || value.eq_ignore_ascii_case(&origin) || value.eq_ignore_ascii_case(&origin.replace(":443", ""))
+        })
     }
 
     fn fetch_resource(
@@ -2407,6 +2531,7 @@ impl Runtime {
                 request_body: None,
                 allow_origin: None,
                 content_type: "text/plain".to_string(),
+                url: resolved.clone(),
             });
         }
         if resolved.starts_with("http://") || !resolved.starts_with("https://") {
@@ -2446,21 +2571,10 @@ impl Runtime {
         let Some((_, resource)) = found else {
             return Err(JsError::new(format!("Failed to fetch: {}", resolved)));
         };
-        if cross_origin {
-            let allowed = match &resource.allow_origin {
-                Some(value) if value == "*" => true,
-                Some(value) => {
-                    let trimmed = value.trim();
-                    trimmed.eq_ignore_ascii_case(&origin)
-                        || trimmed.eq_ignore_ascii_case(&origin.replace(":443", ""))
-                }
-                None => false,
-            };
-            if !allowed {
-                return Err(JsError::new(
-                    "TypeError: CORS blocked cross-origin response".to_string(),
-                ));
-            }
+        if !self.readable(&resolved, resource) {
+            return Err(JsError::new(
+                "TypeError: CORS blocked cross-origin response".to_string(),
+            ));
         }
         Ok(resource.clone())
     }
@@ -3305,7 +3419,7 @@ impl Runtime {
                         let rect = self.node_rect(node).unwrap_or((0, 0, 0, 0));
                         Ok(Value::Number(if key.ends_with("Height") { rect.3 } else { rect.2 } as f64))
                     }
-                    "scrollTop" => Ok(Value::Number(self.scroll_request.unwrap_or(0) as f64)),
+                    "scrollTop" => Ok(Value::Number(self.scroll_request.unwrap_or(self.scroll_now) as f64)),
                     "classList" => Ok(Value::ClassList(node)),
                     "style" => Ok(Value::Style(node)),
                     "value" => {
@@ -3472,7 +3586,7 @@ impl Runtime {
             ))),
             Value::Window => {
                 if key == "location" {
-                    // window.location is read-only in this browser.
+                    self.go(&value.to_display());
                     return Ok(value);
                 }
                 if key == "document" || key == "window" || key == "self" {
@@ -3483,10 +3597,11 @@ impl Runtime {
                 Ok(value)
             }
             Value::Location(_) => {
-                // Read-only location object: assignments are ignored safely.
+                if key == "href" { self.go(&value.to_display()); }
                 Ok(value)
             }
             Value::Document => {
+                if key == "location" { self.go(&value.to_display()); }
                 if key == "title" {
                     let text = value.to_display();
                     if let Some(title) = self.document.find_tag("title") {
@@ -3846,6 +3961,8 @@ impl Runtime {
             },
             Value::Location(url) => match name {
                 "toString" | "valueOf" => Ok(Value::String(url.clone())),
+                "assign" | "replace" => { self.go(&arg_at(&args, 0).to_display()); Ok(Value::Undefined) }
+                "reload" => { self.navigation = Some(self.url.clone()); Ok(Value::Undefined) }
                 _ => Err(JsError::new(format!(
                     "TypeError: location has no method '{}'",
                     name
@@ -4078,7 +4195,6 @@ impl Runtime {
                     cursor += 1;
                 }
                 if name == "replaceWith" { self.document.remove_child(parent, node); }
-                self.invalidate_layout();
                 Ok(Value::Undefined)
             }
             "insertAdjacentHTML" => {
@@ -4094,7 +4210,6 @@ impl Runtime {
                     _ => return Err(JsError::new("SyntaxError: invalid insertAdjacentHTML position")),
                 };
                 if !self.document.parse_fragment_into_at(target, at, &html) { return Err(JsError::new("DOM node limit reached")); }
-                self.invalidate_layout();
                 Ok(Value::Undefined)
             }
             "insertAdjacentText" => {
@@ -4105,7 +4220,6 @@ impl Runtime {
                 let (target, at) = match position.as_str() { "beforebegin" => (parent.unwrap_or(node), index), "afterend" => (parent.unwrap_or(node), index + 1), "afterbegin" => (node, 0), "beforeend" => (node, self.document.nodes[node].children.len()), _ => return Err(JsError::new("SyntaxError: invalid insertAdjacentText position")) };
                 let child = self.document.create_text(&text).ok_or_else(|| JsError::new("DOM node limit reached"))?;
                 self.document.insert_child_at(target, at, child);
-                self.invalidate_layout();
                 Ok(Value::Undefined)
             }
             "insertAdjacentElement" => {
@@ -4114,7 +4228,7 @@ impl Runtime {
                 let parent = self.document.nodes.get(node).and_then(|entry| entry.parent);
                 let index = parent.and_then(|p| self.document.nodes[p].children.iter().position(|&current| current == node)).unwrap_or(0);
                 let (target, at) = match position.as_str() { "beforebegin" => (parent.unwrap_or(node), index), "afterend" => (parent.unwrap_or(node), index + 1), "afterbegin" => (node, 0), "beforeend" => (node, self.document.nodes[node].children.len()), _ => return Err(JsError::new("SyntaxError: invalid insertAdjacentElement position")) };
-                if self.document.insert_child_at(target, at, child) { self.invalidate_layout(); Ok(Value::Element(child)) } else { Ok(Value::Null) }
+                if self.document.insert_child_at(target, at, child) { Ok(Value::Element(child)) } else { Ok(Value::Null) }
             }
             "removeChild" => {
                 let child = match arg_at(&args, 0) {
@@ -4821,7 +4935,8 @@ fn style_set(doc: &mut html::Document, node: usize, property: &str, value: &str)
     if !value.trim().is_empty() {
         declarations.push(css::Declaration {
             property: property.to_ascii_lowercase(),
-            value: value.trim().to_string(),
+            value: value.trim().trim_end_matches("!important").trim_end().to_string(),
+            important: value.contains("!important"),
         });
     }
     let mut out = String::new();

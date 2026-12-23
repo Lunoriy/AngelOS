@@ -1187,7 +1187,7 @@ fn execute(text: &str, aliases: bool) -> Option<i64> {
         "rmdir" => command_rmdir(args),
         "write" => command_write(args),
         "cat" => command_cat(args),
-        "browser" => crate::browser::run_session(),
+        "browser" => command_browser(args),
         "edit" => command_edit(args),
         "rm" => command_rm(args),
         "cd" => return Some(command_cd(args)),
@@ -1344,4 +1344,22 @@ fn logout_session() {
     if !crate::gfx::desktop::start() { let _ = crate::terminal::platform::init(); }
     reload_config(true);
     refresh_repository();
+}
+
+/// `browser [address or file]` opens the browser window.
+fn command_browser(args: &[&str]) {
+    let address = args.join(" ");
+    let address = address.trim();
+    let target = match address {
+        "" => None,
+        // A name that exists here is a file; anything else is an address.
+        name => {
+            let mut folder = [0u8; crate::vfs::PATH_MAX];
+            let length = crate::vfs::cwd_into(&mut folder).unwrap_or(0);
+            let folder = core::str::from_utf8(&folder[..length]).unwrap_or("/");
+            let path = if name.starts_with('/') { alloc::string::String::from(name) } else { files_view::join(folder, name) };
+            Some(if crate::apps::volume::load(&path).is_ok() { alloc::format!("file://{}", path) } else { alloc::string::String::from(name) })
+        }
+    };
+    if !crate::gfx::desktop::open_app(crate::gfx::wm::AppKind::Browser, target) { crate::kprintln!("browser: there is no desktop"); }
 }

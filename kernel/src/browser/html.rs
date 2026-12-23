@@ -9,7 +9,7 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
-const MAX_NODES: usize = 20_000;
+const MAX_NODES: usize = 60_000;
 
 #[derive(Clone, Debug)]
 pub struct Node {
@@ -25,6 +25,12 @@ pub struct Node {
 pub struct Document {
     pub nodes: Vec<Node>,
     pub root: usize,
+    /// Counts every change, so a layout knows when it is out of date.
+    pub version: u64,
+    /// Counts changes to style sheets.
+    pub sheets: u64,
+    /// Counts changes inside inline SVG pictures.
+    pub art: u64,
 }
 
 impl Document {
@@ -140,6 +146,33 @@ impl Document {
         Some(index)
     }
 
+    /// Note a change at `node`; what it means depends on what is around it.
+    fn touch(&mut self, node: usize) {
+        self.version += 1;
+        let mut at = Some(node);
+        for _ in 0..512 {
+            let Some(index) = at else { break; };
+            let Some(entry) = self.nodes.get(index) else { break; };
+            match entry.tag.as_str() {
+                "style" | "link" => self.sheets += 1,
+                "svg" => self.art += 1,
+                _ => {}
+            }
+            at = entry.parent;
+        }
+    }
+
+    /// Note a change of the whole subtree at `node`.
+    fn touch_tree(&mut self, node: usize) {
+        self.touch(node);
+        let mut open: Vec<usize> = self.nodes.get(node).map(|entry| entry.children.clone()).unwrap_or_default();
+        while let Some(index) = open.pop() {
+            let entry = &self.nodes[index];
+            match entry.tag.as_str() { "style" | "link" => self.sheets += 1, "svg" => self.art += 1, _ => {} }
+            open.extend_from_slice(&entry.children);
+        }
+    }
+
     /// Detach a child from its current parent. Returns the old parent.
     fn detach(&mut self, child: usize) -> Option<usize> {
         let parent = self.nodes.get(child)?.parent?;
@@ -193,6 +226,7 @@ impl Document {
         }
         self.nodes[child].parent = Some(parent);
         self.nodes[parent].children.push(child);
+        self.touch_tree(child);
         true
     }
 
@@ -230,6 +264,7 @@ impl Document {
         let target = index.min(self.nodes[parent].children.len());
         self.nodes[parent].children.insert(target, child);
         self.nodes[child].parent = Some(parent);
+        self.touch_tree(child);
         true
     }
 
@@ -290,6 +325,7 @@ impl Document {
         else {
             return false;
         };
+        self.touch_tree(child);
         self.nodes[parent].children.remove(index);
         self.nodes[child].parent = None;
         true
@@ -305,12 +341,14 @@ impl Document {
         } else {
             entry.attrs.push((name, value.to_string()));
         }
+        self.touch(node);
     }
 
     pub fn remove_attr(&mut self, node: usize, name: &str) {
         if let Some(entry) = self.nodes.get_mut(node) {
             entry.attrs.retain(|(key, _)| !key.eq_ignore_ascii_case(name));
         }
+        self.touch(node);
     }
 
     /// Replace an element's children with a single text node.
@@ -320,6 +358,7 @@ impl Document {
         };
         if !entry.is_element {
             entry.text = text.to_string();
+            self.touch(node);
             return;
         }
         let old = core::mem::take(&mut entry.children);
@@ -328,6 +367,7 @@ impl Document {
                 child_node.parent = None;
             }
         }
+        self.touch(node);
         if text.is_empty() {
             return;
         }
@@ -387,6 +427,7 @@ impl Document {
             self.nodes[parent].children.insert(insert_at, child);
             insert_at += 1;
         }
+        self.touch_tree(parent);
         true
     }
 
@@ -580,6 +621,32 @@ impl<'a> Parser<'a> {
         });
     }
 
+    /// Close elements whose end tag may be left out before `<tag>`.
+    fn close_implied(&mut self, tag: &str) {
+        // `closes`: open elements that end here. `limit`: do not look beyond.
+        let (closes, limit): (&[&str], &[&str]) = match tag {
+            "li" => (&["li"], &["ul", "ol", "menu"]),
+            "dt" | "dd" => (&["dt", "dd"], &["dl"]),
+            "option" => (&["option"], &["select", "datalist"]),
+            "optgroup" => (&["option", "optgroup"], &["select"]),
+            "td" | "th" => (&["td", "th"], &["tr", "table"]),
+            "tr" => (&["tr", "td", "th"], &["table", "thead", "tbody", "tfoot"]),
+            "tbody" | "thead" | "tfoot" => (&["tbody", "thead", "tfoot", "tr", "td", "th", "caption", "colgroup"], &["table"]),
+            "rt" | "rp" => (&["rt", "rp"], &["ruby"]),
+            "body" => (&["head"], &[]),
+            "address" | "article" | "aside" | "blockquote" | "center" | "details" | "dialog" | "div" | "dl" | "fieldset" | "figure" | "footer" | "form"
+            | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "header" | "hr" | "main" | "menu" | "nav" | "ol" | "p" | "pre" | "section" | "table" | "ul" => {
+                (&["p"], &["button", "td", "th", "table", "caption", "object", "div", "li", "section", "article"])
+            }
+            _ => return,
+        };
+        loop {
+            let found = self.stack.iter().enumerate().rev().take_while(|(_, node)| !limit.contains(&self.nodes[**node].tag.as_str()))
+                .find(|(_, node)| closes.contains(&self.nodes[**node].tag.as_str())).map(|(position, _)| position);
+            match found { Some(position) if position > 0 => self.stack.truncate(position), _ => return }
+        }
+    }
+
     fn parse(mut self) -> Document {
         let mut index = 0usize;
         while index < self.bytes.len() {
@@ -711,6 +778,10 @@ impl<'a> Parser<'a> {
                 }
             }
             index = cursor;
+            self.close_implied(&tag);
+            // `<div/>` opens a div; only SVG and MathML elements close themselves.
+            let foreign = matches!(tag.as_str(), "svg" | "math") || self.stack.iter().any(|node| matches!(self.nodes[*node].tag.as_str(), "svg" | "math"));
+            let self_closing = self_closing && foreign;
             let element = Node {
                 tag: tag.clone(),
                 attrs,
@@ -722,10 +793,10 @@ impl<'a> Parser<'a> {
             let Some(node) = self.add_node(element) else {
                 break;
             };
-            if raw_text_tag(&tag) && !self_closing {
+            if raw_text_tag(&tag) && !self_closing && (!foreign || tag == "style") {
                 let needle = alloc::format!("</{}", tag);
-                let rest_lower = self.html[index..].to_ascii_lowercase();
-                if let Some(found) = rest_lower.find(&needle) {
+                let found = self.bytes[index..].windows(needle.len()).position(|part| part[0] == b'<' && part.eq_ignore_ascii_case(needle.as_bytes()));
+                if let Some(found) = found {
                     let raw = &self.html[index..index + found];
                     self.stack.push(node);
                     self.add_text(raw, tag == "title" || tag == "textarea");
@@ -751,6 +822,9 @@ impl<'a> Parser<'a> {
         Document {
             nodes: self.nodes,
             root: 0,
+            version: 0,
+            sheets: 0,
+            art: 0,
         }
     }
 }

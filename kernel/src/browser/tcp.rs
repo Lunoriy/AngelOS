@@ -366,7 +366,23 @@ pub struct Connection<W: Wire> {
     receive_sequence: u32,
     deadline: u64,
     closed: bool,
+    /// The peer sent its last byte; what is in `early` may still be read.
+    finished: bool,
+    /// Sent bytes without an acknowledgement, and when they left.
+    unacked: Vec<(u32, Vec<u8>)>,
+    sent_at: u64,
+    /// Segments that arrived before the ones in front of them.
+    early: Vec<(u32, Vec<u8>, bool)>,
 }
+
+/// Payload of one sent segment.
+const SEND_CHUNK: usize = 1360;
+/// Segments kept while one in front of them is missing.
+const MAX_EARLY: usize = 64;
+/// Unacknowledged bytes are sent again after this time.
+const RESEND_MS: u64 = 700;
+/// A transfer that keeps moving gets at least this much more time.
+const PROGRESS_MS: u64 = 6_000;
 
 impl<W: Wire> Connection<W> {
     /// Open the connection: SYN, SYN-ACK, ACK. The whole exchange, including the
@@ -439,6 +455,10 @@ impl<W: Wire> Connection<W> {
             receive_sequence,
             deadline,
             closed: false,
+            finished: false,
+            unacked: Vec::new(),
+            sent_at: start,
+            early: Vec::new(),
         })
     }
 
@@ -452,29 +472,29 @@ impl<W: Wire> Connection<W> {
         self.closed
     }
 
-    /// Send one segment with the whole payload. False means it did not leave.
+    /// Send bytes in segments. False means they did not leave.
     pub fn send(&mut self, data: &[u8]) -> bool {
         if self.closed {
             return false;
         }
-        if data.is_empty() {
-            return true;
+        for part in data.chunks(SEND_CHUNK) {
+            let sequence = self.send_sequence;
+            if !self.send_part(sequence, part) {
+                return false;
+            }
+            self.unacked.push((sequence, part.to_vec()));
+            self.send_sequence = sequence.wrapping_add(part.len() as u32);
         }
-        let segment = build_segment(
-            self.local_port,
-            self.remote_port,
-            self.send_sequence,
-            self.receive_sequence,
-            FLAG_PSH | FLAG_ACK,
-            data,
-            self.source,
-            self.remote,
-        );
-        if !self.wire.send(PROTO_TCP, &segment) {
-            return false;
-        }
-        self.send_sequence = self.send_sequence.wrapping_add(data.len() as u32);
+        self.sent_at = self.wire.now_ms();
         true
+    }
+
+    fn send_part(&mut self, sequence: u32, part: &[u8]) -> bool {
+        let segment = build_segment(
+            self.local_port, self.remote_port, sequence, self.receive_sequence,
+            FLAG_PSH | FLAG_ACK, part, self.source, self.remote,
+        );
+        self.wire.send(PROTO_TCP, &segment)
     }
 
     /// Wait for the next in-order payload. `None` means the deadline passed, the
@@ -482,10 +502,26 @@ impl<W: Wire> Connection<W> {
     pub fn receive(&mut self) -> Option<Vec<u8>> {
         let mut buffer: Vec<u8> = Vec::new();
         while !self.closed {
-            if self.wire.now_ms() >= self.deadline {
+            if let Some(payload) = self.take_early() {
+                return Some(payload);
+            }
+            if self.finished {
+                self.closed = true;
+                return None;
+            }
+            let now = self.wire.now_ms();
+            if now >= self.deadline {
                 return None;
             }
             if !self.wire.receive(PROTO_TCP, &mut buffer) {
+                if !self.unacked.is_empty() && now.saturating_sub(self.sent_at) >= RESEND_MS {
+                    self.sent_at = now;
+                    let lost = core::mem::take(&mut self.unacked);
+                    for (sequence, part) in &lost {
+                        let _ = self.send_part(*sequence, part);
+                    }
+                    self.unacked = lost;
+                }
                 continue;
             }
             let Some(segment) = parse(&buffer) else {
@@ -500,32 +536,61 @@ impl<W: Wire> Connection<W> {
                 self.closed = true;
                 return None;
             }
-            if !segment.payload.is_empty() {
-                if segment.sequence != self.receive_sequence {
-                    // Out of order: repeat the acknowledgement we already owe,
-                    // so the peer can retransmit from the hole.
-                    let ack = self.acknowledgement();
-                    let _ = self.wire.send(PROTO_TCP, &ack);
-                    continue;
-                }
-                self.receive_sequence = self
-                    .receive_sequence
-                    .wrapping_add(segment.payload.len() as u32);
-                let ack = self.acknowledgement();
-                if !self.wire.send(PROTO_TCP, &ack) {
-                    return None;
-                }
-                return Some(segment.payload.to_vec());
+            if segment.flags & FLAG_ACK != 0 {
+                let seen = segment.acknowledgement;
+                self.unacked.retain(|(sequence, part)| {
+                    (seen.wrapping_sub(sequence.wrapping_add(part.len() as u32)) as i32) < 0
+                });
             }
-            if segment.flags & FLAG_FIN != 0 {
-                self.receive_sequence = self.receive_sequence.wrapping_add(1);
+            let last = segment.flags & FLAG_FIN != 0;
+            if segment.payload.is_empty() && !last {
+                continue;
+            }
+            // Bytes before the expected one were here already.
+            let old = self.receive_sequence.wrapping_sub(segment.sequence) as i32;
+            if old > 0 && old as usize >= segment.payload.len() + last as usize {
                 let ack = self.acknowledgement();
                 let _ = self.wire.send(PROTO_TCP, &ack);
-                self.closed = true;
-                return None;
+                continue;
+            }
+            let skip = old.max(0) as usize;
+            let sequence = segment.sequence.wrapping_add(skip as u32);
+            let payload = segment.payload[skip.min(segment.payload.len())..].to_vec();
+            if self.early.len() < MAX_EARLY && !self.early.iter().any(|(other, _, _)| *other == sequence) {
+                self.early.push((sequence, payload, last));
+            }
+            if old < 0 {
+                // A hole: ask for the missing segment, keep this one.
+                let ack = self.acknowledgement();
+                let _ = self.wire.send(PROTO_TCP, &ack);
             }
         }
         None
+    }
+
+    /// The next bytes in order, acknowledged.
+    fn take_early(&mut self) -> Option<Vec<u8>> {
+        loop {
+            let expected = self.receive_sequence;
+            let index = self.early.iter().position(|(sequence, _, _)| expected.wrapping_sub(*sequence) as i32 >= 0)?;
+            let (sequence, payload, last) = self.early.swap_remove(index);
+            let skip = (expected.wrapping_sub(sequence) as usize).min(payload.len());
+            let payload = if skip == 0 { payload } else { payload[skip..].to_vec() };
+            self.receive_sequence = expected.wrapping_add(payload.len() as u32 + last as u32);
+            self.finished |= last;
+            let ack = self.acknowledgement();
+            if !self.wire.send(PROTO_TCP, &ack) {
+                self.closed = true;
+                return None;
+            }
+            if !payload.is_empty() {
+                self.deadline = self.deadline.max(self.wire.now_ms().saturating_add(PROGRESS_MS));
+                return Some(payload);
+            }
+            if last {
+                return None;
+            }
+        }
     }
 
     fn acknowledgement(&self) -> Vec<u8> {

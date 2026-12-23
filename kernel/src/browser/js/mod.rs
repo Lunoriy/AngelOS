@@ -15,11 +15,11 @@ pub mod value;
 use alloc::format;
 use alloc::string::String;
 
-pub use interp::Runtime;
+pub use interp::{PendingFetch, Runtime};
 
-pub const MAX_STEPS: usize = 100_000;
+pub const MAX_STEPS: usize = 400_000;
 pub const MAX_DEPTH: usize = 32;
-pub const MAX_SCRIPT_BYTES: usize = 64 * 1024;
+pub const MAX_SCRIPT_BYTES: usize = 512 * 1024;
 pub const MAX_TIMERS: usize = 64;
 pub const MAX_LOG_LINES: usize = 64;
 

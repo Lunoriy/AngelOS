@@ -19,9 +19,7 @@ default = []
 # docs/HARDWARE.md.
 legacy-pic = []
 
-# Open the stage-1 browser before the shell starts. Off by default: the browser
-# takes the whole framebuffer, and the shell must keep the console until there is
-# a compositor to share it. Run it with
+# Open a browser window as soon as the desktop is up. Run it with
 # `cargo build -p angelos-kernel --features browser-autostart`.
 browser-autostart = []
 desktop-pet = []

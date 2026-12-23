@@ -1016,9 +1016,6 @@ fn kernel_main() -> usize {
     auth_gate::unlock_after_login();
     if let Some(compositor) = gfx::platform::compositor() { compositor.frame(); }
 
-    #[cfg(feature = "browser-autostart")]
-    browser::run_session();
-
     // The Files window is the first view of the volume. It takes the screen,
     // hands it back on Escape or on any key it does not use, and returns at
     // once when there is no framebuffer. It starts after login because it shows
@@ -1033,6 +1030,9 @@ fn kernel_main() -> usize {
     if !terminal::platform::init() {
         kprintln!("[term] window unavailable: {}", terminal::platform::last_error());
     }
+
+    #[cfg(feature = "browser-autostart")]
+    gfx::desktop::open_app(gfx::wm::AppKind::Browser, None);
 
     // Hand the BSP to the scheduler. The shell continues as a real kernel
     // thread; the shell thread is created here so the console is never idle.

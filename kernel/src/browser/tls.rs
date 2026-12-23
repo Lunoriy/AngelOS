@@ -748,6 +748,11 @@ impl Client {
         while !self.closed && response.len() < max {
             if !self.plaintext.is_empty() {
                 let take = (max - response.len()).min(self.plaintext.len());
+                // Doubling would ask for more than the largest heap block.
+                if response.capacity() - response.len() < take {
+                    let room = (response.len() + take).max(response.capacity() * 2).min(max.max(response.len() + take));
+                    if response.try_reserve_exact(room - response.len()).is_err() { return Err(TlsError::Io); }
+                }
                 response.extend_from_slice(&self.plaintext[..take]);
                 self.plaintext.drain(..take);
                 if stop(&response) {
@@ -823,6 +828,11 @@ impl Client {
         while !self.closed && response.len() < max {
             if !self.plaintext.is_empty() {
                 let take = (max - response.len()).min(self.plaintext.len());
+                // Doubling would ask for more than the largest heap block.
+                if response.capacity() - response.len() < take {
+                    let room = (response.len() + take).max(response.capacity() * 2).min(max.max(response.len() + take));
+                    if response.try_reserve_exact(room - response.len()).is_err() { return Err(TlsError::Io); }
+                }
                 response.extend_from_slice(&self.plaintext[..take]);
                 self.plaintext.drain(..take);
                 if stop(&response) {

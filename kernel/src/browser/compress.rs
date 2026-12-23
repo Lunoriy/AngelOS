@@ -4,7 +4,7 @@
 use super::image::{self, ImageError};
 use alloc::vec::Vec;
 
-pub const MAX_DECOMPRESSED: usize = 2 * 1024 * 1024;
+pub const MAX_DECOMPRESSED: usize = 7 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DecodeError {

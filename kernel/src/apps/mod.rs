@@ -13,6 +13,7 @@ use crate::clock::{self, Fields};
 use crate::gfx::wm::{AppKind, MinSize};
 use crate::gfx::Surface;
 
+mod browser;
 mod calculator;
 mod calendar;
 mod editor;
@@ -65,8 +66,12 @@ pub trait WindowApp {
     fn alternate(&mut self, _x: i32, _y: i32) -> Option<Reply> { None }
     fn drag(&mut self, _x: i32, _y: i32) -> Reply { Reply::Idle }
     fn release(&mut self) -> Reply { Reply::Idle }
+    /// Pointer moved with no button held.
+    fn hover(&mut self, _x: i32, _y: i32) -> Reply { Reply::Idle }
     /// Wheel notches; positive scrolls up.
     fn wheel(&mut self, _delta: i32) -> Reply { Reply::Idle }
+    /// The wheel with the pointer position, for windows with several areas.
+    fn wheel_at(&mut self, _x: i32, _y: i32, delta: i32) -> Reply { self.wheel(delta) }
     /// Called while the window is visible, a few dozen times a second.
     fn tick(&mut self, _now_ms: u64) -> Reply { Reply::Idle }
     /// Asked before the window closes; false keeps it open once.
@@ -79,6 +84,7 @@ pub fn create(kind: AppKind, path: Option<String>) -> Option<Box<dyn WindowApp>>
     Some(match kind {
         AppKind::Terminal => return None,
         AppKind::Files => Box::new(files::Files::new(path)),
+        AppKind::Browser => Box::new(browser::Browser::new(path)),
         AppKind::Editor => Box::new(editor::Editor::new(path)),
         AppKind::Viewer => Box::new(viewer::Viewer::new(path)),
         AppKind::Settings => Box::new(settings::SettingsApp::new()),
@@ -96,6 +102,7 @@ pub fn create(kind: AppKind, path: Option<String>) -> Option<Box<dyn WindowApp>>
 pub fn float_size(kind: AppKind) -> Option<(i32, i32)> {
     Some(match kind {
         AppKind::Terminal | AppKind::Files => return None,
+        AppKind::Browser => (1240, 800),
         AppKind::Editor => (860, 620),
         AppKind::Viewer => (900, 640),
         AppKind::Settings => (880, 640),
@@ -114,7 +121,7 @@ pub fn minimum(kind: AppKind) -> MinSize {
     match kind {
         AppKind::Terminal | AppKind::Files => MinSize::new(320, 240),
         AppKind::Calculator => MinSize::new(320, 420),
-        AppKind::Editor | AppKind::Viewer => MinSize::new(420, 320),
+        AppKind::Browser | AppKind::Editor | AppKind::Viewer => MinSize::new(420, 320),
         AppKind::Mines | AppKind::Puzzle | AppKind::Snake => MinSize::new(420, 440),
         _ => MinSize::new(560, 420),
     }

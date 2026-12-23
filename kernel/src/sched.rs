@@ -153,8 +153,12 @@ fn unregister_thread(thread: *mut Thread) {
 
 impl Thread {
     fn new(cpu: usize, priority: u8, entry: extern "C" fn(u64) -> !, arg: u64, name: &'static str) -> *mut Thread {
-        let mut stack = Vec::with_capacity(STACK_BYTES / 16);
-        stack.resize(STACK_BYTES / 16, 0u128);
+        Self::with_stack(cpu, priority, entry, arg, name, STACK_BYTES)
+    }
+
+    fn with_stack(cpu: usize, priority: u8, entry: extern "C" fn(u64) -> !, arg: u64, name: &'static str, bytes: usize) -> *mut Thread {
+        let mut stack = Vec::with_capacity(bytes / 16);
+        stack.resize(bytes / 16, 0u128);
         let top = unsafe { stack.as_mut_ptr().add(stack.len()) } as u64;
         let sp = top - (CONTEXT_QWORDS as u64 * 8);
         // SAFETY: the stack is owned by this thread, is at least 18 qwords
@@ -1836,6 +1840,22 @@ pub fn spawn(cpu: usize, priority: u8, entry: extern "C" fn(u64) -> !, argument:
         unsafe { drop(Box::from_raw(thread)) };
         None
     }
+}
+
+/// Start a kernel thread with a stack of its own size, for work that recurses
+/// deeper than the usual stack allows.
+pub fn spawn_large(priority: u8, entry: extern "C" fn(u64) -> !, name: &'static str, stack: usize) -> Option<u64> {
+    let thread = Thread::with_stack(0, priority.min(3), entry, 0, name, stack);
+    // SAFETY: the thread is not published yet.
+    unsafe { (*thread).stealable = true };
+    let id = unsafe { (*thread).id };
+    if enqueue(0, thread) {
+        return Some(id);
+    }
+    unregister_thread(thread);
+    // SAFETY: the thread was never published.
+    unsafe { drop(Box::from_raw(thread)) };
+    None
 }
 
 fn reset_idle_context(idle: *mut Thread) -> *mut Context {

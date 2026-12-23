@@ -20,24 +20,6 @@ pub(super) fn dispatch_inner(frame: *mut SyscallFrame) -> u64 {
     let r8 = unsafe { (*frame).r8 };
     let r9 = unsafe { (*frame).r9 };
 
-    // One-shot renderer ABI. No native or Linux service, including console
-    // output, is reachable through the normal dispatch below.
-    if let Some(index) = process::current_index().filter(|&i| crate::browser::worker::owns(i)) {
-        if number != SYS_EXIT {
-            return ERROR;
-        }
-        if rdi != 0 || !(1..=1024).contains(&rdx) {
-            sched::exit_code(1);
-        }
-        let Some(bytes) = copy_user_bytes(process::root(index), rsi, rdx, false) else {
-            sched::exit_code(1);
-        };
-        paging::user_access_begin();
-        let accepted = crate::browser::worker::submit(bytes);
-        paging::user_access_end();
-        sched::exit_code(if accepted { 0 } else { 1 });
-    }
-
     let abi = match process::current_index() {
         Some(index) if process::uses_linux(index) => linux_syscall::Abi::Linux,
         _ => linux_syscall::Abi::Native,
