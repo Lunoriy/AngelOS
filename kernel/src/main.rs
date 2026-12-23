@@ -37,6 +37,7 @@ macro_rules! kprintln {
 mod acpi;
 mod ahci;
 mod apic;
+mod apps;
 mod arch;
 mod audio;
 mod auth_gate;

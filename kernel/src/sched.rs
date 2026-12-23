@@ -1235,6 +1235,27 @@ pub extern "C" fn angel_pit_sched_tick(frame: *mut Context) -> *mut Context {
     sched_tick(frame)
 }
 
+/// Timer ticks per CPU, and those that did not interrupt a `hlt`.
+static LOAD: [(AtomicU64, AtomicU64); smp::MAX_CPUS] =
+    [const { (AtomicU64::new(0), AtomicU64::new(0)) }; smp::MAX_CPUS];
+
+/// Sample whether this CPU was working. A halted CPU was waiting: the return
+/// address then follows a one-byte `hlt` in kernel code.
+fn record_load(cpu: usize, frame: &Context) {
+    // SAFETY: a ring 0 return address is mapped kernel text, and it is never
+    // the first byte of the image.
+    let halted = frame.cs & 3 == 0 && unsafe { *((frame.rip - 1) as *const u8) } == 0xF4;
+    if let Some((total, busy)) = LOAD.get(cpu) {
+        total.fetch_add(1, Ordering::Relaxed);
+        if !halted { busy.fetch_add(1, Ordering::Relaxed); }
+    }
+}
+
+/// `(ticks, busy ticks)` of one CPU since boot.
+pub fn load_ticks(cpu: usize) -> (u64, u64) {
+    LOAD.get(cpu).map_or((0, 0), |(total, busy)| (total.load(Ordering::Relaxed), busy.load(Ordering::Relaxed)))
+}
+
 fn sched_tick(frame: *mut Context) -> *mut Context {
     let cpu = smp::current_index();
     retire_retired(cpu);
@@ -1251,6 +1272,7 @@ fn sched_tick(frame: *mut Context) -> *mut Context {
         return frame;
     }
     let idle = pcpu.idle.load(Ordering::Acquire) as *mut Thread;
+    record_load(cpu, unsafe { &*frame });
     // SAFETY: `current` points at the thread currently executing on this CPU.
     unsafe {
         (*current).rsp.store(frame as u64, Ordering::Release);

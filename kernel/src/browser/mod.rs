@@ -9,7 +9,7 @@ mod css;
 pub(crate) mod crypto;
 pub(crate) mod dns;
 mod html;
-mod image;
+pub(crate) mod image;
 pub(crate) mod http;
 mod js;
 mod layout;

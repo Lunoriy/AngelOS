@@ -174,7 +174,7 @@ fn edit_image_path(compositor: &mut gfx::Compositor, id: u32, cursor: &Cursor,
 }
 
 /// Save and apply one action, and say in one line what happened.
-fn apply(action: Action, current: &settings::Settings, store: &mut FileStore) -> &'static str {
+pub fn apply(action: Action, current: &settings::Settings, store: &mut FileStore) -> &'static str {
     if action.persists() && !settings::save(current, store) {
         return "not saved: the store refused the write";
     }
@@ -189,7 +189,7 @@ fn apply(action: Action, current: &settings::Settings, store: &mut FileStore) ->
             crate::gfx::desktop::set_base_corners(current.corners);
             crate::gfx::desktop::set_corner_override(Some(current.corners));
             crate::terminal::platform::apply_corners(current.corners);
-            crate::gfx::desktop::repaint_files();
+            crate::gfx::desktop::repaint_windows();
             "window corners applied"
         }
         Action::SetGradientStart | Action::SetGradientEnd | Action::SetGradientAxis => {

@@ -837,6 +837,12 @@ pub fn try_read() -> Option<u8> {
     try_event().map(|e| e.0)
 }
 
+/// One desktop shortcut from the USB keyboard. Reports are read by
+/// [`try_event`]; this only takes what they left behind.
+pub fn try_chord() -> Option<crate::xhci_core::Chord> {
+    controller().decoder.pop_chord()
+}
+
 pub fn try_event() -> Option<(u8, bool, bool, bool)> {
     let ctl = controller();
     if !ctl.ready {

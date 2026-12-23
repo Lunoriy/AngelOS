@@ -142,6 +142,8 @@ pub struct Style {
     pub opacity: u8,
     /// Corner radius in pixels.
     pub radius: i32,
+    /// Which corners the radius applies to, `gfx::CORNER_*`.
+    pub corners: u8,
     /// Cursor shape.
     pub cursor: Cursor,
 }
@@ -155,6 +157,7 @@ impl Style {
         accent: DEFAULT_ACCENT,
         opacity: DEFAULT_OPACITY,
         radius: DEFAULT_RADIUS,
+        corners: gfx::CORNER_ALL,
         cursor: Cursor::Block,
     };
 }
@@ -808,8 +811,9 @@ impl Terminal {
     /// The rounded background: coverage from the compositor's own 4x4 sampling,
     /// multiplied into the widget opacity, blended into the surface.
     fn paint_background(&self, surface: &mut Surface, clip: Rect) {
-        let width = self.width();
-        let height = self.height();
+        // The cell grid rarely divides the tile evenly: fill the rest too.
+        let width = surface.width;
+        let height = surface.height;
         let radius = self
             .style
             .radius
@@ -819,7 +823,7 @@ impl Terminal {
         for y in clip.y..clip.bottom() {
             let row = y as usize * surface.width as usize;
             for x in clip.x..clip.right() {
-                let coverage = corner_coverage(x, y, 0, 0, width, height, radius);
+                let coverage = gfx::round_rect_coverage(x, y, 0, 0, width, height, radius, self.style.corners);
                 if coverage == 0 {
                     continue;
                 }

@@ -239,12 +239,15 @@ pub fn init() -> bool {
     true
 }
 
+/// A window has its title strip on top, so only the lower corners are round.
+const TILE_CORNERS: u8 = gfx::CORNER_BOTTOM_LEFT | gfx::CORNER_BOTTOM_RIGHT;
+
 /// Bind the shell terminal to a WM tile surface.
 pub fn bind_tile(compositor: &mut gfx::Compositor, id: u32, rect: Rect) -> bool {
     if terminal().is_some() { return false; }
     let stored = crate::settings::load(&mut crate::settings::FileStore);
     let style = Style { accent: ACCENT, opacity: stored.terminal_opacity(),
-        radius: 0, ..Style::DEFAULT };
+        radius: 0, corners: TILE_CORNERS, ..Style::DEFAULT };
     let Some(mut widget) = Terminal::for_surface(rect.width, rect.height,
         DEFAULT_SCROLLBACK_LINES, style) else { return false; };
     let Some(surface) = compositor.surface_mut(id) else { return false; };
@@ -278,14 +281,6 @@ pub fn relayout_tile(compositor: &mut gfx::Compositor, id: u32, rect: Rect,
     surface.y = rect.y;
     surface.shadow = floating;
     next.redraw(surface);
-    if floating && radius == 0 {
-        for edge in [Rect::new(0, 0, rect.width, 1),
-            Rect::new(0, rect.height - 1, rect.width, 1),
-            Rect::new(0, 0, 1, rect.height),
-            Rect::new(rect.width - 1, 0, 1, rect.height)] {
-            surface.fill_rect(edge, gfx::tokens::FOCUS);
-        }
-    }
     next.take_damage();
     *state() = Some(next);
     unsafe { WINDOW = rect; }

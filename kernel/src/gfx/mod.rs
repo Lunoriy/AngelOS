@@ -33,7 +33,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 pub const MAX_DAMAGE: usize = 8;
 
 /// Surfaces the compositor accepts. A surface past this limit is refused.
-pub const MAX_SURFACES: usize = 16;
+pub const MAX_SURFACES: usize = 48;
 
 /// Largest back buffer the compositor will allocate (4096x2304 at 32 bpp).
 pub const MAX_PIXELS: i64 = 4096 * 2304;
@@ -104,6 +104,8 @@ use scanout::{CursorPlane, ScanoutFlush};
 pub use scanout::OpaqueRegion;
 pub use geometry::*;
 pub mod font;
+pub mod icons;
+pub mod widgets;
 pub mod output;
 #[cfg(any(target_os = "none", target_os = "uefi"))]
 pub mod bochs;

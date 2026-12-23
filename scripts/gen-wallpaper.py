@@ -3,7 +3,7 @@
 
 The kernel decodes one image format: a 24-bit uncompressed BMP, see
 `kernel/src/wallpaper/mod.rs`. This script writes that file by hand, so it needs
-no image library and no Pillow: 320x200, bottom-up rows, four-byte row padding,
+no image library and no Pillow: 960x540, bottom-up rows, four-byte row padding,
 and the picture is scaled to whatever the screen is.
 
 The file lands in `build/esp/WALL.BMP`, the 8.3 name the boot-volume reader
@@ -16,70 +16,90 @@ committed.
 
 from __future__ import annotations
 
+import math
 import struct
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "build" / "esp" / "WALL.BMP"
 
-WIDTH = 320
-HEIGHT = 200
+WIDTH = 960
+HEIGHT = 540
 
-# The wallpaper uses only neutral shades.
-TOP = (0x0C, 0x0C, 0x0C)
-BOTTOM = (0x16, 0x16, 0x16)
-LIGHT = (0x26, 0x26, 0x26)
-MID = (0x1D, 0x1D, 0x1D)
-
-
-def clamp(value: float) -> int:
-    return max(0, min(255, int(round(value))))
-
-
-def mix(base: tuple[float, float, float], other: tuple[int, int, int], amount: float):
-    return (
-        base[0] + (other[0] - base[0]) * amount,
-        base[1] + (other[1] - base[1]) * amount,
-        base[2] + (other[2] - base[2]) * amount,
-    )
+# Folded sheets of light, back to front. Only neutral shades.
+# (height at the left, amplitude, wavelength, phase, slope, shade at the edge)
+SHEETS = (
+    (0.30, 0.070, 1.35, 0.4, 0.10, 46),
+    (0.44, 0.085, 1.10, 1.9, 0.04, 58),
+    (0.58, 0.075, 1.55, 3.3, -0.05, 50),
+    (0.73, 0.060, 1.20, 4.6, -0.02, 64),
+    (0.88, 0.050, 1.45, 0.9, -0.06, 40),
+)
+BASE = 13.0
 
 
-def pixel(x: int, y: int) -> tuple[int, int, int]:
-    u = x / (WIDTH - 1)
-    v = y / (HEIGHT - 1)
-    # Vertical gradient, dark at the top.
-    colour = (
-        TOP[0] + (BOTTOM[0] - TOP[0]) * v,
-        TOP[1] + (BOTTOM[1] - TOP[1]) * v,
-        TOP[2] + (BOTTOM[2] - TOP[2]) * v,
-    )
-    # A soft horizon.
-    band = 1.0 - min(1.0, abs(v - 0.72) / 0.22)
-    if band > 0.0:
-        strength = band * band * 0.55
-        colour = mix(colour, LIGHT, strength * (1.0 - u))
-        colour = mix(colour, MID, strength * u)
-    # A faint diagonal light so the blur behind a window has something to spread.
-    diagonal = 1.0 - min(1.0, abs((u + v) - 1.05) / 0.35)
-    if diagonal > 0.0:
-        colour = mix(colour, MID, diagonal * diagonal * 0.35)
-    # Vignette: the corners fall off, the middle stays readable.
-    dx = u - 0.5
-    dy = v - 0.5
-    vignette = min(1.0, (dx * dx + dy * dy) * 2.4)
-    colour = tuple(channel * (1.0 - 0.45 * vignette) for channel in colour)
-    return (clamp(colour[0]), clamp(colour[1]), clamp(colour[2]))
+def edge(sheet, u: float) -> float:
+    height, amplitude, length, phase, slope, _ = sheet
+    angle = 2 * math.pi * u / length + phase
+    return height + slope * u + amplitude * (math.sin(angle) + 0.35 * math.sin(2.3 * angle + 1.0))
+
+
+def picture() -> list[bytearray]:
+    """One byte per pixel, top row first."""
+    # The edge of each sheet and the light along it depend on the column only.
+    columns = []
+    for x in range(WIDTH):
+        u = x / (WIDTH - 1)
+        columns.append([(edge(sheet, u),
+            sheet[5] * (0.35 + 0.65 * (0.5 + 0.5 * math.cos(2 * math.pi * (u - 0.62) * 0.8 + index * 0.7))))
+            for index, sheet in enumerate(SHEETS)])
+    rows = []
+    for y in range(HEIGHT):
+        v = y / (HEIGHT - 1)
+        row = bytearray(WIDTH)
+        for x, sheets in enumerate(columns):
+            value = BASE + 9.0 * (1.0 - v)
+            for top, light in sheets:
+                depth = v - top
+                if depth < 0.0:
+                    # The sheet in front throws a soft shadow on this one.
+                    if depth > -0.06:
+                        value *= 1.0 - 0.45 * (1.0 + depth / 0.06) ** 2
+                    continue
+                # Bright at the fold, dark further down.
+                shade = 9.0 + light * math.exp(-depth * 9.0)
+                rim = 34.0 * math.exp(-depth * HEIGHT / 1.6) * light / 64.0
+                # One soft pixel at the fold.
+                cover = min(1.0, depth * HEIGHT)
+                value += (shade + rim - value) * cover
+            # Ordered rounding, or the slow ramps show bands.
+            row[x] = max(0, min(255, int(value + (BAYER[y & 7][x & 7] + 0.5) / 64)))
+        rows.append(row)
+    return rows
+
+
+def bayer(size: int) -> list[list[int]]:
+    if size == 1:
+        return [[0]]
+    half = bayer(size // 2)
+    return [[4 * half[y % (size // 2)][x % (size // 2)] + ((0, 2), (3, 1))[y * 2 // size][x * 2 // size]
+             for x in range(size)] for y in range(size)]
+
+
+BAYER = bayer(8)
 
 
 def main() -> None:
+    if OUT.exists() and OUT.stat().st_mtime > Path(__file__).stat().st_mtime:
+        print(f"[wallpaper] {OUT} is up to date")
+        return
     stride = ((WIDTH * 3 + 3) // 4) * 4
     pixels = bytearray()
     # BMP rows are stored bottom-up, three bytes per pixel in B, G, R order.
-    for row in range(HEIGHT - 1, -1, -1):
-        line = bytearray()
-        for column in range(WIDTH):
-            red, green, blue = pixel(column, row)
-            line += bytes((blue, green, red))
+    for row in reversed(picture()):
+        line = bytearray(3 * WIDTH)
+        for channel in range(3):
+            line[channel::3] = row
         line += b"\x00" * (stride - WIDTH * 3)
         pixels += line
 

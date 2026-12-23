@@ -23,6 +23,8 @@ static mut SHIFT: bool = false;
 static mut CONTROL: bool = false;
 static mut ALT: bool = false;
 static mut SUPER: bool = false;
+/// True while Super is held and no other key was pressed with it.
+static mut SUPER_ALONE: bool = false;
 static mut CAPS: bool = false;
 /// Left Alt (make 0x38). Ctrl+Alt+L uses it; it is not AltGr.
 static mut LEFT_ALT: bool = false;
@@ -157,8 +159,9 @@ fn handle_relative_event(event: MouseEvent) {
     }
     if left_release {
         pointer_released(x, y);
-    } else if buttons & MOUSE_LEFT != 0 && (event.dx != 0 || event.dy != 0) {
-        crate::gfx::desktop::pointer_drag(x, y);
+    } else if event.dx != 0 || event.dy != 0 {
+        if buttons & MOUSE_LEFT != 0 { crate::gfx::desktop::pointer_drag(x, y); }
+        else { crate::gfx::desktop::pointer_move(x, y); }
     }
 }
 
@@ -222,6 +225,54 @@ fn pop_pending() -> Option<u8> {
     }
 }
 
+/// Desktop shortcuts with the Super key, as set-1 make codes. Both the PS/2 and
+/// the USB keyboard come through here, so they cannot offer different chords.
+/// Returns false for a key that is not a shortcut.
+fn desktop_chord(make: u8, extended: bool, shift: bool, control: bool) -> bool {
+    use crate::gfx::desktop;
+    use crate::gfx::wm::{AppKind, Direction};
+    if extended {
+        let direction = match make {
+            0x49 | 0x51 => {
+                let forward = make == 0x51;
+                if shift { desktop::cycle_output(forward); } else { desktop::workspace_step(forward); }
+                return true;
+            }
+            0x4B => Direction::Left,
+            0x4D => Direction::Right,
+            0x48 => Direction::Up,
+            0x50 => Direction::Down,
+            _ => return false,
+        };
+        desktop::arrow(direction, control, shift);
+        return true;
+    }
+    match make {
+        0x02..=0x0A => { desktop::workspace(make - 0x01, shift); }
+        0x10 => { desktop::close_focused(); }
+        0x12 => { desktop::open_app(AppKind::Files, None); }
+        0x14 | 0x1C => { desktop::open_app(AppKind::Terminal, None); }
+        0x17 => { desktop::open_app(AppKind::Settings, None); }
+        0x1F => { desktop::toggle_axis(); }
+        0x2F => { desktop::toggle_float(); }
+        0x32 => { desktop::toggle_maximize(); }
+        _ => return false,
+    }
+    true
+}
+
+/// Shortcuts of the USB keyboard, which has no scancode stream of its own.
+fn pump_usb_chords() {
+    while let Some(chord) = crate::xhci::try_chord() {
+        match chord.make {
+            0x5B if chord.extended => { crate::gfx::desktop::toggle_launcher(); }
+            0x0F if chord.alt => { crate::gfx::desktop::alt_tab(chord.shift); }
+            0x3E if chord.alt => { crate::gfx::desktop::close_focused(); }
+            make => { desktop_chord(make, chord.extended, chord.shift, chord.control); }
+        }
+    }
+}
+
 fn translate(code: u8, browser: bool) -> Option<u8> {
     if code == 0xE0 {
         // SAFETY: only the shell thread calls the input driver.
@@ -238,9 +289,14 @@ fn translate(code: u8, browser: bool) -> Option<u8> {
         if EXTENDED {
             EXTENDED = false;
             if make == 0x5B || make == 0x5C {
+                // A Super key that is released before any other key opens the
+                // launcher; with another key it is a modifier.
+                if released && SUPER && SUPER_ALONE { crate::gfx::desktop::toggle_launcher(); }
+                if !released && !SUPER { SUPER_ALONE = true; }
                 SUPER = !released;
                 return None;
             }
+            if !released { SUPER_ALONE = false; }
             if make == 0x38 {
                 ALTGR = !released;
                 ALT = false;
@@ -249,33 +305,8 @@ fn translate(code: u8, browser: bool) -> Option<u8> {
             if released {
                 return None;
             }
-            if SUPER {
-                if !released {
-                    match make {
-                        0x49 => {
-                            if SHIFT { crate::gfx::desktop::cycle_output(false); }
-                            else { crate::gfx::desktop::workspace_step(false); }
-                            return None;
-                        }
-                        0x51 => {
-                            if SHIFT { crate::gfx::desktop::cycle_output(true); }
-                            else { crate::gfx::desktop::workspace_step(true); }
-                            return None;
-                        }
-                        _ => {}
-                    }
-                }
-                let direction = match make {
-                    0x4B => Some(crate::gfx::wm::Direction::Left),
-                    0x4D => Some(crate::gfx::wm::Direction::Right),
-                    0x48 => Some(crate::gfx::wm::Direction::Up),
-                    0x50 => Some(crate::gfx::wm::Direction::Down),
-                    _ => None,
-                };
-                if let Some(direction) = direction {
-                    crate::gfx::desktop::arrow(direction, CONTROL, SHIFT);
-                    return None;
-                }
+            if SUPER && desktop_chord(make, true, SHIFT, CONTROL) {
+                return None;
             }
             return match make {
                 0x48 => pending(&[0x1B, b'[', b'A']),
@@ -292,6 +323,7 @@ fn translate(code: u8, browser: bool) -> Option<u8> {
                 _ => None,
             };
         }
+        if !released { SUPER_ALONE = false; }
         if make == 0x38 {
             LEFT_ALT = !released;
             ALT = LEFT_ALT;
@@ -335,18 +367,8 @@ fn translate(code: u8, browser: bool) -> Option<u8> {
         if released {
             return None;
         }
-        if SUPER {
-            match make {
-                0x02..=0x0A => {
-                    crate::gfx::desktop::workspace(make - 0x01, SHIFT);
-                    return None;
-                }
-                0x10 => { crate::gfx::desktop::close_focused(); return None; }
-                0x12 => { crate::gfx::desktop::open_files(); return None; }
-                0x1F => { crate::gfx::desktop::toggle_axis(); return None; }
-                0x2F => { crate::gfx::desktop::toggle_float(); return None; }
-                _ => {}
-            }
+        if SUPER && desktop_chord(make, false, SHIFT, CONTROL) {
+            return None;
         }
         // Window-layer keys. The layer is told about the event here, from the
         // keyboard driver that owns the scancodes; it never polls the keyboard
@@ -516,6 +538,8 @@ pub(crate) fn read_byte_with_idle(mut idle_work: impl FnMut()) -> u8 {
         crate::gfx::desktop::tick();
         if crate::gfx::desktop::logout_pending() { return 0x03; }
         idle_work();
+        if let Some(byte) = crate::gfx::desktop::take_typed() { return byte; }
+        pump_usb_chords();
         if let Some(byte) = try_read() {
             if let Some(owner_byte) = crate::gfx::desktop::route_key(byte) {
                 return owner_byte;
@@ -582,6 +606,11 @@ fn handle_absolute(abs: AbsPointer) {
     if buttons & MOUSE_LEFT == 0 && previous & MOUSE_LEFT != 0 {
         let (cx, cy) = crate::gfx::platform::cursor().unwrap_or((x, y));
         pointer_released(cx, cy);
+    }
+    if buttons == 0 && previous == 0 {
+        let (cx, cy) = crate::gfx::platform::cursor().unwrap_or((x, y));
+        // SAFETY: only the shell thread reads and writes this position.
+        if unsafe { ABS_POS } != (cx, cy) { crate::gfx::desktop::pointer_move(cx, cy); }
     }
     // SAFETY: only the shell thread reads and writes this position.
     unsafe { ABS_POS = crate::gfx::platform::cursor().unwrap_or((x, y)); }

@@ -1,10 +1,91 @@
 use alloc::vec::Vec;
 
 use super::{Axis, InputEvent, MinSize, OutputLayout, OutputUi, WindowId, WindowManager, WmError};
+use crate::gfx::icons::Icon;
 use crate::gfx::{tokens, Compositor, Rect, Surface, OPAQUE};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AppKind { Terminal, Files, Editor, Settings }
+pub enum AppKind {
+    Terminal, Files, Editor, Viewer, Settings, Monitor,
+    Calculator, Calendar, Paint, Mines, Puzzle, Snake,
+}
+
+impl AppKind {
+    /// Every app, in launcher order.
+    pub const ALL: [AppKind; 12] = [
+        AppKind::Terminal, AppKind::Files, AppKind::Editor, AppKind::Viewer,
+        AppKind::Settings, AppKind::Monitor, AppKind::Calculator, AppKind::Calendar,
+        AppKind::Paint, AppKind::Mines, AppKind::Puzzle, AppKind::Snake,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            AppKind::Terminal => "Terminal",
+            AppKind::Files => "Files",
+            AppKind::Editor => "Editor",
+            AppKind::Viewer => "Images",
+            AppKind::Settings => "Settings",
+            AppKind::Monitor => "Monitor",
+            AppKind::Calculator => "Calculator",
+            AppKind::Calendar => "Calendar",
+            AppKind::Paint => "Paint",
+            AppKind::Mines => "Minesweeper",
+            AppKind::Puzzle => "2048",
+            AppKind::Snake => "Snake",
+        }
+    }
+
+    /// Extra words the launcher search accepts, lower case.
+    pub fn keywords(self) -> &'static str {
+        match self {
+            AppKind::Terminal => "shell console command prompt konsole",
+            AppKind::Files => "folder explorer browse dateien ordner",
+            AppKind::Editor => "text notes write notizen",
+            AppKind::Viewer => "picture photo png jpeg gif bmp bilder",
+            AppKind::Settings => "preferences wallpaper network account einstellungen",
+            AppKind::Monitor => "system cpu memory process task manager",
+            AppKind::Calculator => "math numbers rechner",
+            AppKind::Calendar => "date clock time kalender uhr",
+            AppKind::Paint => "draw picture brush malen zeichnen",
+            AppKind::Mines => "game bombs spiel",
+            AppKind::Puzzle => "game numbers tiles spiel",
+            AppKind::Snake => "game spiel",
+        }
+    }
+
+    pub fn icon(self) -> Icon {
+        match self {
+            AppKind::Terminal => Icon::Terminal,
+            AppKind::Files => Icon::Folder,
+            AppKind::Editor => Icon::Notes,
+            AppKind::Viewer => Icon::Image,
+            AppKind::Settings => Icon::Settings,
+            AppKind::Monitor => Icon::Monitor,
+            AppKind::Calculator => Icon::Calculator,
+            AppKind::Calendar => Icon::Calendar,
+            AppKind::Paint => Icon::Paint,
+            AppKind::Mines => Icon::Mines,
+            AppKind::Puzzle => Icon::Puzzle,
+            AppKind::Snake => Icon::Snake,
+        }
+    }
+
+    /// True when the title begins with the query.
+    pub fn starts_with(self, query: &str) -> bool {
+        let query = query.trim().as_bytes();
+        self.title().as_bytes().get(..query.len()).is_some_and(|start| start.eq_ignore_ascii_case(query))
+    }
+
+    /// True when the title or a keyword contains the lower-case query.
+    pub fn matches(self, query: &str) -> bool {
+        let query = query.trim();
+        if query.is_empty() || self.keywords().contains(query) {
+            return true;
+        }
+        let title = self.title().as_bytes();
+        title.windows(query.len()).any(|part| part.eq_ignore_ascii_case(query.as_bytes()))
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AppSurface { pub id: WindowId, pub surface: u32, pub kind: AppKind }
@@ -199,7 +280,9 @@ impl AppHost {
             let Some(surface) = compositor.surface_mut(app.surface) else { return false; };
             let z = match window.mode {
                 super::Mode::Tiled => 10,
-                super::Mode::Floating(_) => 100 + layout.floats.iter()
+                // The title strip of a window sits one layer above its content
+                // and below the next window.
+                super::Mode::Floating(_) => 100 + 2 * layout.floats.iter()
                     .find(|float| float.id == app.id).map(|float| float.z as i32).unwrap_or(0),
             };
             if !surface.visible || surface.x != content.x || surface.y != content.y

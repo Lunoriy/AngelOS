@@ -31,11 +31,27 @@ pub fn grayscale(pixel: u32) -> u32 {
     (pixel & 0xFF00_0000) | (value << 16) | (value << 8) | value
 }
 
-/// Static monochrome pixel used for the glass desktop backdrop.
+/// 8x8 ordered dither thresholds, 0..64: they hide the bands of a dark gradient.
+pub const DITHER: [[u8; 8]; 8] = [
+    [0, 32, 8, 40, 2, 34, 10, 42],
+    [48, 16, 56, 24, 50, 18, 58, 26],
+    [12, 44, 4, 36, 14, 46, 6, 38],
+    [60, 28, 52, 20, 62, 30, 54, 22],
+    [3, 35, 11, 43, 1, 33, 9, 41],
+    [51, 19, 59, 27, 49, 17, 57, 25],
+    [15, 47, 7, 39, 13, 45, 5, 37],
+    [63, 31, 55, 23, 61, 29, 53, 21],
+];
+
+/// Static monochrome backdrop: a wide soft light from the upper middle.
 pub fn static_pixel(x: i32, y: i32, width: i32, height: i32) -> u32 {
-    let distance = (x - width / 2).abs() + (y - height / 2).abs();
-    let band = ((x + y) / 64) & 1;
-    let shade = (22 - distance / 96 + band * 3).clamp(8, 30) as u32;
+    let (width, height) = (width.max(1) as i64, height.max(1) as i64);
+    // Squared distance from the light, 0..=1024 at one screen width.
+    let (dx, dy) = ((x as i64 - width / 2) * 1024 / width, (y as i64 - height / 5) * 1024 / width);
+    let far = (dx * dx + dy * dy) / 512;
+    // Shade in 1/64 steps: 52 at the light, 10 far away.
+    let fine = 10 * 64 + 42 * 64 * 256 / (256 + far * 2);
+    let shade = ((fine + DITHER[(y & 7) as usize][(x & 7) as usize] as i64) / 64).clamp(8, 60) as u32;
     0xFF00_0000 | (shade << 16) | (shade << 8) | shade
 }
 
@@ -180,62 +196,53 @@ pub fn decode_bmp(bytes: &[u8]) -> Result<Bitmap, BmpError> {
     })
 }
 
-/// Size of `width x height` fitted into `screen_width x screen_height` with the
-/// aspect ratio kept: the larger side decides, the smaller one follows.
-pub fn fitted_size(
-    width: i32,
-    height: i32,
-    screen_width: i32,
-    screen_height: i32,
-) -> Option<(i32, i32)> {
-    if width <= 0 || height <= 0 || screen_width <= 0 || screen_height <= 0 {
-        return None;
-    }
-    let (w, h) = (width as i64, height as i64);
-    let (sw, sh) = (screen_width as i64, screen_height as i64);
-    if w * sh >= h * sw {
-        // Not taller than the screen: the width decides, the height follows.
-        let fitted = (h * sw / w).clamp(1, sh);
-        Some((screen_width, fitted as i32))
-    } else {
-        let fitted = (w * sh / h).clamp(1, sw);
-        Some((fitted as i32, screen_height))
-    }
-}
-
-/// Scale the bitmap to fill the screen as far as the aspect ratio allows and
-/// centre the result on the flat background colour, which is the letterbox.
+/// Scale the bitmap to cover the whole screen and cut what is too wide or too
+/// tall, the same amount on both sides.
 ///
-/// Nearest neighbour, integer only: the picture is opaque, so the desktop
-/// surface needs no alpha work. Returns `None` for an impossible geometry or a
-/// refused allocation.
-pub fn fit_to_screen(
-    bitmap: &Bitmap,
-    screen_width: i32,
-    screen_height: i32,
-    background: u32,
-) -> Option<Vec<u32>> {
-    let count = (screen_width as i64).checked_mul(screen_height as i64)?;
-    if count <= 0 {
+/// Bilinear in 1/256 steps, then rounded with the ordered pattern, so a small
+/// picture has neither blocks nor bands. The result is gray, like every system
+/// pixel. Returns `None` for an impossible geometry or a refused allocation.
+pub fn cover_screen(bitmap: &Bitmap, screen_width: i32, screen_height: i32) -> Option<Vec<u32>> {
+    let (width, height) = (bitmap.width as i64, bitmap.height as i64);
+    let (sw, sh) = (screen_width as i64, screen_height as i64);
+    if width <= 0 || height <= 0 || sw <= 0 || sh <= 0 || bitmap.pixels.len() as i64 != width * height {
         return None;
     }
-    let (dst_width, dst_height) =
-        fitted_size(bitmap.width, bitmap.height, screen_width, screen_height)?;
+    // Source part that is shown, in 1/256 pixels.
+    let (part_width, part_height) = if width * sh >= height * sw {
+        ((height * 256 * sw / sh).max(1), height * 256)
+    } else {
+        (width * 256, (width * 256 * sh / sw).max(1))
+    };
+    let (left, top) = ((width * 256 - part_width) / 2, (height * 256 - part_height) / 2);
+    // Sample at pixel centres and stay inside the picture.
+    let sample = |at: i64, part: i64, start: i64, screen: i64, limit: i64| {
+        let position = (start + (2 * at + 1) * part / (2 * screen) - 128).clamp(0, (limit - 1) * 256);
+        let first = position / 256;
+        (first as usize, (first + 1).min(limit - 1) as usize, (position % 256) as u32)
+    };
     let mut screen = Vec::new();
-    if screen.try_reserve_exact(count as usize).is_err() {
-        return None;
-    }
-    screen.resize(count as usize, background);
-    let left = (screen_width - dst_width) / 2;
-    let top = (screen_height - dst_height) / 2;
-    for y in 0..dst_height {
-        let source_y = (y as i64 * bitmap.height as i64 / dst_height as i64) as usize;
-        let row = (top + y) as usize * screen_width as usize;
-        let source_row = source_y * bitmap.width as usize;
-        for x in 0..dst_width {
-            let source_x = (x as i64 * bitmap.width as i64 / dst_width as i64) as usize;
-            screen[row + (left + x) as usize] = bitmap.pixels[source_row + source_x];
+    screen.try_reserve_exact((sw * sh) as usize).ok()?;
+    let mut columns = Vec::new();
+    columns.try_reserve_exact(sw as usize).ok()?;
+    columns.extend((0..sw).map(|x| sample(x, part_width, left, sw, width)));
+    for y in 0..sh {
+        let (y0, y1, fy) = sample(y, part_height, top, sh, height);
+        let upper = &bitmap.pixels[y0 * width as usize..][..width as usize];
+        let lower = &bitmap.pixels[y1 * width as usize..][..width as usize];
+        for (x, (x0, x1, fx)) in columns.iter().enumerate() {
+            let mix = |row: &[u32]| luma(row[*x0]) * (256 - fx) + luma(row[*x1]) * fx;
+            // 16 fraction bits; the threshold is one of 64 steps of one shade.
+            let value = mix(upper) * (256 - fy) + mix(lower) * fy;
+            let threshold = DITHER[(y & 7) as usize][x & 7] as u32 * 1024 + 512;
+            let shade = ((value + threshold) >> 16).min(255);
+            screen.push(0xFF00_0000 | shade * 0x01_0101);
         }
     }
     Some(screen)
+}
+
+/// Brightness of a pixel, 0..=255.
+fn luma(pixel: u32) -> u32 {
+    (54 * ((pixel >> 16) & 255) + 183 * ((pixel >> 8) & 255) + 19 * (pixel & 255) + 128) / 256
 }

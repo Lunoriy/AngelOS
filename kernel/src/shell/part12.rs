@@ -673,6 +673,9 @@ fn command_reboot(args: &[&str]) {
 
 /// `settings` and Ctrl+S: the settings window on the compositor.
 fn command_settings() {
+    if crate::gfx::desktop::open_app(crate::gfx::wm::AppKind::Settings, None) {
+        return;
+    }
     match crate::settings::window::open() {
         Ok(summary) => crate::kprintln!(
             "[settings] window    closed after {} action(s)",

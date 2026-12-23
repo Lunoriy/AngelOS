@@ -6,7 +6,7 @@ use super::Rect;
 mod tree;
 pub use tree::{Axis, Gaps, MinSize, Node, SplitTree, Tile, TreeError, WindowId, MIN_TILE};
 mod ui;
-pub use ui::{OutputUi, PanelAction};
+pub use ui::{OutputUi, PanelAction, Status, Toast, NOTES};
 mod apps;
 pub use apps::{AppHost, AppKind, AppSurface};
 

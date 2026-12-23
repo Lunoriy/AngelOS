@@ -22,3 +22,16 @@ pub const fn millimetres_to_px(mm: i32) -> i32 { (mm * LOGICAL_DPI * 10 + 127) /
 pub const SHADOW_ALPHA: u8 = 96;
 pub const SHADOW_OFFSET_Y: i32 = 8;
 pub const SHADOW_RADIUS: i32 = 16;
+/// Raised surface on glass, and the same surface under the keyboard focus.
+pub const CARD: u32 = 0x18FF_FFFF;
+pub const CARD_HIGH: u32 = 0x2CFF_FFFF;
+/// Sunken input field.
+pub const FIELD: u32 = 0x7000_0000;
+/// Slider, meter and switch track, and the scroll thumb.
+pub const TRACK: u32 = 0xFF3C_3C3C;
+pub const TRACK_HIGH: u32 = 0xFF6A_6A6A;
+/// One-pixel outline of glass, the light on its top edge and chart lines.
+pub const HAIRLINE: u32 = 0xFF3A_3A3A;
+pub const HIGHLIGHT: u32 = 0x30FF_FFFF;
+pub const GRID: u32 = 0x14FF_FFFF;
+pub const CARD_RADIUS: i32 = 10;

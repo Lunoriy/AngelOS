@@ -351,6 +351,33 @@ pub fn usage_to_make(usage: u8) -> Option<u8> {
     })
 }
 
+/// A key pressed together with Super, or Alt+Tab and Alt+F4: a shortcut of the
+/// desktop, not text. `make` is the set-1 code, `extended` its E0 prefix; Super
+/// tapped alone is the extended code 0x5B.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Chord {
+    pub make: u8,
+    pub extended: bool,
+    pub shift: bool,
+    pub control: bool,
+    pub alt: bool,
+}
+
+const CHORDS: usize = 8;
+
+fn chord_make(usage: u8) -> Option<(u8, bool)> {
+    Some(match usage {
+        USAGE_UP => (0x48, true),
+        USAGE_DOWN => (0x50, true),
+        USAGE_LEFT => (0x4B, true),
+        USAGE_RIGHT => (0x4D, true),
+        0x4B => (0x49, true),
+        0x4E => (0x51, true),
+        0x3D => (0x3E, false),
+        _ => (usage_to_make(usage)?, false),
+    })
+}
+
 /// Keyboard state decoded from a stream of eight-byte boot reports.
 ///
 /// The report is a snapshot of the keys held down, not a list of events, so a
@@ -364,6 +391,10 @@ pub struct Decoder {
     altgr: bool,
     caps: bool,
     previous: [u8; 6],
+    super_down: bool,
+    /// Super is held and no other key was pressed with it.
+    super_alone: bool,
+    chords: [Option<Chord>; CHORDS],
     queue: [(u8, bool, bool, bool); 32],
     head: u8,
     len: u8,
@@ -380,6 +411,9 @@ impl Decoder {
             altgr: false,
             caps: false,
             previous: [0; 6],
+            super_down: false,
+            super_alone: false,
+            chords: [None; CHORDS],
             queue: [(0, false, false, false); 32],
             head: 0,
             len: 0,
@@ -422,6 +456,12 @@ impl Decoder {
         self.events += 1;
     }
 
+    fn push_all(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.push(*byte);
+        }
+    }
+
     /// Take one byte the decoder produced. `None` when nothing is pending.
     pub fn pop(&mut self) -> Option<u8> {
         self.pop_event().map(|e| e.0)
@@ -442,6 +482,20 @@ impl Decoder {
         self.len as usize
     }
 
+    fn push_chord(&mut self, make: u8, extended: bool) {
+        let chord = Chord { make, extended, shift: self.shift, control: self.control, alt: self.alt };
+        if let Some(slot) = self.chords.iter_mut().find(|slot| slot.is_none()) {
+            *slot = Some(chord);
+        }
+    }
+
+    /// Take the oldest desktop shortcut.
+    pub fn pop_chord(&mut self) -> Option<Chord> {
+        let chord = self.chords[0].take();
+        self.chords.rotate_left(1);
+        chord
+    }
+
     /// Decode one report. Returns how many bytes it queued. A rollover report
     /// queues nothing: the host cannot tell which keys were hit, and inventing
     /// one is worse than dropping the report.
@@ -452,6 +506,14 @@ impl Decoder {
         // HID modifier bit 2 is left Alt; bit 6 is right Alt (AltGr).
         self.alt = modifiers & 0x04 != 0;
         self.altgr = modifiers & 0x40 != 0;
+        let super_down = modifiers & 0x88 != 0;
+        if super_down && !self.super_down {
+            self.super_alone = true;
+        }
+        if !super_down && self.super_down && self.super_alone {
+            self.push_chord(0x5B, true);
+        }
+        self.super_down = super_down;
 
         let mut keys = [0u8; 6];
         keys.copy_from_slice(&report[2..8]);
@@ -471,6 +533,14 @@ impl Decoder {
         let before = self.len;
         for key in keys.iter().copied() {
             if key == 0 || self.previous.contains(&key) {
+                continue;
+            }
+            self.super_alone = false;
+            // 0x2B is Tab, 0x3D is F4.
+            if self.super_down || self.alt && matches!(key, 0x2B | 0x3D) {
+                if let Some((make, extended)) = chord_make(key) {
+                    self.push_chord(make, extended);
+                }
                 continue;
             }
             if key == USAGE_CAPS_LOCK {
@@ -499,6 +569,18 @@ impl Decoder {
                     self.push(b'[');
                     self.push(b'D');
                 }
+                0x4A => self.push_all(b"\x1b[H"),
+                0x4B => self.push_all(b"\x1b[5~"),
+                0x4D => self.push_all(b"\x1b[F"),
+                0x4E => self.push_all(b"\x1b[6~"),
+                0x54 => self.push(b'/'),
+                0x55 => self.push(b'*'),
+                0x56 => self.push(b'-'),
+                0x57 => self.push(b'+'),
+                0x58 => self.push(b'\r'),
+                0x59..=0x61 => self.push(b'1' + key - 0x59),
+                0x62 => self.push(b'0'),
+                0x63 => self.push(b'.'),
                 _ => {
                     if let Some(make) = usage_to_make(key) {
                         if keymap::is_switch_combo(make, self.control, self.alt, self.altgr) {

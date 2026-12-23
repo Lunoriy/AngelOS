@@ -13,7 +13,7 @@
 
 use alloc::vec::Vec;
 
-use super::{decode_bmp, fit_to_screen, WALLPAPER_FILE};
+use super::{cover_screen, decode_bmp, WALLPAPER_FILE};
 use super::static_pixel;
 use crate::block;
 use crate::gfx::{self, OPAQUE};
@@ -298,7 +298,7 @@ fn install_bytes(bytes: Vec<u8>, mut report: Report, compositor: &mut gfx::Compo
     report.width = bitmap.width;
     report.height = bitmap.height;
     let (screen_width, screen_height) = (compositor.width(), compositor.height());
-    let Some(screen) = fit_to_screen(&bitmap, screen_width, screen_height, gfx::platform::SHELL_BACKGROUND) else {
+    let Some(screen) = cover_screen(&bitmap, screen_width, screen_height) else {
         report.note = "image could not be fitted to the screen";
         return if fallback { static_fallback(report, compositor) } else { report };
     };
@@ -322,9 +322,7 @@ fn install_bytes(bytes: Vec<u8>, mut report: Report, compositor: &mut gfx::Compo
         report.note = "desktop surface has the wrong size";
         return report;
     }
-    for (target, source) in surface.pixels.iter_mut().zip(screen.iter()) {
-        *target = super::grayscale(*source);
-    }
+    surface.pixels.copy_from_slice(&screen);
     surface.x = 0;
     surface.y = 0;
     surface.z = DESKTOP_Z;
@@ -391,8 +389,10 @@ fn gradient(start: u8, end: u8, vertical: bool) -> &'static str {
     for y in 0..height {
         for x in 0..width {
             let pos = if vertical { y } else { x };
-            let gray = start as i32 + ((end as i32 - start as i32) * pos + span / 2) / span;
-            let gray = gray.clamp(0, 255) as u32;
+            // Work in 1/64 steps and round with an 8x8 ordered pattern, so a
+            // dark gradient shows no bands.
+            let fine = start as i64 * 64 + (end as i64 - start as i64) * 64 * pos as i64 / span as i64;
+            let gray = ((fine + super::DITHER[(y & 7) as usize][(x & 7) as usize] as i64) / 64).clamp(0, 255) as u32;
             surface.pixels[y as usize * width as usize + x as usize] =
                 0xFF00_0000 | gray << 16 | gray << 8 | gray;
         }

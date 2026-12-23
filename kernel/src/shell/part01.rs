@@ -471,7 +471,7 @@ fn reload_config(initial: bool) -> bool {
     crate::gfx::desktop::set_corner_override(choice);
     crate::terminal::platform::apply_corners(choice.unwrap_or_else(||
         crate::settings::load(&mut crate::settings::FileStore).corners));
-    crate::gfx::desktop::repaint_files();
+    crate::gfx::desktop::repaint_windows();
     shell().config = Some(next);
     true
 }

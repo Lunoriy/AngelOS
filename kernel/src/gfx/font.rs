@@ -1,26 +1,38 @@
 //! High-resolution anti-aliased text for the desktop, terminal and boot.
 //!
-//! The three atlases are generated on the host by `scripts/gen-font-hd.py`
-//! from Pillow's built-in Aileron face. Every glyph carries 8-bit coverage, so
-//! text is smooth at its native size instead of being scaled from a 1-bit
-//! bitmap. Each glyph has its own advance width; the mono atlas uses one fixed
+//! The atlases are generated on the host by `scripts/gen-font-hd.py`: Inter for
+//! the desktop, JetBrains Mono for the terminal and Aileron for the boot title.
+//! Every glyph carries 8-bit coverage, so text is smooth at its native size
+//! instead of being scaled from a 1-bit bitmap. Each glyph has its own advance width; the mono atlas uses one fixed
 //! advance so the terminal grid stays exact.
 
 use super::{Rect, Surface};
 
 /// Body text for menus, windows, the top bar and the login card.
 pub static UI_DATA: &[u8] = include_bytes!("../../../assets/font/angel-ui.fnt");
+/// Captions, table headers and hints.
+pub static SMALL_DATA: &[u8] = include_bytes!("../../../assets/font/angel-small.fnt");
+/// Window and page headings.
+pub static TITLE_DATA: &[u8] = include_bytes!("../../../assets/font/angel-title.fnt");
+/// Clock, calculator and score digits.
+pub static BIG_DATA: &[u8] = include_bytes!("../../../assets/font/angel-big.fnt");
 /// Fixed-cell text for the terminal and the boot log.
 pub static MONO_DATA: &[u8] = include_bytes!("../../../assets/font/angel-mono.fnt");
 /// Large proportional face for the boot banner and menu title.
 pub static DISPLAY_DATA: &[u8] = include_bytes!("../../../assets/font/angel-display.fnt");
 
 /// Cell width of the mono atlas, in pixels.
-pub const MONO_WIDTH: i32 = 15;
+pub const MONO_WIDTH: i32 = 10;
 /// Cell height of the mono atlas, in pixels.
 pub const MONO_HEIGHT: i32 = 22;
 /// Line height of the UI atlas, in pixels.
 pub const UI_LINE: i32 = 24;
+/// Line height of the small atlas, in pixels.
+pub const SMALL_LINE: i32 = 18;
+/// Line height of the title atlas, in pixels.
+pub const TITLE_LINE: i32 = 30;
+/// Line height of the big atlas, in pixels.
+pub const BIG_LINE: i32 = 56;
 /// Height of the display atlas, in pixels.
 pub const DISPLAY_HEIGHT: i32 = 92;
 
@@ -63,6 +75,21 @@ fn parse(data: &'static [u8]) -> Font {
 /// The proportional body font.
 pub fn ui() -> Font {
     parse(UI_DATA)
+}
+
+/// The caption font.
+pub fn small() -> Font {
+    parse(SMALL_DATA)
+}
+
+/// The heading font.
+pub fn title() -> Font {
+    parse(TITLE_DATA)
+}
+
+/// The large digit font.
+pub fn big() -> Font {
+    parse(BIG_DATA)
 }
 
 /// The fixed-cell terminal and boot-log font.
@@ -116,7 +143,7 @@ impl Font {
 /// pixel. A full pixel is written opaque, so text stays sharp on a
 /// half-transparent surface; edge pixels keep the right coverage over what is
 /// behind them.
-fn blend_ink(dest: u32, color: u32, alpha: u8) -> u32 {
+pub(super) fn blend_ink(dest: u32, color: u32, alpha: u8) -> u32 {
     if alpha == 0 {
         return dest;
     }
@@ -206,4 +233,25 @@ pub fn draw_right(surface: &mut Surface, font: Font, right: i32, y: i32, text: &
 /// Centred run of text inside `left..right`.
 pub fn draw_centred(surface: &mut Surface, font: Font, left: i32, right: i32, y: i32, text: &str, color: u32) {
     draw(surface, font, left + (right - left - font.text_width(text)) / 2, y, text, color);
+}
+
+/// Longest prefix of `text` that fits `width` pixels, with `..` when it is cut.
+pub fn fit(font: Font, text: &str, width: i32) -> alloc::string::String {
+    if font.text_width(text) <= width {
+        return alloc::string::String::from(text);
+    }
+    let dots = font.text_width("..");
+    let mut used = 0;
+    let mut out = alloc::string::String::new();
+    for character in text.chars() {
+        let mut bytes = [0u8; 4];
+        let advance = font.text_width(character.encode_utf8(&mut bytes));
+        if used + advance + dots > width {
+            break;
+        }
+        used += advance;
+        out.push(character);
+    }
+    out.push_str("..");
+    out
 }

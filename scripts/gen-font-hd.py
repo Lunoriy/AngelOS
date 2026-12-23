@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """Generate the high-resolution anti-aliased fonts used by the desktop and boot.
 
-Pillow's built-in Aileron face is rasterised once on the host with 8-bit
-coverage, so the kernel and the UEFI loader need no font engine at run time.
-Three cells are produced:
+The faces are rasterised once on the host with 8-bit coverage, so the kernel
+and the UEFI loader need no font engine at run time. The desktop uses Inter,
+the terminal JetBrains Mono (both SIL OFL 1.1, sources and licences in
+assets/font/src); the boot title keeps Pillow's built-in Aileron.
 
-  assets/font/angel-ui.fnt       proportional body text for menus and windows
+  assets/font/angel-ui.fnt       body text for menus and windows
+  assets/font/angel-small.fnt    captions, table headers and hints
+  assets/font/angel-title.fnt    window and page headings
+  assets/font/angel-big.fnt      clock, calculator and score digits
   assets/font/angel-mono.fnt     fixed cell for the terminal and the boot log
   assets/font/angel-display.fnt  large proportional face for boot titles
 
@@ -40,22 +44,42 @@ PREVIEW = ROOT / "build" / "font-hd-preview.png"
 FIRST = 32
 COUNT = 95
 
+SOURCES = OUT / "src"
+INTER = "Inter-Medium.ttf"
+INTER_BOLD = "Inter-SemiBold.ttf"
+JETBRAINS = "JetBrainsMono-Regular.ttf"
+
+# name, face (None = Pillow's built-in Aileron), size, cell height, fixed pitch
 SPECS = [
-    ("angel-ui.fnt", 18, 24, False),
-    ("angel-mono.fnt", 16, 22, True),
-    ("angel-display.fnt", 72, 92, False),
-    ("angel-display-compact.fnt", 44, 56, False),
+    ("angel-ui.fnt", INTER, 16, 24, False),
+    ("angel-small.fnt", INTER, 13, 18, False),
+    ("angel-title.fnt", INTER_BOLD, 22, 30, False),
+    ("angel-big.fnt", INTER_BOLD, 44, 56, False),
+    ("angel-mono.fnt", JETBRAINS, 17, 22, True),
+    ("angel-display.fnt", None, 72, 92, False),
+    ("angel-display-compact.fnt", None, 44, 56, False),
 ]
 
 
-def build(name: str, size: int, cell_height: int, mono: bool) -> tuple[int, int, bytes]:
-    font = ImageFont.load_default(size=size)
+def load_face(face: str | None, size: int):
+    if face is None:
+        return ImageFont.load_default(size=size)
+    return ImageFont.truetype(str(SOURCES / face), size=size)
+
+
+def build(name: str, face: str | None, size: int, cell_height: int, mono: bool) -> tuple[int, int, bytes]:
+    font = load_face(face, size)
     ascent, descent = font.getmetrics()
     advances = [int(round(font.getlength(chr(code)))) for code in range(FIRST, FIRST + COUNT)]
-    cell_width = max(advances) if not mono else max(advances)
-    if mono:
-        cell_width = max(advances)
-    baseline = min(cell_height - descent - 1, ascent + 1)
+    cell_width = max(advances)
+    if face is None:
+        baseline = min(cell_height - descent - 1, ascent + 1)
+    else:
+        # Centre the band between cap height and descender in the cell.
+        cap = -font.getbbox("H", anchor="ls")[1]
+        drop = font.getbbox("g", anchor="ls")[3]
+        baseline = (cell_height - cap - drop) // 2 + cap + max(0, drop // 3)
+        baseline = min(baseline, cell_height - drop)
     cells = bytearray(COUNT * cell_width * cell_height)
     preview = Image.new("L", (cell_width * 16, cell_height * 7), 0)
 
@@ -96,8 +120,8 @@ def build(name: str, size: int, cell_height: int, mono: bool) -> tuple[int, int,
 def main() -> int:
     OUT.mkdir(parents=True, exist_ok=True)
     tiles = []
-    for name, size, height, mono in SPECS:
-        width, cell_height, payload = build(name, size, height, mono)
+    for name, face, size, height, mono in SPECS:
+        width, cell_height, payload = build(name, face, size, height, mono)
         if name == "angel-mono.fnt":
             sheet = Image.new("L", (width * 16, cell_height * 6), 0)
             cells = payload[COUNT:]

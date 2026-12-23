@@ -5,7 +5,10 @@
 //! and runs the input loop. Every failure here ends in [`Outcome::Fallback`], so
 //! the plain text prompt still asks when the card cannot be drawn.
 
-use crate::gfx::{self, font, Compositor, Rect, Surface};
+use alloc::format;
+
+use crate::gfx::icons::{self, Icon};
+use crate::gfx::{self, font, tokens, widgets, Compositor, Rect, Surface};
 use crate::login::{self, Auth};
 use crate::login_screen::{
     self as card, palette, Decision, Env, ErrorLine, Event, Field, Form, Key, Layout,
@@ -69,6 +72,16 @@ pub fn run<V: login::Verifier>(version: &str, verifier: &mut V, now: fn() -> u64
             surface.y = y;
         }
     }
+    // The clock is decoration: without the surface the card still works.
+    let clock_height = font::BIG_LINE + font::UI_LINE + 8;
+    let clock = if layout.card.y > clock_height + 60 { compositor.add_surface(layout.card.width, clock_height) } else { None };
+    let mut minute = None;
+    if let Some(surface) = clock.and_then(|id| compositor.surface_mut(id)) {
+        surface.z = CARD_Z;
+        surface.x = layout.card.x;
+        surface.y = layout.card.y - clock_height - 40;
+        minute = paint_clock(surface);
+    }
     let console = crate::splash::suspend_console();
     crate::splash::finish_boot_splash();
     let start = gfx::now_cycles();
@@ -107,7 +120,14 @@ pub fn run<V: login::Verifier>(version: &str, verifier: &mut V, now: fn() -> u64
             compose_and_present(compositor);
         }
 
-        match form.handle(card::key_from_byte(crate::input::read_byte())) {
+        match form.handle(card::key_from_byte(crate::input::read_byte_with_idle(|| {
+            let Some(now) = crate::apps::local_time() else { return; };
+            if minute == Some(now.minute) { return; }
+            if let Some(surface) = clock.and_then(|id| compositor.surface_mut(id)) {
+                minute = paint_clock(surface);
+                compose_and_present(compositor);
+            }
+        }))) {
             Event::None | Event::Redraw => {}
             Event::Console => break,
             Event::Submit => {
@@ -120,7 +140,7 @@ pub fn run<V: login::Verifier>(version: &str, verifier: &mut V, now: fn() -> u64
                     verifier.authenticate(name, password, now())
                 };
                 if auth.accepted() {
-                    fade_out(compositor, [veil, overlay]);
+                    fade_out(compositor, [Some(veil), Some(overlay), clock]);
                     outcome = Outcome::Signed;
                     break;
                 }
@@ -147,6 +167,7 @@ pub fn run<V: login::Verifier>(version: &str, verifier: &mut V, now: fn() -> u64
         }
     };
 
+    if let Some(id) = clock { compositor.remove_surface(id); }
     compositor.remove_surface(overlay);
     compositor.remove_surface(veil);
     compositor.reclaim_display();
@@ -181,32 +202,43 @@ fn paint_card(
     pulse: Option<u8>,
 ) {
     surface.pixels.fill(0);
-    let border = Rect::new(0, 0, surface.width, surface.height);
-    surface.fill_round_rect(border, layout.radius, 0xFF40_4040);
-    surface.clear_rect(Rect::new(1, 1, surface.width - 2, surface.height - 2));
-    surface.fill_round_rect(Rect::new(1, 1, surface.width - 2, surface.height - 2),
-        layout.radius - 1, card::CARD_COLOR);
-    draw_text(surface, centred(surface.width, font::ui().text_width(card::TITLE)),
-        layout.title_y, card::TITLE, 1, palette::TEXT);
-    draw_text(surface, 24, layout.user_label_y, card::LABEL_USER, 1, palette::MUTED);
-    draw_text(surface, 24, layout.password_label_y, card::LABEL_PASSWORD, 1, palette::MUTED);
-    for field in [Field::User, Field::Password, Field::Unlock] {
+    let frame = Rect::new(0, 0, surface.width, surface.height);
+    surface.fill_round_rect(frame, layout.radius, card::CARD_COLOR);
+    widgets::outline(surface, frame, layout.radius, tokens::HAIRLINE);
+    // The mark and the name are one centred group.
+    let title = font::title();
+    let name = card::TITLE;
+    let group = 28 + 12 + title.text_width(name);
+    let left = centred(surface.width, group);
+    icons::draw(surface, Icon::Angel, left, layout.title_y - 6, 28, tokens::PRIMARY);
+    font::draw(surface, title, left + 40, layout.title_y - 6, name, tokens::PRIMARY);
+    draw_small_text(surface, 26, layout.user_label_y, card::LABEL_USER, palette::MUTED);
+    draw_small_text(surface, 26, layout.password_label_y, card::LABEL_PASSWORD, palette::MUTED);
+    for field in [Field::User, Field::Password] {
         let rect = card::underline(layout, field);
-        let focused = form.focus() == field;
-        let edge = if focused {
+        surface.fill_round_rect(rect, 8, 0xFF24_2424);
+        let edge = if form.focus() == field {
             ((pulse.unwrap_or(255) as u32) << 24) | palette::ACCENT
-        } else { 0xFF40_4040 };
-        surface.fill_rect(rect, edge);
-        surface.fill_rect(Rect::new(rect.x + 1, rect.y + 1,
-            rect.width - 2, rect.height - 2), 0xFF24_2424);
+        } else { tokens::HAIRLINE };
+        widgets::outline(surface, rect, 8, edge);
     }
-    draw_text(surface, 32, layout.user_value_y, form.user(), 1, palette::TEXT);
-    draw_dots(surface, layout, form.dots());
-    draw_text(surface, centred(surface.width, font::ui().text_width(card::FOOTER)),
-        layout.footer_y + 10, card::FOOTER, 1, palette::TEXT);
+    let value = |field| { let rect = card::underline(layout, field); (rect, rect.y + (rect.height - font::ui().height) / 2) };
+    let (rect, y) = value(Field::User);
+    draw_text(surface, rect.x + 12, y, form.user(), palette::TEXT);
+    if form.focus() == Field::User && form.enabled() {
+        surface.fill_rect(Rect::new(rect.x + 13 + font::ui().text_width(form.user()), rect.y + 9, 2, rect.height - 18), tokens::PRIMARY);
+    }
+    let (rect, _) = value(Field::Password);
+    draw_dots(surface, rect, form.dots(), form.focus() == Field::Password && form.enabled());
+    let rect = card::underline(layout, Field::Unlock);
+    let ready = !form.user().is_empty() && form.enabled();
+    surface.fill_round_rect(rect, 8, if ready { tokens::PRIMARY } else { 0xFF2C_2C2C });
+    if form.focus() == Field::Unlock { widgets::outline(surface, Rect::new(rect.x - 3, rect.y - 3, rect.width + 6, rect.height + 6), 11, tokens::SECONDARY); }
+    let text = if pulse.is_some() { "Checking" } else { card::FOOTER };
+    widgets::label(surface, font::ui(), rect, text, if ready { tokens::BASE } else { tokens::SECONDARY });
     let message = error.text();
     if !message.is_empty() {
-        draw_small_text(surface, 24, layout.error_y, &message, palette::ERROR);
+        draw_small_text(surface, 26, layout.error_y + 4, &message, palette::ERROR);
     }
     surface.invalidate_all();
 }
@@ -215,24 +247,35 @@ fn centred(width: i32, text_width: i32) -> i32 {
     card::centre_x(0, width, text_width)
 }
 
-fn draw_dots(surface: &mut Surface, layout: &Layout, count: usize) {
-    let shown = count.min(20);
+/// One round mark for each character of the password.
+fn draw_dots(surface: &mut Surface, rect: Rect, count: usize, caret: bool) {
+    let shown = count.min(((rect.width - 32) / 14) as usize) as i32;
     for index in 0..shown {
-        let x = 32 + index as i32 * 12;
-        draw_text(surface, x, layout.password_value_y, "*", 1, palette::TEXT);
+        surface.fill_round_rect(Rect::new(rect.x + 13 + index * 14, rect.y + rect.height / 2 - 4, 8, 8), 4, tokens::PRIMARY);
     }
-    if count > 20 {
-        draw_text(surface, 32 + 20 * 12, layout.password_value_y,
-            "...", 1, palette::TEXT);
+    if caret {
+        surface.fill_rect(Rect::new(rect.x + 13 + shown * 14, rect.y + 9, 2, rect.height - 18), tokens::PRIMARY);
     }
 }
 
-fn draw_text(surface: &mut Surface, x: i32, y: i32, text: &str, _scale: i32, colour: u32) {
+fn draw_text(surface: &mut Surface, x: i32, y: i32, text: &str, colour: u32) {
     font::draw(surface, font::ui(), x, y, text, 0xFF00_0000 | (colour & 0x00FF_FFFF));
 }
 
 fn draw_small_text(surface: &mut Surface, x: i32, y: i32, text: &str, colour: u32) {
-    font::draw(surface, font::ui(), x, y, text, 0xFF00_0000 | (colour & 0x00FF_FFFF));
+    font::draw(surface, font::small(), x, y, text, 0xFF00_0000 | (colour & 0x00FF_FFFF));
+}
+
+/// Time and date above the card. Returns the minute it shows.
+fn paint_clock(surface: &mut Surface) -> Option<u8> {
+    let now = crate::apps::local_time()?;
+    surface.pixels.fill(0);
+    let width = surface.width;
+    font::draw_centred(surface, font::big(), 0, width, 0, &format!("{:02}:{:02}", now.hour, now.minute), tokens::PRIMARY);
+    let date = format!("{}, {} {} {}", crate::apps::weekday_name(&now), now.day, crate::apps::month_name(now.month), now.year);
+    font::draw_centred(surface, font::ui(), 0, width, font::BIG_LINE + 4, &date, tokens::SECONDARY);
+    surface.invalidate_all();
+    Some(now.minute)
 }
 
 /// Show the pulse while the password is checked. The check itself blocks this
@@ -276,11 +319,11 @@ fn countdown(
 }
 
 /// Fade the card and the wallpaper out over [`palette::FADE_MS`].
-fn fade_out(compositor: &mut Compositor, ids: [u32; 2]) {
+fn fade_out(compositor: &mut Compositor, ids: [Option<u32>; 3]) {
     let mut elapsed = 0;
     while elapsed <= palette::FADE_MS {
         let opacity = card::fade_opacity(elapsed);
-        for id in ids {
+        for id in ids.into_iter().flatten() {
             if let Some(surface) = compositor.surface_mut(id) {
                 surface.set_opacity(opacity);
             }

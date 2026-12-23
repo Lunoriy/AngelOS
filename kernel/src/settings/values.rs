@@ -33,7 +33,7 @@ pub enum Wallpaper {
 }
 
 /// Wallpaper choices the system can really apply, in list order.
-pub const WALLPAPERS: [Wallpaper; 4] = [Wallpaper::Gradient, Wallpaper::Solid, Wallpaper::Image, Wallpaper::BootImage];
+pub const WALLPAPERS: [Wallpaper; 4] = [Wallpaper::BootImage, Wallpaper::Gradient, Wallpaper::Solid, Wallpaper::Image];
 
 impl Wallpaper {
     pub fn token(self) -> &'static str {
@@ -180,14 +180,14 @@ pub struct Settings {
 }
 
 pub const DEFAULT: Settings = Settings {
-    wallpaper: Wallpaper::Gradient,
+    wallpaper: Wallpaper::BootImage,
     accent: Accent::Dark,
     transparency: DEFAULT_TRANSPARENCY,
     inner_gap_px: DEFAULT_INNER_GAP_PX,
     corners: Corners::Rounded,
-    gradient_start: 8,
-    gradient_end: 208,
-    gradient_vertical: false,
+    gradient_start: 52,
+    gradient_end: 6,
+    gradient_vertical: true,
     image_path: ImagePath::EMPTY,
 };
 
