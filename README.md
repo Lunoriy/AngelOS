@@ -33,11 +33,10 @@ make run
 | --- | --- |
 | ![Boot splash: banner right, live boot log left](docs/images/latest/boot-splash.png)<br>Boot splash | ![UEFI boot menu: banner right, boot log left](docs/images/latest/boot-menu.png)<br>Boot menu |
 | ![Glass login card](docs/images/latest/login.png)<br>Login | ![Glass login card over blurred wallpaper](docs/images/latest/login-blur.png)<br>Login with blurred wallpaper |
-| ![Desktop with centred clock in the top bar](docs/images/latest/desktop.png)<br>Desktop | ![Floating glass terminal with sysinfo](docs/images/latest/terminal.png)<br>Glass terminal |
+| ![Desktop with centred clock in the top bar](docs/images/latest/desktop.png)<br>Desktop | ![Floating glass terminal with sysinfo](docs/images/latest/terminal.png)<br>Terminal |
 | ![Terminal and Files tiled side by side](docs/images/latest/tiling.png)<br>Tiling | ![Shell prompt with version output](docs/images/latest/shell.png)<br>Shell |
 
 ![Quick settings dropdown on the right with the top bar clock centred](docs/images/latest/dropdown.png)
 
-Captured in QEMU/OVMF at 1920x1080 with [scripts/capture-latest-screenshots.py](scripts/capture-latest-screenshots.py).
 
 [Wiki](docs/wiki/Home.md)
